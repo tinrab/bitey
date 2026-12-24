@@ -1,0 +1,167 @@
+namespace bitey
+
+priv fn random_disc(mut r: Random, center: Vec3, axis: Vec3, radius: f32) -> Vec3 {
+    let u = axis.any_perpendicular()
+    let p = r.in_circle().scaled(radius)
+    center.add_scaled(u, p.x).add_scaled(axis.cross(u), p.y)
+}
+
+priv fn random_rim(mut r: Random, center: Vec3, axis: Vec3, radius: f32) -> Vec3 {
+    let u = axis.any_perpendicular()
+    let p = r.on_circle().scaled(radius)
+    center.add_scaled(u, p.x).add_scaled(axis.cross(u), p.y)
+}
+
+priv fn random_power(mut r: Random, a: f32, b: f32, cubed: bool) -> f32 {
+    if (a - b).abs() < 0.0001f32 * math_max(a, b) { return r.f32() }
+    let x = if cubed {
+        let (p, q) = (a * a * a, b * b * b)
+        std.f32.cbrt(p + (q - p) * r.f32())
+    } else {
+        let (p, q) = (a * a, b * b)
+        std.f32.sqrt(p + (q - p) * r.f32())
+    }
+    saturate((x - a) / (b - a))
+}
+
+priv fn random_torus(mut r: Random, t: Torus, solid: bool) -> Vec3 {
+    let axis = t.axis.normalized_or(Vec3.Y)
+    let u = axis.any_perpendicular()
+    let turn = r.on_circle()
+    let out = u.scaled(turn.x).add_scaled(axis.cross(u), turn.y)
+    let p = (if solid { r.in_circle() } else { r.on_circle() }).scaled(t.tube)
+    for _ in 0u32..64 {
+        if r.f32() * (t.ring + t.tube) <= t.ring + p.x { break }
+        p = (if solid { r.in_circle() } else { r.on_circle() }).scaled(t.tube)
+    }
+    t.center.add_scaled(out, t.ring + p.x).add_scaled(axis, p.y)
+}
+
+impl Spots<Vec3> for Sphere {
+    fn inside(s: Sphere, mut r: Random) -> Vec3 { s.center.add_scaled(r.in_sphere(), s.radius) }
+    fn edge(s: Sphere, mut r: Random) -> Vec3 { s.center.add_scaled(r.on_sphere(), s.radius) }
+}
+impl Spots<Vec3> for Triangle {
+    fn inside(t: Triangle, mut r: Random) -> Vec3 {
+        let k = r.barycentric()
+        t.a.scaled(k.x).add_scaled(t.b, k.y).add_scaled(t.c, k.z)
+    }
+    fn edge(t: Triangle, mut r: Random) -> Vec3 {
+        let left = r.f32() * t.perimeter()
+        let (x, y) = (t.a.distance(t.b), t.b.distance(t.c))
+        if left < x { return t.a.lerp(t.b, left / x) }
+        if left < x + y { return t.b.lerp(t.c, (left - x) / y) }
+        let z = t.c.distance(t.a)
+        if z > 0.0 { t.c.lerp(t.a, math_min((left - x - y) / z, 1.0)) } else { t.c }
+    }
+}
+impl Spots<Vec3> for Tetrahedron {
+    fn inside(t: Tetrahedron, mut r: Random) -> Vec3 {
+        let (x, y, z) = (r.f32(), r.f32(), r.f32())
+        if x + y > 1.0 {
+            x = 1.0 - x
+            y = 1.0 - y
+        }
+        if y + z > 1.0 {
+            let old = z
+            z = 1.0 - x - y
+            y = 1.0 - old
+        } else if x + y + z > 1.0 {
+            let old = z
+            z = x + y + z - 1.0
+            x = 1.0 - y - old
+        }
+        t.a.scaled(1.0 - x - y - z).add_scaled(t.b, x).add_scaled(t.c, y).add_scaled(t.d, z)
+    }
+    fn edge(t: Tetrahedron, mut r: Random) -> Vec3 {
+        let faces = t.faces()
+        let i = r.pick_weighted([faces[0].area(), faces[1].area(), faces[2].area(), faces[3].area()]) ?? 0
+        faces[i].inside(mut r)
+    }
+}
+impl Spots<Vec3> for Obb {
+    fn inside(o: Obb, mut r: Random) -> Vec3 { o.center.add(o.rotation.rotate(Aabb { min: o.half.neg(), max: o.half }.inside(mut r))) }
+    fn edge(o: Obb, mut r: Random) -> Vec3 { o.center.add(o.rotation.rotate(Aabb { min: o.half.neg(), max: o.half }.edge(mut r))) }
+}
+impl Spots<Vec3> for Aabb {
+    fn inside(b: Aabb, mut r: Random) -> Vec3 {
+        let x = r.range(b.min.x, b.max.x)
+        let y = r.range(b.min.y, b.max.y)
+        Vec3 { x, y, z: r.range(b.min.z, b.max.z) }
+    }
+    fn edge(b: Aabb, mut r: Random) -> Vec3 {
+        let s = b.size()
+        let (x, y, z) = (s.y * s.z, s.z * s.x, s.x * s.y)
+        let pick = r.f32() * (x + y + z)
+        let p = b.inside(mut r)
+        let high = r.coin()
+        if pick < x { return Vec3 { x: if high { b.max.x } else { b.min.x }, ..p } }
+        if pick < x + y { return Vec3 { y: if high { b.max.y } else { b.min.y }, ..p } }
+        Vec3 { z: if high { b.max.z } else { b.min.z }, ..p }
+    }
+}
+impl Spots<Vec3> for Cylinder {
+    fn inside(c: Cylinder, mut r: Random) -> Vec3 {
+        let axis = c.b.sub(c.a).normalized_or(Vec3.Y)
+        let at = c.a.lerp(c.b, r.f32())
+        random_disc(mut r, at, axis, c.radius)
+    }
+    fn edge(c: Cylinder, mut r: Random) -> Vec3 { CutCone { a: c.a, b: c.b, radius_a: c.radius, radius_b: c.radius }.edge(mut r) }
+}
+impl Spots<Vec3> for Cone {
+    fn inside(c: Cone, mut r: Random) -> Vec3 { c.cut().inside(mut r) }
+    fn edge(c: Cone, mut r: Random) -> Vec3 { c.cut().edge(mut r) }
+}
+impl Spots<Vec3> for CutCone {
+    fn inside(c: CutCone, mut r: Random) -> Vec3 {
+        let axis = c.b.sub(c.a).normalized_or(Vec3.Y)
+        let h = random_power(mut r, c.radius_a, c.radius_b, true)
+        random_disc(mut r, c.a.lerp(c.b, h), axis, lerp(c.radius_a, c.radius_b, h))
+    }
+    fn edge(c: CutCone, mut r: Random) -> Vec3 {
+        let axis = c.b.sub(c.a).normalized_or(Vec3.Y)
+        let side = (c.radius_a + c.radius_b) * std.f32.hypot(c.a.distance(c.b), c.radius_a - c.radius_b)
+        let (low, high) = (c.radius_a * c.radius_a, c.radius_b * c.radius_b)
+        let pick = r.f32() * (side + low + high)
+        if pick < low { return random_disc(mut r, c.a, axis, c.radius_a) }
+        if pick < low + high { return random_disc(mut r, c.b, axis, c.radius_b) }
+        let h = random_power(mut r, c.radius_a, c.radius_b, false)
+        random_rim(mut r, c.a.lerp(c.b, h), axis, lerp(c.radius_a, c.radius_b, h))
+    }
+}
+impl Spots<Vec3> for Capsule {
+    fn inside(c: Capsule, mut r: Random) -> Vec3 {
+        let length = c.a.distance(c.b)
+        if r.f32() * (length + 4.0 / 3.0 * c.radius) < length { return Cylinder { a: c.a, b: c.b, radius: c.radius }.inside(mut r) }
+        let p = r.in_sphere().scaled(c.radius)
+        if p.dot(c.b.sub(c.a)) >= 0.0 { c.b.add(p) } else { c.a.add(p) }
+    }
+    fn edge(c: Capsule, mut r: Random) -> Vec3 {
+        let length = c.a.distance(c.b)
+        if r.f32() * (length + 2.0 * c.radius) < length {
+            let at = c.a.lerp(c.b, r.f32())
+            return random_rim(mut r, at, c.b.sub(c.a).normalized_or(Vec3.Y), c.radius)
+        }
+        let p = r.on_sphere().scaled(c.radius)
+        if p.dot(c.b.sub(c.a)) >= 0.0 { c.b.add(p) } else { c.a.add(p) }
+    }
+}
+impl Spots<Vec3> for Prism {
+    fn inside(p: Prism, mut r: Random) -> Vec3 {
+        let flat = random_polygon(mut r, p.points)
+        flat.extend((r.f32() - 0.5) * p.depth)
+    }
+    fn edge(p: Prism, mut r: Random) -> Vec3 {
+        let (face, wall) = (polygon_area(p.points).abs(), points_length(p.points, true) * p.depth)
+        if r.f32() * (2.0 * face + wall) < wall {
+            let flat = random_outline(mut r, p.points, true)
+            return flat.extend((r.f32() - 0.5) * p.depth)
+        }
+        let flat = random_polygon(mut r, p.points)
+        flat.extend(if r.coin() { p.depth * 0.5 } else { p.depth * -0.5 })
+    }
+}
+impl Spots<Vec3> for Torus {
+    fn inside(t: Torus, mut r: Random) -> Vec3 { random_torus(mut r, t, true) }
+    fn edge(t: Torus, mut r: Random) -> Vec3 { random_torus(mut r, t, false) }
+}

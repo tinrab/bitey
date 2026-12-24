@@ -1,0 +1,54 @@
+namespace bitey.host
+
+priv const CLIP_HEAD: u64 = 8
+
+priv fn put_text(text: str) needs { sdl.Api } {
+    provide { std.mem.Arena } { let _ = sdl.Api.set_clipboard_text(c_string(text)) }
+}
+
+priv fn put_clip(picture: bitey.PixelPicture) needs { Extra, sdl.Api, bitey.host.c.C } {
+    if !picture.is_whole() { return }
+    let .Some(made) = (
+        try image.png_encode(image.Image { w: picture.size.x, h: picture.size.y, pixels: picture.pixels.clone() })
+    ).ok() else {
+        return
+    }
+    let blob = bitey.host.c.reserve(CLIP_HEAD + made.len())
+    if blob == 0 { return }
+    bitey.host.c.put_word(blob, made.len())
+    bitey.host.c.write(blob + CLIP_HEAD, made)
+    let s = bitey.host.c.Scratch.new(128)
+    defer bitey.host.c.Scratch.drop(move s)
+    let name = s.bytes(std.bytes.of_str("image/png\0"))
+    let names = s.take(8)
+    bitey.host.c.put_word(names, name)
+    let _ = sdl.Api.set_clipboard_data(.Some(Extra.clip_cb()), .Some(Extra.clip_done_cb()), blob, names, std.ffi.CSize.from_u64(1))
+}
+
+priv fn clip_of(kind: std.ffi.CStr) -> Option<bitey.PixelPicture> needs { sdl.Api, bitey.host.c.C } {
+    if !sdl.Api.has_clipboard_data(kind) { return .None }
+    let size = [0u64]
+    let at = sdl.Api.get_clipboard_data(kind, mut size)
+    if at == 0 { return .None }
+    let bytes = bitey.host.c.read(at, size[0])
+    sdl.Api.free(at)
+    let .Some(picture) = (try image.decode(bytes, image.Caps.default())).ok() else { return .None }
+    .Some(bitey.PixelPicture { size: bitey.UVec2 { x: picture.w, y: picture.h }, pixels: picture.pixels })
+}
+
+priv fn take_clip() -> Option<bitey.PixelPicture> needs { sdl.Api, bitey.host.c.C } {
+    for kind in [c"image/png", c"image/webp", c"image/jpeg", c"image/bmp", c"image/gif"] {
+        if clip_of(kind) is .Some(p) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+@c_fn("bitey_sdl_on_clip")
+fn on_clip(blob: u64, kind: u64, size: u64) -> u64 needs { bitey.host.c.C } {
+    let length = if blob == 0 || kind == 0 { 0 } else { bitey.host.c.word(blob) }
+    bitey.host.c.put_word(size, length)
+    if length == 0 { 0 } else { blob + CLIP_HEAD }
+}
+
+@c_fn("bitey_sdl_on_clip_done")
+fn on_clip_done(blob: u64) needs { bitey.host.c.C } { if blob != 0 { bitey.host.c.release(blob) } }

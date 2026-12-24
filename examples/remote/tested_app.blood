@@ -1,0 +1,83 @@
+namespace remote.tested_app
+
+const SIZE: bitey.UVec2 = bitey.UVec2 { x: 800, y: 450 }
+
+@derive(Copy, Default, std.Json) pub struct Plate {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32 = 180.0
+    pub height: f32 = 56.0
+    pub presses: u32 = 0
+}
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub plate: Plate
+    pub until: f64 = 0.0
+}
+
+priv fn place(mut w: World) {
+    if w.engine.time.elapsed < w.until { return }
+    w.until = w.engine.time.elapsed + 5.0
+    w.plate.x = w.engine.random.range(0.0, SIZE.x.to_f32() - w.plate.width).round()
+    w.plate.y = w.engine.random.range(80.0, SIZE.y.to_f32() - w.plate.height).round()
+}
+
+priv fn draw_ui(mut ui: bitey.ui.Ui, mut w: World, mut overlay: bitey.render.Overlay) {
+    let theme = ui.theme
+    ui.begin(bitey.Vec2 { x: SIZE.x.to_f32(), y: SIZE.y.to_f32() }, 1.0, w.engine.time.real_elapsed)
+    ui.pin(1, bitey.Vec2 { x: 0.5, y: 0.0 }, bitey.Vec2 { y: 20.0 }, .Row) { ui =>
+        ui.heading("Pressed ${w.plate.presses} times")
+    }
+    let clicked = false
+    ui.pin(2, bitey.Vec2 {}, bitey.Vec2 { x: w.plate.x, y: w.plate.y }, .Row) { ui =>
+        let look = bitey.ui.Box { justify: .Center, ..theme.button(.Accent) }
+        clicked = ui.press(3, .Row, look.sized(.Fixed(w.plate.width), .Fixed(w.plate.height)), bitey.ui.Flags.FOCUS) { ui, _ =>
+            ui.text("Catch me", theme.tone_text(.Accent))
+        }.clicked
+    }
+    if clicked { w.plate.presses += 1 }
+    ui.finish(mut overlay)
+}
+
+pub fn serve(mut link: bitey.tools.Remote, seconds: f64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, bitey.gpu.Gpu } {
+    let w = World.default()
+    w.engine.window.size = SIZE
+    w.engine.window.now.pixels = SIZE
+    w.engine.random = bitey.Random.seeded(29)
+    let (scene, assets) = (bitey.render.World.default(), bitey.content.World.default())
+    let camera = w.engine.entities.spawn()
+    w.engine.transforms.insert(camera, bitey.Transform.new(0.0, 0.0, 10.0))
+    scene.cameras.insert(camera, bitey.render.Camera { clear: .Some(bitey.Color.hex(0x15181E)) })
+    let (ui, overlay) = (bitey.ui.Ui.new(), bitey.render.Overlay {})
+    ui.nav = true
+    let r = bitey.render.Renderer.new(.Rgba8Srgb)
+    while w.engine.time.real_elapsed < seconds {
+        let events: Vec<bitey.Event> = []
+        link.poll()
+        link.steer(mut w.engine, mut events)
+        bitey.step_frame(mut w.engine, 0.016, ui.route(events))
+        if !w.engine.window.open { break }
+        link.desk.serve(mut w)
+        while bitey.begin_tick(mut w.engine) {
+            place(mut w)
+            bitey.reap(mut w)
+        }
+        draw_ui(mut ui, mut w, mut overlay)
+        link.desk.widgets(ui)
+        if link.desk.wants_picture() {
+            link.give_picture(bitey.tools.capture(mut r, w.engine, scene, assets, overlay, SIZE.x, SIZE.y))
+        } else {
+            r.skip(overlay)
+        }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    link.poll()
+}
+
+pub fn run(port: u16, seconds: f64, pictures: str) needs { std.sys.Host, bitey.gpu.Gpu } fails { bitey.tools.ListenError } {
+    let link = bitey.tools.Remote.open(bitey.tools.RemoteOptions { port, pictures: pictures.clone() })?
+    show.print("a button waits on 127.0.0.1:${link.port} for $seconds seconds")
+    serve(mut link, seconds)
+    (move link).close()
+}

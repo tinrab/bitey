@@ -1,0 +1,582 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub struct AreaRow { pub from: u64 = 0, pub to: u64 = 0, pub line: u64 = 0 }
+
+@derive(Copy) pub struct TextTint { pub from: u32 = 0, pub to: u32 = 0, pub color: u32 = 0 }
+
+pub struct TextArea {
+    pub edit: TextEdit = TextEdit {}
+    pub hint: str = ""
+    pub indent: str = "    "
+    pub wrap: bool = false
+    pub numbers: bool = false
+    pub mark_line: bool = true
+    pub finds: bool = true
+    pub finder: Finder = Finder {}
+    body: Id = Id {}
+    rows: Vec<AreaRow> = []
+    row_height: f32 = 18.0
+    gutter: f32 = 0.0
+    pub pad: f32 = 8.0
+    widest: f32 = 0.0
+    laid_version: u64 = 0
+    laid_width: f32 = -1.0
+    laid_bytes: u64 = 0
+    laid_lines: u64 = 0
+    grain: u32 = 1
+    grain_from: u64 = 0
+    grain_to: u64 = 0
+    seen_caret: u64 = 0
+    seen_version: u64 = 0
+}
+
+pub fn TextArea.new(text: str) -> TextArea { TextArea { edit: TextEdit.new(text) } }
+
+pub fn TextArea.text(a: TextArea) -> view str { a.edit.text }
+
+pub fn TextArea.set(mut a: TextArea, text: str) {
+    a.edit.set(text)
+    a.laid_width = -1.0
+    a.widest = 0.0
+}
+
+pub fn TextArea.row_count(a: TextArea) -> u64 { if a.wrap { a.rows.len() } else { a.edit.line_count() } }
+
+pub fn TextArea.row(a: TextArea, i: u64) -> AreaRow {
+    if a.wrap { return a.rows[i] }
+    AreaRow { from: a.edit.line_start(i), to: a.edit.line_end(i), line: i }
+}
+
+pub fn TextArea.row_of(a: TextArea, at: u64) -> u64 {
+    if !a.wrap { return a.edit.line_of(at) }
+    let lo: u64 = 0
+    let hi = a.rows.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if a.rows[mid].from <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn area_break(mut u: Ui, a: TextArea, line: u64, style: bitey.text.Style, width: f32, mut out: Vec<AreaRow>) {
+    let from = a.edit.line_start(line)
+    let to = a.edit.line_end(line)
+    if to == from {
+        out.push(AreaRow { from, to, line })
+        return
+    }
+    let text: view str = a.edit.text[from..to]
+    let laid = u.fonts.lay(text, bitey.text.Style { wrap: true, ..style }, .Some(width))
+    let start = from
+    for i in 0..laid.rows.len() {
+        let end = if i + 1 < laid.rows.len() { from + laid.rows[i + 1].from.to_u64() } else { to }
+        if end <= start && i + 1 < laid.rows.len() { continue }
+        out.push(AreaRow { from: start, to: end, line })
+        start = end
+    }
+    if laid.rows.len() == 0 { out.push(AreaRow { from, to, line }) }
+}
+
+priv fn area_lay(mut u: Ui, mut a: TextArea, style: bitey.text.Style, width: f32) {
+    if !a.wrap || width <= 0.0 { return }
+    if a.laid_version == a.edit.version && a.laid_width == width { return }
+    let count = a.edit.line_count()
+    let bytes = a.edit.text.len()
+    let first: u64 = 0
+    let last = count - 1
+    let next: Vec<AreaRow> = Vec.with_capacity(a.rows.len() + 16)
+    let partly = a.laid_width == width
+        && a.rows.len() > 0
+        && a.edit.clean_head <= bytes
+        && a.edit.clean_tail <= bytes
+        && a.edit.clean_head <= a.laid_bytes
+        && a.edit.clean_tail <= a.laid_bytes
+    if partly {
+        first = a.edit.line_of(a.edit.clean_head)
+        last = std.num.max(a.edit.line_of(bytes - a.edit.clean_tail), first)
+        for r in a.rows {
+            if r.line >= first { break }
+            next.push(r)
+        }
+    }
+    for line in first..=last { area_break(mut u, a, line, style, width, mut next) }
+    if partly {
+        let old_last = last + a.laid_lines - count
+        for r in a.rows {
+            if r.line <= old_last { continue }
+            next.push(AreaRow { from: r.from + bytes - a.laid_bytes, to: r.to + bytes - a.laid_bytes, line: r.line + count - a.laid_lines })
+        }
+    }
+    a.rows = next
+    a.laid_version = a.edit.version
+    a.laid_width = width
+    a.laid_bytes = bytes
+    a.laid_lines = count
+    a.edit.clear_changes()
+}
+
+priv fn area_tints(a: TextArea, make: fn(str) -> Vec<TextTint>, r: AreaRow) -> Vec<TextTint> {
+    let start = a.edit.line_start(r.line)
+    let line = a.edit.text[start..a.edit.line_end(r.line)].clone()
+    let shift = (r.from - start).to_u32()
+    let wide = (r.to - r.from).to_u32()
+    let out: Vec<TextTint> = []
+    for t in make(line) {
+        if t.to > shift && t.from < shift + wide {
+            out.push(TextTint { from: std.num.max(t.from, shift) - shift, to: std.num.min(t.to - shift, wide), color: t.color })
+        }
+    }
+    out
+}
+
+priv fn area_keep_row(mut u: Ui, a: TextArea, i: u64, style: bitey.text.Style) -> (u32, Composed) {
+    let r = a.row(i)
+    let mine = a.row_of(a.edit.from()) == i
+    let shown = if mine { a.edit.shown(r.from, r.to) } else { Composed { text: a.edit.text[r.from..r.to].clone() } }
+    let kept = u.fonts.keep(shown.text, style, .None)
+    (kept, shown)
+}
+
+priv fn area_hit(mut u: Ui, a: TextArea, i: u64, x: f32, style: bitey.text.Style) -> u64 {
+    let r = a.row(i)
+    let text: view str = a.edit.text[r.from..r.to]
+    let kept = u.fonts.keep(text, style, .None)
+    let at = r.from + u.fonts.kept(kept).hit_row(0, x).to_u64()
+    let more = i + 1 < a.row_count() && a.row(i + 1).from == r.to && r.to > r.from
+    let hit = std.num.min(at, r.to)
+    if more && hit == r.to { a.edit.step_left(hit) } else { hit }
+}
+
+priv fn area_x(mut u: Ui, a: TextArea, at: u64, style: bitey.text.Style) -> f32 {
+    let r = a.row(a.row_of(at))
+    let text: view str = a.edit.text[r.from..r.to]
+    let kept = u.fonts.keep(text, style, .None)
+    u.fonts.kept(kept).caret((at - r.from).to_u32()).x
+}
+
+priv fn area_step(mut u: Ui, mut a: TextArea, by: i64, extend: bool, style: bitey.text.Style) {
+    let count = a.row_count().to_i64()
+    let start = if !extend && a.edit.has_selection() { if by < 0 { a.edit.from() } else { a.edit.to() } } else { a.edit.caret }
+    let row = a.row_of(start).to_i64()
+    let goal = if a.edit.goal >= 0.0 { a.edit.goal } else { area_x(mut u, a, start, style) }
+    let to = row + by
+    if to < 0 {
+        a.edit.move_to(0, extend)
+        if row > 0 { a.edit.goal = goal }
+        return
+    }
+    if to >= count {
+        let end = a.edit.text.len()
+        a.edit.move_to(end, extend)
+        return
+    }
+    let at = area_hit(mut u, a, to.to_u64(), goal, style)
+    a.edit.move_to(at, extend)
+    a.edit.goal = goal
+}
+
+priv fn area_edge(mut a: TextArea, end: bool, extend: bool) {
+    if !a.wrap {
+        if end { a.edit.end(extend) } else { a.edit.home(extend) }
+        return
+    }
+    let i = a.row_of(a.edit.caret)
+    let r = a.row(i)
+    let last = i + 1 >= a.rows.len() || a.rows[i + 1].line != r.line
+    if end {
+        let to = if last { r.to } else { a.edit.step_left(r.to) }
+        a.edit.move_to(to, extend)
+    } else if i == 0 || a.rows[i - 1].line != r.line {
+        a.edit.home(extend)
+    } else {
+        a.edit.move_to(r.from, extend)
+    }
+}
+
+priv fn area_key(mut u: Ui, mut a: TextArea, k: KeyPress, page: i64, style: bitey.text.Style) -> bool {
+    if k.mods.alt { return false }
+    match edit_key(mut a.edit, k) {
+        .Done => return true
+        .Copy => {
+            if a.edit.has_selection() { u.keep.clip_out = .Some(a.edit.selected()) }
+            return true
+        }
+        .Cut => {
+            if a.edit.has_selection() { u.keep.clip_out = .Some(a.edit.cut()) }
+            return true
+        }
+        .Paste => {
+            if u.keep.clip_in is .Some(text) { let _ = a.edit.paste(text) }
+            return true
+        }
+        .Nothing => {}
+    }
+    let shift = k.mods.shift
+    let command = k.mods.command()
+    if k.key == bitey.Key.UP {
+        area_step(mut u, mut a, -1, shift, style)
+    } else if k.key == bitey.Key.DOWN {
+        area_step(mut u, mut a, 1, shift, style)
+    } else if k.key == bitey.Key.PAGE_UP {
+        area_step(mut u, mut a, -page, shift, style)
+    } else if k.key == bitey.Key.PAGE_DOWN {
+        area_step(mut u, mut a, page, shift, style)
+    } else if k.key == bitey.Key.HOME {
+        if command { a.edit.move_to(0, shift) } else { area_edge(mut a, false, shift) }
+    } else if k.key == bitey.Key.END {
+        let end = a.edit.text.len()
+        if command { a.edit.move_to(end, shift) } else { area_edge(mut a, true, shift) }
+    } else if (k.key == bitey.Key.ENTER || k.key == bitey.Key.NUMPAD_ENTER) && !command {
+        let _ = a.edit.newline()
+    } else if k.key == bitey.Key.TAB && !command {
+        let unit = a.indent.clone()
+        let _ = a.edit.indent(unit, shift)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn area_input(mut u: Ui, mut a: TextArea, page: i64, style: bitey.text.Style, width: f32) {
+    let composing = u.composing.clone()
+    if composing.len() == 0 && a.edit.is_composing() { a.edit.cancel_composing() }
+    for i in 0..u.keys.len() {
+        let k = u.keys[i]
+        if k.used || k.composing || board_takes(u, k) { continue }
+        if k.is_text() {
+            let typed = u.text_of(k)
+            let _ = a.edit.commit(typed)
+            u.keys[i].used = true
+            continue
+        }
+        area_lay(mut u, mut a, style, width)
+        if area_key(mut u, mut a, k, page, style) { u.keys[i].used = true }
+    }
+    if composing.len() > 0 {
+        let start = u.composing_start
+        let length = u.composing_length
+        a.edit.compose(composing, start, length)
+    }
+    area_lay(mut u, mut a, style, width)
+}
+
+priv fn area_at(mut u: Ui, a: TextArea, point: bitey.Vec2, scroll: bitey.Vec2, style: bitey.text.Style) -> u64 {
+    let local = tool_local(u, a.body, point)
+    let row = (std.f32.max(local.y + scroll.y - a.pad, 0.0) / a.row_height).to_u64()
+    if row >= a.row_count() { return a.edit.text.len() }
+    area_hit(mut u, a, row, local.x + scroll.x - a.gutter - a.pad, style)
+}
+
+priv fn area_grow(mut a: TextArea, at: u64) {
+    if a.grain == 1 {
+        let anchor = a.edit.anchor
+        a.edit.select(anchor, at)
+        return
+    }
+    let probe = TextEdit { text: a.edit.text.clone(), lines: a.edit.lines.clone() }
+    if a.grain == 2 { probe.select_word(at) } else { probe.select_line(at) }
+    if at < a.grain_from {
+        let to = a.grain_to
+        a.edit.select(to, probe.from())
+    } else {
+        let from = a.grain_from
+        a.edit.select(from, std.num.max(probe.to(), a.grain_to))
+    }
+}
+
+priv fn area_pointer(mut u: Ui, mut a: TextArea, touch: Touch, scroll: bitey.Vec2, style: bitey.text.Style) {
+    if touch.over { u.shape = .Text }
+    if tool_press(u, a.body) is .Some(p) {
+        a.edit.cancel_composing()
+        let pointer = ui_inside(u, touch.id, p.at)
+        let at = area_at(mut u, a, pointer, scroll, style)
+        a.grain = std.num.min((p.count - 1) % 3 + 1, 3)
+        if a.grain == 1 { a.edit.move_to(at, p.mods.shift) } else if a.grain == 2 { a.edit.select_word(at) } else { a.edit.select_line(at) }
+        a.grain_from = a.edit.from()
+        a.grain_to = a.edit.to()
+    }
+    if (touch.held || touch.released) && touch.dragging {
+        let pointer = u.pointer_in(touch.id)
+        let at = area_at(mut u, a, pointer, scroll, style)
+        if touch.drag.x != 0.0 || touch.drag.y != 0.0 || touch.at.y < 0.0 || touch.at.y > touch.rect.height() { area_grow(mut a, at) }
+        let past_y = if touch.at.y < 0.0 { touch.at.y } else { std.f32.max(touch.at.y - touch.rect.height(), 0.0) }
+        let past_x = if a.wrap { 0.0 } else if touch.at.x < 0.0 { touch.at.x } else { std.f32.max(touch.at.x - touch.rect.width(), 0.0) }
+        if touch.held && (past_x != 0.0 || past_y != 0.0) {
+            let now = u.scrolled(a.body).at
+            u.scroll_to(a.body, bitey.Vec2 { x: now.x + past_x * u.dt * 12.0, y: now.y + past_y * u.dt * 12.0 })
+            u.moving = true
+        }
+    }
+}
+
+pub fn Ui.text_area(mut u: Ui, key: u64, mut a: TextArea, b: Box = Box {}, tints: Option<fn(str) -> Vec<TextTint>> = .None) {
+    let mirrored = u.straight()
+    let changed = area_straight(mut u, key, mut a, tints, b)
+    u.mirrored = mirrored
+    u.keep.changed = changed
+}
+
+const AREA_TOLD: u64 = 16384
+
+priv fn area_told(a: TextArea) -> (u64, u64) {
+    let all = a.edit.text.len()
+    if all <= AREA_TOLD { return (0, all) }
+    let from = if a.edit.caret > AREA_TOLD / 2 { a.edit.caret - AREA_TOLD / 2 } else { 0 }
+    let to = std.num.min(from + AREA_TOLD, all)
+    (a.edit.line_start(a.edit.line_of(from)), a.edit.text.floor_char_boundary(to))
+}
+
+priv fn area_wishes(mut u: Ui, mut a: TextArea) {
+    let (from, to) = area_told(a)
+    if u.wished_text(a.body) is .Some(text) { if !a.edit.read_only { let _ = a.edit.replace(from, to, text, .Other) } }
+    if u.wished_range(a.body) is .Some(r) {
+        let last = a.edit.text.len()
+        a.edit.select(
+            std.text.floor_char_boundary(a.edit.text, std.num.min(from + r.0.to_u64(), last)),
+            std.text.floor_char_boundary(a.edit.text, std.num.min(from + r.1.to_u64(), last)),
+        )
+    }
+}
+
+priv fn area_describe(mut u: Ui, a: TextArea) {
+    let (from, to) = area_told(a)
+    let node = bitey.AccessNode {
+        id: a.body.bits
+        role: .Area
+        state: bitey.AccessState { read_only: a.edit.read_only }
+        caret: .Some(area_caret(a, from, to))
+    }
+    node.value.push(a.edit.text[from..to])
+    node.about.push(a.hint)
+    u.describe_as(move node)
+}
+
+priv fn area_within(at: u64, from: u64, to: u64) -> u32 { (std.num.clamp(at, from, to) - from).to_u32() }
+
+priv fn area_caret(a: TextArea, from: u64, to: u64) -> bitey.AccessCaret {
+    bitey.AccessCaret {
+        at: area_within(a.edit.caret, from, to)
+        from: area_within(a.edit.from(), from, to)
+        to: area_within(a.edit.to(), from, to)
+    }
+}
+
+priv fn area_straight(mut u: Ui, key: u64, mut a: TextArea, make: Option<fn(str) -> Vec<TextTint>>, b: Box) -> bool {
+    let before = a.edit.version
+    a.pad = u.theme.field_pad()
+    let style = bitey.text.Style { font: .Mono, ..u.theme.tool() }
+    let body = tool_outer(mut u, key, b)
+    a.body = body
+    a.row_height = std.f32.max(u.fonts.line_height(style).ceil(), 4.0)
+    let focused = u.is_focused(body)
+    let seen = u.scrolled(body)
+    a.gutter = 0.0
+    if a.numbers {
+        let digits = std.text.decimal_len(a.edit.line_count())
+        a.gutter = std.f32.ceil(std.num.max(digits, 2).to_f32() * style.size * 0.62) + 14.0
+    }
+    let known = seen.view.x > 0.0
+    let width = if known { std.f32.max(seen.view.x - a.gutter - a.pad * 2.0 - 8.0, 20.0) } else { 400.0 }
+    area_lay(mut u, mut a, style, width)
+    let flags = CLIP | SCROLL | BLOCK | SENSE | FOCUS | TYPING | TAKES_TAB | if a.wrap { 0 } else { SCROLL_X }
+    finder_keys(mut u, mut a, focused)
+    finder_bar(mut u, mut a)
+    let touch = u.open(TOOL_BODY, .Col, Box { w: .Fill(1.0), h: .Fill(1.0) }, Flags { bits: flags })
+    tool_keep_focus(mut u, body)
+    area_wishes(mut u, mut a)
+    if u.reading { area_describe(mut u, a) }
+    area_pointer(mut u, mut a, touch, seen.at, style)
+    if focused {
+        let page = std.num.max((seen.view.y / a.row_height).to_i64() - 1, 1)
+        area_input(mut u, mut a, page, style, width)
+    } else if a.edit.is_composing() && !(u.input.left is .Some(l) && l.id == body) {
+        a.edit.cancel_composing()
+    }
+    if ui_left_ready(mut u, body) is .Some(l) {
+        a.edit.cancel_composing()
+        let _ = a.edit.commit(l.text)
+        area_lay(mut u, mut a, style, width)
+    }
+    area_paint(mut u, mut a, style, focused, touch.held && touch.dragging, make)
+    u.end()
+    u.end()
+    a.edit.version != before
+}
+
+@derive(Copy) priv struct AreaSpot { kept: u32, left: f32, y: f32, tall: f32 }
+
+priv fn row_boxes(u: Ui, spot: AreaSpot, from: u64, to: u64) -> Vec<bitey.Rect> {
+    let out: Vec<bitey.Rect> = []
+    for s in u.fonts.kept(spot.kept).selection(from.to_u32(), to.to_u32()) {
+        out.push(bitey.Rect.sized(bitey.Vec2.new(spot.left + s.min.x, spot.y), bitey.Vec2.new(s.width(), spot.tall)))
+    }
+    out
+}
+
+priv fn row_lines(mut u: Ui, spot: AreaSpot, from: u64, to: u64, up: f32, thick: f32, look: Look) {
+    for b in row_boxes(u, spot, from, to) {
+        u.rect_at(bitey.Rect.sized(bitey.Vec2.new(b.min.x, spot.y + spot.tall - up), bitey.Vec2.new(b.width(), thick)), look)
+    }
+}
+
+@derive(Copy) priv struct AreaPicks { from: u64, to: u64, span: u64, hit: u64, matched: bool, picked: Look, lit: Look, mine: Look }
+
+priv fn area_picks(mut u: Ui, a: TextArea, first: u64, last: u64, focused: bool) -> AreaPicks {
+    let from = a.edit.from()
+    let to = a.edit.to()
+    let picked = if focused { u.theme.skin.row_on } else { u.theme.skin.row_dim }
+    let found = if a.finder.on { a.finder.found.len() } else { 0 }
+    let span = a.finder.known.len()
+    let accent = u.theme.palette.accent
+    let lit = u.look(bitey.render.QuadLook { fill: packed_fade(accent, 0.3), radius: 2.0 })
+    let mine = u.look(bitey.render.QuadLook { fill: packed_fade(accent, 0.55), border: accent, width: 1.5, radius: 2.0 })
+    let matched = found > 0 && to == from + span && a.finder.found.contains(from)
+    let hit: u64 = 0
+    if found > 0 && first < last {
+        let start = a.row(first).from
+        while hit < found && a.finder.found[hit] + span <= start { hit += 1 }
+    }
+    AreaPicks { from, to, span, hit, matched, picked, lit, mine }
+}
+
+priv fn area_paint_found(mut u: Ui, a: TextArea, r: AreaRow, spot: AreaSpot, p: AreaPicks) {
+    if !a.finder.on { return }
+    let k = p.hit
+    while k < a.finder.found.len() && a.finder.found[k] < r.to {
+        let at = a.finder.found[k]
+        k += 1
+        if at + p.span <= r.from || at == p.from && p.to == p.from + p.span { continue }
+        for b in row_boxes(u, spot, std.num.max(at, r.from) - r.from, std.num.min(at + p.span, r.to) - r.from) { u.rect_at(b, p.lit) }
+    }
+}
+
+priv fn area_paint_picked(mut u: Ui, a: TextArea, r: AreaRow, spot: AreaSpot, p: AreaPicks) {
+    let look = if p.matched { p.mine } else { p.picked }
+    for b in row_boxes(u, spot, std.num.max(p.from, r.from) - r.from, std.num.min(p.to, r.to) - r.from) { u.rect_at(b, look) }
+    if p.to > r.to && r.to < a.edit.text.len() && a.edit.text.byte(r.to) == '\n' {
+        let end = u.fonts.kept(spot.kept).width
+        u.rect_at(bitey.Rect.sized(bitey.Vec2.new(spot.left + end, spot.y), bitey.Vec2.new(spot.tall * 0.3, spot.tall)), p.picked)
+    }
+}
+
+priv fn area_paint_caret(
+    mut u: Ui,
+    mut a: TextArea,
+    row: u64,
+    style: bitey.text.Style,
+    whole: bitey.Vec2,
+    seen: bitey.Vec2,
+    focused: bool,
+    dragging: bool,
+) {
+    let tall = a.row_height
+    let (kept, shown) = area_keep_row(mut u, a, row, style)
+    let r = a.row(row)
+    let composing = shown.to > shown.from
+    let at = if composing { shown.caret } else { a.edit.caret - std.num.min(r.from, a.edit.caret) }
+    let caret = u.fonts.kept(kept).caret(at.to_u32())
+    let place = bitey.Rect.sized(
+        bitey.Vec2.new(a.gutter + a.pad + caret.x, a.pad + row.to_f32() * tall),
+        bitey.Vec2.new(u.theme.caret, tall),
+    )
+    if !focused && !a.finder.on { return }
+    let blink = part_of(a.body, .Caret)
+    let stamp = a.edit.caret.wrapping_mul(31).wrapping_add(a.edit.composing_to).wrapping_add(a.edit.composing.len())
+    if stamp != a.seen_caret || a.edit.version != a.seen_version {
+        u.blink_restart(blink)
+        let low = bitey.Vec2 { x: std.f32.max(place.min.x - a.gutter - 12.0, 0.0), y: place.min.y - a.pad }
+        let margin = bitey.Rect { min: low, max: bitey.Vec2 { x: place.max.x + 12.0, y: place.max.y + a.pad } }
+        if !dragging { tool_reveal(mut u, a.body, margin, whole) }
+    }
+    a.seen_caret = stamp
+    a.seen_version = a.edit.version
+    if !focused { return }
+    if u.blink(blink, u.theme.blink) {
+        let ink = u.theme.skin.mark
+        u.rect_at(place, ink)
+    }
+    let origin = u.rect_of(a.body).min
+    let corner = bitey.Vec2.new(origin.x + place.min.x - seen.x, origin.y + place.min.y - seen.y)
+    u.caret = .Some(bitey.Rect.sized(corner, bitey.Vec2.new(u.theme.caret, tall)))
+}
+
+priv fn area_paint_gutter(mut u: Ui, a: TextArea, first: u64, last: u64, lit: Option<u64>, style: bitey.text.Style, seen: bitey.Rect) {
+    let back = u.theme.skin.head
+    u.rect_at(bitey.Rect.sized(seen.min, bitey.Vec2.new(a.gutter - 4.0, seen.height())), back)
+    for i in first..last {
+        let r = a.row(i)
+        if a.wrap && i > 0 && a.rows[i - 1].line == r.line { continue }
+        let y = a.pad + i.to_f32() * a.row_height
+        let n = "${r.line + 1}"
+        let ink = if lit == .Some(i) { u.theme.palette.text } else { u.theme.palette.muted }
+        let faint = bitey.text.Style { color: ink, size: style.size - 2.0, ..style }
+        let wide = u.measure(n, faint, .None).x
+        u.text_at(bitey.Vec2 { x: seen.min.x + a.gutter - 10.0 - wide, y: y + 1.0 }, n, faint)
+    }
+}
+
+priv fn area_paint(
+    mut u: Ui,
+    mut a: TextArea,
+    style: bitey.text.Style,
+    focused: bool,
+    dragging: bool,
+    make: Option<fn(str) -> Vec<TextTint>>,
+) {
+    let count = a.row_count()
+    let tall = a.row_height
+    let seen = u.scroll_ahead(a.body)
+    let view = if seen.view.y > 0.0 { seen.view } else { bitey.Vec2 { x: 400.0, y: u.size.y } }
+    let left = a.gutter + a.pad
+    let caret_row = std.num.min(a.row_of(a.edit.caret), count - 1)
+    let first = std.num.min((std.f32.max(seen.at.y - a.pad, 0.0) / tall).to_u64(), count)
+    let last = std.num.min(((seen.at.y + view.y) / tall).to_u64() + 2, count)
+    if a.mark_line && focused && a.edit.from() == a.edit.to() {
+        let mark = u.theme.skin.stripe
+        u.rect_at(
+            bitey.Rect.sized(
+                bitey.Vec2.new(a.gutter, a.pad + caret_row.to_f32() * tall),
+                bitey.Vec2.new(std.f32.max(a.widest, view.x) + view.x, tall),
+            ),
+            mark,
+        )
+    }
+    let p = area_picks(mut u, a, first, last, focused)
+    for i in first..last {
+        let r = a.row(i)
+        let y = a.pad + i.to_f32() * tall
+        let (kept, shown) = area_keep_row(mut u, a, i, style)
+        let here = shown.to > shown.from
+        let spot = AreaSpot { kept, left, y, tall }
+        let reached = p.from < p.to && !here && p.from <= r.to && p.to > r.from
+        a.widest = std.f32.max(a.widest, u.fonts.kept(kept).width)
+        if !here { area_paint_found(mut u, a, r, spot, p) }
+        if reached { area_paint_picked(mut u, a, r, spot, p) }
+        if here {
+            let dim = u.theme.skin.mark_faint
+            let accent = u.theme.skin.accent_line
+            row_lines(mut u, spot, shown.from, shown.to, 2.0, 1.0, dim)
+            row_lines(mut u, spot, shown.mark_from, shown.mark_to, 3.0, 2.0, accent)
+        }
+        if shown.text.len() > 0 {
+            let tints: Vec<TextTint> = if here { [] } else if make is .Some(paint) { area_tints(a, paint, r) } else { [] }
+            u.text_tinted(bitey.Vec2 { x: left, y }, shown.text, style, tints)
+        }
+        if focused && reached && u.theme.palette.on_selection is .Some(ink) {
+            let over = bitey.text.Style { color: ink, ..style }
+            for b in row_boxes(u, spot, std.num.max(p.from, r.from) - r.from, std.num.min(p.to, r.to) - r.from) {
+                text_picked(mut u, b, bitey.Vec2 { x: left, y }, shown.text, over)
+            }
+        }
+    }
+    if a.edit.text.len() == 0 && !a.edit.is_composing() && a.hint.len() > 0 {
+        u.text_at(bitey.Vec2 { x: left, y: a.pad }, a.hint, bitey.text.Style { color: u.theme.palette.muted, ..style })
+    }
+    let whole = bitey.Vec2 { x: if a.wrap { 0.0 } else { left + a.widest + 24.0 }, y: count.to_f32() * tall + a.pad * 2.0 }
+    area_paint_caret(mut u, mut a, caret_row, style, whole, seen.at, focused, dragging)
+    if a.numbers {
+        let lit: Option<u64> = if focused { .Some(caret_row) } else { .None }
+        area_paint_gutter(mut u, a, first, last, lit, style, bitey.Rect.sized(seen.at, view))
+    }
+    u.rect(.Fixed(whole.x), .Fixed(whole.y), Look.NONE)
+}

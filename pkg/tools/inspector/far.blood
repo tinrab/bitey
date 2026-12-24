@@ -1,0 +1,103 @@
+namespace bitey.tools
+
+pub struct Far { pub port: u16, pub connected: bool, pub note: str }
+pub linear struct FarLine {
+    pub port: u16
+    pub token: str
+    pub note: str
+    priv line: Option<bitey.remote.Line>
+    priv waits: bool
+    priv again: f64
+}
+priv const TRY_AGAIN: f64 = 1.0
+
+pub fn FarLine.new(port: u16, token: str) -> FarLine {
+    FarLine { port, token: token.clone(), note: "", line: .None, waits: false, again: 0.0 }
+}
+pub fn FarLine.close(move f: FarLine) needs { std.sys.Net } {
+    let FarLine { port: _, token: _, note: _, line, waits: _, again: _ } = move f
+    match move line {
+        .Some(kept) => (move kept).close()
+        .None => {}
+    }
+}
+pub fn FarLine.is_connected(f: FarLine) -> bool { f.line is .Some(_) }
+
+pub fn FarLine.poll(mut f: FarLine, mut n: Inspector, ui: bitey.ui.Ui) needs { std.sys.Net } {
+    match move std.mem.replace(mut f.line, .None) {
+        .Some(line) => f.talk(move line, mut n, ui)
+        .None => if ui.now >= f.again { f.call(mut n, ui) }
+    }
+    n.far = .Some(Far { port: f.port, connected: f.is_connected(), note: f.note.clone() })
+}
+priv fn FarLine.call(mut f: FarLine, mut n: Inspector, ui: bitey.ui.Ui) needs { std.sys.Net } {
+    f.again = ui.now + TRY_AGAIN
+    let line = bitey.remote.Line.open_polled(f.port, f.token) catch { e => {
+        f.note = match e {
+            .Broken { reason } => "no game answers on 127.0.0.1:${f.port}: $reason"
+            _ => e.message()
+        }
+        return
+    } }
+    f.note = ""
+    f.waits = false
+    n.shelf = Shelf {}
+    f.talk(move line, mut n, ui)
+}
+priv fn FarLine.talk(mut f: FarLine, move line: bitey.remote.Line, mut n: Inspector, ui: bitey.ui.Ui) needs { std.sys.Net } {
+    if !f.waits {
+        line.queue(.Inspect { ask: std.json.encode<Inquiry>(n.ask(ui.frame)) })
+        f.waits = true
+    }
+    let lost = false
+    let heard: Option<std.json.Value> = try { line.poll()? } catch { e => {
+        f.note = e.message()
+        f.waits = false
+        lost = !(e is .Refused { .. })
+        Option<std.json.Value>.None
+    } }
+    if heard is .Some(result) {
+        f.waits = false
+        f.hear(result, mut n)
+    }
+    if lost {
+        (move line).close()
+        return
+    }
+    match move std.mem.replace(mut f.line, .Some(move line)) {
+        .Some(old) => (move old).close()
+        .None => {}
+    }
+}
+priv fn FarLine.hear(mut f: FarLine, result: std.json.Value, mut n: Inspector) {
+    let read = try std.json.decode<Findings>(result.encode())
+    match read {
+        .Ok(found) => {
+            f.note = ""
+            n.take(found.clone())
+        }
+        .Err(bad) => f.note = "the game answers in a way this inspector doesn't know: expected ${bad.expected}"
+    }
+}
+pub fn Inspector.show_far(mut n: Inspector, mut ui: bitey.ui.Ui, input: bitey.Input) {
+    let .Some(far) = n.far.clone() else { return }
+    n.keys(input, ui)
+    n.draw(mut ui)
+    let theme = ui.theme
+    let r = n.room
+    ui.pin(
+        bitey.ui.key("bitey.tools.far"),
+        r.center(),
+        bitey.Vec2 {},
+        .Col,
+        gap: 6.0,
+        align: .Center,
+        max_w: std.f32.max(ui.size.x * r.width() - 20.0, 100.0),
+    ) { ui =>
+        ui.text(
+            if far.connected { "Looking at the program on port ${far.port}" } else { "Waiting for a program on port ${far.port}" },
+            theme.body(),
+        )
+        if far.note.len() > 0 { ui.text(far.note, theme.muted()) }
+    }
+}

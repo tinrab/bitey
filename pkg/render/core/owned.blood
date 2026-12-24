@@ -1,0 +1,144 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, Default, std.Hash, std.Show) pub struct GameBuffer { pub index: u32 = 0, pub generation: u32 = 0 }
+@derive(Copy, std.Eq, Default, std.Hash, std.Show) pub struct GameTexture { pub index: u32 = 0, pub generation: u32 = 0 }
+
+impl bitey.gpu.Id for GameBuffer {
+    fn parts(id: Self) -> (u32, u32) { (id.index, id.generation) }
+    fn from_parts(index: u32, generation: u32) -> Self { GameBuffer { index, generation } }
+}
+
+impl bitey.gpu.Id for GameTexture {
+    fn parts(id: Self) -> (u32, u32) { (id.index, id.generation) }
+    fn from_parts(index: u32, generation: u32) -> Self { GameTexture { index, generation } }
+}
+
+pub struct OwnBuffer {
+    pub label: str = ""
+    pub words: u64 = 0
+    pub kept: Vec<u32> = []
+    pub writes: Vec<(u64, u64)> = []
+    pub id: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+}
+pub struct OwnTexture {
+    pub desc: bitey.gpu.TextureDesc
+    pub kept: Vec<u8> = []
+    pub sent: bool = false
+    pub slot: Option<u32> = .None
+    pub id: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+}
+@derive(Default) pub struct Owned {
+    pub buffers: bitey.gpu.Table<GameBuffer, OwnBuffer> = bitey.gpu.Table {}
+    pub textures: bitey.gpu.Table<GameTexture, OwnTexture> = bitey.gpu.Table {}
+    pub old_buffers: Vec<bitey.gpu.BufferId> = []
+    pub old_textures: Vec<bitey.gpu.TextureId> = []
+}
+
+pub fn Renderer.add_buffer(mut r: Renderer, label: str, words: u64, start: [u32]) -> GameBuffer {
+    let room = std.num.max(std.num.max(words, start.len()), 4)
+    r.owned.buffers.add(OwnBuffer { label: label.clone(), words: room, kept: start.to_vec() })
+}
+
+pub fn Renderer.write_buffer(mut r: Renderer, buffer: GameBuffer, offset: u64, words: [u32]) {
+    let i = buffer.index
+    if words.len() == 0 || !r.owned.buffers.has(buffer) { return }
+    let end = offset + words.len()
+    bitey.gpu.copy_words(mut r.owned.buffers.rows[i].kept, offset, words)
+    if end > r.owned.buffers.rows[i].words {
+        r.owned.old_buffers.push(r.owned.buffers.rows[i].id)
+        r.owned.buffers.rows[i].id = bitey.gpu.BufferId {}
+        r.owned.buffers.rows[i].words = end
+    }
+    r.owned.buffers.rows[i].writes.push((offset, end))
+}
+
+pub fn Renderer.buffer_id(r: Renderer, buffer: GameBuffer) -> bitey.gpu.BufferId {
+    if r.owned.buffers.has(buffer) { r.owned.buffers.rows[buffer.index].id } else { bitey.gpu.BufferId {} }
+}
+
+pub fn Renderer.drop_buffer(mut r: Renderer, buffer: GameBuffer) {
+    if !r.owned.buffers.has(buffer) { return }
+    r.owned.old_buffers.push(r.owned.buffers.rows[buffer.index].id)
+    r.owned.buffers.rows[buffer.index] = OwnBuffer {}
+    r.owned.buffers.remove(buffer)
+}
+
+pub fn Renderer.add_texture(mut r: Renderer, desc: bitey.gpu.TextureDesc, start: [u8]) -> GameTexture {
+    r.owned.textures.add(OwnTexture { desc: desc.clone(), kept: start.to_vec() })
+}
+
+pub fn Renderer.write_texture(mut r: Renderer, texture: GameTexture, bytes: [u8]) {
+    if !r.owned.textures.has(texture) { return }
+    r.owned.textures.rows[texture.index].kept = bytes.to_vec()
+    r.owned.textures.rows[texture.index].sent = false
+}
+
+pub fn Renderer.texture_id(r: Renderer, texture: GameTexture) -> bitey.gpu.TextureId { r.owned.texture_id(texture) }
+
+fn Owned.texture_id(o: Owned, texture: GameTexture) -> bitey.gpu.TextureId {
+    if o.textures.has(texture) { o.textures.rows[texture.index].id } else { bitey.gpu.TextureId {} }
+}
+
+fn Owned.texture_format(o: Owned, texture: GameTexture) -> bitey.gpu.Format {
+    if o.textures.has(texture) { o.textures.rows[texture.index].desc.format } else { .Rgba8Unorm }
+}
+
+pub fn Renderer.picture(mut r: Renderer, image: bitey.Handle<bitey.content.Image>) -> u32 { r.core.texture_slot(image) }
+
+pub fn Renderer.picture_of(mut r: Renderer, texture: GameTexture) -> u32 {
+    let i = texture.index
+    if !r.owned.textures.has(texture) { return WHITE_SLOT }
+    if r.owned.textures.rows[i].slot is .Some(slot) { return picture_word(slot, 0) }
+    let slot = r.core.add_slot(r.owned.textures.rows[i].id)
+    if slot == WHITE_SLOT { return slot }
+    if r.owned.textures.rows[i].id.is_none() { r.core.slots[slot].texture = .None }
+    r.owned.textures.rows[i].slot = .Some(slot)
+    picture_word(slot, 0)
+}
+
+pub fn Renderer.drop_texture(mut r: Renderer, texture: GameTexture) {
+    let i = texture.index
+    if !r.owned.textures.has(texture) { return }
+    if r.owned.textures.rows[i].slot is .Some(slot) { r.core.drop_slot(slot) }
+    r.owned.old_textures.push(r.owned.textures.rows[i].id)
+    r.owned.textures.rows[i] = OwnTexture { desc: bitey.gpu.TextureDesc { width: 0, height: 0, format: .Rgba8Unorm } }
+    r.owned.textures.remove(texture)
+}
+
+fn Owned.sync(mut o: Owned, mut core: Core) needs { bitey.gpu.Gpu } {
+    for id in o.old_buffers { id.release() }
+    for id in o.old_textures { id.release() }
+    o.old_buffers.clear()
+    o.old_textures.clear()
+    for i in 0..o.buffers.rows.len() { if o.buffers.live[i] { o.buffers.rows[i].send() } }
+    for i in 0..o.textures.rows.len() { if o.textures.live[i] { o.textures.rows[i].send(mut core) } }
+}
+
+priv fn OwnBuffer.send(mut b: OwnBuffer) needs { bitey.gpu.Gpu } {
+    if b.id.is_none() {
+        let usage = bitey.gpu.BufferUsage { storage: true, uniform: true, index: true, indirect: true }
+        b.id = bitey.gpu.Gpu.create_buffer(bitey.gpu.BufferDesc { label: b.label.clone(), size: b.words * 4, usage })
+        b.writes = [(0, b.kept.len())]
+    }
+    for (start, end) in b.writes { if end > start { bitey.gpu.Gpu.write_buffer(b.id, start * 4, b.kept.view_of()[start..end]) } }
+    b.writes.clear()
+}
+
+priv fn OwnTexture.send(mut t: OwnTexture, mut core: Core) needs { bitey.gpu.Gpu } {
+    if t.id.is_none() {
+        t.id = bitey.gpu.Gpu.create_texture(t.desc)
+        t.sent = false
+        if t.slot is .Some(slot) { core.replace_slot(slot, t.id) }
+    }
+    if t.sent { return }
+    t.sent = true
+    if t.kept.len() == 0 { return }
+    bitey.gpu.Gpu.write_texture(t.id, bitey.gpu.TextureRegion { width: t.desc.width, height: t.desc.height }, t.kept)
+}
+
+fn Owned.forget_ids(mut o: Owned) {
+    o.old_buffers.clear()
+    o.old_textures.clear()
+    for b in mut o.buffers.rows { b.id = bitey.gpu.BufferId {} }
+    for t in mut o.textures.rows { t.id = bitey.gpu.TextureId {} }
+}

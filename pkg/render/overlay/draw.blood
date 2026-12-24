@@ -1,0 +1,563 @@
+namespace bitey.render
+
+pub struct OverlayRows { pub rows: bitey.gpu.Pool = bitey.gpu.Pool.new("overlay rows", bitey.gpu.BufferUsage.STORAGE) }
+@derive(Copy) pub struct OverlayGroup { pub paint: u32 = 0, pub layer: u32 = 0, pub id: bitey.gpu.GroupId = bitey.gpu.GroupId {} }
+
+pub struct OverlayDraw {
+    pub quads: bitey.gpu.Pool = bitey.gpu.Pool.new("overlay quads", bitey.gpu.BufferUsage.STORAGE)
+    pub shared: bitey.gpu.Pool = bitey.gpu.Pool.new("overlay words", bitey.gpu.BufferUsage.STORAGE)
+    pub frame: bitey.gpu.Pool = bitey.gpu.Pool.new("overlay frame", bitey.gpu.BufferUsage.UNIFORM)
+    pub glyphs: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub sampler: bitey.gpu.SamplerId = bitey.gpu.SamplerId {}
+    pub blank: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub paints: Vec<OverlayRows> = []
+    pub pipelines: Vec<bitey.gpu.PipelineId> = []
+    pub epoch: u64 = 0
+    pub format: bitey.gpu.Format = .Bgra8Srgb
+    pub window: bitey.WindowId = bitey.WindowId {}
+    pub steps: Vec<OverlayStep> = []
+    pub groups: Vec<OverlayGroup> = []
+    pub layers: Vec<bitey.gpu.TextureId> = []
+    pub layer_width: u32 = 0
+    pub layer_height: u32 = 0
+    pub layer_format: bitey.gpu.Format = .Bgra8Srgb
+    pub nothing: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub back: OverlayBack = OverlayBack {}
+    pub words: Vec<u32> = []
+    pub gradients: bool = false
+}
+
+priv fn overlay_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        .Uniform
+        .Read { stages: bitey.gpu.Stages.VERTEX }
+        .Texture { shape: .D2, depth: false, filterable: true }
+        .Sampler { compare: false }
+        .Read { stages: bitey.gpu.Stages { vertex: true, fragment: true } }
+        .Read { stages: bitey.gpu.Stages.FRAGMENT }
+        .Texture { shape: .D2, depth: false, filterable: true }
+        .Texture { shape: .D2, depth: false, filterable: true }
+    ]
+}
+
+priv fn quad_code(kind: QuadKind) -> u32 {
+    match kind {
+        .Solid => 0
+        .Image => 1
+        .Glyph => 2
+        .Paint => 3
+        .Field => 4
+        .Layer => 5
+        .LinePiece => 6
+        .AreaPiece => 7
+        .Hues => 8
+        .ColorGlyph => 9
+        .Crisp => 10
+    }
+}
+
+fn OverlayDraw.new(mut core: Core) -> OverlayDraw needs { bitey.gpu.Gpu } {
+    let format = core.format
+    let glyphs = bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc {
+        label: "glyph atlas", width: bitey.text.GLYPH_ATLAS, height: bitey.text.GLYPH_ATLAS
+        format: .R8Unorm, usage: bitey.gpu.TextureUsage { sampled: true, copied: true }
+    })
+    let sampler = bitey.gpu.Gpu.create_sampler(bitey.gpu.SamplerDesc { wrap: .Clamp, mips: .Nearest })
+    let nothing = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "overlay nothing"
+            width: 1
+            height: 1
+            format: .Rgba8Unorm
+            usage: bitey.gpu.TextureUsage { sampled: true, copied: true }
+        },
+    )
+    OverlayDraw { blank: flat_blank(), glyphs, sampler, nothing, format, epoch: core.pipelines.epoch }
+}
+
+fn OverlayDraw.release(mut f: OverlayDraw) needs { bitey.gpu.Gpu } {
+    f.drop_bound()
+    for id in f.layers { id.release() }
+    f.layers.clear()
+    f.back.release()
+    f.nothing.release()
+    for p in mut f.paints { p.rows.release() }
+    f.paints.clear()
+    f.quads.release()
+    f.shared.release()
+    f.frame.release()
+    f.blank.release()
+    f.glyphs.release()
+}
+
+priv fn OverlayDraw.drop_bound(mut f: OverlayDraw) needs { bitey.gpu.Gpu } {
+    for g in f.groups { g.id.release() }
+    f.groups.clear()
+}
+
+fn overlay_quad_words(quads: [Quad], places: [u32], mut out: Vec<u32>) {
+    out.reserve(quads.len() * 16)
+    for q in quads {
+        bitey.gpu.push_four(mut out, q.x, q.y, q.width, q.height)
+        bitey.gpu.push_four(mut out, q.uv.min.x, q.uv.min.y, q.uv.max.x, q.uv.max.y)
+        out.push(q.color)
+        out.push(q.look)
+        out.push(quad_code(q.kind))
+        out.push(q.clip)
+        out.push(q.image)
+        out.push(overlay_link(places, q.place))
+        out.push(q.paint)
+        out.push(q.row)
+    }
+}
+
+@inline priv fn overlay_link(places: [u32], index: u32) -> u32 {
+    if index == 0 || index.to_u64() > places.len() { 0 } else { places[index - 1] }
+}
+
+priv fn overlay_place_words(places: [bitey.Affine2], mut out: Vec<u32>) -> Vec<u32> {
+    let at: Vec<u32> = []
+    for p in places {
+        at.push(out.len().to_u32())
+        for a in [p, p.inverse()] {
+            bitey.gpu.push_four(mut out, a.x.x, a.x.y, a.y.x, a.y.y)
+            out.push(a.at.x.to_bits())
+            out.push(a.at.y.to_bits())
+        }
+    }
+    at
+}
+
+priv fn overlay_glyphs(texture: bitey.gpu.TextureId, writes: [bitey.text.GlyphWrite]) needs { bitey.gpu.Gpu } {
+    for w in writes {
+        let fits = w.x <= bitey.text.GLYPH_ATLAS
+            && w.y <= bitey.text.GLYPH_ATLAS
+            && w.width <= bitey.text.GLYPH_ATLAS - w.x
+            && w.height <= bitey.text.GLYPH_ATLAS - w.y
+        if !fits || w.width == 0 || w.height == 0 || w.bytes.len() != w.width.to_u64() * w.height.to_u64() { continue }
+        bitey.gpu.Gpu.write_texture(texture, bitey.gpu.TextureRegion { x: w.x, y: w.y, width: w.width, height: w.height }, w.bytes)
+    }
+}
+
+priv fn overlay_room(mut core: Core, count: u64, words: u64, what: str) -> u64 {
+    let most = core.limits.buffer / (words * 4)
+    if count > most { core.problem("this gpu can hold $most $what of an overlay at once, and the rest is left out") }
+    std.num.min(count, most)
+}
+
+priv fn overlay_pictures(mut core: Core, overlay: Overlay, from: [OverlayRun]) -> Vec<OverlayRun> {
+    let out: Vec<OverlayRun> = []
+    let near: u32 = 0
+    for run in from {
+        if run.layer > 0 {
+            out.push(OverlayRun { pictures: near, ..run })
+            continue
+        }
+        if run.paint != 0 {
+            if run.paint.to_u64() < overlay.rows.len() { near = core.picture_set_near(near, overlay.rows[run.paint]) }
+            out.push(OverlayRun { pictures: near, ..run })
+            continue
+        }
+        let fresh = true
+        for i in run.first..run.first + run.count {
+            let quad = overlay.quads[i]
+            let set = if quad.kind == .Image || quad.kind == .Crisp { core.picture_set_near(near, [quad.image]) } else { near }
+            if fresh || set != near { out.push(OverlayRun { pictures: set, first: i, count: 0, ..run }) }
+            fresh = false
+            near = set
+            let last = out.len() - 1
+            out[last].count += 1
+        }
+    }
+    out
+}
+
+priv fn overlay_steps(mut core: Core, overlay: Overlay, from: [OverlayStep]) -> Vec<OverlayStep> {
+    let out: Vec<OverlayStep> = []
+    for step in from {
+        match step {
+            .Back => out.push(.Back)
+            .Into { slot, clear, at, runs } => out.push(.Into { slot, clear, at, runs: overlay_pictures(mut core, overlay, runs) })
+            .Onto { runs } => out.push(.Onto { runs: overlay_pictures(mut core, overlay, runs) })
+        }
+    }
+    out
+}
+
+priv struct OverlayPacked {
+    places: Vec<u32>
+    looks_at: u64
+    looks: u64
+    clips_at: u64
+    clips: u64
+}
+
+priv fn OverlayDraw.ready_layers(
+    mut f: OverlayDraw,
+    deepest: u64,
+    width: u32,
+    height: u32,
+    format: bitey.gpu.Format,
+) -> bool needs { bitey.gpu.Gpu } {
+    let grown = false
+    if deepest > 0 && (f.layer_width != width || f.layer_height != height || f.layer_format != format) {
+        for id in f.layers { id.release() }
+        f.layers.clear()
+        f.layer_width = width
+        f.layer_height = height
+        f.layer_format = format
+    }
+    while f.layers.len() < deepest {
+        f.layers.push(
+            bitey.gpu.Gpu.create_texture(
+                bitey.gpu.TextureDesc {
+                    label: "overlay layer"
+                    width
+                    height
+                    format
+                    usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+                },
+            ),
+        )
+        grown = true
+    }
+    grown
+}
+
+priv fn OverlayDraw.pack_shared(mut f: OverlayDraw, mut core: Core, overlay: Overlay, width: u32, height: u32) -> OverlayPacked {
+    f.words.clear()
+    for _ in 0..8u32 { f.words.push(0) }
+    let gradients = overlay_gradient_words(overlay.gradients, mut f.words)
+    let places = overlay_place_words(overlay.places, mut f.words)
+    let shadows = overlay_shadow_words(overlay.looks, overlay.shadows, mut f.words)
+    let looks_at = f.words.len()
+    let styles = overlay_room(mut core, overlay.looks.len(), LOOK_WORDS, "looks")
+    if styles == 0 {
+        overlay_look_words([QuadLook {}], gradients, shadows, f.back.on, mut f.words)
+    } else {
+        overlay_look_words(overlay.looks.view_of()[0..styles], gradients, shadows, f.back.on, mut f.words)
+    }
+    let clips_at = f.words.len()
+    for i in 0..overlay_room(mut core, overlay.clips.len(), OVERLAY_CLIP_WORDS, "clips") {
+        let c = overlay.clips[i]
+        let link = if i < overlay.links.len() { overlay.links[i] } else { ClipLink {} }
+        bitey.gpu.push_four(mut f.words, c.min.x, c.min.y, c.max.x, c.max.y)
+        f.words.push(overlay_link(places, link.place))
+        f.words.push(link.up)
+        f.words.push(0)
+        f.words.push(0)
+        bitey.gpu.push_four(
+            mut f.words,
+            link.corners.top_left,
+            link.corners.top_right,
+            link.corners.bottom_right,
+            link.corners.bottom_left,
+        )
+        let down = link.down ?? link.corners
+        bitey.gpu.push_four(mut f.words, down.top_left, down.top_right, down.bottom_right, down.bottom_left)
+    }
+    if f.words.len() == clips_at {
+        bitey.gpu.push_four(mut f.words, 0.0, 0.0, width.to_f32(), height.to_f32())
+        for _ in 0..12 { f.words.push(0) }
+    }
+    let looks = (clips_at - looks_at) / LOOK_WORDS
+    let clips = (f.words.len() - clips_at) / OVERLAY_CLIP_WORDS
+    let kept = overlay_room(mut core, f.words.len(), 1, "words of gradients, transforms, shadows, looks, and clips")
+    f.words.truncate(kept)
+    OverlayPacked {
+        places: move places
+        looks_at
+        looks
+        clips_at
+        clips
+    }
+}
+
+priv fn OverlayDraw.pack_quads(mut f: OverlayDraw, overlay: Overlay, places: [u32]) {
+    f.words.clear()
+    overlay_quad_words(overlay.quads, places, mut f.words)
+    let joined: Vec<Quad> = []
+    for g in overlay.groups {
+        joined.push(
+            Quad {
+                x: g.at.min.x
+                y: g.at.min.y
+                width: g.at.max.x - g.at.min.x
+                height: g.at.max.y - g.at.min.y
+                color: 0x00FF_FFFF | (bitey.saturate(g.alpha) * 255.0 + 0.5).to_u32() << 24
+                kind: .Layer
+                clip: std.u32.MAX
+            },
+        )
+    }
+    overlay_quad_words(joined, [], mut f.words)
+}
+
+priv fn OverlayDraw.ready_paints(
+    mut f: OverlayDraw,
+    mut core: Core,
+    overlay: Overlay,
+    format: bitey.gpu.Format,
+) -> bool needs { bitey.gpu.Gpu } {
+    let grown = false
+    let most: u64 = 0
+    for q in overlay.quads { if q.kind == .Paint { most = std.num.max(most, q.paint.to_u64()) } }
+    while f.pipelines.len() <= most {
+        let next = f.pipelines.len().to_u32()
+        f.pipelines.push(
+            if core.modules.contains(paint_module(next)) {
+                overlay_pipeline(mut core, format, next, f.gradients)
+            } else {
+                bitey.gpu.PipelineId {}
+            },
+        )
+    }
+    while f.paints.len() <= most {
+        f.paints.push(OverlayRows {})
+        grown = true
+    }
+    for k in 0..f.paints.len() {
+        let rows = if k < overlay.rows.len() { overlay_room(mut core, overlay.rows[k].len(), 1, "words of painted boxes") } else { 0 }
+        let changed = if rows > 0 { f.paints[k].rows.replace(overlay.rows[k].view_of()[0..rows]) } else { f.paints[k].rows.reserve(256) }
+        if changed { grown = true }
+    }
+    grown
+}
+
+fn OverlayDraw.fill(
+    mut f: OverlayDraw,
+    mut core: Core,
+    overlay: Overlay,
+    width: u32,
+    height: u32,
+    format: bitey.gpu.Format,
+) needs { bitey.gpu.Gpu } {
+    if f.format != format || f.epoch != core.pipelines.epoch {
+        f.format = format
+        f.epoch = core.pipelines.epoch
+        f.pipelines.clear()
+    }
+    let boxes = overlay.quads.len() + overlay.groups.len()
+    let room = overlay_room(mut core, boxes, 16, "boxes")
+    if room < boxes {
+        let last = std.num.min(overlay.quads.len(), room.saturating_sub(overlay.groups.len()))
+        let less = overlay.clone()
+        less.quads.truncate(last)
+        less.groups.retain { g => g.count > 0 && g.first.to_u64() + g.count.to_u64() <= last }
+        f.fill(mut core, less, width, height, format)
+        return
+    }
+    f.steps.clear()
+    if overlay.quads.len() == 0 { return }
+    f.fetch(mut core, overlay)
+    let stale = f.groups.len() == 0
+    let blurred = false
+    if core.copies { for l in overlay.looks { if l.blur > 0.0 { blurred = true } } }
+    let plan = overlay_plan(overlay, blurred)
+    let deepest = plan.deepest.to_u64()
+    f.steps = if core.binds_pictures { overlay_steps(mut core, overlay, plan.steps) } else { std.mem.take(mut plan.steps) }
+    if f.ready_layers(deepest, width, height, format) { stale = true }
+    let fresh = f.back.on != blurred
+    f.back.on = blurred
+    if blurred {
+        let sampler = f.sampler
+        if f.back.fit(mut core, sampler, width, height, format, fresh) { stale = true }
+    } else if fresh { stale = true }
+    let packed = f.pack_shared(mut core, overlay, width, height)
+    if f.shared.replace(f.words) { stale = true }
+    f.pack_quads(overlay, packed.places)
+    if f.quads.replace(f.words) { stale = true }
+    let head = [
+        width.to_f32().to_bits()
+        height.to_f32().to_bits()
+        if format.is_srgb() || format == .Rgba16Float { 0u32 } else { 1u32 }
+        packed.clips.to_u32()
+        packed.looks.to_u32()
+        if overlay.outlines { 1u32 } else { 0u32 }
+        packed.looks_at.to_u32()
+        packed.clips_at.to_u32()
+    ]
+    if f.frame.replace(head) { stale = true }
+    if f.ready_paints(mut core, overlay, format) { stale = true }
+    if stale { f.drop_bound() }
+    for i in 0..f.steps.len() {
+        let runs: Vec<OverlayRun> = match f.steps[i] {
+            .Back => []
+            .Into { runs, .. } => runs.clone()
+            .Onto { runs } => runs.clone()
+        }
+        f.bind(runs)
+    }
+}
+
+priv fn OverlayDraw.bound(f: OverlayDraw, run: OverlayRun) -> bitey.gpu.GroupId {
+    for g in f.groups { if g.paint == run.paint && g.layer == run.layer { return g.id } }
+    bitey.gpu.GroupId {}
+}
+
+priv fn OverlayDraw.bind(mut f: OverlayDraw, runs: Vec<OverlayRun>) needs { bitey.gpu.Gpu } {
+    for run in runs {
+        if f.bound(run).is_some() { continue }
+        let layer = if run.layer > 0 { f.layers[run.layer - 1] } else { f.nothing }
+        let back = if f.back.on { f.back.image } else { f.nothing }
+        let id = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+            label: "overlay"
+            slots: overlay_slots()
+            bindings: [
+                f.frame.binding()
+                f.quads.binding()
+                bitey.gpu.Binding.texture(f.glyphs)
+                .Sampler { id: f.sampler }
+                f.shared.binding()
+                f.paints[run.paint].rows.binding()
+                bitey.gpu.Binding.texture(layer)
+                bitey.gpu.Binding.texture(back)
+            ]
+        })
+        f.groups.push(OverlayGroup { paint: run.paint, layer: run.layer, id })
+    }
+}
+
+priv fn has_gradients(overlay: Overlay) -> bool {
+    for l in overlay.looks { if l.gradient != 0 || l.border_gradient != 0 { return true } }
+    for q in overlay.quads { if q.kind == .Hues { return true } }
+    false
+}
+
+priv fn OverlayDraw.fetch(mut f: OverlayDraw, mut core: Core, overlay: Overlay) needs { bitey.gpu.Gpu } {
+    if !f.gradients && has_gradients(overlay) {
+        f.gradients = true
+        f.pipelines.clear()
+    }
+    if !f.pipelines.is_empty() { return }
+    f.pipelines.push(overlay_pipeline(mut core, f.format, 0, f.gradients))
+    if f.gradients || !core.limits.builds_beside || core.pipelines.waits { return }
+    core.pipelines.later = true
+    let _ = overlay_pipeline(mut core, f.format, 0, true)
+    core.pipelines.later = false
+}
+
+priv fn overlay_pipeline(
+    mut core: Core,
+    format: bitey.gpu.Format,
+    paint: u32,
+    gradients: bool,
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let shared = core.slots()
+    let shader = if paint == 0 { "bitey::overlay" } else { paint_module(paint) }
+    let flags: Vec<str> = []
+    if paint != 0 { flags.push("PAINT") }
+    if !gradients { flags.push("NO_GRADIENTS") }
+    core.pipeline(shader, flags, bitey.gpu.RenderDesc {
+        label: "overlay"
+        vertex: "overlay_vertex"
+        fragment: .Some("overlay_fragment")
+        groups: [move shared, [], [], overlay_slots()]
+        colors: [bitey.gpu.ColorDesc { format, blend: .Premultiplied }]
+        cull: .None
+    })
+}
+
+fn OverlayDraw.prepare(mut f: OverlayDraw, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    f.prepare_with(mut core, frame.overlay)
+}
+
+fn OverlayDraw.prepare_with(mut f: OverlayDraw, mut core: Core, overlay: Overlay) needs { bitey.gpu.Gpu } {
+    let width: u32 = 1
+    let height: u32 = 1
+    let format = core.format
+    for v in 0..core.cameras {
+        if core.views[v].window != f.window || !core.shows_overlay(v) { continue }
+        width = core.targets[v].output_width
+        height = core.targets[v].output_height
+        format = core.targets[v].output_format
+    }
+    f.fill(mut core, overlay, width, height, format)
+}
+
+fn OverlayDraw.record(f: OverlayDraw, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let t = core.targets[view]
+    f.record_onto(core, view, core.hidden_in(view), bitey.gpu.Target { texture: t.output }, t.output_width, t.output_height, mut out)
+}
+
+fn OverlayDraw.record_onto(
+    f: OverlayDraw,
+    core: Core,
+    view: u64,
+    hidden: u32,
+    target: bitey.gpu.Target,
+    width: u32,
+    height: u32,
+    mut out: Vec<bitey.gpu.Command>,
+) {
+    let clear = target.clear
+    let open: Option<u32> = .None
+    for i in 0..f.steps.len() {
+        match f.steps[i] {
+            .Back => {
+                if open is .Some(_) { out.push(.EndRender) }
+                open = .None
+                if clear is .Some(_) {
+                    out.push(.BeginRender { label: "overlay clear", colors: [bitey.gpu.Target { clear, ..target }], depth: .None })
+                    out.push(.EndRender)
+                    clear = .None
+                }
+                f.back.record(target.texture, mut out)
+            }
+            .Into { slot, clear: fresh, at, runs } => {
+                if open != .Some(slot) || fresh {
+                    if open is .Some(_) { out.push(.EndRender) }
+                    let empty: Option<bitey.Color> = if fresh { .Some(bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) } else { .None }
+                    out.push(
+                        .BeginRender {
+                            label: "overlay layer"
+                            colors: [bitey.gpu.Target { texture: f.layers[slot - 1], clear: empty }]
+                            depth: .None
+                        },
+                    )
+                    out.push(.SetViewport { x: 0.0, y: 0.0, width: f.layer_width.to_f32(), height: f.layer_height.to_f32() })
+                    open = .Some(slot)
+                }
+                let x = std.f32.clamp(at.min.x, 0.0, f.layer_width.to_f32()).to_u32()
+                let y = std.f32.clamp(at.min.y, 0.0, f.layer_height.to_f32()).to_u32()
+                let right = std.f32.clamp(at.max.x, 0.0, f.layer_width.to_f32()).to_u32()
+                let bottom = std.f32.clamp(at.max.y, 0.0, f.layer_height.to_f32()).to_u32()
+                if right > x && bottom > y {
+                    out.push(.SetScissor { x, y, width: right - x, height: bottom - y })
+                    f.draw_runs(core, view, hidden, runs, mut out)
+                }
+            }
+            .Onto { runs } => {
+                if open != .Some(0) {
+                    if open is .Some(_) { out.push(.EndRender) }
+                    out.push(.BeginRender { label: "overlay", colors: [bitey.gpu.Target { clear, ..target }], depth: .None })
+                    out.push(.SetViewport { x: 0.0, y: 0.0, width: width.to_f32(), height: height.to_f32() })
+                    out.push(.SetScissor { x: 0, y: 0, width, height })
+                    clear = .None
+                    open = .Some(0)
+                }
+                f.draw_runs(core, view, hidden, runs, mut out)
+            }
+        }
+    }
+    if open is .Some(_) { out.push(.EndRender) }
+    if clear is .Some(_) {
+        out.push(.BeginRender { label: "overlay clear", colors: [bitey.gpu.Target { clear, ..target }], depth: .None })
+        out.push(.EndRender)
+    }
+}
+
+priv fn OverlayDraw.draw_runs(f: OverlayDraw, core: Core, view: u64, hidden: u32, runs: Vec<OverlayRun>, mut out: Vec<bitey.gpu.Command>) {
+    let shown: Option<u32> = .None
+    out.push(.SetGroup { index: 1, id: f.blank })
+    out.push(.SetGroup { index: 2, id: f.blank })
+    for run in runs {
+        let id = f.pipelines[run.paint]
+        if id.is_none() { continue }
+        out.push(.SetPipeline { id })
+        if shown != .Some(run.pictures) { core.use_pictures_hiding(view, run.pictures, hidden, mut out) }
+        shown = .Some(run.pictures)
+        out.push(.SetGroup { index: 3, id: f.bound(run) })
+        out.push(.Draw { vertices: 6, instances: run.count, first_vertex: 0, first_instance: run.first })
+    }
+}

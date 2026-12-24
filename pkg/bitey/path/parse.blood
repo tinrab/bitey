@@ -1,0 +1,203 @@
+namespace bitey
+
+@derive(Copy) priv struct PathReader { at: u64 = 0, relative: bool = false, from: Vec2 = Vec2 {} }
+
+priv fn path_skip(text: str, mut at: u64) {
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == ' ' || c == ',' || c == '\n' || c == '\t' || c == '\r' { at += 1 } else { return }
+    }
+}
+
+priv fn path_digits(text: str, mut at: u64) -> bool {
+    let from = at
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    at > from
+}
+
+pub fn scan_number(text: str, mut at: u64) -> Option<f64> {
+    let i = at
+    let negative = i < text.len() && text.byte(i) == '-'
+    if negative || (i < text.len() && text.byte(i) == '+') { i += 1 }
+    let from = i
+    let whole = path_digits(text, mut i)
+    let part = false
+    if i < text.len() && text.byte(i) == '.' {
+        let after = i + 1
+        part = path_digits(text, mut after)
+        if whole || part { i = after }
+    }
+    if !whole && !part { return .None }
+    if i + 1 < text.len() && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        let j = i + 1
+        if text.byte(j) == '-' || text.byte(j) == '+' { j += 1 }
+        if path_digits(text, mut j) { i = j }
+    }
+    let value = try { std.num.parse_f64(text[from..i])? } catch { std.Malformed { .. } => return .None }
+    if !value.is_finite() { return .None }
+    at = i
+    .Some(if negative { -value } else { value })
+}
+
+priv fn path_number(text: str, mut r: PathReader) -> f32 fails { Path.Error } {
+    path_skip(text, mut r.at)
+    if r.at >= text.len() { fail .Unfinished }
+    let at = r.at
+    let .Some(v) = scan_number(text, mut at) else { fail .Unexpected { at: r.at } }
+    r.at = at
+    if v.abs() > 1000000000000.0 { fail .Unexpected { at: r.at } }
+    v.to_f32()
+}
+
+priv fn path_flag(text: str, mut r: PathReader) -> bool fails { Path.Error } {
+    path_skip(text, mut r.at)
+    if r.at >= text.len() { fail .Unfinished }
+    let c = text.byte(r.at)
+    if c != '0' && c != '1' { fail .Unexpected { at: r.at } }
+    r.at += 1
+    c == '1'
+}
+
+priv fn path_pair(text: str, mut r: PathReader) -> Vec2 fails { Path.Error } {
+    let x = path_number(text, mut r)?
+    let y = path_number(text, mut r)?
+    let v = Vec2 { x, y }
+    if r.relative { r.from.add(v) } else { v }
+}
+
+pub fn Path.parse(text: str) -> Path fails { Path.Error } {
+    let p = Path {}
+    let r = PathReader {}
+    let command: u8 = 0
+    let handle = Vec2 {}
+    let first = Vec2 {}
+    loop {
+        path_skip(text, mut r.at)
+        if r.at >= text.len() { break }
+        let c = text.byte(r.at)
+        let lower = c | 32
+        let named = lower >= 'a' && lower <= 'z'
+        if named {
+            command = c
+            r.at += 1
+        } else if command == 0 || command == 'z' || command == 'Z' {
+            fail .Unexpected { at: r.at }
+        } else if command == 'M' {
+            command = 'L'
+        } else if command == 'm' {
+            command = 'l'
+        }
+        if p.steps.is_empty() && command != 'M' && command != 'm' { fail .Unexpected { at: r.at } }
+        r.relative = command >= 'a'
+        let from = r.from
+        let after = Vec2 {}
+        match command | 32 {
+            'm' => {
+                let to = path_pair(text, mut r)?
+                p.move_to(to)
+                r.from = to
+                first = to
+                after = to
+            }
+            'l' => {
+                let to = path_pair(text, mut r)?
+                p.line_to(to)
+                r.from = to
+                after = to
+            }
+            'h' => {
+                let x = path_number(text, mut r)?
+                let to = Vec2 { x: if r.relative { from.x + x } else { x }, y: from.y }
+                p.line_to(to)
+                r.from = to
+                after = to
+            }
+            'v' => {
+                let y = path_number(text, mut r)?
+                let to = Vec2 { x: from.x, y: if r.relative { from.y + y } else { y } }
+                p.line_to(to)
+                r.from = to
+                after = to
+            }
+            'c' => {
+                let a = path_pair(text, mut r)?
+                let b = path_pair(text, mut r)?
+                let to = path_pair(text, mut r)?
+                p.cubic_to(a, b, to)
+                r.from = to
+                after = b
+            }
+            's' => {
+                let b = path_pair(text, mut r)?
+                let to = path_pair(text, mut r)?
+                let smooth = p.steps[p.steps.len() - 1] is .Cubic { .. }
+                p.cubic_to(if smooth { from.scaled(2.0).sub(handle) } else { from }, b, to)
+                r.from = to
+                after = b
+            }
+            'q' => {
+                let via = path_pair(text, mut r)?
+                let to = path_pair(text, mut r)?
+                p.quad_to(via, to)
+                r.from = to
+                after = via
+            }
+            't' => {
+                let to = path_pair(text, mut r)?
+                let smooth = p.steps[p.steps.len() - 1] is .Quad { .. }
+                let via = if smooth { from.scaled(2.0).sub(handle) } else { from }
+                p.quad_to(via, to)
+                r.from = to
+                after = via
+            }
+            'a' => {
+                let rx = path_number(text, mut r)?
+                let ry = path_number(text, mut r)?
+                let turn = path_number(text, mut r)?
+                let long = path_flag(text, mut r)?
+                let sweep = path_flag(text, mut r)?
+                let to = path_pair(text, mut r)?
+                let way: ArcSweep = match (long, sweep) {
+                    (true, true) => .LongClockwise
+                    (true, false) => .LongCounter
+                    (false, true) => .ShortClockwise
+                    (false, false) => .ShortCounter
+                }
+                p.arc_to(Arc { radius: Vec2 { x: rx, y: ry }, turn: radians(turn), sweep: way, to })
+                r.from = to
+                after = to
+            }
+            'z' => {
+                p.close()
+                r.from = first
+                after = first
+            }
+            _ => fail .Unexpected { at: r.at }
+        }
+        handle = after
+    }
+    p
+}
+
+priv fn path_put(mut out: str, name: str, points: [Vec2]) {
+    out.push(name)
+    for i in 0..points.len() {
+        let p = points[i]
+        if i > 0 { out.push(" ") }
+        out.push("${p.x} ${p.y}")
+    }
+}
+
+pub fn Path.text(p: Path) -> str {
+    let out = ""
+    for step in p.steps {
+        match step {
+            .Move { to } => path_put(mut out, "M", [to])
+            .Line { to } => path_put(mut out, "L", [to])
+            .Quad { via, to } => path_put(mut out, "Q", [via, to])
+            .Cubic { a, b, to } => path_put(mut out, "C", [a, b, to])
+            .Close => out.push("Z")
+        }
+    }
+    out
+}

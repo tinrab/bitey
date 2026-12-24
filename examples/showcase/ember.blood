@@ -1,0 +1,612 @@
+namespace showcase.ember
+
+priv const EFFECTS: u64 = 3
+const SIDE: f32 = 600.0
+const BOWL_Y: f32 = -292.0
+
+@derive(Copy, Default) pub struct Lantern {
+    pub home: bitey.Vec2 = bitey.Vec2 {}
+    pub color: bitey.Color = bitey.Color {}
+    pub seals: u32 = 1
+}
+@derive(Copy, Default) pub struct Rising { pub speed: f32 = 70.0, pub age: f32 = 0.0 }
+@derive(Copy, Default) pub struct Ember { pub velocity: bitey.Vec2 = bitey.Vec2 {}, pub resting: bool = true }
+@derive(Copy, Default) pub struct Spark {
+    pub velocity: bitey.Vec2 = bitey.Vec2 {}
+    pub left: f32 = 0.6
+    pub color: bitey.Color = bitey.Color {}
+}
+@derive(Copy, Default, std.Eq) pub enum Gift { @std.Default(default) Wide, Twin, Slow }
+@derive(Copy, Default) pub struct Bowl {
+    pub row: u64 = 0
+    pub x: f32 = 0.0
+    pub goal: f32 = 0.0
+    pub wide: f32 = 0.0
+    pub width: f32 = 150.0
+}
+@derive(Copy, Default) pub struct Lens { pub middle: f32 = 0.5, pub height: f32 = 720.0 }
+@derive(Copy, Default, std.Eq) pub enum Phase { @std.Default(default) Playing, Won, Lost }
+@derive(Copy, Default) pub struct Score {
+    pub points: u32 = 0
+    pub embers: u32 = 3
+    pub run: u32 = 0
+    pub left: u32 = 0
+    pub phase: Phase = .Playing
+}
+@derive(Copy) pub enum Cue { Bounce, Light { run: u32 }, Seal, Gift, Drop, Won, Lost }
+@derive(Copy) pub struct Hit { pub row: u64, pub at: bitey.Vec2 }
+@derive(Default) pub struct Art {
+    pub lantern: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub glow: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub bowl: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub gift: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub sky: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+}
+
+@derive(bitey.World, Default) pub struct World {
+    pub lanterns: bitey.Column<Lantern>
+    pub rising: bitey.Column<Rising>
+    pub embers: bitey.Column<Ember>
+    pub sparks: bitey.Column<Spark>
+    pub gifts: bitey.Column<Gift>
+    pub bowl: Bowl
+    pub lens: Lens
+    pub score: Score
+    pub art: Art
+    pub hits: bitey.Events<Hit>
+    pub cues: bitey.FrameEvents<Cue>
+}
+
+@derive(bitey.System)
+pub fn steer(
+    mut bowl: Bowl,
+    mut transforms: bitey.Column<bitey.Transform>,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    input: bitey.Input,
+    window: bitey.Window,
+    lens: Lens,
+    time: bitey.Time,
+) {
+    let left = input.held(bitey.Key.LEFT) || input.held(bitey.Key.A)
+    let right = input.held(bitey.Key.RIGHT) || input.held(bitey.Key.D)
+    if left != right {
+        bowl.goal = bowl.x + (if left { -1.0 } else { 1.0 }) * 90.0
+    } else if input.fresh.pointer_by.length_squared() > 0.0 {
+        let scale = lens.height / std.num.max(window.size.y, 1).to_f32()
+        bowl.goal = (input.pointer.x - window.size.x.to_f32() * lens.middle) * scale
+    }
+    bowl.wide = std.num.max(bowl.wide - time.delta, 0.0)
+    bowl.width = bitey.damp(bowl.width, if bowl.wide > 0.0 { 230.0 } else { 150.0 }, 8.0, time.delta)
+    let reach = SIDE - bowl.width * 0.5
+    bowl.goal = std.num.clamp(bowl.goal, -reach, reach)
+    let was = bowl.x
+    bowl.x = bitey.move_towards(bowl.x, bowl.goal, 1100.0 * time.delta)
+    let lean = (was - bowl.x) * 0.006
+    transforms.edit(bowl.row) { mut t =>
+        t.translation = bitey.Vec3 { x: bowl.x, y: BOWL_Y, z: 0.0 }
+        t.rotation = t.rotation.slerp(bitey.Quat.from_rotation_z(lean), 0.3)
+    }
+    sprites.edit(bowl.row) { mut s => s.size.x = bowl.width * 1.12 }
+}
+
+@derive(bitey.System)
+pub fn launch(
+    mut embers: bitey.Column<Ember>,
+    mut transforms: bitey.Column<bitey.Transform>,
+    bowl: Bowl,
+    input: bitey.Input,
+    mut random: bitey.Random,
+    mut cues: bitey.FrameEvents<Cue>,
+) {
+    let go = input.pressed(bitey.Key.SPACE) || input.button_pressed(bitey.Button.LEFT)
+    for i in embers.rows().with(transforms) {
+        let ember = embers.on(i)
+        if !ember[0].resting { continue }
+        transforms.edit(i) { mut t => t.translation = bitey.Vec3 { x: bowl.x, y: BOWL_Y + 34.0, z: 0.0 } }
+        if go {
+            ember[0].resting = false
+            ember[0].velocity = bitey.Vec2.from_angle(std.f32.HALF_PI + random.range(-0.5, 0.5)).scaled(430.0)
+            cues.send(.Bounce)
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn fly(
+    mut embers: bitey.Column<Ember>,
+    mut transforms: bitey.Column<bitey.Transform>,
+    bowl: Bowl,
+    time: bitey.Time,
+    mut score: Score,
+    mut cues: bitey.FrameEvents<Cue>,
+) {
+    for i in embers.rows().with(transforms) {
+        let ember = embers.on(i)
+        let at = transforms.on(i)
+        if ember[0].resting { continue }
+        let v = ember[0].velocity
+        let p = at[0].translation.xy().add_scaled(v, time.delta)
+        if p.x.abs() > SIDE && p.x * v.x > 0.0 {
+            v.x = -v.x
+            cues.send(.Bounce)
+        }
+        if p.y > 340.0 && v.y > 0.0 {
+            v.y = -v.y
+            cues.send(.Bounce)
+        }
+        let off = (p.x - bowl.x) / (bowl.width * 0.5 + 12.0)
+        if v.y < 0.0 && p.y < BOWL_Y + 24.0 && p.y > BOWL_Y - 14.0 && off.abs() < 1.0 {
+            v = bitey.Vec2.from_angle(std.f32.HALF_PI - off * 1.05).scaled(v.length())
+            score.run = 0
+            cues.send(.Bounce)
+        }
+        ember[0].velocity = v
+        at[0].translation = p.extend(0.0)
+    }
+}
+
+@derive(bitey.System)
+pub fn strike(
+    mut embers: bitey.Column<Ember>,
+    lanterns: bitey.Column<Lantern>,
+    transforms: bitey.Column<bitey.Transform>,
+    mut hits: bitey.Events<Hit>,
+    time: bitey.Time,
+) {
+    let few = lanterns.count() <= 14
+    for i in embers.rows().with(transforms) {
+        let .Some(place) = transforms.get(i) else { continue }
+        let p = place.translation.xy()
+        let ember = embers.on(i)
+        if few && !ember[0].resting && ember[0].velocity.y > 0.0 {
+            let nearest = bitey.Vec2 { x: 0.0, y: 9000.0 }
+            for k in lanterns.rows() { if lanterns.get(k) is .Some(l) && l.home.distance(p) < nearest.distance(p) { nearest = l.home } }
+            let turn = std.num.clamp(ember[0].velocity.angle_to(nearest.sub(p)), -1.4 * time.delta, 1.4 * time.delta)
+            ember[0].velocity = ember[0].velocity.rotated(turn)
+        }
+        for k in lanterns.rows() {
+            let .Some(lantern) = lanterns.get(k) else { continue }
+            let by = p.sub(lantern.home)
+            let over = bitey.Vec2 { x: 32.0 - by.x.abs(), y: 33.0 - by.y.abs() }
+            if over.x <= 0.0 || over.y <= 0.0 { continue }
+            let v = ember[0].velocity
+            if over.x < over.y {
+                v.x = v.x.abs() * (if by.x < 0.0 { -1.0 } else { 1.0 })
+            } else {
+                v.y = v.y.abs() * (if by.y < 0.0 { -1.0 } else { 1.0 })
+            }
+            ember[0].velocity = v.scaled(if v.length() < 680.0 { 1.012 } else { 1.0 })
+            hits.send(Hit { row: k, at: p })
+            break
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn kindle(
+    hits: bitey.Events<Hit>,
+    mut lanterns: bitey.Column<Lantern>,
+    mut rising: bitey.Column<Rising>,
+    mut sparks: bitey.Column<Spark>,
+    mut gifts: bitey.Column<Gift>,
+    mut engine: bitey.engine.World,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    mut score: Score,
+    art: Art,
+    mut cues: bitey.FrameEvents<Cue>,
+) {
+    for hit in hits.now {
+        let lantern = lanterns.on(hit.row)
+        if lantern.len() == 0 { continue }
+        let color = lantern[0].color
+        for _ in 0..10 {
+            let i = engine.entities.spawn_in(EFFECTS)
+            engine.transforms.insert(i, bitey.Transform.from_translation(hit.at.extend(0.0)))
+            sprites.insert(i, bitey.render.Sprite { image: art.glow, order: 6.0 })
+            sparks.insert(
+                i,
+                Spark {
+                    velocity: engine.random.in_circle().scaled(240.0)
+                    left: engine.random.range(0.35, 0.8)
+                    color: color.lerp(bitey.Color.hex(0xFFD27A), 0.5)
+                },
+            )
+        }
+        if lantern[0].seals > 1 {
+            lantern[0].seals -= 1
+            cues.send(.Seal)
+            continue
+        }
+        score.run += 1
+        score.points += 10 * score.run
+        cues.send(.Light { run: score.run })
+        rising.insert(hit.row, Rising { speed: engine.random.range(60.0, 110.0) })
+        lanterns.remove(hit.row)
+        if engine.random.chance(0.16) {
+            let kinds: [Gift; 3] = [.Wide, .Twin, .Slow]
+            let i = engine.entities.spawn_in(EFFECTS)
+            engine.transforms.insert(i, bitey.Transform.from_translation(hit.at.extend(0.0)))
+            sprites.insert(i, bitey.render.Sprite { image: art.gift, size: bitey.Vec2 { x: 40.0, y: 40.0 }, order: 5.0 })
+            gifts.insert(i, kinds[engine.random.below(3)])
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn drift(
+    mut lanterns: bitey.Column<Lantern>,
+    mut rising: bitey.Column<Rising>,
+    mut sparks: bitey.Column<Spark>,
+    mut transforms: bitey.Column<bitey.Transform>,
+    mut entities: bitey.Entities,
+    time: bitey.Time,
+) {
+    let now = time.elapsed.to_f32()
+    for i in lanterns.rows().with(transforms) {
+        let .Some(lantern) = lanterns.get(i) else { continue }
+        let sway = (now * 1.3 + lantern.home.x * 0.012 + lantern.home.y * 0.03).sin()
+        transforms.edit(i) { mut t =>
+            t.translation = lantern.home.add(bitey.Vec2 { x: sway * 3.0, y: 0.0 }).extend(0.0)
+            t.rotation = bitey.Quat.from_rotation_z(sway * 0.07)
+        }
+    }
+    for i in rising.rows().with(transforms) {
+        let r = rising.on(i)
+        r[0].age += time.delta
+        transforms.edit(i) { mut t =>
+            t.translation.y += r[0].speed * std.num.min(r[0].age, 1.0) * time.delta
+            t.translation.x += (now * 1.7 + r[0].speed).sin() * 18.0 * time.delta
+        }
+        if r[0].age > 5.0 { entities.despawn(i) }
+    }
+    for i in sparks.rows().with(transforms) {
+        let spark = sparks.on(i)
+        spark[0].left -= time.delta
+        spark[0].velocity = spark[0].velocity.scaled(0.96).add(bitey.Vec2 { x: 0.0, y: -260.0 * time.delta })
+        transforms.edit(i) { mut t => t.translation = t.translation.add(spark[0].velocity.scaled(time.delta).extend(0.0)) }
+        if spark[0].left <= 0.0 { entities.despawn(i) }
+    }
+}
+
+@derive(bitey.System)
+pub fn catch_gifts(
+    gifts: bitey.Column<Gift>,
+    mut bowl: Bowl,
+    mut embers: bitey.Column<Ember>,
+    mut engine: bitey.engine.World,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    art: Art,
+    mut cues: bitey.FrameEvents<Cue>,
+) {
+    for i in gifts.rows() {
+        let .Some(gift) = gifts.get(i) else { continue }
+        let p = bitey.Vec2 {}
+        let step = engine.time.delta
+        engine.transforms.edit(i) { mut t =>
+            t.translation.y -= 170.0 * step
+            p = t.translation.xy()
+        }
+        if p.y < -380.0 { engine.entities.despawn(i) }
+        if (p.x - bowl.x).abs() > bowl.width * 0.5 + 14.0 || (p.y - BOWL_Y).abs() > 22.0 { continue }
+        engine.entities.despawn(i)
+        cues.send(.Gift)
+        match gift {
+            .Wide => bowl.wide = 14.0
+            .Slow => for k in embers.rows() {
+                embers.edit(k) { mut e => e.velocity = e.velocity.normalized().scaled(400.0) }
+            }
+            .Twin => spawn_ember(
+                mut engine,
+                mut sprites,
+                mut embers,
+                art,
+                bitey.Vec2 { x: bowl.x, y: BOWL_Y + 34.0 },
+                bitey.Vec2 { x: 90.0, y: 440.0 },
+            )
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn judge(
+    mut score: Score,
+    lanterns: bitey.Column<Lantern>,
+    mut embers: bitey.Column<Ember>,
+    mut engine: bitey.engine.World,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    art: Art,
+    mut cues: bitey.FrameEvents<Cue>,
+) {
+    score.left = lanterns.count().to_u32()
+    let alive: u64 = 0
+    for i in embers.rows() {
+        let .Some(at) = engine.transforms.get(i) else { continue }
+        if at.translation.y < -400.0 { engine.entities.despawn(i) } else { alive += 1 }
+    }
+    if score.left == 0 {
+        score.phase = .Won
+        cues.send(.Won)
+    } else if alive == 0 {
+        score.embers -= 1
+        score.run = 0
+        if score.embers == 0 {
+            score.phase = .Lost
+            cues.send(.Lost)
+        } else {
+            cues.send(.Drop)
+            spawn_ember(mut engine, mut sprites, mut embers, art, bitey.Vec2 { x: 0.0, y: -400.0 }, bitey.Vec2 {})
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn dress(
+    lanterns: bitey.Column<Lantern>,
+    rising: bitey.Column<Rising>,
+    embers: bitey.Column<Ember>,
+    sparks: bitey.Column<Spark>,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    time: bitey.Time,
+) {
+    for i in lanterns.rows() {
+        let .Some(l) = lanterns.get(i) else { continue }
+        sprites.edit(i) { mut s => s.color = if l.seals > 1 { bitey.Color.hex(0x7D88A8).scaled(0.5) } else { l.color.scaled(0.42) } }
+    }
+    for i in rising.rows() {
+        let .Some(r) = rising.get(i) else { continue }
+        let fade = bitey.saturate(5.0 - r.age) * (1.0 + 1.6 * std.f32.exp(-3.0 * r.age))
+        sprites.edit(i) { mut s =>
+            s.color = bitey.Color { r: 1.7 * fade, g: 0.85 * fade, b: 0.32 * fade, a: bitey.saturate(5.0 - r.age) }
+            s.order = 3.0
+        }
+    }
+    for i in embers.rows() {
+        sprites.edit(i) { mut s => s.size = bitey.Vec2.splat(58.0 + 5.0 * (time.elapsed.to_f32() * 11.0).sin()) }
+    }
+    for i in sparks.rows() {
+        let .Some(k) = sparks.get(i) else { continue }
+        sprites.edit(i) { mut s =>
+            s.size = bitey.Vec2.splat(6.0 + 26.0 * k.left)
+            s.color = k.color.scaled(1.5).with_alpha(bitey.saturate(k.left * 3.0))
+        }
+    }
+}
+
+@derive(bitey.Systems)
+pub service Rules {
+    fn world(mut game: World, mut engine: bitey.engine.World, mut scene: bitey.render.World)
+    @bitey.add(call: steer) fn steer(p: steer.Inputs)
+    @bitey.add(call: launch) fn launch(p: launch.Inputs)
+    @bitey.add(call: fly) fn fly(p: fly.Inputs)
+    @bitey.add(call: strike) fn strike(p: strike.Inputs)
+    @bitey.add(call: kindle) fn kindle(p: kindle.Inputs)
+    @bitey.add(call: catch_gifts) fn catch_gifts(p: catch_gifts.Inputs)
+    @bitey.add(call: judge) fn judge(p: judge.Inputs)
+}
+
+@derive(bitey.Systems)
+pub service Systems {
+    fn world(mut game: World, mut engine: bitey.engine.World, mut scene: bitey.render.World)
+    @bitey.include(run: Rules.run, plan: Rules.plan, lent: Rules.lent, when: playing)
+    fn rules(mut game: World, mut engine: bitey.engine.World, mut scene: bitey.render.World, when: playing.Asks)
+    @bitey.add(call: drift) fn drift(p: drift.Inputs)
+    @bitey.add(call: dress) fn dress(p: dress.Inputs)
+}
+
+@derive(bitey.Condition) pub fn playing(score: Score) -> bool { score.phase is .Playing }
+
+fn spawn_ember(
+    mut engine: bitey.engine.World,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    mut embers: bitey.Column<Ember>,
+    art: Art,
+    at: bitey.Vec2,
+    velocity: bitey.Vec2,
+) {
+    let i = engine.entities.spawn_in(EFFECTS)
+    engine.transforms.insert(i, bitey.Transform.from_translation(at.extend(0.0)))
+    sprites.insert(
+        i,
+        bitey.render.Sprite {
+            image: art.glow
+            size: bitey.Vec2.splat(58.0)
+            color: bitey.Color { r: 3.0, g: 1.5, b: 0.5, a: 1.0 }
+            order: 7.0
+        },
+    )
+    embers.insert(i, Ember { velocity, resting: velocity.length_squared() == 0.0 })
+}
+
+pub fn deal(mut game: World, mut engine: bitey.engine.World, mut scene: bitey.render.World, rows: u64) {
+    let art = game.art.clone()
+    let _ = bitey.render.spawn_sprite(
+        mut engine,
+        mut scene,
+        bitey.render.Sprite { image: art.sky, size: bitey.Vec2 { x: game.lens.height * 1.7778, y: game.lens.height }, order: -10.0 },
+        bitey.Transform {},
+    )
+    let hues: [u32; 5] = [0xE8423F, 0xF0663A, 0xF5923C, 0xE85A8C, 0xB45CE0]
+    for r in 0..rows {
+        let count: u64 = 13 - r % 2
+        for c in 0..count {
+            let home = bitey.Vec2 { x: (c.to_f32() - (count - 1).to_f32() * 0.5) * 86.0, y: 262.0 - r.to_f32() * 72.0 }
+            let i = bitey.render.spawn_sprite(
+                mut engine,
+                mut scene,
+                bitey.render.Sprite { image: art.lantern, size: bitey.Vec2 { x: 64.0, y: 80.0 } },
+                bitey.Transform.from_translation(home.extend(0.0)),
+            )
+            game.lanterns.insert(
+                i,
+                Lantern { home, color: bitey.Color.hex(hues[r % 5]), seals: if (r * 5 + c * 3) % 11 == 0 { 2 } else { 1 } },
+            )
+        }
+    }
+    game.bowl.row = bitey.render.spawn_sprite(
+        mut engine,
+        mut scene,
+        bitey.render.Sprite { image: art.bowl, size: bitey.Vec2 { x: 168.0, y: 46.0 }, order: 4.0 },
+        bitey.Transform.new(0.0, BOWL_Y, 0.0),
+    )
+    spawn_ember(mut engine, mut scene.sprites, mut game.embers, art, bitey.Vec2 { x: 0.0, y: BOWL_Y + 34.0 }, bitey.Vec2 {})
+}
+
+pub fn draw_art(mut assets: bitey.content.World) -> Art {
+    let px: f32 = 0.025
+    Art {
+        lantern: assets.images.add(show.drawing(128, 160) { x, y =>
+            let bulge = std.f32.sqrt(std.num.max(1.0 - y * y * 1.9, 0.0))
+            let body = show.cover(std.num.max(x.abs() - 0.38 - 0.34 * bulge, y.abs() - 0.6), px)
+            let caps = show.cover(show.box_distance(x, y.abs() - 0.63, 0.34, 0.06, 0.03), px)
+            let tail = show.cover(show.box_distance(x, y + 0.83, 0.03, 0.15, 0.02), px)
+            let ribs = 0.78 + 0.22 * bitey.saturate(3.0 * (bitey.fract(y * 4.2 + 0.5) - 0.5).abs())
+            let glow = (1.25 - 0.8 * x * x - 0.5 * y * y) * ribs
+            let dark = std.num.max(caps, tail)
+            let shade = bitey.lerp(glow, 0.3, dark)
+            bitey.Color { r: shade, g: shade, b: shade, a: std.num.max(body, dark) }
+        })
+        glow: assets.images.add(show.drawing(96, 96) { x, y =>
+            let d = std.f32.sqrt(x * x + y * y)
+            let core = bitey.smoothstep(0.42, 0.26, d)
+            let halo = bitey.saturate(1.0 - d)
+            bitey.Color { r: 1.0, g: 0.6 + 0.4 * core, b: 0.5 + 0.5 * core, a: bitey.saturate(core + halo * halo * 0.45) }
+        })
+        bowl: assets.images.add(show.drawing(512, 140) { x, y =>
+            let rim = show.box_distance(x, y - 0.55, 3.45, 0.16, 0.14)
+            let hull = std.num.max(std.f32.sqrt(x * x / 9.6 + (y - 0.6) * (y - 0.6) * 0.5) - 1.0, y - 0.55)
+            let a = std.num.max(show.cover(rim, px), show.cover(hull, px))
+            let light = if rim < 0.0 { 1.0 } else { 0.42 + 0.3 * y }
+            bitey.Color { r: 0.16 * light, g: 0.62 * light, b: 0.58 * light, a }
+        })
+        gift: assets.images.add(show.drawing(80, 80) { x, y =>
+            let turn = std.f32.atan2(y, x)
+            let petal = 0.62 + 0.25 * (turn * 5.0).cos()
+            let d = std.f32.sqrt(x * x + y * y)
+            let heart = show.cover(d - 0.24, px)
+            bitey.Color {
+                r: bitey.lerp(0.75, 1.0, heart)
+                g: bitey.lerp(0.9, 0.75, heart)
+                b: bitey.lerp(1.0, 0.2, heart)
+                a: show.cover(d - petal, px)
+            }
+        })
+        sky: assets.images.add(show.drawing(640, 360) { x, y => paint_sky(x, y) })
+    }
+}
+
+fn paint_sky(x: f32, y: f32) -> bitey.Color {
+    let sky = bitey.Color.hex(0x4A2A5E).lerp(bitey.Color.hex(0x0B1030), bitey.saturate(y * 0.75 + 0.55))
+    let moon = bitey.Vec2 { x: x - 1.32, y: y - 0.52 }.length()
+    let cell = bitey.Vec2 { x: std.f32.floor(x * 14.0), y: std.f32.floor(y * 14.0) }
+    let pick = std.f32.fract((cell.x * 12.9 + cell.y * 78.2).sin() * 4375.5).abs()
+    let star = bitey.Vec2 { x: x * 14.0 - cell.x - 0.2 - pick * 0.6, y: y * 14.0 - cell.y - 0.8 + pick * 0.6 }.length()
+    let sky = if pick > 0.55 {
+        sky.lerp(bitey.Color.hex(0xFFF3D6), show.cover(star - 0.02 - 0.05 * (pick - 0.55), 0.08) * pick)
+    } else {
+        sky
+    }
+    let sky = sky.lerp(bitey.Color.hex(0xF3E3C0), std.num.max(show.cover(moon - 0.17, 0.006), 0.18 * std.f32.exp(-4.0 * moon)))
+    let far = -0.52 + 0.11 * (x * 2.3 + 1.0).sin() + 0.04 * (x * 6.1).sin()
+    let near = -0.76 + 0.08 * (x * 1.7 - 0.6).sin() + 0.03 * (x * 9.0).sin()
+    let land = sky.lerp(bitey.Color.hex(0x2A1C46), show.cover(y - far, 0.008))
+    land.lerp(bitey.Color.hex(0x120E28), show.cover(y - near, 0.008))
+}
+
+@derive(Default) pub struct Noises {
+    pub bounce: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub light: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub gift: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub drop: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub won: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub lost: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+}
+pub fn noises(mut assets: bitey.content.World) -> Noises {
+    Noises {
+        bounce: assets.sounds.add(
+            bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.09, from: 210.0, to: 130.0, grit: 0.15, volume: 0.4 }),
+        )
+        light: assets.sounds.add(
+            bitey.audio.Sound.tune(
+                [
+                    bitey.audio.Tone { hertz: 392.0, seconds: 0.5, volume: 0.22 },
+                    bitey.audio.Tone { from: 0.03, hertz: 784.0, seconds: 0.4, volume: 0.1 },
+                ],
+            ),
+        )
+        gift: assets.sounds.add(
+            bitey.audio.Sound.tune(
+                [
+                    bitey.audio.Tone { hertz: 523.25, seconds: 0.2 },
+                    bitey.audio.Tone { from: 0.08, hertz: 659.25, seconds: 0.2 },
+                    bitey.audio.Tone { from: 0.16, hertz: 783.99, seconds: 0.4 },
+                ],
+            ),
+        )
+        drop: assets.sounds.add(
+            bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.5, from: 260.0, to: 60.0, grit: 0.2, volume: 0.5 }),
+        )
+        won: assets.sounds.add(
+            bitey.audio.Sound.tune(
+                [
+                    bitey.audio.Tone { hertz: 392.0 },
+                    bitey.audio.Tone { from: 0.15, hertz: 493.88 },
+                    bitey.audio.Tone { from: 0.3, hertz: 587.33 },
+                    bitey.audio.Tone { from: 0.45, hertz: 783.99, seconds: 1.2 },
+                ],
+            ),
+        )
+        lost: assets.sounds.add(
+            bitey.audio.Sound.tune(
+                [
+                    bitey.audio.Tone { hertz: 311.13 },
+                    bitey.audio.Tone { from: 0.25, hertz: 261.63 },
+                    bitey.audio.Tone { from: 0.5, hertz: 196.0, seconds: 1.2 },
+                ],
+            ),
+        )
+    }
+}
+pub fn sing(game: World, noises: Noises, mut s: show.Stage) {
+    let steps: [f32; 5] = [1.0, 1.125, 1.25, 1.5, 1.6667]
+    for cue in game.cues.now {
+        match cue {
+            .Bounce => s.play(noises.bounce, 0.6, 1.0)
+            .Seal => s.play(noises.bounce, 0.8, 1.7)
+            .Light { run } => s.play(noises.light, 0.8, steps[(run % 5).to_u64()] * (if run % 10 >= 5 { 2.0 } else { 1.0 }))
+            .Gift => s.play(noises.gift, 0.7, 1.0)
+            .Drop => s.play(noises.drop, 0.9, 1.0)
+            .Won => s.play(noises.won, 1.0, 1.0)
+            .Lost => s.play(noises.lost, 1.0, 1.0)
+        }
+    }
+}
+
+pub fn autopilot(game: World, engine: bitey.engine.World, frame: u64, careless: bool) -> Vec<bitey.Event> {
+    let lowest = bitey.Vec2 { x: 0.0, y: 1000.0 }
+    let resting = false
+    for i in game.embers.rows() {
+        let .Some(t) = engine.transforms.get(i) else { continue }
+        let .Some(ember) = game.embers.get(i) else { continue }
+        if ember.resting { resting = true }
+        if ember.velocity.y <= 0.0 && t.translation.y < lowest.y { lowest = t.translation.xy() }
+    }
+    if careless { lowest.x = if lowest.x > 0.0 { -500.0 } else { 500.0 } }
+    let wobble = (frame.to_f32() * 0.37).sin() * 56.0
+    let at = bitey.Vec2 { x: 640.0 + lowest.x + (if careless { 0.0 } else { wobble }), y: 640.0 }
+    let out: Vec<bitey.Event> = [.PointerMoved { at, by: bitey.Vec2 { x: 1.0 } }]
+    if resting && frame % 40 == 20 { out.push(bitey.Event.key_down(bitey.Key.SPACE)) }
+    if resting && frame % 40 == 22 { out.push(bitey.Event.key_up(bitey.Key.SPACE)) }
+    out
+}
+
+pub fn hud(mut u: bitey.ui.Ui, score: Score) {
+    u.pin(bitey.ui.key("score"), bitey.Vec2 { x: 0.5, y: 1.0 }, bitey.Vec2 { x: 0.0, y: -14.0 }, .Row, gap: 34.0, align: .Center) { u =>
+        u.text("${score.points}", bitey.text.Style { size: 26.0, color: bitey.ui.ink(0xFFD9A0), font: .Bold })
+        u.row(1, gap: 6.0) { u =>
+            let lit = u.look(bitey.render.QuadLook { fill: bitey.ui.ink(0xFFA04A), radius: 6.0 })
+            let out = u.look(bitey.render.QuadLook { border: bitey.ui.ink_alpha(0xFFA04A, 90), width: 1.5, radius: 6.0 })
+            for k in 0u32..3 { u.rect(.Fixed(12.0), .Fixed(12.0), if k < score.embers { lit } else { out }) }
+        }
+        u.text("${score.left} dark", bitey.text.Style { size: 18.0, color: bitey.ui.ink(0xB9A8D8) })
+    }
+}

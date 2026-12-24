@@ -1,0 +1,161 @@
+namespace bitey.host
+
+priv fn x_display(name: str) -> (str, str) {
+    let colon = name.len()
+    for i in 0..name.len() { if name.byte(i) == 58 { colon = i } }
+    if colon == name.len() { return ("", "") }
+    let rest = name[colon + 1..name.len()].clone()
+    let dot = rest.find(".") ?? rest.len()
+    let number = rest[0..dot].clone()
+    let head = name[0..colon].clone()
+    if head.starts_with("/") { return (head.clone(), number) }
+    if !head.is_empty() && head != "unix" { return ("", "") }
+    (std.path.join("/tmp", ".X11-unix/X$number"), number)
+}
+
+priv fn x_short(d: [u8], at: u64) -> u64 { if at + 2 <= d.len() { std.bytes.load_u16_be(d, at).to_u64() } else { 0 } }
+
+priv fn x_cookie(number: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("XAUTHORITY") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".Xauthority")
+    let nothing: Vec<u8> = []
+    let d = std.sys.Fs.read(path) ?? nothing
+    let at: u64 = 0
+    while at + 2 < d.len() {
+        at += 2
+        let parts: Vec<(u64, u64)> = []
+        for _ in 0..4 {
+            let size = x_short(d, at)
+            if at + 2 + size > d.len() { return [] }
+            parts.push((at + 2, at + 2 + size))
+            at += 2 + size
+        }
+        let (a, b) = parts[1]
+        let (c, e) = parts[2]
+        let (f, g) = parts[3]
+        let mine = std.text.from_utf8_slice(d[a..b]) ?? ""
+        let kind = std.text.from_utf8_slice(d[c..e]) ?? ""
+        if (mine.is_empty() || mine == number) && kind == "MIT-MAGIC-COOKIE-1" { return d[f..g].to_vec() }
+    }
+    []
+}
+
+priv fn x_ask(code: u8, detail: u8, words: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(code)
+    out.push_byte(detail)
+    out.push_u16_le(words.to_u16())
+    out
+}
+priv fn x_text(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_bytes(text)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+priv fn x_broken() -> std.sys.IoError { std.sys.io_of(std.os.EPIPE, "the X server") }
+
+priv fn x_take(fd: std.os.Fd, size: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < size {
+        let left = size - out.len()
+        if std.sys.Net.recv_upto(fd, mut out, left)? == 0 { fail x_broken() }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn x_answer(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let head = x_take(fd, 32)?
+        if head[0] == 0 { fail x_broken() }
+        if head[0] == 1 {
+            let _ = x_take(fd, std.bytes.load_u32_le(head, 4).to_u64() * 4)?
+            return head
+        }
+    }
+}
+
+priv fn x_open(number: str, fd: std.os.Fd) -> Option<u32> needs { std.sys.Net, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let cookie = x_cookie(number)
+    let kind: Vec<u8> = if cookie.is_empty() { [] } else { std.bytes.of_str("MIT-MAGIC-COOKIE-1") }
+    let hello = x_ask(108, 0, 11)
+    hello.push_u16_le(0)
+    hello.push_u16_le(kind.len().to_u16())
+    hello.push_u16_le(cookie.len().to_u16())
+    hello.push_u16_le(0)
+    x_text(mut hello, kind)
+    x_text(mut hello, cookie)
+    std.sys.Net.send(fd, hello)?
+    let first = x_take(fd, 8)?
+    let rest = x_take(fd, std.bytes.load_u16_le(first, 6).to_u64() * 4)?
+    if first[0] != 1 || rest.len() < 32 { return .None }
+    let maker = std.bytes.load_u16_le(rest, 16).to_u64()
+    let root = 32 + (maker + 3) / 4 * 4 + rest[21].to_u64() * 8
+    if root + 4 > rest.len() { return .None }
+    .Some(std.bytes.load_u32_le(rest, root))
+}
+
+priv fn x_atom(fd: std.os.Fd, name: str) -> u32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let ask = x_ask(16, 0, 2 + (name.len() + 3) / 4)
+    ask.push_u16_le(name.len().to_u16())
+    ask.push_u16_le(0)
+    x_text(mut ask, std.bytes.of_str(name))
+    std.sys.Net.send(fd, ask)?
+    std.bytes.load_u32_le(x_answer(fd)?, 8)
+}
+
+priv fn x_put(fd: std.os.Fd, window: u32, property: u32, kind: u32, bits: u32, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let change = x_ask(18, 0, 6 + (data.len() + 3) / 4)
+    change.push_u32_le(window)
+    change.push_u32_le(property)
+    change.push_u32_le(kind)
+    change.push_u32_le(bits)
+    change.push_u32_le(data.len().to_u32() / (bits / 8))
+    x_text(mut change, data)
+    std.sys.Net.send(fd, change)?
+}
+
+priv fn x_tell(fd: std.os.Fd, root: u32, window: u32, kind: u32, words: [u32; 5]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let send = x_ask(25, 0, 11)
+    send.push_u32_le(root)
+    send.push_u32_le(0x18_0000)
+    send.push_byte(33)
+    send.push_byte(32)
+    send.push_u16_le(0)
+    send.push_u32_le(window)
+    send.push_u32_le(kind)
+    for w in words { send.push_u32_le(w) }
+    std.sys.Net.send(fd, send)?
+}
+
+priv fn x_settle(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, [43, 0, 1, 0])?
+    let _ = x_answer(fd)?
+}
+
+priv fn x_dress(
+    window: u32,
+    w: bitey.Window,
+    change: FrameChange,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let (path, number) = x_display(std.sys.Env.var("DISPLAY") ?? "")
+    if path.is_empty() { return }
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    let .Some(root) = x_open(number, fd)? else { return }
+    if change.buttons {
+        let hints = x_atom(fd, "_MOTIF_WM_HINTS")?
+        let data = std.bytes.Bytes.new()
+        for r in x_rows(w) { data.push_u32_le(r) }
+        x_put(fd, window, hints, hints, 32, data)?
+    }
+    if change.level {
+        let state = x_atom(fd, "_NET_WM_STATE")?
+        let below = x_atom(fd, "_NET_WM_STATE_BELOW")?
+        x_tell(fd, root, window, state, [if w.level == .Below { 1 } else { 0 }, below, 0, 1, 0])?
+    }
+    if change.theme {
+        let variant = x_atom(fd, "_GTK_THEME_VARIANT")?
+        let text = x_atom(fd, "UTF8_STRING")?
+        x_put(fd, window, variant, text, 8, std.bytes.of_str(match w.frame_theme { .Dark => "dark", .Light => "light", .Unknown => "" }))?
+    }
+    x_settle(fd)?
+}

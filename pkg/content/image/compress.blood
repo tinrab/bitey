@@ -1,0 +1,205 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, std.Hash, std.Json, std.Show) pub enum ImagePack {
+    Plain
+    Small
+    Fine
+    Normal
+    Gray
+    Astc { tile: AstcTile }
+    AstcNormal { tile: AstcTile }
+}
+@derive(Copy, std.Eq, std.Hash, std.Json, std.Show) pub enum ImageStore { R8, Rg8, R16, Rg16, Half, Full }
+
+pub fn ImagePack.tile(how: ImagePack) -> Option<AstcTile> {
+    match how {
+        .Astc { tile } => .Some(tile)
+        .AstcNormal { tile } => .Some(tile)
+        _ => .None
+    }
+}
+
+fn ImagePack.for_normals(how: ImagePack) -> ImagePack {
+    match how {
+        .Plain => .Plain
+        .Astc { tile } => .AstcNormal { tile }
+        .AstcNormal { tile } => .AstcNormal { tile }
+        _ => .Normal
+    }
+}
+
+pub fn ImagePack.format(how: ImagePack, i: Image, reads: ImageReads) -> Option<ImageFormat> {
+    if how == ImagePack.Plain || i.format.is_compressed() { return .None }
+    if how.tile() is .Some(tile) {
+        if !reads.astc { return (if how is .AstcNormal { .. } { ImagePack.Normal } else { ImagePack.Fine }).format(i, reads) }
+        if !i.format.is_float() {
+            for found in [ImageFormat.Astc(tile), ImageFormat.Astc(.T4x4)] {
+                let (across, down) = found.block()
+                if i.width % across == 0 && i.height % down == 0 && (i.depth == 1 || reads.astc_volume) {
+                    return .Some(if i.format.is_srgb() { found.to_srgb() } else { found })
+                }
+            }
+            return .None
+        }
+    }
+    if i.depth > 1 && !reads.bc_volume { return .None }
+    if i.format.is_float() {
+        if i.has_alpha() { return .None }
+        if reads.bc && i.width % 4 == 0 && i.height % 4 == 0 { return .Some(.Bc6h) }
+        return if i.format is (.Rgba16Float | .Rgba32Float) { .Some(.Rg11b10Float) } else { .None }
+    }
+    let srgb = i.format.is_srgb()
+    let six = i.width % 6 == 0 && i.height % 6 == 0
+    let found: ImageFormat = if reads.bc {
+        match how {
+            .Small => if i.has_alpha() { .Bc3 } else { .Bc1 }
+            .Normal | .AstcNormal { .. } => .Bc5
+            .Gray => .Bc4
+            _ => .Bc7
+        }
+    } else if reads.astc && (how == ImagePack.Fine || !reads.etc2 || (how == ImagePack.Small && six)) {
+        if how == ImagePack.Small { if six { .Astc(.T6x6) } else { .Astc(.T8x8) } } else { .Astc(.T4x4) }
+    } else if reads.etc2 {
+        match how {
+            .Normal | .AstcNormal { .. } => .EacRg
+            .Gray => .EacR
+            _ => if i.has_alpha() { .Etc2Alpha } else { .Etc2 }
+        }
+    } else {
+        return .None
+    }
+    let (across, down) = found.block()
+    if i.width % across != 0 || i.height % down != 0 { return .None }
+    .Some(if srgb { found.to_srgb() } else { found })
+}
+
+pub fn Image.packed(i: Image, how: ImagePack, reads: ImageReads = ImageReads {}) -> Image fails { Image.Error } {
+    if how.tile() is .Some(tile) && reads.astc && !i.format.is_compressed() && !i.format.is_float() {
+        let source = image_tiled(i, tile)?
+        let .Some(format) = how.format(source, reads) else { return source }
+        if how is .AstcNormal { .. } {
+            source = source.converted(if format.is_srgb() { .Rgba8Srgb } else { .Rgba8 })?
+            for k in 0..source.bytes.len() / 4 { source.bytes[k * 4 + 2] = 0 }
+        }
+        return source.compressed(format)?
+    }
+    let .Some(format) = how.format(i, reads) else { return i.clone() }
+    i.compressed(format)?
+}
+
+priv fn image_tiled(i: Image, tile: AstcTile) -> Image fails { Image.Error } {
+    let (across, down) = tile.size()
+    if i.depth > 1 || i.filter != Filter.Smooth || (i.width % across == 0 && i.height % down == 0) { return i.clone() }
+    let sides: [u32; 2] = [i.width, i.height]
+    let steps: [u32; 2] = if i.cube { [across * down, across * down] } else { [across, down] }
+    for k in 0..2u32 {
+        let near = (sides[k] + steps[k] / 2) / steps[k] * steps[k]
+        if std.num.max<u32>(near, sides[k]) - std.num.min<u32>(near, sides[k]) > sides[k] / 40 { return i.clone() }
+        sides[k] = near
+    }
+    let first = Image {
+        width: i.width
+        height: i.height
+        layers: i.layers
+        format: i.format
+        cube: i.cube
+        wrap: i.wrap
+        wrap_y: i.wrap_y
+        filter: i.filter
+        bytes: i.bytes.slice(0, i.format.layer_size(i.width, i.height) * i.layers.to_u64())
+    }
+    let out = first.resize(sides[0], sides[1])?
+    if i.mips > 1 { out.build_mips() }
+    out
+}
+
+pub fn Image.compressed(i: Image, format: ImageFormat) -> Image fails { Image.Error } {
+    if i.format == format { return i.clone() }
+    if !format.is_compressed() { return i.converted(format)? }
+    if i.format.is_compressed() { return i.unpacked()?.compressed(format)? }
+    if format == ImageFormat.Bc6h {
+        let source = i.converted(.Rgba16Float)?
+        return blocks_pack(source, format) { texels, mut out => bc6_encode(texels, mut out) }?
+    }
+    let source = i.converted(if format.is_srgb() { .Rgba8Srgb } else { .Rgba8 })?
+    match format {
+        .Bc1 | .Bc1Srgb => {
+            let flat = bc1_flat_table()
+            blocks_pack(source, format) { texels, mut out => bc1_encode(texels, flat, mut out) }?
+        }
+        .Bc2 | .Bc2Srgb => {
+            let flat = bc1_flat_table()
+            blocks_pack(source, format) { texels, mut out => bc2_encode(texels, flat, mut out) }?
+        }
+        .Bc3 | .Bc3Srgb => {
+            let flat = bc1_flat_table()
+            blocks_pack(source, format) { texels, mut out =>
+                bc4_encode(texels, 3, mut out)
+                bc1_encode(texels, flat, mut out[8..16])
+            }?
+        }
+        .Bc4 => blocks_pack(source, format) { texels, mut out => bc4_encode(texels, 0, mut out) }?
+        .Bc5 => blocks_pack(source, format) { texels, mut out =>
+            bc4_encode(texels, 0, mut out)
+            bc4_encode(texels, 1, mut out[8..16])
+        }?
+        .Bc7 | .Bc7Srgb => blocks_pack(source, format) { texels, mut out => bc7_encode(texels, true, mut out) }?
+        .Etc2 | .Etc2Srgb => blocks_pack(source, format) { texels, mut out => etc2_encode(texels, false, mut out) }?
+        .Etc2Mask | .Etc2MaskSrgb => blocks_pack(source, format) { texels, mut out => etc2_encode(texels, true, mut out) }?
+        .Etc2Alpha | .Etc2AlphaSrgb => blocks_pack(source, format) { texels, mut out =>
+            eac_encode(texels, 3, false, mut out)
+            etc2_encode(texels, false, mut out[8..16])
+        }?
+        .EacR => blocks_pack(source, format) { texels, mut out => eac_encode(texels, 0, true, mut out) }?
+        .EacRg => blocks_pack(source, format) { texels, mut out =>
+            eac_encode(texels, 0, true, mut out)
+            eac_encode(texels, 1, true, mut out[8..16])
+        }?
+        .Astc(tile) => image_astc(source, format, tile)?
+        .AstcSrgb(tile) => image_astc(source, format, tile)?
+        _ => fail image_unsupported("", "the image can't be compressed to this format")
+    }
+}
+
+priv fn image_astc(source: Image, format: ImageFormat, tile: AstcTile) -> Image fails { Image.Error } {
+    let (across, down) = tile.size()
+    let kit = astc_kit(across, down)
+    blocks_pack(source, format) { texels, mut out => astc_encode(texels, kit, mut out) }?
+}
+
+priv fn blocks_pack(i: Image, format: ImageFormat, encode: ([u8], mut [u8]) -> ()) -> Image fails { Image.Error } {
+    image_check(i)?
+    let out = image_like(i, i.width, i.height, format, i.mips)
+    let (wide, high) = format.block()
+    let (across, down) = (wide.to_u64(), high.to_u64())
+    let size = format.block_bytes()
+    let texel = i.format.block_bytes()
+    let texels = std.Vec.zeroed_u8(across * down * texel)
+    for mip in 0..i.mips {
+        let ImageLevel { at: from, size: from_size, width, height } = i.level(mip)
+        let ImageLevel { at: to, size: to_size, .. } = out.level(mip)
+        let columns = (width.to_u64() + across - 1) / across
+        let rows = (height.to_u64() + down - 1) / down
+        for slice in 0..image_slices(i.layers, i.depth, mip) {
+            for row in 0..rows {
+                for column in 0..columns {
+                    for y in 0..down {
+                        let line = std.num.min<u64>(row * down + y, height.to_u64() - 1)
+                        for x in 0..across {
+                            let place = std.num.min<u64>(column * across + x, width.to_u64() - 1)
+                            texels.copy_from_slice(
+                                (y * across + x) * texel,
+                                i.bytes.view_of(),
+                                from + slice * from_size + (line * width.to_u64() + place) * texel,
+                                texel,
+                            )
+                        }
+                    }
+                    let at = to + slice * to_size + (row * columns + column) * size
+                    encode(texels.view_of(), mut out.bytes.slice_mut(at, at + size))
+                }
+            }
+        }
+    }
+    out
+}

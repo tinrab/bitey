@@ -1,0 +1,79 @@
+namespace ecs.observer_propagation
+
+@derive(Copy) pub struct Blow { pub force: u32 }
+@derive(Copy) pub struct Worn {}
+@derive(Copy, std.Eq) pub enum Act { Stop { most: u32 }, Suffer, Watch }
+@derive(Copy, Default) pub struct Health { pub now: u32 = 20 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub worn: bitey.Tree<Worn>
+    pub acts: bitey.Sparse<bitey.On<Act>>
+    pub always: bitey.On<Act> = bitey.On.new([.Watch])
+    pub health: bitey.Column<Health>
+    pub names: bitey.Sparse<bitey.Name>
+    pub spent: u32 = 0
+    pub lines: Vec<str> = []
+}
+
+fn World.name(w: World, who: Option<u64>) -> str {
+    let .Some(i) = who else { return "" }
+    if w.names.get(i) is .Some(n) { n.text.clone() } else { "" }
+}
+
+pub fn stop(mut w: World, at: bitey.At, blow: Blow, most: u32) -> bool {
+    w.spent = std.num.min(w.spent + most, blow.force)
+    w.lines.push("  ${w.name(at.row)} stops $most, ${blow.force - w.spent} go on")
+    w.spent == blow.force
+}
+pub fn suffer(mut w: World, at: bitey.At, blow: Blow) {
+    let .Some(row) = at.row else { return }
+    let force = blow.force - w.spent
+    let left: Option<u32> = .None
+    w.health.edit(row) { mut body =>
+        body.now = body.now.saturating_sub(force)
+        left = .Some(body.now)
+    }
+    if left is .Some(now) { w.lines.push("  ${w.name(at.row)} takes $force and has $now left") }
+}
+pub fn watch(mut w: World, at: bitey.At) { w.lines.push("  the crowd sees that ${w.name(at.first)} was no help") }
+
+@derive(bitey.Acts)
+pub service Acts {
+    @bitey.act(up: "worn") fn world(mut w: World, act: Act, blow: Blow)
+    @bitey.act(call: stop) fn stop(mut w: World, at: bitey.At, blow: Blow, most: u32) -> bool
+    @bitey.act(call: suffer) fn suffer(mut w: World, at: bitey.At, blow: Blow)
+    @bitey.act(call: watch) fn watch(mut w: World, at: bitey.At)
+}
+
+pub fn wear(mut w: World, name: str, most: u32, on: u64) -> u64 {
+    let i = w.entities.spawn()
+    w.names.insert(i, bitey.Name { text: name.clone() })
+    w.acts.insert(i, bitey.On.one(Act.Stop { most }))
+    w.worn.attach(i, on)
+    i
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    let knight = w.entities.spawn()
+    w.names.insert(knight, bitey.Name { text: "the knight" })
+    w.health.insert(knight, Health {})
+    w.acts.insert(knight, bitey.On.one(Act.Suffer))
+    let mail = wear(mut w, "the mail shirt", 3, knight)
+    let plate = wear(mut w, "the breastplate", 5, mail)
+    let badge = wear(mut w, "the badge", 1, plate)
+    let boot = wear(mut w, "the left boot", 2, knight)
+    for (name, at, force) in [
+        ("the badge", badge, 12u32),
+        ("the left boot", boot, 7),
+        ("the breastplate", plate, 4),
+        ("the knight", knight, 5),
+    ] {
+        show.print("a blow of $force on $name")
+        w.spent = 0
+        let stopped = Acts.tell(mut w, at, Blow { force })
+        for line in std.mem.take(mut w.lines) { show.print(line) }
+        if stopped { show.print("  nothing gets through") }
+    }
+}

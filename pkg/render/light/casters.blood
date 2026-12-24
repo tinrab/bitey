@@ -1,0 +1,69 @@
+namespace bitey.render
+
+const CASTER_BLOCK: u64 = 1024
+const CASTER_REACH: f32 = 1000000.0
+
+@derive(Copy) pub struct CasterBlock {
+    pub low: bitey.Vec3 = bitey.Vec3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 }
+    pub high: bitey.Vec3 = bitey.Vec3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 }
+    pub layers: u32 = 0
+}
+@derive(Default) pub struct Casters { pub blocks: Vec<CasterBlock> = [], pub stale: Vec<bool> = [] }
+
+priv fn caster_block(instances: [Instance], block: u64) -> CasterBlock {
+    let out = CasterBlock {}
+    let first = block * CASTER_BLOCK
+    for i in first..std.num.min(first + CASTER_BLOCK, instances.len()) {
+        if instances[i].layers == 0 || instances[i].flags & InstanceFlags.CASTS == 0 { continue }
+        let s = instances[i].bounds
+        if !(s.radius < CASTER_REACH) || !(s.center.length_squared() < CASTER_REACH * CASTER_REACH) { continue }
+        let half = bitey.Vec3 { x: s.radius, y: s.radius, z: s.radius }
+        out.low = out.low.min(s.center.sub(half))
+        out.high = out.high.max(s.center.add(half))
+        out.layers |= instances[i].layers
+    }
+    out
+}
+
+fn Casters.sync(mut c: Casters, frame: Frame) {
+    let count = (frame.instances.len() + CASTER_BLOCK - 1) / CASTER_BLOCK
+    while c.blocks.len() > count {
+        c.blocks.truncate(count)
+        c.stale.truncate(count)
+    }
+    while c.blocks.len() < count {
+        c.blocks.push(CasterBlock {})
+        c.stale.push(true)
+    }
+    for i in frame.changed { c.stale[i.to_u64() / CASTER_BLOCK] = true }
+    for s in frame.skinned { c.stale[s.entity.to_u64() / CASTER_BLOCK] = true }
+    for b in 0..count {
+        if !c.stale[b] { continue }
+        c.blocks[b] = caster_block(frame.instances, b)
+        c.stale[b] = false
+    }
+}
+
+fn Casters.top(c: Casters, fitted: Vec<Cascade>, layers: u32) -> f32 {
+    let axes = fitted[0].axes
+    let low = bitey.Vec2 { x: 1.0e30, y: 1.0e30 }
+    let high = bitey.Vec2 { x: -1.0e30, y: -1.0e30 }
+    let top: f32 = 1.0e30
+    for f in fitted {
+        low = bitey.Vec2 { x: std.num.min(low.x, f.center.x - f.half), y: std.num.min(low.y, f.center.y - f.half) }
+        high = bitey.Vec2 { x: std.num.max(high.x, f.center.x + f.half), y: std.num.max(high.y, f.center.y + f.half) }
+        top = std.num.min(top, f.center.z - f.radius)
+    }
+    for b in c.blocks {
+        if b.layers & layers == 0 { continue }
+        let center = b.low.add(b.high).scaled(0.5)
+        let half = b.high.sub(b.low).scaled(0.5)
+        let x = axes.right.dot(center)
+        let y = axes.up.dot(center)
+        let wide = axes.right.abs().dot(half)
+        let tall = axes.up.abs().dot(half)
+        if x + wide < low.x || x - wide > high.x || y + tall < low.y || y - tall > high.y { continue }
+        top = std.num.max(top, axes.back.dot(center) + axes.back.abs().dot(half))
+    }
+    top
+}

@@ -1,0 +1,331 @@
+namespace bitey.render
+
+const EFFECT_MEASURED: u64 = 424
+
+@derive(Copy, std.Eq, Default) pub struct EffectView {
+    pub color: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub depth: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub ldr: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub uniforms: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub row: u32 = 0
+}
+@derive(Copy) pub struct EffectRow {
+    pub view: EffectView
+    pub shown: EffectView
+    pub middle: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub exposure: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub measures: bool = false
+    pub glow: bitey.gpu.TextureId
+    pub glass: bitey.gpu.TextureId
+    pub air: Option<u64> = .None
+    pub picture: SkyPicture = SkyPicture {}
+    pub volume: VolumeShown = VolumeShown {}
+    pub around: Around
+    pub surroundings: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+pub struct EffectShared {
+    pub rows: Vec<EffectRow> = []
+    pub uniforms: bitey.gpu.Arena = bitey.gpu.Arena.new("effect views", bitey.gpu.BufferUsage.UNIFORM)
+    pub glass_levels: u32 = 1
+    pub turn: u64 = 0
+    pub airs: Vec<AirTables> = []
+    pub no_air: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub nothing: Around = Around {}
+}
+@derive(Copy, std.Eq, Default) pub struct SkyPicture { pub texture: bitey.gpu.TextureId = bitey.gpu.TextureId {}, pub cube: bool = false }
+@derive(Copy, std.Eq, Default) pub struct Around {
+    pub occlusion: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub probe_rows: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub probe_bytes: u64 = AROUND_ROW_BYTES
+    pub probe_cubes: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub volume_rows: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub volume_bytes: u64 = AROUND_ROW_BYTES
+    pub volumes: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub fog: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub haze: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub ray_diffuse: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub ray_shine: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub ray_glass: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub ray_behind: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub reflections: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+}
+pub const AROUND_ROW_BYTES: u64 = 65536
+
+priv fn Core.nothing_around(mut c: Core) needs { bitey.gpu.Gpu } {
+    if c.effects.nothing.probe_rows.is_some() { return }
+    let zeros: Vec<u8> = Vec.filled(8, 0)
+    let cubes = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "no probes"
+            width: 1
+            height: 1
+            layers: 6
+            format: HDR
+            shape: .CubeArray
+            usage: bitey.gpu.TextureUsage { sampled: true, copied: true }
+        },
+    )
+    for face in 0u32..6 { bitey.gpu.Gpu.write_texture(cubes, bitey.gpu.TextureRegion { layer: face, width: 1, height: 1 }, zeros) }
+    let solid = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "no volume"
+            width: 1
+            height: 1
+            layers: 1
+            format: HDR
+            shape: .D3
+            usage: bitey.gpu.TextureUsage { sampled: true, copied: true }
+        },
+    )
+    bitey.gpu.Gpu.write_texture(solid, bitey.gpu.TextureRegion { width: 1, height: 1 }, zeros)
+    let rows = bitey.gpu.Gpu.create_buffer(
+        bitey.gpu.BufferDesc { label: "no rows", size: AROUND_ROW_BYTES, usage: bitey.gpu.BufferUsage { storage: true, uniform: true } },
+    )
+    let words: Vec<u32> = Vec.filled(AROUND_ROW_BYTES / 4, 0)
+    bitey.gpu.Gpu.write_buffer(rows, 0, words)
+    c.effects.no_air = air_buffer("no air", Air {})
+    c.effects.nothing = Around {
+        occlusion: c.white
+        probe_rows: rows
+        probe_cubes: cubes
+        volume_rows: rows
+        volumes: solid
+        fog: solid
+        haze: solid
+        ray_diffuse: c.black
+        ray_shine: c.black
+        ray_glass: c.black
+        ray_behind: c.black
+        reflections: c.black
+    }
+}
+
+pub fn Core.screen(
+    mut c: Core,
+    name: str,
+    entry: str,
+    slots: Vec<bitey.gpu.Slot>,
+    format: bitey.gpu.Format,
+    blend: bitey.gpu.Blend,
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    c.screen_with(name, entry, slots, format, blend, [])
+}
+
+pub fn Core.screen_with(
+    mut c: Core,
+    name: str,
+    entry: str,
+    slots: Vec<bitey.gpu.Slot>,
+    format: bitey.gpu.Format,
+    blend: bitey.gpu.Blend,
+    more: [str],
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let flags = more.to_vec()
+    if format == .Rgba8Unorm || format == .Bgra8Unorm { flags.push("ENCODE") }
+    c.pipeline(name, flags, move bitey.gpu.RenderDesc {
+        label: entry.clone()
+        vertex: "screen_vertex"
+        fragment: .Some(entry.clone())
+        groups: [slots.clone()]
+        colors: [bitey.gpu.ColorDesc { format, blend }]
+        cull: .None
+    })
+}
+
+pub fn Core.kernel(
+    mut c: Core,
+    name: str,
+    entry: str,
+    slots: Vec<bitey.gpu.Slot>,
+    flags: [str],
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    c.compute(name, flags, move bitey.gpu.ComputeDesc { label: entry.clone(), entry: entry.clone(), groups: [slots.clone()] })
+}
+
+pub fn Core.prepare_effects(mut c: Core, frame: Frame) needs { bitey.gpu.Gpu } {
+    c.nothing_around()
+    c.effects.turn += 1
+    c.effects.rows.clear()
+    c.effects.uniforms.clear()
+    let sun = effect_sun(frame)
+    for v in 0..c.cameras {
+        let look = c.look(v)
+        let air: Option<u64> = .None
+        if look.air is .Some(made) { air = .Some(c.need_air(made)) }
+        let t = c.targets[v]
+        let after = View { width: t.ldr_width, height: t.ldr_height, ..c.views[v] }
+        for view in [c.views[v], after] { let _ = c.effects.uniforms.push_row(effect_uniform(c.look(v), view, sun, t.layers_over, t.peak)) }
+        let row = v.to_u32() * 2
+        c.effects.rows.push(EffectRow {
+            view: EffectView { color: t.color, depth: t.depth, ldr: t.ldr, width: t.width, height: t.height, row }
+            shown: EffectView { color: t.color, depth: t.depth, ldr: t.ldr, width: t.ldr_width, height: t.ldr_height, row: row + 1 }
+            glow: c.black
+            glass: c.black
+            air
+            around: c.effects.nothing
+        })
+    }
+    if c.cameras == 0 { return }
+    let _ = c.effects.uniforms.upload()
+    let uniforms = c.effects.uniforms.id()
+    for row in mut c.effects.rows {
+        row.view.uniforms = uniforms
+        row.shown.uniforms = uniforms
+    }
+}
+
+fn EffectShared.uniform(s: EffectShared, view: EffectView) -> bitey.gpu.Binding { s.uniforms.row<EffectUniform>(view.row.to_u64()) }
+pub fn Core.blurred(c: Core, view: u64) -> EffectView {
+    if c.views[view].sharpness == .Upscaled { c.effects.rows[view].view } else { c.effects.rows[view].shown }
+}
+
+fn effect_sun(frame: Frame) -> LightRow {
+    let best = LightRow { direction: bitey.Vec3 { x: -0.4, y: -0.8, z: -0.45 }, light: Light { kind: .Directional, intensity: 0.0 } }
+    let found = false
+    for row in frame.lights {
+        if row.light.kind == .Directional && (!found || row.light.intensity > best.light.intensity) {
+            best = row
+            found = true
+        }
+    }
+    best
+}
+
+priv const FLAT_SKY_FOV: f32 = 1.0
+
+@derive(Copy, bitey.gpu.Row) pub struct EffectUniform {
+    pub clip_to_world: bitey.Mat4
+    pub world_to_clip: bitey.Mat4
+    pub world_to_view: bitey.Mat4
+    pub view_to_clip: bitey.Mat4
+    pub eye: bitey.Vec3
+    pub near: f32
+    pub size: bitey.Vec2
+    pub texel: bitey.Vec2
+    pub fog_color: bitey.Vec3
+    pub fog_density: f32
+    pub fog_falloff: f32
+    pub fog_start: f32
+    pub occlusion: f32
+    pub occlusion_radius: f32
+    pub bloom: f32
+    pub bloom_threshold: f32
+    pub exposure: f32
+    pub flags: u32
+    pub sun_direction: bitey.Vec3
+    pub sun_radius: f32
+    pub sun_color: bitey.Vec3
+    pub environment_strength: f32
+    pub environment_turn: bitey.Quat
+    pub bloom_stretch: bitey.Vec2
+    pub bloom_spread: f32
+    pub bloom_knee: f32
+    pub jitter: bitey.Vec2
+    pub wobble: u32
+    pub peak: f32
+    pub sky_reach: bitey.Vec2
+    pub measured: f32 = 1.0
+    pub stored_before: f32
+    pub backdrop: bitey.Color
+}
+
+priv const EFFECT_AIR: u32 = 2
+priv const EFFECT_SKY: u32 = 4
+priv const EFFECT_FLAT: u32 = 8
+priv const EFFECT_OVER: u32 = 16
+priv const EFFECT_HIDES_SKY: u32 = 32
+priv const EFFECT_BLENDS_SRGB: u32 = 64
+priv const EFFECT_BLENDS_OKLAB: u32 = 128
+
+priv fn effect_flags(look: Look, view: View, over: bool) -> u32 {
+    let flags: u32 = 0
+    if look.air.is_some() { flags |= EFFECT_AIR }
+    if look.environment.image.is_some() || look.sky.is_some() { flags |= EFFECT_SKY }
+    if view.is_orthographic() { flags |= EFFECT_FLAT }
+    if over { flags |= EFFECT_OVER }
+    if !look.show_environment { flags |= EFFECT_HIDES_SKY }
+    match view.blending {
+        .Linear => {}
+        .Srgb => flags |= EFFECT_BLENDS_SRGB
+        .Oklab => flags |= EFFECT_BLENDS_OKLAB
+    }
+    let (slices, steps): (u32, u32) = match look.occlusion.level { .Low => (1, 4), .Medium => (2, 4), .High => (3, 5), .Ultra => (8, 8) }
+    flags | (slices << 16) | (steps << 20) | ((bitey.saturate(look.occlusion.thin) * 255.0 + 0.5).to_u32() << 24)
+}
+
+priv fn effect_uniform(look: Look, view: View, sun: LightRow, over: bool, peak: f32) -> EffectUniform {
+    let (width, height) = (view.width.to_f32(), view.height.to_f32())
+    let shape = look.bloom
+    let behind = look.sky ?? look.environment
+    let sky = sky_lens(view)
+    EffectUniform {
+        clip_to_world: view.clip_to_world
+        world_to_clip: view.world_to_clip
+        world_to_view: view.world_to_view
+        view_to_clip: view.view_to_clip
+        eye: view.eye
+        near: view.near
+        size: bitey.Vec2 { x: width, y: height }
+        texel: bitey.Vec2 { x: 1.0 / width, y: 1.0 / height }
+        fog_color: look.fog.color.linear_part()
+        fog_density: look.fog.density
+        fog_falloff: look.fog.height_falloff
+        fog_start: look.fog.start
+        occlusion: look.occlusion.strength
+        occlusion_radius: look.occlusion.radius
+        bloom: shape.strength
+        bloom_threshold: shape.threshold
+        exposure: view.exposure
+        flags: effect_flags(look, view, over)
+        sun_direction: sun.direction.normalized().neg()
+        sun_radius: if sun.light.size > 0.0 { sun.light.size * 0.5 } else { std.num.max((look.air ?? Air {}).sun_size, 0.0) }
+        sun_color: sun.light.color.linear_part().scaled(sun.light.intensity)
+        environment_strength: behind.strength
+        environment_turn: behind.turn.inverse()
+        bloom_stretch: shape.stretch
+        bloom_spread: std.num.clamp(shape.spread, 0.0, 1.0)
+        bloom_knee: shape.knee
+        jitter: view.jitter
+        wobble: view.wobble
+        peak
+        sky_reach: bitey.Vec2 { x: sky * width / height, y: sky }
+        stored_before: view.previous_exposure
+        backdrop: view.clear ?? bitey.Color.CLEAR
+    }
+}
+
+pub fn sky_lens(view: View) -> f32 {
+    let fov = if view.sky_fov is .Some(own) { std.num.clamp(own, 0.01, 3.0) } else if view.is_orthographic() { FLAT_SKY_FOV } else { 0.0 }
+    std.f32.tan(fov * 0.5)
+}
+
+fn effect_pass(
+    mut out: Vec<bitey.gpu.Command>,
+    label: str,
+    target: bitey.gpu.Target,
+    pipeline: bitey.gpu.PipelineId,
+    group: bitey.gpu.GroupId,
+) {
+    out.push(.BeginRender { label: label.clone(), colors: [target], depth: .None })
+    out.push(.SetPipeline { id: pipeline })
+    out.push(.SetGroup { index: 0, id: group })
+    out.push(.Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 })
+    out.push(.EndRender)
+}
+
+fn effect_dispatch(mut out: Vec<bitey.gpu.Command>, pipeline: bitey.gpu.PipelineId, group: bitey.gpu.GroupId, x: u32, y: u32, z: u32) {
+    out.push(.SetPipeline { id: pipeline })
+    out.push(.SetGroup { index: 0, id: group })
+    out.push(.Dispatch { x, y, z })
+}
+
+const HDR_WRITE_SLOT: bitey.gpu.Slot = .Writable { format: .Rgba16Float, shape: .D2 }
+
+fn effect_draw(mut out: Vec<bitey.gpu.Command>, pipeline: bitey.gpu.PipelineId, group: bitey.gpu.GroupId) {
+    out.push(.SetPipeline { id: pipeline })
+    out.push(.SetGroup { index: 0, id: group })
+    out.push(.Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 })
+    out.push(.EndRender)
+}

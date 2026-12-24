@@ -1,0 +1,97 @@
+namespace ecs.state_scoped
+
+@derive(Copy, std.Eq, Default, std.Show) pub enum Screen {
+    @std.Default(default) Menu
+    Level
+    Score
+}
+@derive(Copy) pub struct Roar {}
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub screen: bitey.State<Screen> = bitey.State.new(Screen.Menu)
+    pub roars: bitey.Events<Roar>
+    pub heard: u64 = 0
+    pub names: bitey.Sparse<bitey.Name>
+    pub scoped: bitey.Column<bitey.Scoped<Screen>>
+    pub asleep: bitey.Column<bitey.Asleep>
+    pub children: bitey.Tree<bitey.ChildOf>
+    pub only_in: bitey.Column<bitey.OnlyIn<Screen>>
+}
+
+@derive(bitey.Condition) pub fn changed(screen: bitey.State<Screen>) -> bool { screen.frame.happened() }
+
+pub fn add(mut w: World, name: str, only_in: Option<Screen>) -> u64 {
+    let i = w.entities.spawn()
+    w.names.insert(i, bitey.Name { text: name.clone() })
+    if only_in is .Some(screen) { w.only_in.insert(i, bitey.OnlyIn.new(screen)) }
+    i
+}
+
+@derive(bitey.System) pub fn switch(mut screen: bitey.State<Screen>) { let _ = screen.turn() }
+
+@derive(bitey.System)
+pub fn leave(screen: bitey.State<Screen>, only_in: bitey.Column<bitey.OnlyIn<Screen>>, mut entities: bitey.Entities) {
+    bitey.leave(screen, only_in, mut entities)
+}
+
+@derive(bitey.System)
+pub fn scope(
+    screen: bitey.State<Screen>,
+    scoped: bitey.Column<bitey.Scoped<Screen>>,
+    mut entities: bitey.Entities,
+    mut asleep: bitey.Column<bitey.Asleep>,
+    children: bitey.Tree<bitey.ChildOf>,
+) {
+    bitey.scope(screen, scoped, mut entities, mut asleep, children)
+}
+
+@derive(bitey.System)
+pub fn enter(mut w: World) {
+    match w.screen.now {
+        .Menu => { let _ = add(mut w, "start button", .Some(.Menu)) }
+        .Level => {
+            let _ = add(mut w, "castle", .Some(.Level))
+            let _ = add(mut w, "dragon", .Some(.Level))
+        }
+        .Score => { let _ = add(mut w, "score board", .Some(.Score)) }
+    }
+}
+
+@derive(bitey.System)
+pub fn reap(mut w: World) {
+    w.roars.only_in(w.screen, Screen.Level)
+    w.heard += w.roars.now.len()
+    bitey.reap(mut w)
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: switch) fn switch(p: switch.Inputs)
+    @bitey.add(call: leave, when: changed) fn leave(p: leave.Inputs, when: changed.Asks)
+    @bitey.add(call: scope, when: changed) fn scope(p: scope.Inputs, when: changed.Asks)
+    @bitey.add(call: enter, when: changed) fn enter(p: enter.Inputs, when: changed.Asks)
+    @bitey.add(call: reap) fn reap(p: reap.Inputs)
+}
+
+pub fn World.report(w: World) needs { std.sys.Stdio } {
+    let names: Vec<str> = []
+    for i in w.names.rows() { if w.names.get(i) is .Some(n) { names.push(if w.asleep.has(i) { "(${n.text})" } else { n.text.clone() }) } }
+    show.print("${w.screen.now}: ${std.text.join(names, ", ")}, roars heard: ${w.heard}")
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    let _ = add(mut w, "music", .None)
+    let (compass, needle, tips) = (add(mut w, "compass", .None), add(mut w, "needle", .None), add(mut w, "tips", .None))
+    w.children.attach(needle, compass)
+    w.scoped.insert(compass, bitey.Scoped.awake(Screen.Level))
+    w.scoped.insert(tips, bitey.Scoped.until(Screen.Score))
+    for next in [Screen.Menu, Screen.Level, Screen.Level, Screen.Score, Screen.Menu] {
+        w.screen.set(next)
+        w.roars.send(Roar {})
+        Tick.step(mut w)
+        w.report()
+    }
+}

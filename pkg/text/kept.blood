@@ -1,0 +1,226 @@
+namespace bitey.text
+
+@derive(Copy, std.Eq) priv struct TextFrame {
+    block: Block = Block {}
+    wrap: bool = false
+    width: Option<f32> = .None
+    height: Option<f32> = .None
+    apart: bool = false
+}
+
+priv struct Kept {
+    key: u64
+    text: str
+    look: TextLook
+    spans: Vec<str>
+    looks: Vec<TextLook>
+    frame: TextFrame
+    laid: Laid
+    used: u64
+}
+
+priv fn text_size(size: f32) -> f32 { if size >= 1.0 && size <= 4096.0 { size } else if size > 4096.0 { 4096.0 } else { 1.0 } }
+
+priv fn style_look(style: Style) -> TextLook { TextLook { size: text_size(style.size), font: font_code(style.font), face: style.face } }
+
+priv fn style_frame(style: Style, width: Option<f32>) -> TextFrame { TextFrame { block: style.block, wrap: style.wrap, width } }
+
+priv fn color_code(color: Option<bitey.Color>) -> u32 {
+    let .Some(c) = color else { return 0 }
+    let packed = c.packed()
+    if packed == 0 { 0x00FF_FFFF } else { packed }
+}
+
+priv fn span_look(base: TextLook, s: Span) -> TextLook {
+    let face = base.face
+    if s.weight.is_some() { face.weight = s.weight }
+    if s.italic is .Some(on) { face.italic = on }
+    if s.features is .Some(set) { face.features = set }
+    if s.spacing is .Some(wide) { face.spacing = wide }
+    face.underline = s.underline || base.face.underline
+    face.strike = s.strike || base.face.strike
+    let font = if s.font is .Some(own) { font_code(own) } else { base.font }
+    let size = if s.size is .Some(own) { text_size(own) } else { base.size }
+    TextLook { size, font, face }
+}
+
+priv fn span_look_colored(base: TextLook, s: Span) -> TextLook {
+    TextLook {
+        color: color_code(s.color)
+        line_color: color_code(s.line_color)
+        background: color_code(s.background)
+        link: s.link ?? 0
+        picture: s.picture
+        ..span_look(base, s)
+    }
+}
+
+priv fn span_look_apart(base: TextLook, s: Span, real: f32, index: u64) -> TextLook {
+    let look = TextLook { color: index.to_u32() + 2, ..span_look(base, s) }
+    if real > 0.0 {
+        if s.size is .Some(own) { look.size = text_size(base.size * (own / real)) }
+        if s.spacing is .Some(wide) { look.face.spacing = wide * base.size / real }
+    }
+    look
+}
+
+priv fn look_hash(start: u64, look: TextLook) -> u64 {
+    let face = look.face
+    let marks: u32 = (if face.italic { 1 } else { 0 }) + (if face.underline { 2 } else { 0 }) + (if face.strike { 4 } else { 0 })
+    let h = start
+    for v in [
+        look.size.to_bits(),
+        look.font,
+        marks,
+        face.weight ?? 0,
+        (face.stretch ?? 0.0).to_bits(),
+        face.features.number,
+        face.spacing.to_bits(),
+    ] {
+        h = bitey.hash_mix(h, v.to_u64())
+    }
+    h
+}
+
+priv fn frame_hash(start: u64, frame: TextFrame) -> u64 {
+    let b = frame.block
+    let marks: u32 = (if frame.wrap { 1 } else { 0 }) + (if b.ellipsis { 2 } else { 0 }) + (if b.justify { 4 } else { 0 }) + (
+        if b.sided { 8 } else { 0 }
+    ) + (
+        if frame.apart { 16 } else { 0 }
+    )
+    let align: u32 = match b.align { .Start => 0, .Center => 1, .End => 2 }
+    let breaks: u32 = match b.breaks { .Auto => 0, .Words => 1, .Letters => 2 }
+    let width: u32 = if frame.width is .Some(w) { w.to_bits() } else { 1 }
+    let height: u32 = if frame.height is .Some(tall) { tall.to_bits() } else { 1 }
+    let h = start
+    for v in [marks, align * 4 + breaks, b.leading.to_bits(), b.max_lines ?? 0, width, height] { h = bitey.hash_mix(h, v.to_u64()) }
+    h
+}
+
+priv fn kept_key(text: str, look: TextLook, spans: [Span], real: f32, frame: TextFrame) -> u64 {
+    let h = frame_hash(look_hash(std.hash.fnv1a(text), look), frame)
+    for i in 0..spans.len() {
+        h = look_hash(std.hash.fnv1a_from(bitey.hash_mix(h, spans[i].text.len()), spans[i].text), span_look_apart(look, spans[i], real, i))
+    }
+    h
+}
+
+priv fn kept_fits(k: Kept, text: str, look: TextLook, spans: [Span], real: f32, frame: TextFrame) -> bool {
+    if k.text != text || k.look != look || k.frame != frame || k.spans.len() != spans.len() { return false }
+    for i in 0..spans.len() { if k.spans[i] != spans[i].text || k.looks[i] != span_look_apart(look, spans[i], real, i) { return false } }
+    true
+}
+
+priv fn fonts_keep_text(mut fonts: Fonts, text: str, look: TextLook, spans: [Span], real: f32, frame: TextFrame) -> u32 {
+    let key = kept_key(text, look, spans, real, frame)
+    let found = fonts.kept_index.lookup(key)
+    if found is .Some(i) {
+        if kept_fits(fonts.kept_all[i], text, look, spans, real, frame) {
+            fonts.kept_all[i].used = fonts.frame
+            return i
+        }
+    }
+    let looks: Vec<TextLook> = []
+    let texts: Vec<str> = []
+    for i in 0..spans.len() {
+        looks.push(span_look_apart(look, spans[i], real, i))
+        texts.push(spans[i].text.clone())
+    }
+    let laid = fonts_lay_text(mut fonts, text, look, spans, looks, frame)
+    let own = ""
+    own.push(text)
+    let i = fonts.kept_all.len().to_u32()
+    fonts.kept_all.push(Kept { key, text: move own, look, spans: move texts, looks: move looks, frame, laid: move laid, used: fonts.frame })
+    fonts.kept_index.insert(key, i)
+    i
+}
+
+pub fn Fonts.keep(mut fonts: Fonts, text: str, style: Style, width: Option<f32>) -> u32 {
+    let none: Vec<Span> = []
+    fonts_keep_text(mut fonts, text, style_look(style), none, 0.0, style_frame(style, width))
+}
+
+pub fn Fonts.keep_apart(mut fonts: Fonts, text: str, spans: [Span], style: Style, width: Option<f32>, height: Option<f32>) -> u32 {
+    let k = if style.size > 0.0 { FIELD_SMALL / style.size } else { 1.0 }
+    let look = TextLook {
+        size: FIELD_SMALL
+        font: font_code(style.font)
+        face: Face { spacing: style.face.spacing * k, ..style.face }
+        color: 1
+    }
+    let wide: Option<f32> = if width is .Some(w) { .Some(w * k) } else { .None }
+    let tall: Option<f32> = if height is .Some(h) { .Some(h * k) } else { .None }
+    fonts_keep_text(
+        mut fonts,
+        text,
+        look,
+        spans,
+        style.size,
+        TextFrame { block: style.block, wrap: width.is_some(), width: wide, height: tall, apart: true },
+    )
+}
+
+pub fn Fonts.kept(fonts: Fonts, i: u32) -> view Laid { fonts.kept_all[i].laid }
+
+pub fn Fonts.kept_text(fonts: Fonts, i: u32) -> str { fonts.kept_all[i].text.clone() }
+
+priv fn fonts_drop_old(mut fonts: Fonts) {
+    let frame = fonts.frame
+    fonts.kept_all.retain { k => k.used + 16 >= frame }
+    fonts.kept_index = Map.new()
+    for i in 0..fonts.kept_all.len() { fonts.kept_index.insert(fonts.kept_all[i].key, i.to_u32()) }
+}
+
+pub fn Fonts.measure(mut fonts: Fonts, text: str, style: Style, width: Option<f32>) -> bitey.Vec2 {
+    let i = fonts.keep(text, style, width)
+    bitey.Vec2 { x: fonts.kept_all[i].laid.width, y: fonts.kept_all[i].laid.height }
+}
+
+pub fn Fonts.lay(mut fonts: Fonts, text: str, style: Style, width: Option<f32>) -> Laid {
+    let none: Vec<Span> = []
+    let looks: Vec<TextLook> = []
+    fonts_lay_text(mut fonts, text, style_look(style), none, looks, style_frame(style, width))
+}
+
+pub fn Fonts.lay_spans(mut fonts: Fonts, spans: [Span], style: Style, width: Option<f32>) -> Laid {
+    let base = style_look(style)
+    let looks: Vec<TextLook> = [span_look_colored(base, s) for s in spans]
+    fonts_lay_text(mut fonts, "", base, spans, looks, style_frame(style, width))
+}
+
+priv fn fonts_lay_text(mut fonts: Fonts, text: str, look: TextLook, spans: [Span], looks: [TextLook], frame: TextFrame) -> Laid {
+    let scale = fonts.scale
+    if frame.apart {
+        fonts.scale = 1.0
+        fonts.apart = true
+    }
+    let laid = fonts_lay_once(mut fonts, text, look, spans, looks, frame)
+    if frame.height is .Some(tall) {
+        if laid.height > tall + 0.01 {
+            let fit: u32 = 0
+            for row in laid.rows { if row.top + row.height <= tall + 0.01 { fit += 1 } }
+            laid = fonts_lay_once(
+                mut fonts,
+                text,
+                look,
+                spans,
+                looks,
+                TextFrame { block: Block { max_lines: .Some(std.num.max(fit, 1)), ..frame.block }, ..frame },
+            )
+        }
+    }
+    fonts.apart = false
+    fonts.scale = scale
+    laid
+}
+
+priv fn fonts_lay_once(mut fonts: Fonts, text: str, look: TextLook, spans: [Span], looks: [TextLook], frame: TextFrame) -> Laid {
+    let work = std.mem.take(mut fonts.work)
+    work.start()
+    if !text.is_empty() || spans.is_empty() { fonts_read(mut fonts, text, look, mut work) }
+    for i in 0..spans.len() { fonts_read(mut fonts, spans[i].text, looks[i], mut work) }
+    let laid = fonts_arrange(mut fonts, look, frame, mut work)
+    fonts.work = move work
+    laid
+}

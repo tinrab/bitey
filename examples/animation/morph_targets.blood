@@ -1,0 +1,138 @@
+namespace animation.morph_targets
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub face: u64 = 0
+    pub names: Vec<str> = []
+}
+
+fn squashed(p: bitey.Vec3) -> bitey.Vec3 { bitey.Vec3 { x: p.x * 1.12, y: p.y * 0.86 - 0.12, z: p.z * 1.12 } }
+
+fn on_face(p: bitey.Vec3) -> bitey.Vec3 {
+    bitey.Vec3 { x: p.x, y: p.y, z: std.f32.sqrt(std.f32.max(1.02 - p.x * p.x - p.y * p.y, 0.0)) + p.z }
+}
+
+fn mouth() -> bitey.content.Mesh {
+    let mesh = bitey.content.Mesh.sphere(1.0, 20, 32)
+    for i in 0..mesh.vertex_count() {
+        let p = mesh.position(i)
+        mesh.set_position(i, on_face(bitey.Vec3 { x: p.x * 0.42, y: p.y * 0.045 - 0.36, z: p.z * 0.03 }))
+    }
+    mesh.smooth_normals()
+    mesh.add_morph("smile") { p => on_face(bitey.Vec3 { x: p.x * 1.15, y: p.y - 0.1 + p.x * p.x * 1.5 }) }
+    mesh.add_morph("gasp") { p => on_face(bitey.Vec3 { x: p.x * 0.45, y: -0.36 + (p.y + 0.36) * 5.0 }) }
+    mesh.add_morph("squash") { p => squashed(p) }
+    mesh.finish()
+    mesh
+}
+
+fn eye(side: f32) -> bitey.content.Mesh {
+    let middle = bitey.Vec3 { x: side * 0.36, y: 0.22, z: 0.86 }
+    let mesh = bitey.content.Mesh.sphere(0.15, 20, 28).transformed(bitey.Affine3.from_translation(middle))
+    mesh.add_morph("blink") { p => bitey.Vec3 { x: p.x, y: 0.2 + (p.y - 0.2) * 0.12, z: p.z } }
+    mesh.add_morph("wide") { p => middle.add(p.sub(middle).scaled(1.35)) }
+    mesh.add_morph("squash") { p => squashed(p) }
+    mesh.finish()
+    mesh
+}
+
+const SQUASH: [(f32, f32, f32); 5] = [(0.0, 0.0, 0.0), (1.8, 0.0, 0.0), (2.1, 0.8, 0.0), (2.5, 0.0, 0.0), (4.0, 0.0, 0.0)]
+
+fn keyed(keys: [(f32, f32, f32)], time: f32) -> bitey.Vec2 {
+    let out = bitey.Vec2 { x: keys[0].1, y: keys[0].2 }
+    for k in 1..keys.len() {
+        if time < keys[k - 1].0 { break }
+        let t = bitey.saturate((time - keys[k - 1].0) / (keys[k].0 - keys[k - 1].0))
+        out = bitey.Vec2 { x: keys[k - 1].1, y: keys[k - 1].2 }.lerp(bitey.Vec2 { x: keys[k].1, y: keys[k].2 }, t)
+    }
+    out
+}
+
+fn weights(node: u32, keys: [(f32, f32, f32)]) -> bitey.content.Track {
+    let track = bitey.content.Track { node, channel: .Weights }
+    for i in 0..=80u32 {
+        let time = i.to_f32() * 0.05
+        track.times.push(time)
+        track.values.push(keyed(keys, time).x)
+        track.values.push(keyed(keys, time).y)
+        track.values.push(keyed(SQUASH, time).x)
+    }
+    track
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let head = bitey.content.Mesh.sphere(1.0, 48, 64)
+        head.add_morph("squash") { p => squashed(p) }
+        head.finish()
+        let paints: [bitey.Handle<bitey.content.Material>; 3] = [
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xF6BD3B), roughness: 0.6 }),
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x2B2233), roughness: 0.6 }),
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xA3333D), roughness: 0.6 }),
+        ]
+        let model = bitey.content.Model {}
+        let meshes: Vec<bitey.content.Mesh> = [move head, eye(-1.0), eye(1.0), mouth()]
+        let names: [str; 4] = ["head", "left eye", "right eye", "mouth"]
+        for mesh in move meshes {
+            let k = model.nodes.len()
+            for morph in mesh.morphs { w.names.push("${names[k]}: ${morph.name}") }
+            let material = paints[if k == 0 { 0u64 } else if k == 3 { 2u64 } else { 1u64 }]
+            model.nodes.push(
+                bitey.content.ModelNode {
+                    name: names[k].clone()
+                    parts: [bitey.content.ModelPart { mesh: s.assets.meshes.add(move mesh), material }]
+                },
+            )
+        }
+        let squash = bitey.content.Track {
+            node: 0
+            channel: .Weights
+            times: [0.0, 1.8, 2.1, 2.5, 4.0]
+            values: [0.0, 0.0, 0.8, 0.0, 0.0]
+        }
+        let blink: [(f32, f32, f32); 7] = [
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (1.1, 1.0, 0.0),
+            (1.22, 0.0, 0.0),
+            (2.0, 0.0, 0.0),
+            (2.4, 0.0, 1.0),
+            (4.0, 0.0, 0.0),
+        ]
+        let talk: [(f32, f32, f32); 6] = [
+            (0.0, 0.0, 0.0),
+            (0.6, 1.0, 0.0),
+            (1.8, 1.0, 0.0),
+            (2.3, 0.0, 1.0),
+            (3.2, 0.0, 0.8),
+            (4.0, 0.0, 0.0),
+        ]
+        let clip = s.assets.clips.add(
+            bitey.content.Clip {
+                name: "moods"
+                length: 4.0
+                tracks: [move squash, weights(1, blink), weights(2, blink), weights(3, talk)]
+            },
+        )
+        model.clips.push(clip)
+        let h = s.assets.models.add(move model)
+        let .Some(face) = bitey.render.spawn_model(mut w.engine, mut w.scene, s.assets, h, bitey.Transform {}) else { return }
+        w.face = face
+        w.scene.players.insert(w.face, bitey.render.Player.of(clip))
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        show.corner(mut s.ui, "shapes", 260.0) { u =>
+            u.heading("Morph targets")
+            if w.scene.rigs.get(w.face) is .Some(rig) { for k in 0..std.num.min(rig.weights.len(), w.names.len()) {
+                u.caption(w.names[k])
+                u.progress(rig.weights[k])
+            } }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let view = show.View.Solid { eye: bitey.Vec3 { x: 0.9, y: 0.5, z: 4.2 }, target: bitey.Vec3 { x: -0.3 } }
+    show.run<World>(show.Options { view, clear: bitey.Color.hex(0x2A3F54), ..show.solid("Morph targets") })
+}

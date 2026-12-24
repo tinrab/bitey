@@ -1,0 +1,301 @@
+namespace bitey.video
+
+pub struct Options {
+    pub rate: u32 = 60
+    pub quality: u32 = 18
+    pub speed: str = "veryfast"
+    pub sample_rate: u32 = 48000
+    pub channels: u32 = 2
+    pub program: str = "ffmpeg"
+    pub extra: Vec<str> = []
+}
+@derive(std.Eq, std.Show) pub enum Error {
+    Size { width: u32, height: u32 }
+    Write { path: str, reason: str }
+    Program { name: str, reason: str }
+}
+@derive(std.Eq, std.Show) pub struct Video {
+    pub path: str = ""
+    pub frames: u64 = 0
+    pub seconds: f64 = 0.0
+    pub sound: bool = false
+    pub plain: bool = false
+}
+
+pub linear struct Recording {
+    pub path: str
+    pub width: u32
+    pub height: u32
+    pub options: Options
+    pub frames: u64
+    pub plain: bool
+    priv program: Option<u32>
+    priv files: Vec<std.os.Fd>
+    priv picture_path: str
+    priv sounds: Vec<std.os.Fd>
+    priv sound_path: str
+    priv samples: u64
+    priv planes: Vec<u8>
+}
+
+priv fn stem_of(path: str) -> str {
+    let end = path.len()
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { break }
+        if path.byte(i) == '.' {
+            end = i
+            break
+        }
+    }
+    path[0..end].clone()
+}
+priv fn encoder(options: Options, width: u32, height: u32, to: str) -> std.sys.Command {
+    let c = std.sys.command(options.program)
+    c.stdout = .Null
+    let words: Vec<str> = [
+        "-hide_banner", "-loglevel", "error", "-y"
+        "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "${width}x$height", "-framerate", "${options.rate}", "-i", "-"
+        "-an", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"
+    ]
+    if !to.ends_with(".webm") && !to.ends_with(".gif") {
+        for w in ["-c:v", "libx264", "-preset"] { words.push(w.clone()) }
+        words.push(options.speed.clone())
+        words.push("-crf")
+        words.push("${options.quality}")
+    }
+    for w in options.extra { words.push(w.clone()) }
+    words.push(to.clone())
+    c.args = move words
+    c
+}
+
+pub fn Recording.start(path: str, width: u32, height: u32, options: Options) -> Recording needs { std.sys.Fs, Encoder } fails { Error } {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 || options.rate == 0 { fail .Size { width, height } }
+    let folder = std.path.parent(path) ?? ""
+    if folder.len() > 0 {
+        std.sys.Fs.make_dir_all(folder) catch {
+            std.sys.IoError { kind, .. } => fail .Write { path: folder.clone(), reason: kind.message() }
+        }
+    }
+    let stem = stem_of(path)
+    let r = Recording {
+        path: path.clone()
+        width
+        height
+        options: options.clone()
+        frames: 0
+        plain: false
+        program: .None
+        files: Vec.new_linear<std.os.Fd>()
+        picture_path: path.clone()
+        sounds: Vec.new_linear<std.os.Fd>()
+        sound_path: "$stem.wav"
+        samples: 0
+        planes: []
+    }
+    if !path.ends_with(".y4m") && options.program.len() > 0 {
+        r.picture_path = "$stem.silent${path[stem.len()..path.len()]}"
+        r.program = (try Encoder.start(encoder(options, width, height, r.picture_path))).ok()
+        if r.program.is_some() { return r }
+    }
+    r.plain = true
+    r.path = "$stem.y4m"
+    r.picture_path = r.path.clone()
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(r.path, .Truncate)
+    match move opened {
+        .Ok(file) => r.files.push_linear(move file)
+        .Err(e) => {
+            let reason = e.kind.message()
+            recording_drop(move r)
+            fail .Write { path: path.clone(), reason }
+        }
+    }
+    let problem = recording_put(mut r, plain_header(width, height, options.rate))
+    if problem is .Some(e) {
+        recording_drop(move r)
+        fail e.clone()
+    }
+    r
+}
+priv fn recording_put(mut r: Recording, bytes: [u8]) -> Option<Error> needs { std.sys.Fs, Encoder } {
+    let path = r.path.clone()
+    let program = r.options.program.clone()
+    if r.program is .Some(id) {
+        Encoder.write(id, bytes) catch { std.sys.IoError { kind, .. } => return .Some(.Program { name: program, reason: kind.message() }) }
+    }
+    for i in 0..r.files.len_linear() {
+        std.sys.Fs.write_all(r.files[i], bytes) catch {
+            std.sys.IoError { kind, .. } => return .Some(.Write { path, reason: kind.message() })
+        }
+    }
+    .None
+}
+priv fn recording_drop(move r: Recording) needs { std.sys.Fs, Encoder } {
+    let Recording {
+        path: _
+        width: _
+        height: _
+        options: _
+        frames: _
+        plain: _
+        program
+        files
+        picture_path: _
+        sounds
+        sound_path: _
+        samples: _
+        planes: _
+    } = move r
+    if program is .Some(id) { Encoder.cancel(id) }
+    (move files).drain_with { move file => std.sys.Fs.close_quiet(move file) }
+    (move sounds).drain_with { move file => std.sys.Fs.close_quiet(move file) }
+}
+priv fn recording_shut(move file: std.os.Fd, path: str) -> Option<Error> needs { std.sys.Fs } {
+    std.sys.Fs.close(move file) catch {
+        std.sys.IoError { kind, .. } => return .Some(.Write { path: path.clone(), reason: kind.message() })
+    }
+    .None
+}
+priv fn recording_tidy(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => return }
+}
+pub fn Recording.cancel(move r: Recording) needs { std.sys.Fs, Encoder } {
+    let (picture, sound) = (r.picture_path.clone(), r.sound_path.clone())
+    let heard = r.samples > 0
+    recording_drop(move r)
+    recording_tidy(picture)
+    if heard { recording_tidy(sound) }
+}
+
+pub fn Recording.due(r: Recording, seconds: f64) -> u64 {
+    let wanted = if seconds > 0.0 { (seconds * r.options.rate.to_f64()).to_u64() + 1 } else { 1 }
+    wanted.saturating_sub(r.frames)
+}
+pub fn Recording.add(mut r: Recording, rgba: [u8], times: u64) needs { std.sys.Fs, Encoder } fails { Error } {
+    let size = r.width.to_u64() * r.height.to_u64() * 4
+    if rgba.len() < size { fail .Size { width: r.width, height: r.height } }
+    let planes = std.mem.take(mut r.planes)
+    if r.plain { planes_of(rgba, r.width, r.height, mut planes) }
+    for _ in 0..times {
+        let problem: Option<Error> = .None
+        if r.plain {
+            problem = recording_put(mut r, "FRAME\n")
+            if problem is .None { problem = recording_put(mut r, planes) }
+        } else {
+            problem = recording_put(mut r, rgba[0..size])
+        }
+        if problem is .Some(e) {
+            r.planes = move planes
+            fail e.clone()
+        }
+        r.frames += 1
+    }
+    r.planes = move planes
+}
+pub fn Recording.hear(mut r: Recording, samples: [f32]) needs { std.sys.Fs } fails { Error } {
+    if samples.len() == 0 { return }
+    if r.sounds.len_linear() == 0 {
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(r.sound_path, .ReadWriteCreateTrunc)
+        match move opened {
+            .Ok(file) => r.sounds.push_linear(move file)
+            .Err(e) => fail .Write { path: r.sound_path.clone(), reason: e.kind.message() }
+        }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(samples.len() * 2 + 44)
+    let at = 44 + r.samples * 2
+    if r.samples == 0 {
+        bytes.push_bytes(wav_header(0, r.options.sample_rate, r.options.channels))
+        at = 0
+    }
+    for s in samples {
+        let v = if s.is_finite() { std.num.clamp(s, -1.0, 1.0) } else { 0.0 }
+        let whole = (v * 32767.0).round().to_i32()
+        bytes.push_u16_le((if whole < 0 { whole + 65536 } else { whole }).to_u16())
+    }
+    let path = r.sound_path.clone()
+    for i in 0..r.sounds.len_linear() {
+        let _ = std.sys.Fs.write_at(r.sounds[i], at, bytes) catch {
+            std.sys.IoError { kind, .. } => fail .Write { path, reason: kind.message() }
+        }
+    }
+    r.samples += samples.len()
+}
+
+pub fn Recording.stop(move r: Recording) -> Video needs { std.sys.Fs, Encoder } fails { Error } {
+    let Recording {
+        path
+        width: _
+        height: _
+        options
+        frames
+        plain
+        program
+        files
+        picture_path
+        sounds
+        sound_path
+        samples
+        planes: _
+    } = move r
+    let problem: Option<Error> = .None
+    if program is .Some(id) {
+            match (try Encoder.finish(id)) {
+                .Ok(output) => if !(output.status is .Code { code: 0 }) {
+                    problem = .Some(.Program { name: options.program.clone(), reason: output.stderr.trim().clone() })
+                }
+                .Err(e) => { problem = .Some(.Program { name: options.program.clone(), reason: e.kind.message() }) }
+            }
+    }
+    (move files).drain_with { move file => if recording_shut(move file, path) is .Some(e) { problem = .Some(e.clone()) } }
+    (move sounds).drain_with { move file =>
+        let headed = try std.sys.Fs.write_at(file, 0, wav_header(samples, options.sample_rate, options.channels))
+        if headed is .Err(e) { problem = .Some(.Write { path: sound_path.clone(), reason: e.kind.message() }) }
+        if recording_shut(move file, sound_path) is .Some(e) { problem = .Some(e.clone()) }
+    }
+    if problem is .Some(e) { fail e.clone() }
+    let video = Video { path: path.clone(), frames, seconds: frames.to_f64() / options.rate.to_f64(), sound: samples > 0, plain }
+    if plain { return video }
+    if samples == 0 {
+        std.sys.Fs.rename(picture_path, path) catch {
+            std.sys.IoError { kind, .. } => fail .Write { path: path.clone(), reason: kind.message() }
+        }
+        return video
+    }
+    let c = std.sys.command(options.program)
+    c.stdout = .Null
+    c.args = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        picture_path.clone(),
+        "-i",
+        sound_path.clone(),
+        "-c:v",
+        "copy",
+        "-c:a",
+        if path.ends_with(".webm") { "libopus" } else { "aac" },
+        "-b:a",
+        "192k",
+        "-shortest",
+        path.clone(),
+    ]
+    let joined = Encoder.run(c) catch {
+        std.sys.IoError { kind, .. } => fail .Program { name: options.program.clone(), reason: kind.message() }
+    }
+    if !(joined.status is .Code { code: 0 }) { fail .Program { name: options.program.clone(), reason: joined.stderr.trim().clone() } }
+    recording_tidy(picture_path)
+    recording_tidy(sound_path)
+    video
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Size { width, height } => "a picture of $width by $height doesn't fit the video"
+        .Write { path, reason } => "can't write $path: $reason"
+        .Program { name, reason } => "$name couldn't write the video: $reason"
+    }
+}

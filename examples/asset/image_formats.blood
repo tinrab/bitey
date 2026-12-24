@@ -1,0 +1,88 @@
+namespace asset
+
+priv struct PictureFile { priv name: str, priv bytes: Vec<u8> }
+
+const EDGE: u32 = 64
+
+fn leaf() -> bitey.content.Image {
+    let image = bitey.content.Image.new(EDGE, EDGE, .Rgba16)
+    for y in 0..EDGE { for x in 0..EDGE {
+        let at = bitey.Vec2 { x: x.to_f32() / 32.0 - 1.0, y: y.to_f32() / 32.0 - 1.0 }
+        let inside = bitey.saturate((0.8 - at.length()) * 8.0)
+        image.set_pixel(x, y, bitey.Color { r: 0.1, g: 0.4 + at.x * 0.3, b: 0.15, a: inside })
+    } }
+    image
+}
+
+fn as_tga(image: bitey.content.Image) -> Vec<u8> fails { bitey.content.Image.Error } {
+    let flat = image.converted(.Rgba8Srgb)?
+    let out = std.bytes.Bytes.new()
+    let head: Vec<u8> = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    out.push_bytes(head)
+    out.push_u16_le(flat.width.to_u16())
+    out.push_u16_le(flat.height.to_u16())
+    out.push_byte(32)
+    out.push_byte(0x28)
+    for i in 0..flat.bytes.len() / 4 {
+        for part in [2u64, 1, 0, 3] { out.push_byte(flat.bytes[i * 4 + part]) }
+    }
+    out.into_vec()
+}
+
+fn as_ppm(image: bitey.content.Image) -> Vec<u8> fails { bitey.content.Image.Error } {
+    let flat = image.converted(.Rgba8Srgb)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("P6 ${flat.width} ${flat.height} 255\n")
+    for i in 0..flat.bytes.len() / 4 { out.push_bytes(flat.bytes.view_of()[i * 4..i * 4 + 3]) }
+    out.into_vec()
+}
+
+fn as_ico(image: bitey.content.Image) -> Vec<u8> fails { bitey.content.Image.Error } {
+    let inner = image.to_png()?
+    let out = std.bytes.Bytes.new()
+    for word in [0u16, 1, 1] { out.push_u16_le(word) }
+    out.push_byte(image.width.to_u8())
+    out.push_byte(image.height.to_u8())
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    out.push_u32_le(inner.len().to_u32())
+    out.push_u32_le(22)
+    out.push_bytes(inner)
+    out.into_vec()
+}
+
+fn picture_files() -> Vec<PictureFile> fails { bitey.content.Image.Error } {
+    let image = leaf()
+    let out: Vec<PictureFile> = []
+    out.push(PictureFile { name: "leaf.png", bytes: image.to_png16()? })
+    out.push(PictureFile { name: "leaf.ff", bytes: image.to_farbfeld()? })
+    out.push(PictureFile { name: "leaf.ktx2", bytes: image.to_ktx2()? })
+    out.push(PictureFile { name: "leaf.tga", bytes: as_tga(image)? })
+    out.push(PictureFile { name: "leaf.ppm", bytes: as_ppm(image)? })
+    out.push(PictureFile { name: "leaf.ico", bytes: as_ico(image)? })
+    let whole = as_tga(image)?
+    out.push(PictureFile { name: "torn.tga", bytes: whole[0..whole.len() / 2].to_vec() })
+    out
+}
+
+pub fn image_formats() needs { std.sys.Host } fails { std.sys.IoError } {
+    std.r#test.with_temp_dir("pictures") { folder =>
+        let files: Vec<PictureFile> = (try picture_files()).ok() ?? []
+        let assets = bitey.content.World.new(folder)
+        let images: Vec<bitey.Handle<bitey.content.Image>> = []
+        for f in files {
+            std.sys.Fs.write("$folder/${f.name}", f.bytes)?
+            images.push(assets.load_image(f.name))
+        }
+        assets.load_now()
+        for k in 0..files.len() {
+            let name = files[k].name.clone()
+            if assets.images.ready(images[k]) && assets.images.get(images[k]) is .Some(i) {
+                say("$name: ${files[k].bytes.len()} bytes on disk, ${i.width} by ${i.height}, ${i.format}")?
+            } else {
+                say("$name: ${assets.images.error(images[k])}")?
+            }
+        }
+    }?
+}

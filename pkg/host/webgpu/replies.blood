@@ -1,0 +1,142 @@
+namespace bitey.host.webgpu
+
+pub bundle Live = { Api, Extension, Memory, Cells, Rows, Symbols, bitey.host.c.C }
+pub bundle Linked = { Api, Extra, Extension.Stock, Memory, Cells, Rows, Symbols, bitey.host.c.C }
+
+@derive(Copy)
+@repr(C)
+pub struct Reply { pub done: u32 = 0, pub status: u32 = 0, pub handle: u64 = 0 }
+
+pub shareable extern service Cells {
+    priv fn put_reply(to: u64, from: Reply, size: std.ffi.CSize) -> u64 = "memmove"
+    priv fn get_reply(mut to: Reply, from: u64, size: std.ffi.CSize) -> u64 = "memmove"
+    priv fn put_head(to: u64, from: ErrorHead, size: std.ffi.CSize) -> u64 = "memmove"
+    priv fn get_head(mut to: ErrorHead, from: u64, size: std.ffi.CSize) -> u64 = "memmove"
+}
+
+@derive(Copy)
+pub struct ReplyAt { priv raw: u64 }
+priv fn reply_slot(mut s: bitey.host.c.Scratch) -> ReplyAt needs { Cells } {
+    let raw = s.take(std.mem.size_of<Reply>())
+    let _ = Cells.put_reply(raw, Reply {}, std.ffi.CSize.from_u64(std.mem.size_of<Reply>()))
+    ReplyAt { raw }
+}
+pub fn ReplyAt.read(at: ReplyAt) -> Reply needs { Cells } {
+    let r = Reply {}
+    let _ = Cells.get_reply(mut r, at.raw, std.ffi.CSize.from_u64(std.mem.size_of<Reply>()))
+    r
+}
+
+priv fn reply(at: u64, status: u32, handle: u64) needs { Cells } {
+    let _ = Cells.put_reply(at, Reply { done: 1, status, handle }, std.ffi.CSize.from_u64(std.mem.size_of<Reply>()))
+}
+
+@c_fn("bitey_wgpu_on_adapter")
+fn on_adapter(status: RequestAdapterStatus, adapter: Option<Adapter>, move message: StringView, a: u64, b: u64) needs { Cells } {
+    reply(a, status.bits, match adapter { .Some(h) => h.raw, .None => 0 })
+}
+@c_fn("bitey_wgpu_on_device")
+fn on_device(status: RequestDeviceStatus, device: Option<Device>, move message: StringView, a: u64, b: u64) needs { Cells } {
+    reply(a, status.bits, match device { .Some(h) => h.raw, .None => 0 })
+}
+@c_fn("bitey_wgpu_on_map")
+fn on_map(status: MapAsyncStatus, move message: StringView, a: u64, b: u64) needs { Cells } { reply(a, status.bits, 0) }
+
+pub shareable extern service Symbols {
+    @c_symbol("bitey_wgpu_on_adapter") priv fn adapter_cb() -> std.ffi.CFn<fn(
+        RequestAdapterStatus,
+        Option<Adapter>,
+        move StringView,
+        u64,
+        u64,
+    ) -> ()>
+    @c_symbol("bitey_wgpu_on_device") priv fn device_cb() -> std.ffi.CFn<fn(
+        RequestDeviceStatus,
+        Option<Device>,
+        move StringView,
+        u64,
+        u64,
+    ) -> ()>
+    @c_symbol("bitey_wgpu_on_map") priv fn map_cb() -> std.ffi.CFn<fn(MapAsyncStatus, move StringView, u64, u64) -> ()>
+    @c_symbol("bitey_wgpu_on_error") priv fn error_cb() -> std.ffi.CFn<fn(Option<Device.At>, ErrorType, move StringView, u64, u64) -> ()>
+    @c_symbol("bitey_wgpu_on_lost") priv fn lost_cb() -> std.ffi.CFn<fn(
+        Option<Device.At>,
+        DeviceLostReason,
+        move StringView,
+        u64,
+        u64,
+    ) -> ()>
+}
+
+pub fn request_adapter(
+    instance: Instance,
+    options: RequestAdapterOptions,
+    mut s: bitey.host.c.Scratch,
+) -> Adapter needs { Api, Cells, Symbols } fails { Error } {
+    let slot = reply_slot(mut s)
+    let _ = Api.instance_request_adapter(instance, .Some(options), move RequestAdapterCallbackInfo {
+        mode: CallbackMode.AllowProcessEvents
+        callback: Symbols.adapter_cb()
+        userdata1: slot.raw
+    })
+    while slot.read().done == 0 { Api.instance_process_events(instance) }
+    let r = slot.read()
+    if r.status != RequestAdapterStatus.Success.bits { fail .NoAdapter { status: r.status } }
+    Adapter { raw: r.handle }
+}
+
+pub fn request_device(
+    instance: Instance,
+    adapter: Adapter,
+    move desc: DeviceDescriptor,
+    errors: Errors,
+    mut s: bitey.host.c.Scratch,
+) -> Device needs { Api, Cells, Symbols } fails { Error } {
+    let slot = reply_slot(mut s)
+    desc.uncaptured_error_callback_info = UncapturedErrorCallbackInfo { callback: Symbols.error_cb(), userdata1: errors.raw }
+    desc.device_lost_callback_info = DeviceLostCallbackInfo {
+        mode: CallbackMode.AllowSpontaneous
+        callback: Symbols.lost_cb()
+        userdata1: errors.raw
+    }
+    let _ = Api.adapter_request_device(adapter, .Some(desc), move RequestDeviceCallbackInfo {
+        mode: CallbackMode.AllowProcessEvents
+        callback: Symbols.device_cb()
+        userdata1: slot.raw
+    })
+    while slot.read().done == 0 { Api.instance_process_events(instance) }
+    let r = slot.read()
+    if r.status != RequestDeviceStatus.Success.bits { fail .NoDevice { status: r.status } }
+    Device { raw: r.handle }
+}
+
+@derive(Copy)
+pub struct Mapping { priv slot: ReplyAt, priv buffer: Buffer, priv size: u64 }
+pub fn map_start(buffer: Buffer, size: u64) -> Mapping needs { Api, Cells, Symbols, bitey.host.c.C } {
+    let raw = bitey.host.c.reserve(std.mem.size_of<Reply>())
+    let _ = Cells.put_reply(raw, Reply {}, std.ffi.CSize.from_u64(std.mem.size_of<Reply>()))
+    let slot = ReplyAt { raw }
+    let _ = Api.buffer_map_async(buffer, MapMode.Read, std.ffi.CSize.from_u64(0), std.ffi.CSize.from_u64(size), move BufferMapCallbackInfo {
+        mode: CallbackMode.AllowProcessEvents
+        callback: Symbols.map_cb()
+        userdata1: slot.raw
+    })
+    Mapping { slot, buffer, size }
+}
+pub fn Mapping.done(m: Mapping) -> bool needs { Cells } { m.slot.read().done != 0 }
+pub fn Mapping.finish(m: Mapping) -> Vec<u8> needs { Api, Cells, bitey.host.c.C } {
+    let good = m.slot.read().status == MapAsyncStatus.Success.bits
+    bitey.host.c.release(m.slot.raw)
+    if !good { return [] }
+    let at = Api.buffer_get_const_mapped_range(m.buffer, std.ffi.CSize.from_u64(0), std.ffi.CSize.from_u64(m.size))
+    let out = bitey.host.c.read(at, if at == 0 { 0 } else { m.size })
+    Api.buffer_unmap(m.buffer)
+    out
+}
+
+pub shareable extern service Rows {
+    priv fn u32s(queue: Queue, buffer: Buffer, offset: u64, @ptr rows: [u32], size: std.ffi.CSize) = "wgpuQueueWriteBuffer"
+}
+pub fn write_u32(queue: Queue, buffer: Buffer, offset: u64, rows: [u32]) needs { Rows } {
+    Rows.u32s(queue, buffer, offset, rows, std.ffi.CSize.from_u64(rows.len() * 4))
+}

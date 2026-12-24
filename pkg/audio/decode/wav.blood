@@ -1,0 +1,92 @@
+namespace bitey.audio
+
+priv const WAV_RUN: u64 = 1024
+
+@derive(Copy, Default) priv struct WavHead {
+    float: bool = false
+    channels: u64 = 1
+    rate: u32 = 0
+    width: u64 = 2
+    first: u64 = 0
+    frames: u64 = 0
+}
+
+priv fn wav_format(chunk: [u8]) -> WavHead fails { Flaw } {
+    if chunk.len() < 16 { fail .Broken("the format chunk is too short") }
+    let tag = std.bytes.load_u16_le(chunk, 0)
+    let channels = std.bytes.load_u16_le(chunk, 2).to_u64()
+    let rate = std.bytes.load_u32_le(chunk, 4)
+    let stride = std.bytes.load_u16_le(chunk, 12).to_u64()
+    let bits = std.bytes.load_u16_le(chunk, 14).to_u64()
+    if tag == 0xfffe {
+        if chunk.len() < 40 { fail .Broken("the format chunk is too short") }
+        tag = std.bytes.load_u16_le(chunk, 24)
+    }
+    if tag != 1 && tag != 3 { fail .Unsupported("wav must hold plain samples") }
+    if channels == 0 { fail .Broken("it has no channels") }
+    if channels > 8 { fail .Unsupported("it has more than eight channels") }
+    let known = if tag == 3 { bits == 32 || bits == 64 } else { bits == 8 || bits == 16 || bits == 24 || bits == 32 }
+    if !known { fail .Unsupported("$bits bits for a sample") }
+    if stride != channels * bits / 8 { fail .Broken("the frame size doesn't fit the format") }
+    WavHead { float: tag == 3, channels, rate, width: bits / 8 }
+}
+
+priv fn wav_sample(data: [u8], at: u64, f: WavHead) -> f32 {
+    if f.float {
+        let x = if f.width == 4 {
+            f32.from_bits(std.bytes.load_u32_le(data, at))
+        } else {
+            f64.from_bits(std.bytes.load_u64_le(data, at)).to_f32()
+        }
+        if !x.is_finite() { return 0.0 }
+        return x.clamp(-8.0, 8.0)
+    }
+    if f.width == 1 { return (data[at].to_f32() - 128.0) / 128.0 }
+    if f.width == 2 { return std.bytes.load_i16_le(data, at).to_f32() / 32768.0 }
+    if f.width == 3 { return std.bytes.load_i24_le(data, at).to_f32() / 8388608.0 }
+    std.bytes.load_i32_le(data, at).to_f32() / 2147483648.0
+}
+
+priv fn wav_open(bytes: [u8]) -> WavHead fails { Flaw } {
+    let format: Option<WavHead> = .None
+    let at: u64 = 12
+    while at <= bytes.len() && bytes.len() - at >= 8 {
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let left = bytes.len() - at - 8
+        let id = bytes[at..at + 4]
+        let is_data = id.eq(b"data")
+        let is_format = id.eq(b"fmt ")
+        at += 8
+        if is_data && size == 0xffffffff { size = left }
+        if size > left { fail .Broken("the file ends too soon") }
+        if is_format { format = .Some(wav_format(bytes[at..at + size])?) }
+        if is_data {
+            let .Some(f) = format else { fail .Broken("the samples come before their format") }
+            return WavHead { first: at, frames: size / (f.channels * f.width), ..f }
+        }
+        at += size + size % 2
+    }
+    fail .Broken("it has no samples")
+}
+
+priv fn wav_next(bytes: [u8], f: WavHead, fold: Fold, frame: u64, mut out: Vec<f32>) -> u64 {
+    let run = std.num.min(WAV_RUN, f.frames - std.num.min(frame, f.frames))
+    let stride = f.channels * f.width
+    let start = f.first + frame * stride
+    if f.channels <= 2 {
+        for i in 0..run * f.channels { out.push(wav_sample(bytes, start + i * f.width, f)) }
+        return run
+    }
+    for i in 0..run {
+        let left: f32 = 0.0
+        let right: f32 = 0.0
+        for c in 0..f.channels {
+            let x = wav_sample(bytes, start + i * stride + c * f.width, f)
+            left += x * fold.left[c]
+            right += x * fold.right[c]
+        }
+        out.push(left)
+        out.push(right)
+    }
+    run
+}

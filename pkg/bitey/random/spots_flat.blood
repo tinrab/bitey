@@ -1,0 +1,135 @@
+namespace bitey
+
+priv fn random_outline(mut r: Random, points: [Vec2], closed: bool) -> Vec2 {
+    let far = r.f32() * points_length(points, closed)
+    points_along(points, closed, far).at
+}
+
+priv fn random_polygon(mut r: Random, points: [Vec2]) -> Vec2 {
+    let area = Rect.from_points(points)
+    let last = polygon_center(points)
+    for _ in 0u32..256 {
+        let p = area.inside(mut r)
+        if polygon_contains(points, p) { return p }
+    }
+    last
+}
+
+impl Spots<Vec2> for Circle {
+    fn inside(c: Circle, mut r: Random) -> Vec2 { c.center.add_scaled(r.in_circle(), c.radius) }
+    fn edge(c: Circle, mut r: Random) -> Vec2 { c.center.add_scaled(r.on_circle(), c.radius) }
+}
+impl Spots<Vec2> for Ring {
+    fn inside(ring: Ring, mut r: Random) -> Vec2 {
+        let radius = std.f32.sqrt(r.range(ring.inner * ring.inner, ring.outer * ring.outer))
+        ring.center.add_scaled(r.on_circle(), radius)
+    }
+    fn edge(ring: Ring, mut r: Random) -> Vec2 {
+        let radius = if r.f32() * (ring.inner + ring.outer) < ring.inner { ring.inner } else { ring.outer }
+        ring.center.add_scaled(r.on_circle(), radius)
+    }
+}
+impl Spots<Vec2> for Sector {
+    fn inside(s: Sector, mut r: Random) -> Vec2 {
+        let radius = s.radius * std.f32.sqrt(r.f32())
+        s.center.add_scaled(Vec2.from_angle(s.facing + arc_spread(s.spread) * (r.f32() - 0.5)), radius)
+    }
+    fn edge(s: Sector, mut r: Random) -> Vec2 {
+        let (arc, ends) = (s.arc_length(), s.ends())
+        if r.f32() * (arc + 2.0 * s.radius) < arc { return s.at(r.f32()) }
+        s.center.lerp(if r.coin() { ends.a } else { ends.b }, r.f32())
+    }
+}
+impl Spots<Vec2> for Ellipse {
+    fn inside(e: Ellipse, mut r: Random) -> Vec2 { e.center.add(r.in_circle().mul(e.half).rotated(e.angle)) }
+    fn edge(e: Ellipse, mut r: Random) -> Vec2 {
+        let most = e.semi_major()
+        let turn = r.on_circle()
+        for _ in 0u32..256 {
+            if r.f32() * most <= std.f32.hypot(turn.y * e.half.x, turn.x * e.half.y) { break }
+            turn = r.on_circle()
+        }
+        e.center.add(turn.mul(e.half).rotated(e.angle))
+    }
+}
+impl Spots<Vec2> for Obb2 {
+    fn inside(o: Obb2, mut r: Random) -> Vec2 { o.from_local(Rect { min: o.half.neg(), max: o.half }.inside(mut r)) }
+    fn edge(o: Obb2, mut r: Random) -> Vec2 { random_outline(mut r, o.points(), true) }
+}
+impl Spots<Vec2> for Capsule2 {
+    fn inside(c: Capsule2, mut r: Random) -> Vec2 {
+        let length = c.a.distance(c.b)
+        if r.f32() * (std.f32.PI * c.radius + 2.0 * length) < 2.0 * length {
+            let side = c.b.sub(c.a).perp().normalized()
+            let along = c.a.lerp(c.b, r.f32())
+            return along.add_scaled(side, r.range(-c.radius, c.radius))
+        }
+        let p = r.in_circle().scaled(c.radius)
+        if p.dot(c.b.sub(c.a)) >= 0.0 { c.b.add(p) } else { c.a.add(p) }
+    }
+    fn edge(c: Capsule2, mut r: Random) -> Vec2 {
+        let length = c.a.distance(c.b)
+        if r.f32() * (std.f32.PI * c.radius + length) < length {
+            let side = c.b.sub(c.a).perp().normalized().scaled(if r.coin() { c.radius } else { -c.radius })
+            return c.a.lerp(c.b, r.f32()).add(side)
+        }
+        let p = r.on_circle().scaled(c.radius)
+        if p.dot(c.b.sub(c.a)) >= 0.0 { c.b.add(p) } else { c.a.add(p) }
+    }
+}
+impl Spots<Vec2> for CircleCap {
+    fn inside(c: CircleCap, mut r: Random) -> Vec2 {
+        let (low, height) = (c.sector().apothem(), c.sector().sagitta())
+        let half = if c.spread >= std.f32.PI { c.radius } else { c.sector().chord() * 0.5 }
+        let at = Vec2 { x: low + height * 0.5 }
+        for _ in 0u32..256 {
+            let p = Vec2 { x: r.range(low, low + height), y: r.range(-half, half) }
+            if p.length_squared() <= c.radius * c.radius {
+                at = p
+                break
+            }
+        }
+        c.center.add(at.rotated(c.facing))
+    }
+    fn edge(c: CircleCap, mut r: Random) -> Vec2 {
+        let s = c.sector()
+        let arc = s.arc_length()
+        if r.f32() * (arc + s.chord()) < arc { s.at(r.f32()) } else { s.ends().at(r.f32()) }
+    }
+}
+impl Spots<Vec2> for Rhombus {
+    fn inside(d: Rhombus, mut r: Random) -> Vec2 {
+        let (x, y) = (r.f32() - 0.5, r.f32() - 0.5)
+        d.center.add(Vec2 { x: (x + y) * d.half.x, y: (x - y) * d.half.y }.rotated(d.angle))
+    }
+    fn edge(d: Rhombus, mut r: Random) -> Vec2 { random_outline(mut r, d.points(), true) }
+}
+impl Spots<Vec2> for RegularPolygon {
+    fn inside(g: RegularPolygon, mut r: Random) -> Vec2 {
+        let points = g.points()
+        let k = r.below(points.len())
+        Triangle2 { a: g.center, b: points[k], c: points[(k + 1) % points.len()] }.inside(mut r)
+    }
+    fn edge(g: RegularPolygon, mut r: Random) -> Vec2 { random_outline(mut r, g.points(), true) }
+}
+impl Spots<Vec2> for Rect {
+    fn inside(area: Rect, mut r: Random) -> Vec2 {
+        let x = r.range(area.min.x, area.max.x)
+        Vec2 { x, y: r.range(area.min.y, area.max.y) }
+    }
+    fn edge(b: Rect, mut r: Random) -> Vec2 {
+        let points = [b.min, Vec2 { x: b.max.x, y: b.min.y }, b.max, Vec2 { x: b.min.x, y: b.max.y }]
+        random_outline(mut r, points, true)
+    }
+}
+impl Spots<Vec2> for Triangle2 {
+    fn inside(t: Triangle2, mut r: Random) -> Vec2 {
+        let k = r.barycentric()
+        t.a.scaled(k.x).add_scaled(t.b, k.y).add_scaled(t.c, k.z)
+    }
+    fn edge(t: Triangle2, mut r: Random) -> Vec2 { random_outline(mut r, t.points(), true) }
+}
+impl Spots<Vec2> for Polygon {
+    fn inside(g: Polygon, mut r: Random) -> Vec2 { random_polygon(mut r, g.points) }
+    fn edge(g: Polygon, mut r: Random) -> Vec2 { random_outline(mut r, g.points, true) }
+}

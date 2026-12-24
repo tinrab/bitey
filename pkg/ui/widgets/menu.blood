@@ -1,0 +1,282 @@
+namespace bitey.ui
+
+priv const DROPDOWN_WHOLE: u64 = 64
+
+priv fn menu_box(theme: Theme) -> Box { Box { min_w: 170.0, gap: 1.0 }.pad(5.0, 5.0) }
+
+priv fn menu_open(mut u: Ui, id: Id, anchor: Anchor, b: Box, name: str, nested: bool) -> bool {
+    if !popup_begin(mut u, id, anchor, b, nested) { return false }
+    let layer = u.current()
+    u.describe(layer, .Menu, name, "")
+    true
+}
+
+pub fn Ui.menu(mut u: Ui, text: str, o: KeyOptions = KeyOptions {}, body: (mut Ui) -> ()) {
+    let own = label_key(mut u, text, o.key)
+    if !menu_begin(mut u, own, text) { return }
+    body(mut u)
+    menu_end(mut u)
+}
+
+priv fn menu_begin(mut u: Ui, key: u64, text: str) -> bool {
+    let theme = u.theme
+    let bar = u.current()
+    let id = u.id(key)
+    let open = u.popup_is_open(id)
+    let b = theme.button(.Quiet)
+    if open { b.look = theme.skin.quiet.lit() }
+    let t = press_open(mut u, key, .Row, b, Flags.FOCUS)
+    u.describe_as(
+        bitey.AccessNode { id: id.bits, role: .Button, state: bitey.AccessState { open: .Some(open || t.clicked), menu: true } },
+    )
+    u.text(text, theme.body())
+    u.end()
+    let beside = u.keep.depth == 0 && u.keep.openings.len() > 0 && u.keep.openings[0].bar == bar && u.keep.openings[0].id != id
+    let enters = beside && t.rect.contains(u.pointer)
+    if t.clicked || enters {
+        opening_add(mut u, id, t.at, false)
+        let last = u.keep.openings.len() - 1
+        u.keep.openings[last].bar = bar
+    }
+    menu_open(mut u, id, .Below(id), menu_box(theme), text, false)
+}
+
+priv fn menu_end(mut u: Ui) {
+    item_keys(mut u)
+    popup_end(mut u)
+}
+
+pub fn Ui.context_menu(mut u: Ui, key: u64, body: (mut Ui) -> ()) {
+    let id = u.id(key)
+    u.context_menu_of(id, body)
+}
+
+pub fn Ui.context_menu_of(mut u: Ui, id: Id, body: (mut Ui) -> ()) {
+    if !context_begin(mut u, id) { return }
+    body(mut u)
+    menu_end(mut u)
+}
+
+priv fn context_begin(mut u: Ui, id: Id) -> bool {
+    let theme = u.theme
+    let popup = part_of(id, .Dropdown)
+    let t = u.touch(id)
+    u.claim_key(id, bitey.Key.MENU)
+    u.claim_key(id, bitey.Key.F10, bitey.Mods.SHIFT)
+    if t.menu {
+        let at = u.pointer
+        opening_add(mut u, popup, at, false)
+    } else if t.focused && (u.take_key(bitey.Key.MENU) || u.take_key(bitey.Key.F10, bitey.Mods.SHIFT)) {
+        let at = bitey.Vec2 { x: if u.mirrored { t.rect.max.x - 8.0 } else { t.rect.min.x + 8.0 }, y: t.rect.max.y }
+        opening_add(mut u, popup, at, false)
+    }
+    let .Some(level) = opening_find(u, popup) else { return false }
+    let at = u.keep.openings[level].at
+    menu_open(mut u, popup, .At(at), menu_box(theme), "", false)
+}
+
+priv fn menu_entry(mut u: Ui, key: u64, text: str, side: str, mark: Option<Mark>, after: Option<Mark>, on: bool) -> Touch {
+    let theme = u.theme
+    let look = if on { theme.skin.quiet.lit() } else { theme.skin.quiet }
+    let t = press_open(
+        mut u,
+        key,
+        .Row,
+        Box { w: FILL, h: .Fixed(theme.row), look, gap: theme.gap, align: .Center }.pad(7.0, 0.0),
+        Flags.GRAB,
+    )
+    if !u.is_off() { item_add(mut u, t.id, text) }
+    u.describe_as(
+        bitey.AccessNode {
+            id: t.id.bits
+            role: .MenuItem
+            state: bitey.AccessState { open: if after is .Some(_) { .Some(on) } else { .None }, menu: after is .Some(_) }
+        },
+    )
+    let _ = ui_open(mut u, 1, .Row, Box { w: .Fixed(14.0 * theme.grow), align: .Center }, 0)
+    if mark is .Some(m) { u.mark(m, 14.0 * theme.grow, theme.skin.mark) }
+    u.end()
+    u.text(text, theme.body())
+    u.space()
+    if side.len() > 0 {
+        u.gap(theme.pad)
+        u.text(side, theme.caption())
+    }
+    if after is .Some(m) { u.mark(m, 14.0 * theme.grow, theme.skin.mark_faint) }
+    u.end()
+    t
+}
+
+priv fn menu_settle(mut u: Ui, t: Touch) {
+    let level = u.keep.depth
+    let long = warm_for(mut u, t.id, t.over)
+    if level > 0 && level < u.keep.openings.len() && long > u.theme.menu_wait { u.keep.openings.truncate(level) }
+    if t.clicked { popup_shut(mut u) }
+}
+
+pub struct MenuItemOptions { pub side: str = "", pub key: Option<u64> = .None }
+
+pub fn Ui.menu_item(mut u: Ui, text: str, o: MenuItemOptions = MenuItemOptions {}) -> bool {
+    let own = label_key(mut u, text, o.key)
+    let t = menu_entry(mut u, own, text, o.side, .None, .None, false)
+    menu_settle(mut u, t)
+    t.clicked
+}
+
+pub fn Ui.menu_tiles(mut u: Ui, key: u64, columns: u32, gap: f32, body: (mut Ui) -> ()) {
+    let across = std.num.max(columns, 1)
+    let depth = u.keep.depth
+    if depth > 0 && depth <= u.keep.openings.len() { u.keep.openings[depth - 1].columns = across }
+    ui_grid(mut u, key, GridPlan { columns: Track.fit().times(across) }, Box { gap })
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.menu_own(mut u: Ui, key: u64, name: str, b: Box, body: (mut Ui, Touch) -> ()) -> bool {
+    let skin = u.theme.skin
+    let t = press_open(mut u, key, .Row, Box { look: skin.quiet, align: .Center, justify: .Center, ..b }, Flags.GRAB)
+    if !u.is_off() { item_add(mut u, t.id, name) }
+    u.describe(t.id, .MenuItem, name, "")
+    menu_settle(mut u, t)
+    body(mut u, t)
+    u.end()
+    t.clicked
+}
+
+pub fn Ui.menu_check(mut u: Ui, text: str, mut on: bool, o: KeyOptions = KeyOptions {}) {
+    let own = label_key(mut u, text, o.key)
+    let t = menu_entry(mut u, own, text, "", if on { .Some(.Check) } else { .None }, .None, false)
+    menu_settle(mut u, t)
+    if t.clicked { on = !on }
+    describe_on(mut u, t.id, .MenuCheck, text, on)
+    u.keep.changed = t.clicked
+}
+
+pub fn Ui.menu_radio<T: std.Eq + std.Clone>(mut u: Ui, text: str, mut chosen: T, choice: T, o: KeyOptions = KeyOptions {}) {
+    let before = chosen == choice
+    let own = label_key(mut u, text, o.key)
+    let t = menu_entry(mut u, own, text, "", if before { .Some(.Dot) } else { .None }, .None, false)
+    menu_settle(mut u, t)
+    let changed = t.clicked && !before
+    if changed { chosen = choice.clone() }
+    describe_on(mut u, t.id, .MenuCheck, text, before || t.clicked)
+    u.keep.changed = changed
+}
+
+pub fn Ui.menu_toggle(mut u: Ui, text: str, mut on: bool, o: KeyOptions = KeyOptions {}) {
+    let own = label_key(mut u, text, o.key)
+    let t = menu_entry(mut u, own, text, "", if on { .Some(.Check) } else { .None }, .None, false)
+    let _ = warm_for(mut u, t.id, t.over)
+    if t.clicked { on = !on }
+    describe_on(mut u, t.id, .MenuCheck, text, on)
+    u.keep.changed = t.clicked
+}
+
+pub fn Ui.menu_line(mut u: Ui) {
+    let line = u.theme.skin.line
+    let _ = ui_open(mut u, 0x4C49_4E45, .Col, Box { w: FILL }.pad(4.0, 4.0), 0)
+    u.rect(FILL, .Fixed(1.0), line)
+    u.end()
+}
+
+pub fn Ui.submenu(mut u: Ui, text: str, o: KeyOptions = KeyOptions {}, body: (mut Ui) -> ()) {
+    let own = label_key(mut u, text, o.key)
+    if !submenu_begin(mut u, own, text) { return }
+    body(mut u)
+    menu_end(mut u)
+}
+
+priv fn submenu_begin(mut u: Ui, key: u64, text: str) -> bool {
+    let theme = u.theme
+    let id = u.id(key)
+    let open = u.popup_is_open(id)
+    let t = menu_entry(mut u, key, text, "", .None, .Some(.Right), open)
+    let long = warm_for(mut u, id, t.over)
+    let (back, ahead) = (u.key_back(), u.key_ahead())
+    let key_open = t.focused && !open && take_any(mut u, ahead) > 0
+    if !open && (t.clicked || key_open || long > u.theme.menu_wait) { opening_add(mut u, id, t.at, true) }
+    if open && t.focused == false && u.ring && take_any(mut u, back) > 0 {
+        let level = u.keep.depth
+        opening_drop(mut u, level)
+        u.set_focus(id)
+        return false
+    }
+    menu_open(mut u, id, .Right(id), menu_box(theme), text, true)
+}
+
+pub fn Ui.dropdown<T: std.Eq + std.Clone>(mut u: Ui, key: u64, options: [(T, str)], mut chosen: T, w: Len = .Fill(1.0)) {
+    let now = option_at(options, chosen)
+    let shown = if now is .Some(i) { options[i].1.clone() } else { "" }
+    u.keep.changed = false
+    let .Some(wide) = dropdown_begin(mut u, key, shown, options.len(), w) else { return }
+    let names = option_names(options)
+    let picked = dropdown_rows(mut u, names, now, wide)
+    if picked is .Some(i) && now != picked {
+        chosen = options[i].0.clone()
+        u.keep.changed = true
+    }
+}
+
+priv fn dropdown_begin(mut u: Ui, key: u64, now: str, count: u64, w: Len) -> Option<f32> {
+    let theme = u.theme
+    let id = u.id(key)
+    let t = press_open(mut u, key, .Row, Box { w, justify: .Start, ..theme.button(.Plain) }, Flags.FOCUS)
+    let open = u.popup_is_open(id) || t.clicked
+    let shown = bitey.AccessNode { id: id.bits, role: .Dropdown, state: bitey.AccessState { open: .Some(open), menu: true } }
+    shown.value.push(now)
+    u.describe_as(move shown)
+    u.text(now, theme.body().cut(), FILL)
+    u.mark(.Down, 14.0 * theme.grow, theme.skin.mark_faint)
+    u.end()
+    if t.clicked { opening_add(mut u, id, t.at, false) }
+    let wide = std.f32.max(t.rect.width(), 80.0)
+    let tall = std.f32.min(count.to_f32() * (theme.row + 1.0) + 10.0, std.f32.max(u.size.y * 0.45, theme.row * 3.0))
+    if !popup_begin(mut u, id, .Below(id), Box { min_w: wide, h: .Fixed(tall) }.pad(5.0, 5.0), false) { return .None }
+    .Some(wide)
+}
+
+priv fn dropdown_rows(mut u: Ui, options: [str], chosen: Option<u64>, wide: f32) -> Option<u64> {
+    let theme = u.theme
+    let picked: Option<u64> = .None
+    let _ = ui_open(mut u, 1, .Col, Box { w: FILL, h: FILL, gap: 1.0, min_w: wide - 10.0 }, CLIP | SCROLL | BLOCK)
+    let list = u.current()
+    u.describe(list, .List, "", "")
+    let count = options.len()
+    let pitch = theme.row + 1.0
+    let (first, last) = if count > DROPDOWN_WHOLE { u.rows_in_view(list, count, pitch) } else { (0u64, count) }
+    let level = u.keep.depth - 1
+    let skipped: u64 = 0
+    for i in 0..count {
+        let mine = chosen == .Some(i)
+        if !mine && (i < first || i >= last) && u.id(i) != u.focus {
+            let id = u.id(i)
+            u.keep.openings[level].items.push(id)
+            u.keep.openings[level].names.push(options[i].clone())
+            skipped += 1
+            continue
+        }
+        if skipped > 0 { u.gap(skipped.to_f32() * pitch - 1.0) }
+        skipped = 0
+        let o = selectable_open(mut u, i, mine, Box { w: FILL, h: .Fixed(theme.row), align: .Center }.pad(8.0, 0.0), Flags.GRAB)
+        item_add(mut u, o.id, options[i])
+        u.describe_as(
+            bitey.AccessNode {
+                id: o.id.bits
+                role: .ListItem
+                state: bitey.AccessState { chosen: mine }
+                place: (i + 1).to_u32()
+                count: count.to_u32()
+            },
+        )
+        if mine { u.keep.openings[level].aim = o.id }
+        u.text(options[i], theme.body())
+        u.end()
+        if o.clicked { picked = .Some(i) }
+    }
+    if skipped > 0 { u.gap(skipped.to_f32() * pitch - 1.0) }
+    u.end()
+    item_keys(mut u)
+    if picked is .Some(_) { popup_shut(mut u) }
+    popup_end(mut u)
+    picked
+}

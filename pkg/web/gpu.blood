@@ -1,0 +1,332 @@
+namespace bitey.web
+
+priv fn made<I: bitey.gpu.Id>(id: u64) -> I { bitey.gpu.Id.from_parts((id & 0xFFFF_FFFF).to_u32(), (id >> 32).to_u32()) }
+
+pub layer WebGpu: bitey.gpu.Gpu needs { Js } {
+    fn limits() -> bitey.gpu.Limits {
+        let told: [u32; 17] = [0; 17]
+        Js.gpu_limits(mut told)
+        bitey.gpu.Limits {
+            textures: 0
+            indirect_count: false
+            bindless: false
+            bc: told[LIMIT_BC] != 0
+            float_filter: told[LIMIT_FLOAT_FILTER] != 0
+            buffer: told[LIMIT_BUFFER].to_u64() * 1024
+            device: told[LIMIT_DEVICE]
+            storage_buffers: told[LIMIT_STORAGE_BUFFERS]
+            storage_textures: told[LIMIT_STORAGE_TEXTURES]
+            layers: told[LIMIT_LAYERS]
+            side: told[LIMIT_SIDE]
+            timestamps: told[LIMIT_TIMESTAMPS] != 0
+            subgroups: told[LIMIT_SUBGROUPS] != 0
+            etc2: told[LIMIT_ETC2] != 0
+            astc: told[LIMIT_ASTC] != 0
+            wide: told[LIMIT_WIDE] != 0
+            bc_volume: told[LIMIT_BC_VOLUME] != 0
+            astc_volume: told[LIMIT_ASTC_VOLUME] != 0
+            first_instance: told[LIMIT_FIRST_INSTANCE] != 0
+            builds_beside: true
+            sampled: told[LIMIT_SAMPLED]
+        }
+    }
+    fn create_buffer(desc: bitey.gpu.BufferDesc) -> bitey.gpu.BufferId {
+        let w = Wire {}
+        w.u32(MAKE_BUFFER)
+        w.text(desc.label)
+        w.u64(desc.size)
+        w.u32(buffer_usage_bits(desc.usage))
+        made(Js.gpu_make(w.words))
+    }
+    fn create_texture(desc: bitey.gpu.TextureDesc) -> bitey.gpu.TextureId {
+        let w = Wire {}
+        w.u32(MAKE_TEXTURE)
+        w.text(desc.label)
+        w.u32(desc.width)
+        w.u32(desc.height)
+        w.u32(desc.layers)
+        w.u32(desc.mips)
+        w.text(format_name(desc.format))
+        w.text(shape_name(desc.shape))
+        w.u32(texture_usage_bits(desc.usage))
+        w.u32(desc.samples)
+        made(Js.gpu_make(w.words))
+    }
+    fn create_sampler(desc: bitey.gpu.SamplerDesc) -> bitey.gpu.SamplerId {
+        let w = Wire {}
+        w.u32(MAKE_SAMPLER)
+        w.text(filter_name(desc.filter))
+        w.text(filter_name(desc.mips))
+        w.text(wrap_name(desc.wrap))
+        w.text(wrap_name(desc.wrap_y ?? desc.wrap))
+        w.text(filter_name(desc.near ?? desc.filter))
+        w.u32(desc.first_mip.to_u32())
+        w.u32(std.num.max(desc.last_mip, desc.first_mip).to_u32())
+        w.u32(desc.anisotropy.to_u32())
+        w.text(match desc.compare { .Some(c) => compare_name(c), .None => "" })
+        made(Js.gpu_make(w.words))
+    }
+    fn create_group(desc: bitey.gpu.GroupDesc) -> bitey.gpu.GroupId {
+        let w = Wire {}
+        w.u32(MAKE_GROUP)
+        w.text(desc.label)
+        wire_slots(mut w, desc.slots)
+        w.u32(desc.bindings.len().to_u32())
+        for b in desc.bindings { wire_binding(mut w, b) }
+        made(Js.gpu_make(w.words))
+    }
+    fn create_render(desc: bitey.gpu.RenderDesc) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> {
+        if desc.binary.len() + desc.fragment_binary.len() > 0 { return only_text(desc.label) }
+        let w = Wire {}
+        w.u32(MAKE_RENDER)
+        w.text(desc.label)
+        w.text(desc.source)
+        w.text(desc.vertex)
+        w.text(match desc.fragment { .Some(entry) => entry.clone(), .None => "" })
+        wire_groups(mut w, desc.groups)
+        w.u32(desc.colors.len().to_u32())
+        for c in desc.colors {
+            w.text(format_name(c.format))
+            w.text(blend_name(c.blend))
+        }
+        w.flag(desc.depth.is_some())
+        if desc.depth is .Some(d) {
+            w.text(format_name(d.format))
+            w.flag(d.write)
+            w.text(compare_name(d.compare))
+            w.i32(d.bias)
+            w.f32(d.slope)
+            w.flag(d.stencil.is_some())
+            if d.stencil is .Some(marks) {
+                w.text(compare_name(marks.compare))
+                for step in [marks.fails, marks.hides, marks.passes] { w.text(stencil_name(step)) }
+                w.u32(marks.reads)
+                w.u32(marks.writes)
+            }
+        }
+        w.text(match desc.cull { .None => "none", .Front => "front", .Back => "back" })
+        w.text(match desc.topology { .Triangles => "triangle-list", .TriangleStrip => "triangle-strip", .Lines => "line-list" })
+        w.u32(desc.samples)
+        w.flag(desc.coverage)
+        w.flag(desc.build == .Later)
+        pipeline_made(Js.gpu_make(w.words))
+    }
+    fn create_compute(desc: bitey.gpu.ComputeDesc) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> {
+        if desc.binary.len() > 0 { return only_text(desc.label) }
+        let w = Wire {}
+        w.u32(MAKE_COMPUTE)
+        w.text(desc.label)
+        w.text(desc.source)
+        w.text(desc.entry)
+        wire_groups(mut w, desc.groups)
+        pipeline_made(Js.gpu_make(w.words))
+    }
+    fn create_mesh(desc: bitey.gpu.MeshDesc) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> {
+        .Err(.Refused { text: "${desc.label}: browsers have no mesh shaders" })
+    }
+    fn pipeline_state(id: bitey.gpu.PipelineId, _waits: bool) -> bitey.gpu.PipelineState {
+        match Js.gpu_state(id.index, id.generation) {
+            PIPELINE_GONE => .Gone
+            PIPELINE_MAKING => .Making
+            PIPELINE_READY => .Ready
+            _ => .Refused
+        }
+    }
+    fn create_ray_mesh(_desc: bitey.gpu.RayMeshDesc) -> bitey.gpu.RayMeshId { bitey.gpu.RayMeshId {} }
+    fn create_scene(_desc: bitey.gpu.SceneDesc) -> bitey.gpu.SceneId { bitey.gpu.SceneId {} }
+    fn release_ray_mesh(_id: bitey.gpu.RayMeshId) {}
+    fn release_scene(_id: bitey.gpu.SceneId) {}
+    fn timestamps() -> Vec<u64> {
+        let times: Vec<u64> = Vec.filled(bitey.gpu.TIMESTAMPS.to_u64(), 0)
+        let count = Js.gpu_times(mut times)
+        times.slice(0, std.num.min(count.to_u64(), times.len()))
+    }
+    fn write_buffer(id: bitey.gpu.BufferId, offset: u64, words: [u32]) {
+        if words.len() > 0 { Js.gpu_write_buffer(id.index, id.generation, offset.to_f64(), words) }
+    }
+    fn write_texture(id: bitey.gpu.TextureId, at: bitey.gpu.TextureRegion, bytes: [u8]) {
+        let place: [u32; 8] = [id.index, id.generation, at.mip, at.layer, at.x, at.y, at.width, at.height]
+        Js.gpu_write_texture(place, bytes)
+    }
+    fn release_buffer(id: bitey.gpu.BufferId) { Js.gpu_drop(MAKE_BUFFER, id.index, id.generation) }
+    fn release_texture(id: bitey.gpu.TextureId) { Js.gpu_drop(MAKE_TEXTURE, id.index, id.generation) }
+    fn release_group(id: bitey.gpu.GroupId) { Js.gpu_drop(MAKE_GROUP, id.index, id.generation) }
+    fn release_pipeline(id: bitey.gpu.PipelineId) { Js.gpu_drop(MAKE_RENDER, id.index, id.generation) }
+    fn acquire() -> bitey.gpu.Surface { page_surface(0, bitey.UVec2 {}) }
+    fn acquire_window(window: bitey.WindowId, size: bitey.UVec2) -> bitey.gpu.Surface { page_surface(window.id, size) }
+    fn submit(commands: [bitey.gpu.Command]) {
+        send_commands(commands)
+    }
+    fn finish(mut commands: Vec<bitey.gpu.Command>, shows: bool) {
+        send_commands(commands)
+        if shows { Js.gpu_present() }
+    }
+    fn read_buffer(id: bitey.gpu.BufferId, offset: u64, size: u64) -> Vec<u8> {
+        if size == 0 { [] } else { read_back(buffer_read(id, offset, size)) }
+    }
+    fn read_texture(id: bitey.gpu.TextureId, mip: u32, layer: u32) -> Vec<u8> { read_back(texture_read(id, mip, layer)) }
+    fn ask_buffer(id: bitey.gpu.BufferId, offset: u64, size: u64) -> bitey.gpu.ReadId {
+        if size == 0 { return bitey.gpu.ReadId {} }
+        bitey.gpu.ReadId { index: Js.gpu_ask(buffer_read(id, offset, size).words) }
+    }
+    fn ask_texture(id: bitey.gpu.TextureId, mip: u32, layer: u32) -> bitey.gpu.ReadId {
+        bitey.gpu.ReadId { index: Js.gpu_ask(texture_read(id, mip, layer).words) }
+    }
+    fn answer(id: bitey.gpu.ReadId) -> Option<Vec<u8>> {
+        let size = Js.gpu_answer(id.index)
+        if size < 0 { .None } else { .Some(taken(size.to_u32())) }
+    }
+    fn errors() -> Vec<str> {
+        let told = Told { bytes: taken(Js.gpu_errors()) }
+        let out: Vec<str> = []
+        while told.more() { out.push(told.text()) }
+        out
+    }
+}
+
+priv fn buffer_read(id: bitey.gpu.BufferId, offset: u64, size: u64) -> Wire {
+    let w = Wire {}
+    w.u32(MAKE_BUFFER)
+    w.id(id)
+    w.u64(offset)
+    w.u64(size)
+    w
+}
+
+priv fn only_text(label: str) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> {
+    .Err(.Refused { text: "$label: browsers take shaders as WGSL text only, not as SPIR-V; give this page a WGSL shader" })
+}
+
+priv fn send_commands(commands: [bitey.gpu.Command]) needs { Js } {
+    if commands.len() == 0 { return }
+    let w = Wire { words: Vec.with_capacity(commands.len() * 6) }
+    for c in commands { wire_command(mut w, c) }
+    Js.gpu_submit(w.words)
+}
+
+priv fn texture_read(id: bitey.gpu.TextureId, mip: u32, layer: u32) -> Wire {
+    let w = Wire {}
+    w.u32(MAKE_TEXTURE)
+    w.id(id)
+    w.u32(mip)
+    w.u32(layer)
+    w
+}
+
+priv fn read_back(w: Wire) -> Vec<u8> needs { Js } {
+    let size = Js.gpu_read(w.words)
+    if size <= 0 { [] } else { taken(size.to_u32()) }
+}
+
+priv fn pipeline_made(id: u64) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> {
+    let pipeline: bitey.gpu.PipelineId = made(id)
+    if pipeline.generation == 0 { .Err(.Lost) } else { .Ok(pipeline) }
+}
+
+priv fn page_surface(window: u32, size: bitey.UVec2) -> bitey.gpu.Surface needs { Js } {
+    let told: [u32; 7] = [0; 7]
+    Js.gpu_acquire(window, size.x, size.y, mut told)
+    if told[SURFACE_ENCODER] != 0 { Js.gpu_encoder(std.bytes.of_str(bitey.gpu.SCREEN_ENCODER)) }
+    bitey.gpu.Surface {
+        texture: bitey.gpu.TextureId { index: told[SURFACE_INDEX], generation: told[SURFACE_GENERATION] }
+        format: if told[SURFACE_WIDE] == 0 { .Bgra8Srgb } else { .Rgba16Float }
+        width: told[SURFACE_WIDTH]
+        height: told[SURFACE_HEIGHT]
+        ready: told[SURFACE_READY] != 0
+    }
+}
+
+priv fn bit(on: bool, code: u32) -> u32 { if on { code } else { 0 } }
+priv fn buffer_usage_bits(u: bitey.gpu.BufferUsage) -> u32 {
+    bit(u.vertex, BUFFER_USE_VERTEX) | bit(u.index, BUFFER_USE_INDEX) | bit(u.uniform, BUFFER_USE_UNIFORM) |
+        bit(u.storage, BUFFER_USE_STORAGE) | bit(u.indirect, BUFFER_USE_INDIRECT)
+}
+priv fn texture_usage_bits(u: bitey.gpu.TextureUsage) -> u32 {
+    bit(u.sampled, TEXTURE_USE_SAMPLED) | bit(u.target, TEXTURE_USE_TARGET) | bit(u.writable, TEXTURE_USE_WRITABLE)
+}
+
+priv fn wire_groups(mut w: Wire, groups: Vec<Vec<bitey.gpu.Slot>>) {
+    w.u32(groups.len().to_u32())
+    for slots in groups { wire_slots(mut w, slots) }
+}
+priv fn wire_slots(mut w: Wire, slots: Vec<bitey.gpu.Slot>) {
+    w.u32(slots.len().to_u32())
+    for s in slots {
+        match s {
+            .Uniform => w.u32(SLOT_UNIFORM)
+            .UniformAt => w.u32(SLOT_UNIFORM_AT)
+            .Read { stages } => {
+                w.u32(SLOT_READ)
+                w.u32(bit(stages.vertex, STAGE_VERTEX) | bit(stages.fragment, STAGE_FRAGMENT) | bit(stages.compute, STAGE_COMPUTE))
+            }
+            .Samplers { .. } => w.u32(SLOT_SAMPLERS)
+            .Storage { writable } => {
+                w.u32(SLOT_STORAGE)
+                w.flag(writable)
+            }
+            .Texture { shape, depth, filterable } => {
+                w.u32(SLOT_TEXTURE)
+                w.text(shape_name(shape))
+                w.text(if depth { "depth" } else if filterable { "float" } else { "unfilterable-float" })
+            }
+            .Numbers { shape } => {
+                w.u32(SLOT_TEXTURE)
+                w.text(shape_name(shape))
+                w.text("uint")
+            }
+            .Textures { count } => {
+                w.u32(SLOT_TEXTURES)
+                w.u32(count)
+            }
+            .Samples { depth } => {
+                w.u32(SLOT_SAMPLES)
+                w.text(if depth { "depth" } else { "unfilterable-float" })
+            }
+            .ReadWrite { format, shape } => {
+                w.u32(SLOT_READ_WRITE)
+                w.text(format_name(format))
+                w.text(shape_name(shape))
+            }
+            .Atomic { .. } => w.u32(SLOT_ATOMIC)
+            .Scene | .SceneVertices => w.u32(SLOT_SCENE)
+            .Writable { format, shape } => {
+                w.u32(SLOT_WRITABLE)
+                w.text(format_name(format))
+                w.text(shape_name(shape))
+            }
+            .Sampler { compare } => {
+                w.u32(SLOT_SAMPLER)
+                w.flag(compare)
+            }
+        }
+    }
+}
+priv fn wire_binding(mut w: Wire, b: bitey.gpu.Binding) {
+    match b {
+        .Buffer { id, offset, size } => {
+            w.u32(BIND_BUFFER)
+            w.id(id)
+            w.u64(offset)
+            w.u64(size)
+        }
+        .Texture { id, mip, layer } => {
+            w.u32(BIND_TEXTURE)
+            w.id(id)
+            w.u32(mip ?? CODE_NOTHING)
+            w.u32(layer ?? CODE_NOTHING)
+        }
+        .Textures { ids } => {
+            w.u32(BIND_TEXTURES)
+            w.u32(ids.len().to_u32())
+            for id in ids {
+                w.id(id)
+            }
+        }
+        .Scene { .. } => w.u32(BIND_SCENE)
+        .Samplers { .. } => w.u32(BIND_SAMPLERS)
+        .Sampler { id } => {
+            w.u32(BIND_SAMPLER)
+            w.id(id)
+        }
+    }
+}

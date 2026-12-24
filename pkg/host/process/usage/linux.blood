@@ -1,0 +1,42 @@
+namespace bitey.host
+
+priv const LINUX_PROCESS_CLOCK: i32 = 2
+priv const STAT_IDLE: u64 = 3
+priv const STAT_WAITING: u64 = 4
+priv const STAT_GUEST: u64 = 8
+
+priv fn linux_usage() -> bitey.Usage needs { UsageCalls, std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    let memory = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    let (busy, whole) = linux_ticks(std.sys.Fs.read_text("/proc/stat") ?? "")
+    bitey.Usage {
+        memory: status_bytes(status, "VmRSS:")
+        peak: status_bytes(status, "VmHWM:")
+        processor: process_clock(LINUX_PROCESS_CLOCK)
+        system_memory: status_bytes(memory, "MemTotal:").saturating_sub(status_bytes(memory, "MemAvailable:"))
+        busy
+        whole
+    }
+}
+
+priv fn status_bytes(status: str, name: str) -> u64 {
+    for line in status.lines() {
+        if !line.starts_with(name) { continue }
+        let words: Vec<str> = line[name.len()..].trim().split(" ")
+        return (std.num.parse_u64(words[0]) ?? 0) * 1024
+    }
+    0
+}
+
+priv fn linux_ticks(text: str) -> (u64, u64) {
+    let line = text[0..text.find("\n") ?? text.len()].clone()
+    let (whole, idle, k) = (0u64, 0u64, 0u64)
+    for word in line.split(" ") {
+        if word.len() == 0 || word == "cpu" { continue }
+        let ticks = std.num.parse_u64(word) ?? 0
+        if k < STAT_GUEST { whole += ticks }
+        if k == STAT_IDLE || k == STAT_WAITING { idle += ticks }
+        k += 1
+    }
+    (whole - idle, whole)
+}

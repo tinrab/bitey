@@ -1,0 +1,686 @@
+namespace bitey.tools
+
+@derive(Default) pub struct Shelf {
+    pub leaves: Vec<bitey.Leaf> = []
+    pub types: bitey.Types = bitey.Types.new()
+    pub rows: Vec<EntityRow> = []
+    pub assets: Vec<AssetRow> = []
+}
+@derive(Copy) pub struct Turned {
+    pub id: bitey.ui.Id = bitey.ui.Id {}
+    pub to: bitey.Quat = bitey.Quat {}
+    pub angles: bitey.Vec3 = bitey.Vec3 {}
+}
+@derive(Copy, std.Eq) priv enum ItemAct { None, Remove, Up, Down, Double }
+@derive(Default) pub struct Pad {
+    folded: Set<bitey.ui.Id> = Set.new()
+    closed: Set<u64> = Set.new()
+    opened: Set<u64> = Set.new()
+    counts: Map<bitey.ui.Id, u64> = Map.new()
+    edited: bitey.ui.Id = bitey.ui.Id {}
+    draft: str = ""
+    turned: Turned = Turned {}
+    find: str = ""
+    copied: str = ""
+    reset: bool = false
+    item: ItemAct = .None
+    go_to: Option<bitey.Entity> = .None
+    open_asset: Option<AssetRow> = .None
+    name_w: f32 = 110.0
+}
+priv struct Spot { key: u64, name: str, ty: str, note: bitey.FieldNote, needed: bool = false, item: bool = false }
+priv const EXACT: f64 = 9007199254740992.0
+priv const DEGREES: f64 = 57.29577951308232
+priv const PAGE: u64 = 32
+priv const TURNS: [str; 6] = ["rotation", "turn", "orientation", "facing", "spin", "quat"]
+
+priv fn json_with(v: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    let there = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key {
+                out.push(keys[i], values[i])
+                continue
+            }
+            there = true
+            if value is .Some(next) { out.push(key, next) }
+        }
+    }
+    if !there && value is .Some(next) { out.push(key, next) }
+    (move out).finish()
+}
+priv fn json_read(text: str) -> Option<std.json.Value> {
+    let read = try std.json.Value.parse(text)
+    if read is .Ok(v) { .Some(v.clone()) } else { .None }
+}
+priv fn json_part(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    for i in 0..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+    .None
+}
+priv fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    if v is .List { items } { [items[i].clone() for i in 0..items.len()] } else { [] }
+}
+priv fn json_variant(name: str, inner: std.json.Value, bare: bool) -> std.json.Value {
+    if bare { return .Str { value: name.clone() } }
+    let out = std.json.object()
+    out.push(name, inner)
+    (move out).finish()
+}
+priv fn json_choice(v: std.json.Value) -> (str, std.json.Value) {
+    if v.as_str() is .Some(text) { return (text, .Null) }
+    if v is .Object { keys, values } { if keys.len() == 1 { return (keys[0].clone(), values[0].clone()) } }
+    ("", .Null)
+}
+priv fn json_link(v: std.json.Value) -> (str, u64) {
+    if v is .Object { keys, values } {
+        if keys.len() == 1 && keys[0].starts_with("@") { return (keys[0][1..].clone(), values[0].as_u64() ?? 0) }
+    }
+    ("", 0)
+}
+
+priv fn form_of(types: bitey.Types, ty: str, v: std.json.Value) -> bitey.TypeForm {
+    let form = types.form(ty)
+    if form != .Other { return form }
+    if ty == "bitey.Dynamic" { return .Map }
+    if ty == "f64" { return .Real }
+    if v.is_bool() { return .Flag }
+    if v.as_i64().is_some() || v.as_u64().is_some() { return .Whole }
+    if v.is_number() { return .Real }
+    if v.as_str() is .Some(text) { return if text.starts_with("#") && bitey.Entity.parse(text).is_some() { .Entity } else { .Text } }
+    if v.is_array() { return .List }
+    if json_link(v).0.len() > 0 { return .Handle }
+    if v.is_object() { .Struct } else { .Other }
+}
+priv fn fields_in(types: bitey.Types, ty: str, v: std.json.Value) -> Vec<bitey.FieldInfo> {
+    if types.get(ty) is .Some(info) { if info.fields.len() > 0 { return info.fields.clone() } }
+    if v is .Object { keys, .. } { [bitey.FieldInfo { name: keys[i].clone(), ty: "" } for i in 0..keys.len()] } else { [] }
+}
+priv fn variant_in(types: bitey.Types, ty: str, name: str) -> Vec<bitey.FieldInfo> {
+    let out: Vec<bitey.FieldInfo> = []
+    if types.get(ty) is .Some(info) { for x in info.variants { if x.name == name { out = x.fields.clone() } } }
+    if ty == "bitey.render.Projection" {
+        for f in mut out { if f.name == "fov_y" { f.note = .Some(bitey.FieldNote { angle: true, low: .Some(0.02), high: .Some(3.0) }) } }
+    }
+    out
+}
+priv fn item_type(types: bitey.Types, ty: str) -> str { if types.get(ty) is .Some(info) { info.item.clone() } else { "" } }
+
+@derive(Copy, std.Eq) priv enum Line { None, Color, Turn, Numbers }
+priv fn line_of(types: bitey.Types, ty: str, name: str, v: std.json.Value) -> Line {
+    let .Object { keys, values } = v else { return .None }
+    if ty == "bitey.Color" { return .Color }
+    if ty == "bitey.Quat" { return .Turn }
+    if keys.len() == 0 || keys.len() > 4 { return .None }
+    for i in 0..values.len() { if !values[i].is_number() { return .None } }
+    if types.get(ty) is .Some(info) { for f in info.fields { if f.note.is_some() { return .None } } }
+    if keys.len() >= 3 && keys[0] == "r" && keys[1] == "g" && keys[2] == "b" { return .Color }
+    if keys.len() == 4 && keys[0] == "x" && keys[3] == "w" { for t in TURNS { if name == t || name.ends_with("_$t") { return .Turn } } }
+    if name.len() > 0 || keys[0].len() == 1 { .Numbers } else { .None }
+}
+priv fn is_line(types: bitey.Types, ty: str, name: str, v: std.json.Value) -> bool {
+    match form_of(types, ty, v) {
+        .Struct => line_of(types, ty, name, v) != .None
+        .List | .Array | .Map | .Tuple => false
+        .Option => v.is_null() || is_line(types, item_type(types, ty), name, v)
+        _ => true
+    }
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 0.000001 * std.f64.max(1.0, b.abs()) }
+priv fn digits_of(value: f64) -> u32 {
+    let ten: f64 = 100.0
+    for digits in 2..6u32 {
+        if near((value * ten).round() / ten, value) { return digits }
+        ten = ten * 10.0
+    }
+    6
+}
+priv fn room_of(value: f64, most: u32) -> u32 {
+    let whole = value.abs()
+    let used: u32 = if whole < 10.0 { 0 } else if whole < 100.0 { 1 } else if whole < 1000.0 { 2 } else { 3 }
+    let small: u32 = if whole > 0.0 && whole < 0.01 { 1 } else { 0 }
+    if most + small > used { most + small - used } else { 0 }
+}
+
+priv fn Pad.number(
+    mut p: Pad,
+    mut ui: bitey.ui.Ui,
+    key: u64,
+    w: bitey.ui.Len,
+    most: u32,
+    whole: bool,
+    note: bitey.FieldNote,
+    v: std.json.Value,
+) -> Option<std.json.Value> {
+    let value = v.as_f64() ?? 0.0
+    if value.abs() > EXACT {
+        ui.text(v.encode(), ui.theme.muted(), bitey.ui.FILL)
+        return .None
+    }
+    let scale = if note.angle { DEGREES } else { 1.0 }
+    let shown = value * scale
+    let (low, high) = (
+        (note.low ?? -1.0e30) * (if note.low.is_some() { scale } else { 1.0 }),
+        (note.high ?? 1.0e30) * (if note.high.is_some() { scale } else { 1.0 }),
+    )
+    let digits: u32 = if whole {
+        0
+    } else if note.digits is .Some(set) {
+        set
+    } else if note.angle {
+        1
+    } else {
+        std.num.min(digits_of(shown), room_of(shown, most))
+    }
+    let step = if note.step > 0.0 { note.step * scale } else if whole || note.angle { 1.0 } else { 0.0 }
+    let before = shown
+    let both = note.low.is_some() && note.high.is_some() && !(w is .Fixed(_))
+    if both {
+        ui.slider(bitey.ui.part(key, 1), mut shown, bitey.ui.Range { from: low, to: high, step, digits, snaps: whole || note.step > 0.0 })
+    }
+    let room = if both { bitey.ui.Len.Fixed(ui.theme.size * 4.6) } else { w }
+    ui.number_field(key, mut shown, bitey.ui.Range { from: low, to: high, step, digits, snaps: whole }, w: room)
+    let unit = if note.angle && note.unit.len() == 0 { "°" } else { note.unit.clone() }
+    if unit.len() > 0 { ui.text(unit, ui.theme.muted()) }
+    if shown == before || (!whole && near(shown, before)) { return .None }
+    let next = shown / scale
+    let made = if !whole {
+        std.json.Value.from_f64(next)
+    } else if next < 0.0 {
+        std.json.Value.from_i64(next.round().to_i64())
+    } else {
+        std.json.Value.from_u64(next.round().to_u64())
+    }
+    if made.encode() == v.encode() { .None } else { .Some(made) }
+}
+
+pub fn Pad.text(mut p: Pad, mut ui: bitey.ui.Ui, key: u64, now: str, field: bitey.ui.FieldOptions) -> Option<str> {
+    let id = ui.id(key)
+    let text = if p.edited == id { p.draft.clone() } else { now.clone() }
+    ui.text_field(key, mut text, field)
+    let e = ui.entered()
+    if e.cancelled {
+        if p.edited == id { p.edited = bitey.ui.Id.NONE }
+        return .None
+    }
+    if e.changed {
+        p.edited = id
+        p.draft = text.clone()
+    }
+    if p.edited != id || (e.focused && !e.submitted) { return .None }
+    p.edited = bitey.ui.Id.NONE
+    if text == now { .None } else { .Some(move text) }
+}
+
+priv fn number_in(v: std.json.Value, key: str, other: f32) -> f32 {
+    if v.get_view(key) is .Some(x) { (x.as_f64() ?? other.to_f64()).to_f32() } else { other }
+}
+
+pub fn Pad.turn(mut p: Pad, mut ui: bitey.ui.Ui, key: u64, name: str, v: std.json.Value) -> Option<std.json.Value> {
+    let now = bitey.Quat { x: number_in(v, "x", 0.0), y: number_in(v, "y", 0.0), z: number_in(v, "z", 0.0), w: number_in(v, "w", 1.0) }
+    let id = ui.id(key)
+    let (yaw, pitch, roll) = now.to_euler_yxz()
+    let to = DEGREES.to_f32()
+    let angles = bitey.Vec3 { x: pitch * to, y: yaw * to, z: roll * to }
+    if p.turned.id == id && p.turned.to.dot(now).abs() > 0.99999 { angles = p.turned.angles }
+    let changed = false
+    ui.number_field(bitey.ui.part(key, 1), mut angles.x, bitey.ui.Range.free(1.0, 1))
+    if ui.changed() { changed = true }
+    ui.name_last("${spaced_words(name)} x")
+    ui.number_field(bitey.ui.part(key, 2), mut angles.y, bitey.ui.Range.free(1.0, 1))
+    if ui.changed() { changed = true }
+    ui.name_last("${spaced_words(name)} y")
+    ui.number_field(bitey.ui.part(key, 3), mut angles.z, bitey.ui.Range.free(1.0, 1))
+    if ui.changed() { changed = true }
+    ui.name_last("${spaced_words(name)} z")
+    if !changed { return .None }
+    let next = bitey.Quat.from_euler_yxz(angles.y / to, angles.x / to, angles.z / to)
+    p.turned = Turned { id, to: next, angles }
+    json_read(std.json.encode<bitey.Quat>(next))
+}
+priv fn color_line(mut ui: bitey.ui.Ui, key: u64, v: std.json.Value) -> Option<std.json.Value> {
+    let color = bitey.Color { r: number_in(v, "r", 0.0), g: number_in(v, "g", 0.0), b: number_in(v, "b", 0.0), a: number_in(v, "a", 1.0) }
+    let alpha = v.get_view("a").is_some()
+    ui.color_button(key, mut color, alpha: alpha)
+    if !ui.changed() { return .None }
+    let out = std.json.object()
+    out.push("r", std.json.Value.from_f64(color.r.to_f64()))
+    out.push("g", std.json.Value.from_f64(color.g.to_f64()))
+    out.push("b", std.json.Value.from_f64(color.b.to_f64()))
+    if alpha { out.push("a", std.json.Value.from_f64(color.a.to_f64())) }
+    .Some((move out).finish())
+}
+
+priv fn matches(find: str, text: str) -> bool {
+    if find.len() == 0 { return true }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    matcher.score_only(std.bytes.of_str(find), std.bytes.of_str(text)) is .Some(_)
+}
+priv fn picker_box(ui: bitey.ui.Ui) -> bitey.ui.Box {
+    bitey.ui.Box { w: .Fixed(230.0), h: .Fixed(std.f32.min(ui.size.y * 0.4, 260.0)), gap: 1.0 }
+}
+priv fn picker_row(mut ui: bitey.ui.Ui, key: u64, text: str, side: str, mine: bool) -> bool {
+    let theme = ui.theme
+    let row = bitey.ui.Box { w: .Fill(1.0), h: .Fixed(theme.row), align: .Center, gap: 6.0 }.pad(6.0, 0.0)
+    let touch = ui.selectable(key, mine, row, bitey.ui.Flags.FOCUS) { ui, _ =>
+        ui.text(text, theme.body().cut(), bitey.ui.FILL)
+        if side.len() > 0 { ui.text(side, theme.faint()) }
+    }
+    touch.clicked
+}
+priv fn row_name(rows: [EntityRow], e: bitey.Entity) -> str {
+    for r in rows { if r.entity == e { return r.name.clone() } }
+    if e.generation == 0 { "none" } else { "#${e.index}" }
+}
+priv fn Pad.entity(mut p: Pad, shelf: Shelf, mut ui: bitey.ui.Ui, key: u64, v: std.json.Value) -> Option<std.json.Value> {
+    let now = bitey.Entity.parse(v.as_str() ?? "") ?? bitey.Entity {}
+    let out: Option<std.json.Value> = .None
+    ui.popover(row_name(shelf.rows, now), w: .Fill(1.0), hang: bitey.ui.Hang { gap: 4.0 }, key: .Some(key)) { ui =>
+        ui.text_field(1, mut p.find, hint: "Find an entity", w: .Fixed(230.0))
+        let room = picker_box(ui)
+        ui.scroll(2, room) { ui =>
+            if picker_row(mut ui, 1, "none", "", now.generation == 0) { out = .Some(.Str { value: "#0:0" }) }
+            let shown: u64 = 0
+            for r in shelf.rows {
+                if shown == 200 || !matches(p.find, r.name) { continue }
+                shown += 1
+                if picker_row(mut ui, tree_id(r.entity), r.name, "${r.entity.index}", r.entity == now) {
+                    out = .Some(.Str { value: "#${r.entity.index}:${r.entity.generation}" })
+                }
+            }
+        }
+        if out.is_some() {
+            ui.close()
+            p.find = ""
+        }
+    }
+    if now.generation != 0 {
+        if ui.mark_button(bitey.ui.part(key, 1), .Right) { p.go_to = .Some(now) }
+        ui.name_last("Pick it")
+        ui.tooltip(bitey.ui.part(key, 1), "Go to it")
+    }
+    out
+}
+priv fn asset_name(assets: [AssetRow], kind: str, id: u64) -> str {
+    if id == 0 { return "none" }
+    for a in assets { if a.id == id && a.kind == kind { return short_asset(a.name) } }
+    "$kind $id"
+}
+priv fn Pad.handle(mut p: Pad, shelf: Shelf, mut ui: bitey.ui.Ui, key: u64, ty: str, v: std.json.Value) -> Option<std.json.Value> {
+    let (link, id) = json_link(v)
+    let kind = if link.len() > 0 { link } else { item_type(shelf.types, ty) }
+    let picked: Option<u64> = .None
+    ui.popover(asset_name(shelf.assets, kind, id), w: .Fill(1.0), hang: bitey.ui.Hang { gap: 4.0 }, key: .Some(key)) { ui =>
+        ui.text_field(1, mut p.find, hint: "Find a $kind", w: .Fixed(230.0))
+        let room = picker_box(ui)
+        ui.scroll(2, room) { ui =>
+            if picker_row(mut ui, 1, "none", "", id == 0) { picked = .Some(0) }
+            for a in shelf.assets {
+                if a.kind != kind || !matches(p.find, a.name) { continue }
+                if picker_row(mut ui, bitey.ui.part(a.id, 2), short_asset(a.name), "", a.id == id) { picked = .Some(a.id) }
+            }
+        }
+        if picked.is_some() {
+            ui.close()
+            p.find = ""
+        }
+    }
+    if id != 0 {
+        if ui.mark_button(bitey.ui.part(key, 1), .Right) {
+            p.open_asset = .Some(AssetRow { kind: kind.clone(), id, name: asset_name(shelf.assets, kind, id) })
+        }
+        ui.name_last("Show it")
+        ui.tooltip(bitey.ui.part(key, 1), "Open it")
+    }
+    let .Some(next) = picked else { return .None }
+    if next == id { return .None }
+    let out = std.json.object()
+    out.push("@$kind", std.json.Value.from_u64(next))
+    .Some((move out).finish())
+}
+priv fn bits_line(mut ui: bitey.ui.Ui, key: u64, ty: str, v: std.json.Value) -> Option<std.json.Value> {
+    let now = v.as_u64() ?? 0
+    let next = now
+    let count: u64 = if ty == "u8" { 8 } else if ty == "u16" { 16 } else { 32 }
+    let shown: str = ""
+    for i in 0..count {
+        if now >> i & 1 == 1 {
+            if shown.len() > 0 { shown.push(", ") }
+            shown.push("$i")
+        }
+    }
+    ui.popover(
+        if now == 0 { "none" } else if shown.len() > 40 { "many" } else { shown },
+        w: .Fill(1.0),
+        hang: bitey.ui.Hang { gap: 4.0 },
+        key: .Some(key),
+    ) { ui =>
+        ui.grid(1, .even(4), gap: 4.0) { ui =>
+            for i in 0..count {
+                let on = now >> i & 1 == 1
+                ui.checkbox("$i", mut on, key: .Some(i))
+                if ui.changed() { next = now ^ (1u64 << i) }
+            }
+        }
+    }
+    if next == now { .None } else { .Some(std.json.Value.from_u64(next)) }
+}
+
+pub fn Pad.control(
+    mut p: Pad,
+    shelf: Shelf,
+    mut ui: bitey.ui.Ui,
+    key: u64,
+    ty: str,
+    name: str,
+    note: bitey.FieldNote,
+    v: std.json.Value,
+) -> Option<std.json.Value> {
+    match form_of(shelf.types, ty, v) {
+        .Flag => {
+            let on = v.as_bool() ?? false
+            ui.checkbox("", mut on, key: .Some(key))
+            if ui.changed() { .Some(.Bool { value: on }) } else { .None }
+        }
+        .Whole => if note.bits { bits_line(mut ui, key, ty, v) } else { p.number(mut ui, key, .Fill(1.0), 6, true, note, v) }
+        .Real => p.number(mut ui, key, .Fill(1.0), 6, false, note, v)
+        .Text => if p.text(mut ui, key, v.as_str() ?? "", bitey.ui.FieldOptions { most: 65536 }) is .Some(next) {
+            .Some(.Str { value: next.clone() })
+        } else {
+            .None
+        }
+        .Entity => p.entity(shelf, mut ui, key, v)
+        .Handle => p.handle(shelf, mut ui, key, ty, v)
+        .Choice => {
+            let names = shelf.types.choices(ty)
+            let (now, _) = json_choice(v)
+            let chosen: u32 = 0xFFFF_FFFF
+            for i in 0..names.len() { if names[i] == now { chosen = i.to_u32() } }
+            let shown: Vec<str> = [spaced_words(n) for n in names]
+            ui.dropdown(key, bitey.ui.numbered(shown), mut chosen)
+            if ui.changed() { .Some(shelf.types.blank_choice(ty, names[chosen])) } else { .None }
+        }
+        .Struct => match line_of(shelf.types, ty, name, v) {
+            .Color => color_line(mut ui, key, v)
+            .Turn => p.turn(mut ui, key, name, v)
+            _ => {
+                let out: Option<std.json.Value> = .None
+                let whole = false
+                let fields = fields_in(shelf.types, ty, v)
+                for i in 0..fields.len() {
+                    let inner = json_part(v, fields[i].name) ?? std.json.Value.from_i64(0)
+                    whole = form_of(shelf.types, fields[i].ty, inner) is .Whole
+                    if p.number(
+                        mut ui,
+                        bitey.ui.part(key, i),
+                        .Fill(1.0),
+                        4,
+                        whole,
+                        bitey.FieldNote { low: note.low, high: note.high, step: note.step, angle: note.angle, ..bitey.FieldNote {} },
+                        inner,
+                    ) is .Some(next) {
+                        out = .Some(json_with(v, fields[i].name, .Some(next.clone())))
+                    }
+                    ui.name_last("${spaced_words(name)} ${fields[i].name}")
+                }
+                if note.unit.len() > 0 { ui.text(note.unit, ui.theme.muted()) }
+                out
+            }
+        }
+        .Option => {
+            let on = !v.is_null()
+            let inner = item_type(shelf.types, ty)
+            ui.checkbox("", mut on, key: .Some(bitey.ui.part(key, 3)))
+            if ui.changed() {
+                return .Some(
+                    if on {
+                        shelf.types.blank_of(bitey.FieldInfo { name: name.clone(), ty: move inner, note: .Some(note.clone()) })
+                    } else {
+                        .Null
+                    },
+                )
+            }
+            if v.is_null() {
+                ui.text("none", ui.theme.faint())
+                return .None
+            }
+            if is_line(shelf.types, inner, name, v) { p.control(shelf, mut ui, key, inner, name, note, v) } else { .None }
+        }
+        _ => {
+            ui.text(v.encode(), ui.theme.faint().cut(), bitey.ui.FILL)
+            .None
+        }
+    }
+}
+
+priv fn Pad.label(mut p: Pad, mut ui: bitey.ui.Ui, spot: Spot, v: std.json.Value, wide: bool) -> Option<std.json.Value> {
+    let theme = ui.theme
+    let text = if spot.note.label.len() > 0 { spot.note.label.clone() } else { spaced_words(spot.name) }
+    let _ = ui.open(
+        1,
+        .Row,
+        bitey.ui.Box { w: if wide { .Fill(1.0) } else { .Fixed(p.name_w) }, h: .Fixed(theme.row), align: .Center },
+        bitey.ui.Flags.SENSE,
+    )
+    ui.text(text, theme.muted().cut(), bitey.ui.FILL)
+    ui.end()
+    if spot.note.tip.len() > 0 { ui.tooltip(1, spot.note.tip) }
+    let out: Option<std.json.Value> = .None
+    ui.context_menu(1) { ui =>
+        if ui.menu_item("Copy the value", key: .Some(1)) {
+            p.copied = v.encode()
+            ui.copy_text(p.copied)
+        }
+        if p.copied.len() > 0 && !spot.note.fixed && ui.menu_item("Paste the value") { out = json_read(p.copied) }
+        if !spot.note.fixed && !spot.item && ui.menu_item("Back to the start value") { p.reset = true }
+        if spot.item {
+            if ui.menu_item("Move up") { p.item = .Up }
+            if ui.menu_item("Move down") { p.item = .Down }
+            if ui.menu_item("Double") { p.item = .Double }
+            if ui.menu_item("Remove") { p.item = .Remove }
+        }
+    }
+    out
+}
+
+pub fn Pad.field(mut p: Pad, shelf: Shelf, mut ui: bitey.ui.Ui, spot: Spot, v: std.json.Value) -> Option<std.json.Value> {
+    let theme = ui.theme
+    let ty = spot.ty.clone()
+    let form = form_of(shelf.types, ty, v)
+    let line = is_line(shelf.types, ty, spot.name, v)
+    let out: Option<std.json.Value> = .None
+    let nested = !line
+    if form is .Choice { nested = variant_in(shelf.types, ty, json_choice(v).0).len() > 0 }
+    let open = true
+    ui.col(spot.key, w: .Fill(1.0), gap: 2.0) { ui =>
+        let id = ui.current()
+        ui.row(1, w: .Fill(1.0), h: .Fixed(theme.control), gap: 5.0, align: .Center) { ui =>
+            ui.disabled(spot.note.fixed) { ui =>
+                if line || form is .Option {
+                    if p.label(mut ui, spot, v, false) is .Some(pasted) { out = .Some(pasted.clone()) }
+                    let from = ui.described()
+                    if p.control(shelf, mut ui, 2, ty, spot.name, spot.note, v) is .Some(next) { out = .Some(next.clone()) }
+                    ui.name_since(from, if spot.note.label.len() > 0 { spot.note.label.clone() } else { spaced_words(spot.name) })
+                } else {
+                    open = !p.folded.contains(id)
+                    let hit = ui.pressable(
+                        3,
+                        .Row,
+                        bitey.ui.Box { w: .Fixed(14.0), h: .Fixed(theme.row), align: .Center, justify: .Center },
+                    ) { ui =>
+                        ui.mark(if open { .Down } else { .Right }, 9.0, theme.skin.mark_faint)
+                    }
+                    if hit { if open { let _ = p.folded.insert(id) } else { let _ = p.folded.remove(id) } }
+                    if p.label(mut ui, spot, v, true) is .Some(pasted) { out = .Some(pasted.clone()) }
+                    if form is .List | .Map | .Array { ui.text("${v.len()}", theme.faint()) }
+                    if form is .List && ui.mark_button(4, .Plus) {
+                        let items = json_items(v)
+                        let item = item_type(shelf.types, ty)
+                        let next = if items.len() > 0 { items[items.len() - 1].clone() } else { shelf.types.blank(item) }
+                        items.push(move next)
+                        out = .Some(bitey.json_list(items))
+                        let _ = p.folded.remove(id)
+                    }
+                }
+            }
+        }
+        if nested && open {
+            ui.col(2, w: .Fill(1.0), gap: 2.0, left: 12.0) { ui =>
+                ui.disabled(spot.note.fixed) { ui =>
+                    let wide = p.name_w
+                    p.name_w = std.f32.max(wide - 12.0, 60.0)
+                    if p.body(shelf, mut ui, ty, spot.name, v) is .Some(next) { out = .Some(next.clone()) }
+                    p.name_w = wide
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn Pad.inside(
+    mut p: Pad,
+    shelf: Shelf,
+    mut ui: bitey.ui.Ui,
+    fields: [bitey.FieldInfo],
+    v: std.json.Value,
+) -> Option<std.json.Value> {
+    let out: Option<std.json.Value> = .None
+    for i in 0..fields.len() {
+        let now = json_part(v, fields[i].name) ?? shelf.types.blank_of(fields[i])
+        let spot = Spot {
+            key: bitey.ui.key(fields[i].name)
+            name: fields[i].name.clone()
+            ty: fields[i].ty.clone()
+            note: fields[i].note.clone() ?? bitey.FieldNote {}
+            needed: fields[i].needed
+        }
+        if p.field(shelf, mut ui, spot, now) is .Some(next) { out = .Some(json_with(v, fields[i].name, .Some(next.clone()))) }
+        if p.reset {
+            p.reset = false
+            out = .Some(json_with(v, fields[i].name, if fields[i].needed { .Some(shelf.types.blank_of(fields[i])) } else { .None }))
+        }
+    }
+    out
+}
+
+pub fn Pad.body(mut p: Pad, shelf: Shelf, mut ui: bitey.ui.Ui, ty: str, name: str, v: std.json.Value) -> Option<std.json.Value> {
+    match form_of(shelf.types, ty, v) {
+        .Struct | .Tuple => {
+            if v.is_object() || shelf.types.get(ty).is_some() { p.inside(shelf, mut ui, fields_in(shelf.types, ty, v), v) } else { .None }
+        }
+        .Choice => {
+            let (now, inner) = json_choice(v)
+            let fields = variant_in(shelf.types, ty, now)
+            if p.inside(shelf, mut ui, fields, inner) is .Some(next) { .Some(json_variant(now, next, false)) } else { .None }
+        }
+        .Option => if v.is_null() { .None } else { p.body(shelf, mut ui, item_type(shelf.types, ty), name, v) }
+        .List | .Array => p.items(shelf, mut ui, ty, v)
+        .Map => {
+            let out: Option<std.json.Value> = .None
+            let item = item_type(shelf.types, ty)
+            if v is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    ui.row(bitey.ui.key(keys[i]), w: .Fill(1.0), gap: 4.0) { ui =>
+                        let kind = if item.len() == 0 && values[i].is_number() { "f64" } else { item.clone() }
+                        if p.field(
+                            shelf,
+                            mut ui,
+                            Spot {
+                                key: 1
+                                name: keys[i].clone()
+                                ty: move kind
+                                note: bitey.FieldNote { label: keys[i].clone() }
+                                item: true
+                            },
+                            values[i],
+                        ) is .Some(next) {
+                            out = .Some(json_with(v, keys[i], .Some(next.clone())))
+                        }
+                        if ui.mark_button(2, .Cross) || p.item is .Remove { out = .Some(json_with(v, keys[i], .None)) }
+                        p.item = .None
+                    }
+                }
+            }
+            let own = ty == "bitey.Dynamic"
+            if p.text(
+                mut ui,
+                1,
+                "",
+                bitey.ui.FieldOptions { hint: if own { "a name, or a name=value" } else { "Add a name" } },
+            ) is .Some(line) {
+                let (key, fresh) = if own { named_value(line) } else { (line.clone(), shelf.types.blank(item)) }
+                if key.len() > 0 && v.get_view(key).is_none() { out = .Some(json_with(v, key, .Some(move fresh))) }
+            }
+            out
+        }
+        _ => .None
+    }
+}
+
+priv fn named_value(line: str) -> (str, std.json.Value) {
+    for i in 0..line.len() {
+        if line.byte(i) != '=' { continue }
+        let word: str = line[i + 1..].trim().clone()
+        let name: str = line[0..i].trim().clone()
+        let value = json_read(word) ?? std.json.Value.Str { value: word.clone() }
+        return (name, value)
+    }
+    (line.trim().clone(), std.json.Value.from_i64(0))
+}
+
+priv fn Pad.items(mut p: Pad, shelf: Shelf, mut ui: bitey.ui.Ui, ty: str, v: std.json.Value) -> Option<std.json.Value> {
+    let items = json_items(v)
+    let list = form_of(shelf.types, ty, v) is .List
+    let item = item_type(shelf.types, ty)
+    let id = ui.current()
+    let most = std.num.min(p.counts.lookup(id) ?? PAGE, items.len())
+    let changed = false
+    let act: (ItemAct, u64) = (.None, 0)
+    for i in 0..most {
+        ui.row(i, w: .Fill(1.0), gap: 4.0) { ui =>
+            if p.field(
+                shelf,
+                mut ui,
+                Spot { key: 1, name: "$i", ty: item.clone(), note: bitey.FieldNote {}, item: list },
+                items[i],
+            ) is .Some(next) {
+                items[i] = next.clone()
+                changed = true
+            }
+            if list && ui.mark_button(2, .Cross) { p.item = .Remove }
+            if p.item != .None {
+                act = (p.item, i)
+                p.item = .None
+            }
+            p.reset = false
+        }
+    }
+    if most < items.len() && ui.button("${items.len() - most} more", key: .Some(bitey.ui.key("more"))) {
+        p.counts.insert(id, most + PAGE * 4)
+    }
+    let (what, i) = act
+    match what {
+        .None => {}
+        .Remove => {
+            let _ = items.try_remove(i)
+            changed = true
+        }
+        .Double => {
+            let twin = items[i].clone()
+            items.insert(i, move twin) catch { std.NotFound { .. } => { return .None } }
+            changed = true
+        }
+        .Up => if i > 0 {
+            items.swap(i, i - 1)
+            changed = true
+        }
+        .Down => if i + 1 < items.len() {
+            items.swap(i, i + 1)
+            changed = true
+        }
+    }
+    if changed { .Some(bitey.json_list(items)) } else { .None }
+}

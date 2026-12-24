@@ -1,0 +1,135 @@
+namespace window.screen_recording
+
+const RATE: u32 = 30
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub blocks: Vec<u64> = []
+    pub asked: bool = false
+    pub recording: bool = false
+    pub frames: u64 = 0
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.cylinder(4.0, 0.3, 96))
+        let gray = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x4A5563), roughness: 0.6 })
+        let _ = w.spawn_mesh(ground, gray, bitey.Transform.new(0.0, -0.15, 0.0))
+        let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(0.45, 32, 16))
+        for k in 0u64..7 {
+            let paint = s.assets.materials.add(
+                bitey.content.Material { color: bitey.Color.oklch(0.72, 0.15, k.to_f32() * 51.0), roughness: 0.4 },
+            )
+            w.blocks.push(w.spawn_mesh(ball, paint, bitey.Transform.new(0.0, 0.0, 0.0)))
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.R) { w.asked = true }
+        for k in 0..w.blocks.len() {
+            let turn = k.to_f32() / 7.0 * std.f32.TAU + w.engine.time.elapsed.to_f32() * 0.6
+            w.engine.transforms.insert(
+                w.blocks[k],
+                bitey.Transform.new(turn.sin() * 2.6, 0.45 + height_of(w.engine.time.elapsed, k), turn.cos() * 2.6),
+            )
+        }
+        s.note(if w.recording { "Recording, ${w.frames} pictures" } else { "Not recording" })
+    }
+}
+
+fn height_of(elapsed: f64, k: u64) -> f32 {
+    let t = (elapsed + k.to_f64() / 7.0).to_f32()
+    let part = t - t.floor()
+    part * (1.0 - part) * 5.0
+}
+fn sound_of(from: u64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count * 2)
+    for i in from..from + count {
+        let beat = (i % (48000 / 7)).to_f32() / 48000.0
+        let v = (beat * 660.0 * std.f32.TAU).sin() * std.f32.exp(-beat * 40.0) * 0.4
+        out.push(v)
+        out.push(v)
+    }
+    out
+}
+
+fn begin(size: bitey.UVec2, mut names: u64) -> Vec<bitey.video.Recording> needs { std.sys.Fs, bitey.video.Encoder, std.sys.Stdio } {
+    let out = Vec.new_linear<bitey.video.Recording>()
+    names += 1
+    let started = try bitey.video.Recording.start(
+        "build/examples/recording-$names.mp4",
+        size.x,
+        size.y,
+        bitey.video.Options { rate: RATE },
+    )
+    match move started {
+        .Ok(r) => out.push_linear(move r)
+        .Err(e) => std.sys.Stdio.eprintln(e.message())
+    }
+    out
+}
+fn finish(move all: Vec<bitey.video.Recording>, mut ui: bitey.ui.Ui) needs { std.sys.Fs, bitey.video.Encoder, std.sys.Stdio } {
+    (move all).drain_with { move r =>
+        let text = try {
+            let video = (move r).stop()?
+            "Saved ${video.path}: ${video.frames} pictures, ${bitey.ui.decimal_text(video.seconds.to_f32(), 1)} seconds"
+        } catch { e => e.message() }
+        std.sys.Stdio.eprintln(text)
+        ui.toast(text, .Info)
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit, bitey.video.Encoder } {
+    let l = show.Loop.new(
+        World.default(),
+        show.Options {
+            fly: true
+            help: "R starts and ends a video"
+            script: "5 key R down\n95 key R down"
+            ..show.solid("Recording a video")
+        },
+    )
+    let r = l.start()
+    let names: u64 = 0
+    let began: f64 = 0.0
+    let heard: u64 = 0
+    let running = Vec.new_linear<bitey.video.Recording>()
+    while l.next() {
+        let size = l.w.engine.window.now.pixels
+        if l.w.asked {
+            l.w.asked = false
+            if running.len_linear() > 0 {
+                finish(std.mem.replace(mut running, Vec.new_linear<bitey.video.Recording>()), mut l.stage.ui)
+            } else {
+                finish(std.mem.replace(mut running, begin(size, mut names)), mut l.stage.ui)
+                began = l.w.engine.time.elapsed
+                heard = 0
+            }
+        }
+        l.w.recording = running.len_linear() > 0
+        if l.w.recording {
+            let due = running[0].due(l.w.engine.time.elapsed - began)
+            if due > 0 {
+                let picture = bitey.tools.capture(
+                    mut r,
+                    l.w.engine,
+                    l.w.scene,
+                    l.stage.assets,
+                    l.stage.overlay,
+                    running[0].width,
+                    running[0].height,
+                )
+                let count = due * 48000 / RATE.to_u64()
+                try {
+                    running[0].add(picture.rgba, due)?
+                    running[0].hear(sound_of(heard, count))?
+                } catch { e => std.sys.Stdio.eprintln(e.message()) }
+                heard += count
+            }
+            l.w.frames = running[0].frames
+        }
+        l.draw(mut r)
+    }
+    finish(move running, mut l.stage.ui)
+    l.finish()
+}

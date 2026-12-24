@@ -1,0 +1,181 @@
+namespace bitey.content
+
+priv fn ldtk_read(mut r: MapReader, n: std.json.DocNode, wanted: str) fails { FormatError } {
+    let .Some(defs) = json_get(n, "defs") else { return }
+    let ids: Map<i64, u32> = Map.new()
+    if json_get(defs, "tilesets") is .Some(sets) {
+        let it = sets.elems()
+        while it.next(sets) is .Some(set) { ldtk_set(mut r, set, mut ids)? }
+    }
+    r.file.tile_size = bitey.Vec2.splat(json_real(n, "defaultGridSize", 16.0))
+    r.file.background = map_color(json_text(n, "bgColor"))
+    let .Some(levels) = json_get(n, "levels") else { return }
+    let it = levels.elems()
+    let along: f32 = 0.0
+    let layout = json_text(n, "worldLayout")
+    while it.next(levels) is .Some(level) {
+        if wanted.len() > 0 && json_text(level, "identifier") != wanted { continue }
+        let corner = bitey.Vec2 { x: json_real(level, "worldX", 0.0), y: json_real(level, "worldY", 0.0) }
+        let size = bitey.Vec2 { x: json_real(level, "pxWid", 0.0), y: json_real(level, "pxHei", 0.0) }
+        if layout == "LinearHorizontal" {
+            corner = bitey.Vec2 { x: along }
+            along += size.x
+        } else if layout == "LinearVertical" {
+            corner = bitey.Vec2 { y: along }
+            along += size.y
+        }
+        if wanted.len() > 0 { corner = bitey.Vec2 {} }
+        let outer = json_text(level, "externalRelPath")
+        if outer.len() > 0 {
+            let path = map_beside(r.from.path, outer)?
+            let bytes = map_read(mut r, path)?
+            let doc = try {
+                std.json.Doc.parse_bytes(bytes)?
+            } catch {
+                e => fail map_broken("the json of '$path' is broken: ${e.format()}")
+            }
+            ldtk_level(mut r, doc.root(), corner, size, ids)
+        } else { ldtk_level(mut r, level, corner, size, ids) }
+    }
+}
+
+priv fn ldtk_set(mut r: MapReader, n: std.json.DocNode, mut ids: Map<i64, u32>) fails { FormatError } {
+    let file = json_text(n, "relPath")
+    if file.len() == 0 { return }
+    let side = std.num.max(json_size(n, "tileGridSize", 16), 1)
+    let columns = std.num.max(json_size(n, "__cWid", 1), 1)
+    let set = TileSet {
+        name: json_text(n, "identifier"), tile_width: side, tile_height: side, columns, count: columns * std.num.min(
+            json_size(n, "__cHei", 1),
+            65536,
+        )
+        margin: json_size(n, "padding", 0), gap: json_size(n, "spacing", 0), width: json_size(n, "pxWid", 1), height: json_size(n, "pxHei", 1)
+    }
+    let path = r.from.path.clone()
+    set.image = map_picture(mut r, path, file)?
+    if json_get(n, "enumTags") is .Some(tags) {
+        let it = tags.elems()
+        while it.next(tags) is .Some(tag) {
+            let name = json_text(tag, "enumValueId")
+            let flags: u32 = match name { "Solid" | "solid" => TILE_SOLID, "Ledge" | "ledge" => TILE_LEDGE, _ => 0 }
+            let .Some(list) = json_get(tag, "tileIds") else { continue }
+            let each = list.elems()
+            while each.next(list) is .Some(id) {
+                let k = std.num.clamp(json_count(id) ?? 0, 0, 999_999).to_u32()
+                if flags != 0 {
+                    while set.traits.len() <= k.to_u64() { set.traits.push(TileTrait {}) }
+                    set.traits[k].flags = set.traits[k].flags | flags
+                }
+                let fields = MapFields {}
+                if set.fields.get_view(k) is .Some(known) { fields = known.to_owned() }
+                fields.all.push(MapField { name: name.clone(), value: .Flag(true) })
+                set.fields.insert(k, move fields)
+            }
+        }
+    }
+    ids.insert(json_whole(n, "uid", 0), r.file.sets.len().to_u32())
+    r.file.sets.push(move set)
+}
+
+priv fn ldtk_fields(n: std.json.DocNode) -> MapFields {
+    let out = MapFields {}
+    let .Some(list) = json_get(n, "fieldInstances") else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(f) {
+        let value = map_plain(json_get(f, "__value"))
+        if json_text(f, "__type") == "Color" { if value is .Text(text) { if map_color(text) is .Some(c) { value = .Color(c) } } }
+        out.all.push(MapField { name: json_text(f, "__identifier"), value: move value })
+    }
+    out
+}
+
+priv fn ldtk_level(mut r: MapReader, level: std.json.DocNode, corner: bitey.Vec2, size: bitey.Vec2, ids: Map<i64, u32>) {
+    let name = json_text(level, "identifier")
+    let .Some(list) = json_get(level, "layerInstances") else { return }
+    let count = list.len()
+    let origin = bitey.Vec2 { x: corner.x, y: -corner.y - size.y }
+    if r.file.layers.len() == 0 { r.file.fields = ldtk_fields(level) }
+    for back in 0..count {
+        let .Some(n) = list.at(count - 1 - back) else { continue }
+        let side = std.num.max(json_real(n, "__gridSize", 16.0), 1.0)
+        let tall = json_real(n, "__cHei", 0.0) * side
+        let layer = MapLayer {
+            name: json_text(n, "__identifier"), kind: json_text(n, "__type"), group: name.clone(), visible: json_flag(n, "visible", true)
+            color: bitey.Color { a: json_real(n, "__opacity", 1.0) }, tile_size: bitey.Vec2.splat(side)
+            offset: bitey.Vec2 {
+                x: origin.x + json_real(n, "__pxTotalOffsetX", 0.0)
+                y: origin.y + size.y - tall - json_real(n, "__pxTotalOffsetY", 0.0)
+            }
+        }
+        let rows = json_place(n, "__cHei")
+        let set = ids.lookup(json_whole(n, "__tilesetDefUid", -1))
+        for key in ["autoLayerTiles", "gridTiles"] { ldtk_tiles(r, n, key, set, side, rows, mut layer) }
+        ldtk_marks(n, rows, mut layer)
+        ldtk_things(n, tall, mut layer)
+        r.file.layers.push(move layer)
+    }
+}
+
+priv fn ldtk_tiles(r: MapReader, n: std.json.DocNode, key: str, set: Option<u32>, side: f32, rows: i32, mut layer: MapLayer) {
+    let .Some(list) = json_get(n, key) else { return }
+    let .Some(k) = set else { return }
+    let taken: Map<bitey.IVec2, u32> = Map.new()
+    let base = layer.tiles.len()
+    let it = list.elems()
+    while it.next(list) is .Some(t) {
+        let .Some(px) = json_get(t, "px") else { continue }
+        let x = ldtk_at(px, 0)
+        let y = ldtk_at(px, 1)
+        let at = bitey.IVec2 { x: (x / side).floor().to_i32(), y: rows - 1 - (y / side).floor().to_i32() }
+        let rest = bitey.Vec2 { x: x - (x / side).floor() * side, y: (y / side).floor() * side - y }
+        let flips = json_size(t, "f", 0)
+        let word = (json_size(t, "t", 0) + 1) & TILE_INDEX
+        if flips & 1 != 0 { word = word | TILE_FLIP_X }
+        if flips & 2 != 0 { word = word | TILE_FLIP_Y }
+        let depth = taken.lookup(at) ?? 0
+        taken.insert(at, depth + 1)
+        let seen: u32 = 0
+        let found = for g in base..layer.tiles.len() {
+            if layer.tiles[g].offset != rest { continue }
+            if seen == depth {
+                layer.tiles[g].cells.push(MapCell { at, word })
+                break true
+            }
+            seen += 1
+        } else { false }
+        if !found { layer.tiles.push(MapCells { set: k, offset: rest, cells: [MapCell { at, word }] }) }
+    }
+}
+
+priv fn ldtk_at(n: std.json.DocNode, k: u64) -> f32 {
+    let .Some(found) = n.at(k) else { return 0.0 }
+    std.num.clamp(json_number(found) ?? 0.0, -1.0e9, 1.0e9).to_f32()
+}
+
+priv fn ldtk_marks(n: std.json.DocNode, rows: i32, mut layer: MapLayer) {
+    let .Some(list) = json_get(n, "intGridCsv") else { return }
+    let wide = std.num.max(json_place(n, "__cWid"), 1)
+    let k: i32 = 0
+    let it = list.elems()
+    while it.next(list) is .Some(v) {
+        let value = std.num.clamp(json_count(v) ?? 0, -2_000_000_000, 2_000_000_000).to_i32()
+        if value != 0 { layer.marks.push(MapMark { at: bitey.IVec2 { x: k % wide, y: rows - 1 - k / wide }, value }) }
+        k += 1
+    }
+}
+
+priv fn ldtk_things(n: std.json.DocNode, tall: f32, mut layer: MapLayer) {
+    let .Some(list) = json_get(n, "entityInstances") else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(o) {
+        let .Some(px) = json_get(o, "px") else { continue }
+        let size = bitey.Vec2 { x: json_real(o, "width", 0.0), y: json_real(o, "height", 0.0) }
+        let pivot = bitey.Vec2 {}
+        if json_get(o, "__pivot") is .Some(p) { pivot = bitey.Vec2 { x: ldtk_at(p, 0), y: ldtk_at(p, 1) } }
+        let corner = bitey.Vec2 { x: ldtk_at(px, 0) - pivot.x * size.x, y: ldtk_at(px, 1) - pivot.y * size.y }
+        layer.things.push(MapThing {
+            id: layer.things.len().to_u32() + 1, name: json_text(o, "__identifier"), kind: json_text(o, "__identifier")
+            at: bitey.Vec2 { x: corner.x, y: tall - corner.y }, size, fields: ldtk_fields(o)
+        })
+    }
+}

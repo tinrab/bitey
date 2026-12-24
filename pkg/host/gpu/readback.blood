@@ -1,0 +1,137 @@
+namespace bitey.host
+
+priv struct GpuAsk {
+    id: bitey.gpu.ReadId
+    mapping: webgpu.Mapping
+    buffer: webgpu.Buffer
+    first: u64
+    size: u64
+    wide: u64
+    rows: u64
+}
+pub struct GpuAsks { waiting: Vec<GpuAsk> = [], count: u32 = 0 }
+
+fn GpuAsks.stop(mut a: GpuAsks, device: webgpu.Device) needs { webgpu.Live } {
+    for ask in a.waiting {
+        if !ask.mapping.done() { let _ = webgpu.Api.device_poll(device, 1, .None) }
+        if ask.mapping.done() { let _ = ask.mapping.finish() }
+        webgpu.Api.buffer_release(ask.buffer)
+    }
+    a.waiting.clear()
+}
+
+priv fn Rig.next_ask(mut r: Rig) -> bitey.gpu.ReadId {
+    r.asks.count = if r.asks.count == std.u32.MAX { 1 } else { r.asks.count + 1 }
+    bitey.gpu.ReadId { index: r.asks.count }
+}
+
+priv fn Rig.ask(
+    mut r: Rig,
+    first: u64,
+    size: u64,
+    wide: u64,
+    rows: u64,
+    record: (webgpu.CommandEncoder, webgpu.Buffer) -> (),
+) -> bitey.gpu.ReadId needs { webgpu.Live } {
+    let id = r.next_ask()
+    let before = r.errors.head().count
+    let usage = webgpu.BufferUsage { bits: webgpu.BufferUsage.MapRead.bits | webgpu.BufferUsage.CopyDst.bits }
+    let whole = wide * rows
+    let .Some(buffer) = webgpu.Api.device_create_buffer(r.device, webgpu.BufferDescriptor { usage, size: whole }) else { return id }
+    let .Some(encoder) = webgpu.Api.device_create_command_encoder(r.device, .None) else {
+        webgpu.Api.buffer_release(buffer)
+        return id
+    }
+    record(encoder, buffer)
+    r.finish(encoder, before)
+    if r.errors.head().count != before {
+        webgpu.Api.buffer_release(buffer)
+        return id
+    }
+    r.asks.waiting.push(GpuAsk { id, mapping: webgpu.map_start(buffer, whole), buffer, first, size, wide, rows })
+    id
+}
+
+priv fn GpuAsk.cut(a: GpuAsk, move bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() < a.wide * a.rows { return [] }
+    if a.first == 0 && a.size == a.wide { return bytes }
+    if a.rows == 1 { return bytes.slice(a.first, a.first + a.size) }
+    let out: Vec<u8> = Vec.filled(a.size * a.rows, 0)
+    for y in 0..a.rows { out.copy_from_slice(y * a.size, bytes, y * a.wide, a.size) }
+    out
+}
+
+fn Rig.answer(mut r: Rig, id: bitey.gpu.ReadId) -> Option<Vec<u8>> needs { webgpu.Live } {
+    let at = r.asks.waiting.len()
+    for k in 0..r.asks.waiting.len() { if r.asks.waiting[k].id == id { at = k } }
+    if at == r.asks.waiting.len() { return .Some([]) }
+    if !r.asks.waiting[at].mapping.done() { let _ = webgpu.Api.device_poll(r.device, 0, .None) }
+    if !r.asks.waiting[at].mapping.done() { return .None }
+    let .Some(ask) = r.asks.waiting.try_remove(at) else { return .Some([]) }
+    let bytes = ask.mapping.finish()
+    webgpu.Api.buffer_release(ask.buffer)
+    .Some(ask.cut(move bytes))
+}
+
+priv fn Rig.wait_for(mut r: Rig, id: bitey.gpu.ReadId) -> Vec<u8> needs { webgpu.Live } {
+    loop {
+        if r.answer(id) is .Some(bytes) { return move bytes }
+        let _ = webgpu.Api.device_poll(r.device, 1, .None)
+    }
+}
+
+fn Rig.ask_buffer(mut r: Rig, id: bitey.gpu.BufferId, offset: u64, size: u64) -> bitey.gpu.ReadId needs { webgpu.Live } {
+    if !r.open || r.lost() || size == 0 { return r.next_ask() }
+    let .Some(from) = r.raw_buffer(id, "a read") else { return r.next_ask() }
+    let whole = r.buffers.rows[id.index].size
+    if offset > whole || size > whole - offset {
+        r.note("a read of $size bytes at $offset from a buffer of $whole")
+        return r.next_ask()
+    }
+    let start = offset / 4 * 4
+    let end = (offset + size + 3) / 4 * 4
+    r.ask(offset - start, size, end - start, 1) { encoder, back =>
+        webgpu.Api.command_encoder_copy_buffer_to_buffer(encoder, from, start, back, 0, end - start)
+    }
+}
+
+fn Rig.read_buffer(mut r: Rig, id: bitey.gpu.BufferId, offset: u64, size: u64) -> Vec<u8> needs { webgpu.Live } {
+    let asked = r.ask_buffer(id, offset, size)
+    r.wait_for(asked)
+}
+
+fn Rig.ask_texture(mut r: Rig, id: bitey.gpu.TextureId, mip: u32, layer: u32) -> bitey.gpu.ReadId needs { webgpu.Live } {
+    if !r.open || r.lost() { return r.next_ask() }
+    if !r.textures.has(id) {
+        r.note("a read of a stale texture")
+        return r.next_ask()
+    }
+    let mips = r.textures.rows[id.index].mips
+    if mip >= mips {
+        r.note("a read of mip $mip from a texture of $mips")
+        return r.next_ask()
+    }
+    let format = r.textures.rows[id.index].format
+    let (across, down) = format.block()
+    let columns = (std.num.max(r.textures.rows[id.index].width >> mip, 1) + across - 1) / across
+    let rows = (std.num.max(r.textures.rows[id.index].height >> mip, 1) + down - 1) / down
+    let tight = columns * format.bytes_per_block()
+    let wide = (tight + 255) / 256 * 256
+    let texture = r.textures.rows[id.index].raw
+    r.ask(0, tight.to_u64(), wide.to_u64(), rows.to_u64()) { encoder, back =>
+        webgpu.Api.command_encoder_copy_texture_to_buffer(
+            encoder
+            webgpu.TexelCopyTextureInfo { texture, mip_level: mip, origin: webgpu.Origin3D { z: layer }, aspect: webgpu.TextureAspect.All }
+            webgpu.TexelCopyBufferInfo {
+                layout: webgpu.TexelCopyBufferLayout { offset: 0, bytes_per_row: wide, rows_per_image: rows }
+                buffer: back
+            }
+            webgpu.Extent3D { width: columns * across, height: rows * down, depth_or_array_layers: 1 }
+        )
+    }
+}
+
+fn Rig.read_texture(mut r: Rig, id: bitey.gpu.TextureId, mip: u32, layer: u32) -> Vec<u8> needs { webgpu.Live } {
+    let asked = r.ask_texture(id, mip, layer)
+    r.wait_for(asked)
+}

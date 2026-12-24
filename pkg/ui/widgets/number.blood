@@ -1,0 +1,156 @@
+namespace bitey.ui
+
+const REFUSED_FOR: f64 = 2.0
+
+pub struct NumberOptions { pub w: Len = .Fill(1.0), pub label: str = "", pub tint: Option<u32> = .None }
+
+pub fn Ui.number_field<T: Number>(mut u: Ui, key: u64, mut value: T, range: Range, o: NumberOptions = NumberOptions {}) {
+    let v = Number.widened<T>(value)
+    let changed = number_edit(mut u, key, mut v, range, o)
+    u.keep.changed = changed && number_put<T>(mut value, v)
+}
+
+pub fn Ui.vector_field(mut u: Ui, key: u64, mut value: bitey.Vec3, range: Range, w: Len = .Fill(1.0)) {
+    let theme = u.theme
+    let _ = ui_open(mut u, key, .Row, Box { w, gap: theme.gap * 0.5, align: .Center }, 0)
+    u.number_field(1, mut value.x, range, label: "X", tint: .Some(0xFF5A5AE6))
+    let changed = u.keep.changed
+    u.number_field(2, mut value.y, range, label: "Y", tint: .Some(0xFF5CB86A))
+    changed = changed || u.keep.changed
+    u.number_field(3, mut value.z, range, label: "Z", tint: .Some(0xFFE68C4A))
+    changed = changed || u.keep.changed
+    u.end()
+    u.keep.changed = changed
+}
+
+priv fn number_shown(v: f64, digits: u32, unit: Unit, own: [OwnUnit]) -> str {
+    let out = decimal_wide(v, digits)
+    out.push(unit_text(unit, own))
+    out
+}
+
+priv fn number_refuse(mut u: Ui, id: Id, text: str) {
+    u.keep.number_bad = id
+    u.keep.number_bad_at = u.now
+    u.keep.number_bad_text = text.clone()
+}
+
+priv fn number_edit(mut u: Ui, key: u64, mut value: f64, range: Range, look: NumberOptions) -> bool {
+    let mirrored = u.straight()
+    let changed = number_straight(mut u, key, mut value, range, look)
+    u.mirrored = mirrored
+    changed
+}
+
+priv fn number_straight(mut u: Ui, key: u64, mut value: f64, range: Range, look: NumberOptions) -> bool {
+    let id = u.id(key)
+    let w = look.w
+    let before = value
+    let scale = unit_scale(range.unit, u.keep.units)
+    let shown = value * scale
+    if u.keep.number_id == id && !u.is_off() {
+        let live = u.focus == id
+        let text = std.mem.take(mut u.keep.number_text)
+        let bad = u.keep.number_bad == id && u.keep.number_bad_text == text
+        let e = if live { field_edit(mut u, key, mut text, FieldOptions { w, keep_focus: true, most: 80, bad }) } else { Entered {} }
+        if live && !e.submitted && !e.cancelled {
+            u.keep.number_text = text
+            return false
+        }
+        if !e.cancelled && text != u.keep.number_from {
+            let read = number_read(text, shown, range.unit, u.keep.units)
+            if read is .Some(v) { value = range.typed(v) / scale } else if text.trim().len() > 0 {
+                number_refuse(mut u, id, text)
+                if live {
+                    u.keep.number_text = text
+                    return false
+                }
+            }
+        }
+        u.keep.number_id = Id.NONE
+        if live {
+            u.keep.number_bad = Id.NONE
+            u.keep.edit_id = Id.NONE
+            return value != before
+        }
+        shown = value * scale
+    }
+    let theme = u.theme
+    let labelled = look.label.len() > 0
+    let t = press_open(
+        mut u,
+        key,
+        .Row,
+        Box {
+            w
+            h: .Fixed(theme.control)
+            min_w: theme.control
+            look: theme.skin.field
+            align: .Center
+            gap: 2.0
+        }.pad(theme.pad * 0.6, 0.0),
+        Flags.GRAB,
+    )
+    if t.hot || t.held { u.shape = .ResizeX }
+    if t.pressed { raw_start(mut u, id, shown) }
+    let next = shown
+    if t.held && t.dragging {
+        let fine: f64 = if u.mods.shift { 0.1 } else { 1.0 }
+        let speed = if range.is_free() { range.nudge() * 0.25 } else { std.f64.max((range.high() - range.low()) / 300.0, 0.0) }
+        let raw = raw_add(mut u, id, t.drag.x.to_f64() * speed * fine, shown)
+        next = range.snap(range.softened(raw, shown))
+    }
+    u.claim(t.id, Claims { bits: CLAIM_JUMPS | CLAIM_DRAG_X | if u.steering() { CLAIM_SIDES } else { CLAIM_ARROWS } })
+    if t.focused { let _ = range_keys(mut u, range, mut next) }
+    if u.wished_number(id) is .Some(v) { next = range.typed(v) }
+    if next != shown {
+        value = next / scale
+        shown = next
+    }
+    describe_range(mut u, id, .Number, shown, range, false)
+    let faint = theme.skin.mark_faint
+    if labelled {
+        u.text(look.label, bitey.text.Style { color: look.tint ?? theme.palette.muted, ..theme.body() })
+    } else if t.over {
+        u.mark(.Left, 12.0 * theme.grow, faint)
+    }
+    if u.keep.number_bad == id && u.now - u.keep.number_bad_at < REFUSED_FOR {
+        let refused = u.keep.number_bad_text.clone()
+        u.text(refused, bitey.text.Style { color: theme.palette.danger, ..theme.body().aligned(.Center).cut() }, FILL)
+        u.moving = true
+    } else {
+        let words = number_shown(shown, range.digits, range.unit, u.keep.units)
+        u.text(words, theme.body().aligned(if labelled { .End } else { .Center }), FILL)
+    }
+    if t.over && !labelled { u.mark(.Right, 12.0 * theme.grow, faint) }
+    u.end()
+    if t.clicked && !t.dragging {
+        u.keep.number_id = id
+        u.keep.number_text = number_plain(shown, range.digits)
+        u.keep.number_from = u.keep.number_text.clone()
+        u.keep.number_bad = Id.NONE
+        u.keep.edit_id = Id.NONE
+        u.set_focus(id)
+    }
+    value != before
+}
+
+priv fn number_plain(v: f64, digits: u32) -> str {
+    let text = decimal_wide(v, digits)
+    if digits == 0 || !text.contains(".") { return text }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && text.byte(end - 1) == '.' { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn raw_start(mut u: Ui, id: Id, value: f64) {
+    u.keep.raw_id = id
+    u.keep.raw = value
+}
+
+priv fn raw_add(mut u: Ui, id: Id, by: f64, value: f64) -> f64 {
+    if u.keep.raw_id != id { raw_start(mut u, id, value) }
+    u.keep.raw += by
+    u.keep.raw
+}

@@ -1,0 +1,57 @@
+namespace inspector.remote_inspector
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub tools: Tools
+}
+pub struct Tools { pub inspector: bitey.tools.Inspector = bitey.tools.Inspector {} }
+impl Default for Tools { fn default() -> Tools { Tools {} } }
+impl show.Example for World {
+    fn ui(mut w: World, mut s: show.Stage) { w.tools.inspector.show_far(mut s.ui, w.engine.input) }
+}
+
+priv fn look_at(port: u16) -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let l = show.Loop.new(
+        World.default(),
+        show.Options { escape: false, assets: "examples/inspector/assets", ..show.screen("Remote inspector") },
+    )
+    let r = l.start()
+    let line = bitey.tools.FarLine.new(port, "")
+    while l.next() {
+        line.poll(mut l.w.tools.inspector, l.stage.ui)
+        l.w.tools.inspector.exchange(mut l.stage.assets)
+        l.draw(mut r)
+    }
+    (move line).close()
+    l.finish()
+}
+
+priv fn host(ports: std.sync.Channel<u16>, done: std.sync.Latch) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let link = bitey.tools.Remote.open(bitey.tools.RemoteOptions { port: 0 }) catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        std.sync.Channel.close(ports)
+        return
+    } }
+    let (w, shop) = (remote.server.World.furnished(), remote.server.Shop.default())
+    let _ = ports.send(link.port)
+    while !done.try_wait() { let _ = remote.server.frame(mut w, mut link, mut shop) }
+    (move link).close()
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let args = std.os.args()
+    let given = if args.len() > 1 { std.num.parse_u64(args[args.len() - 1]) ?? 0 } else { 0 }
+    if !show.takes_picture() && given > 0 && given < 65536 { return look_at(given.to_u16()) }
+    let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    let result: u8 = 1
+    let done = std.sync.Latch.new(1)
+    scope {
+        let far = fork { host(ports, done) }
+        result = try { look_at(ports.recv()?) } catch { std.sync.ChannelClosed { .. } => 1 }
+        done.count_down()
+        std.tasks.Task.join_ok(move far)
+    }
+    std.sync.Channel.release(move ports)
+    result
+}

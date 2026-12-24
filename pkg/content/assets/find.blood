@@ -1,0 +1,110 @@
+namespace bitey.content
+
+priv enum Look { Here(Vec<u8>), Absent, Later, Broken(str) }
+
+priv fn asset_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "file not found"
+        .Denied => "no permission to read the file"
+        .IsDir => "the path is a folder"
+        .TimedOut => "the file took too long to arrive"
+        _ => "the file could not be read"
+    }
+}
+priv fn asset_stamp(file: str) -> Stamp needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.stat(file)?
+        Stamp { file: file.clone(), modified: s.modified.ns, len: s.len }
+    } catch { std.sys.IoError { .. } => Stamp { file: file.clone() } }
+}
+priv fn file_look(file: str) -> Look needs { std.sys.Fs } {
+    try { Look.Here(std.sys.Fs.read(file)?) } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound | .NotDir => .Absent
+            .WouldBlock => .Later
+            _ => .Broken(if is_far(file) && path.len() > file.len() { path.clone() } else { asset_reason(kind) })
+        }
+    }
+}
+
+priv fn prepared_name(kind: Kind, inner: str) -> str {
+    match kind {
+        .Image => "@image/$inner"
+        .Model => "@model/$inner"
+        .Sound => "@sound/$inner"
+        _ => ""
+    }
+}
+
+priv fn job_has(j: Job, path: str) -> bool { j.found.any { f => f.path == path } }
+priv fn job_place(j: Job, path: str) -> u64 {
+    for i in 0..j.found.len() { if j.found[i].path == path { return i } }
+    std.u64.MAX
+}
+
+priv fn job_find(mut j: Job, path: str, wants: Kind, near: bool) -> bool needs { std.sys.Fs } {
+    if job_has(j, path) { return true }
+    for h in j.request.held {
+        if h.path != path { continue }
+        j.found.push(Found { path: path.clone(), there: true, bytes: h.bytes.clone() })
+        return true
+    }
+    let inner = inside_of(path)
+    let out = Found { path: path.clone(), why: "file not found" }
+    let k = j.request.folders.len()
+    while k > 0 && !out.there {
+        k -= 1
+        let folder = j.request.folders[k].clone()
+        if is_pack(folder) {
+            out.stamps.push(asset_stamp(folder))
+            let ready = prepared_name(wants, inner)
+            if ready.len() > 0 && pack_read(folder, ready) is .Some(bytes) {
+                out.bytes = bytes.clone()
+                out.there = true
+                out.prepared = true
+            } else if pack_read(folder, inner) is .Some(bytes) {
+                out.bytes = bytes.clone()
+                out.there = true
+            }
+            continue
+        }
+        if is_far(folder) && near { continue }
+        let file = std.path.join(folder, inner)
+        if !is_far(folder) { out.stamps.push(asset_stamp(file)) }
+        match move file_look(file) {
+            .Here(bytes) => {
+                out.bytes = move bytes
+                out.there = true
+            }
+            .Absent => {}
+            .Later => {
+                j.far = true
+                return false
+            }
+            .Broken(why) => {
+                out.why = why.clone()
+                break
+            }
+        }
+    }
+    j.found.push(move out)
+    true
+}
+
+@derive(Copy) priv enum Fetched { Nothing, All, Later }
+priv fn job_fetch(mut j: Job, mut r: Reader) -> Fetched needs { std.sys.Fs } {
+    j.found = std.mem.take(mut r.found)
+    if r.wanted.len() == 0 { return .Nothing }
+    let out: Fetched = .All
+    for one in r.wanted { if !job_find(mut j, one, .Text, false) { out = .Later } }
+    out
+}
+priv fn job_reader(mut j: Job, own: u64, settings: str) -> Reader {
+    Reader { path: j.request.path.clone(), settings: settings.clone(), found: std.mem.take(mut j.found), own }
+}
+
+priv fn job_stamps(j: Job) -> Vec<Stamp> {
+    let out: Vec<Stamp> = []
+    for f in j.found { for s in f.stamps { if !out.any({ o => o.file == s.file }) { out.push(s.clone()) } } }
+    out
+}

@@ -1,0 +1,105 @@
+namespace bitey.content
+
+priv fn image_is_tga(bytes: [u8], path: str) -> bool {
+    if bytes.len() < 18 || bytes[1] > 1 || !(bytes[2] is (1 | 2 | 3 | 9 | 10 | 11)) { return false }
+    if !(bytes[16] is (8 | 15 | 16 | 24 | 32)) || std.bytes.load_u16_le(bytes, 12) == 0 || std.bytes.load_u16_le(bytes, 14) == 0 {
+        return false
+    }
+    let mapped = bytes[2] == 1 || bytes[2] == 9
+    mapped == (bytes[1] == 1) || path.ends_with(".tga")
+}
+
+priv fn tga_color(data: [u8], bits: u32, gray: bool) -> [u8; 4] {
+    match bits {
+        8 => [data[0], data[0], data[0], 255]
+        15 | 16 => {
+            if gray { return [data[0], data[0], data[0], data[1]] }
+            let word = std.bytes.load_u16_le(data, 0).to_u32()
+            [
+                block_wide(word >> 10 & 31, 5).to_u8(),
+                block_wide(word >> 5 & 31, 5).to_u8(),
+                block_wide(word & 31, 5).to_u8(),
+                if bits == 16 && word >> 15 == 0 { 0 } else { 255 },
+            ]
+        }
+        24 => [data[2], data[1], data[0], 255]
+        _ => [data[2], data[1], data[0], data[3]]
+    }
+}
+
+priv fn image_decode_tga(bytes: [u8], path: str) -> Image fails { Image.Error, ImageBroken } {
+    let kind = bytes[2].to_u32() & 7
+    let packed = bytes[2] >= 8
+    let width = file_u16(bytes, 12)?
+    let height = file_u16(bytes, 14)?
+    let bits = bytes[16].to_u32()
+    let how = bytes[17].to_u32()
+    image_check_size(path, .Rgba8Srgb, width, height, 1, 1)?
+    let first = file_u16(bytes, 3)?
+    let entries = file_u16(bytes, 5)?
+    let entry_bits = bytes[7].to_u32()
+    let map_at = 18 + bytes[0].to_u64()
+    let entry = ((entry_bits + 7) / 8).to_u64()
+    let map: [u8] = []
+    if bytes[1] == 1 {
+        if !(entry_bits is (15 | 16 | 24 | 32)) { fail ImageBroken {} }
+        map = file_part(bytes, map_at, entry * entries.to_u64())?
+    }
+    let size = ((bits + 7) / 8).to_u64()
+    let at = map_at + map.len()
+    let count = width.to_u64() * height.to_u64()
+    let raw: Vec<u8> = Vec.with_capacity(std.num.min<u64>(count * size, bytes.len() * 128))
+    if packed {
+        while raw.len() < count * size {
+            let code = file_u8(bytes, at)?
+            at += 1
+            let run = std.num.min<u64>((code & 127).to_u64() + 1, count - raw.len() / size)
+            if code >= 128 {
+                let texel = file_part(bytes, at, size)?
+                for _ in 0..run { raw.push_bytes(texel) }
+                at += size
+            } else {
+                raw.push_bytes(file_part(bytes, at, run * size)?)
+                at += run * size
+            }
+        }
+    } else {
+        raw.push_bytes(file_part(bytes, at, count * size)?)
+    }
+    let out = std.Vec.zeroed_u8(count * 4)
+    let clear = true
+    let stated = if kind == 1 { entry_bits == 32 } else { bits == 32 || kind == 3 && bits == 16 || bits == 16 && how & 15 > 0 }
+    for y in 0..height.to_u64() {
+        let row = if how & 32 != 0 { y } else { height.to_u64() - 1 - y }
+        for x in 0..width.to_u64() {
+            let column = if how & 16 != 0 { width.to_u64() - 1 - x } else { x }
+            let from = (y * width.to_u64() + x) * size
+            let color: [u8; 4] = [0; 4]
+            if kind == 1 {
+                let index = if size == 2 { std.bytes.load_u16_le(raw.view_of(), from).to_u32() } else { raw[from].to_u32() }
+                if index < first || index - first >= entries || map.is_empty() { fail ImageBroken {} }
+                let place = (index - first).to_u64() * entry
+                color = tga_color(map[place..place + entry], entry_bits, false)
+            } else {
+                color = tga_color(raw.view_of()[from..from + size], bits, kind == 3)
+            }
+            if !stated { color[3] = 255 }
+            if color[3] != 0 { clear = false }
+            for c in 0..4u64 { out[(row * width.to_u64() + column) * 4 + c] = color[c] }
+        }
+    }
+    if clear { for i in 0..count { out[i * 4 + 3] = 255 } }
+    Image { width, height, bytes: move out }
+}
+
+priv fn image_encode_tga(rgba: [u8], width: u32, height: u32) -> Vec<u8> {
+    if width > 65535 || height > 65535 { return [] }
+    let out = std.bytes.Bytes.with_capacity(rgba.len() + 18)
+    for k in 0u64..12 { out.push_byte(if k == 2 { 2 } else { 0 }) }
+    out.push_u16_le(width.to_u16())
+    out.push_u16_le(height.to_u16())
+    out.push_byte(32)
+    out.push_byte(0x28)
+    for k in 0..rgba.len() / 4 { for part in [2u64, 1, 0, 3] { out.push_byte(rgba[k * 4 + part]) } }
+    out.into_vec()
+}

@@ -1,0 +1,142 @@
+namespace bitey.render
+
+pub fn Core.begin_uploads(mut c: Core, most: u64) {
+    c.uploads.most = most
+    c.uploads.left = if most == 0 { std.u64.MAX } else { most }
+    c.uploads.waits = 0
+}
+pub fn Core.may_send(c: Core, size: u64) -> bool { size <= c.uploads.left || c.uploads.left == c.uploads.most }
+pub fn Core.spend(mut c: Core, size: u64) { if c.uploads.most > 0 { c.uploads.left = c.uploads.left.saturating_sub(size) } }
+
+priv fn create_image(
+    label: str,
+    source: bitey.content.Image,
+    format: bitey.gpu.Format,
+    target: bool,
+) -> bitey.gpu.TextureId needs { bitey.gpu.Gpu } {
+    let deep = source.depth > 1
+    let layers = if deep { source.depth } else { std.num.max(source.layers, 1) }
+    bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc {
+        label: label.clone()
+        width: source.width
+        height: source.height
+        layers
+        mips: std.num.max(source.mips, 1)
+        format
+        shape: if deep { .D3 } else if source.cube { .Cube } else if layers > 1 { .D2Array } else { .D2 }
+        usage: bitey.gpu.TextureUsage { sampled: true, copied: true, target }
+    })
+}
+priv fn image_slices(source: bitey.content.Image, mip: u32) -> u32 {
+    if source.depth > 1 { bitey.gpu.level_size(source.depth, mip) } else { std.num.max(source.layers, 1) }
+}
+priv fn write_whole_image(id: bitey.gpu.TextureId, source: bitey.content.Image) needs { bitey.gpu.Gpu } {
+    for mip in 0..std.num.max(source.mips, 1) {
+        let width = bitey.gpu.level_size(source.width, mip)
+        let height = bitey.gpu.level_size(source.height, mip)
+        for layer in 0..image_slices(source, mip) {
+            bitey.gpu.Gpu.write_texture(id, bitey.gpu.TextureRegion { mip, layer, width, height }, source.layer_bytes(mip, layer))
+        }
+    }
+}
+
+pub fn Core.send_image(
+    mut c: Core,
+    now: Arriving,
+    label: str,
+    source: bitey.content.Image,
+    format: bitey.gpu.Format,
+    target: bool,
+) -> Option<bitey.gpu.TextureId> needs { bitey.gpu.Gpu } {
+    let at = c.uploads.arriving.len()
+    for k in 0..c.uploads.arriving.len() { if c.uploads.arriving[k].image == now.image { at = k } }
+    if at < c.uploads.arriving.len()
+        && (target || c.uploads.arriving[at].generation != now.generation || c.uploads.arriving[at].version != now.version) {
+        c.uploads.arriving[at].texture.release()
+        c.drop_arriving(at)
+        at = c.uploads.arriving.len()
+    }
+    let size = source.bytes.len()
+    if at == c.uploads.arriving.len() {
+        if target || size <= c.uploads.left {
+            c.spend(size)
+            let id = create_image(label, source, format, target)
+            write_whole_image(id, source)
+            return .Some(id)
+        }
+        if c.uploads.left == 0 { return .None }
+        c.uploads.arriving.push(Arriving { texture: create_image(label, source, format, false), ..now })
+    }
+    while c.uploads.left > 0 {
+        let a = c.uploads.arriving[at]
+        if a.mip >= std.num.max(source.mips, 1) {
+            c.drop_arriving(at)
+            return .Some(a.texture)
+        }
+        let width = bitey.gpu.level_size(source.width, a.mip)
+        let height = bitey.gpu.level_size(source.height, a.mip)
+        let block = source.format.block().1
+        let line = std.num.max(source.format.row_bytes(width), 1)
+        let bytes = source.layer_bytes(a.mip, a.layer)
+        let rows = (bytes.len() / line).to_u32()
+        let count = std.num.min(std.num.max(c.uploads.left / line, 1), (rows - a.row).to_u64()).to_u32()
+        let from = a.row.to_u64() * line
+        let top = a.row * block
+        let tall = std.num.min(count * block, height - top)
+        bitey.gpu.Gpu.write_texture(
+            a.texture,
+            bitey.gpu.TextureRegion { mip: a.mip, layer: a.layer, y: top, width, height: tall },
+            bytes[from..from + count.to_u64() * line],
+        )
+        c.spend(count.to_u64() * line)
+        c.uploads.arriving[at].row = a.row + count
+        if c.uploads.arriving[at].row < rows { continue }
+        c.uploads.arriving[at].row = 0
+        c.uploads.arriving[at].layer = a.layer + 1
+        if c.uploads.arriving[at].layer < image_slices(source, a.mip) { continue }
+        c.uploads.arriving[at].layer = 0
+        c.uploads.arriving[at].mip = a.mip + 1
+    }
+    let done = c.uploads.arriving[at]
+    if done.mip < std.num.max(source.mips, 1) { return .None }
+    c.drop_arriving(at)
+    .Some(done.texture)
+}
+pub fn Core.drop_arriving(mut c: Core, at: u64) {
+    let last = c.uploads.arriving.len() - 1
+    c.uploads.arriving[at] = c.uploads.arriving[last]
+    c.uploads.arriving.truncate(last)
+}
+pub fn Core.forget_arriving(mut c: Core, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    let k = c.uploads.arriving.len()
+    while k > 0 {
+        k -= 1
+        let a = c.uploads.arriving[k]
+        if a.image < assets.images.items.len() && assets.images.items[a.image].generation == a.generation { continue }
+        a.texture.release()
+        c.drop_arriving(k)
+    }
+}
+
+pub fn Renderer.uploads_waiting(r: Renderer) -> u64 { r.core.uploads.waits }
+
+pub fn Renderer.release_copies(mut r: Renderer, mut assets: bitey.content.World) -> u64 {
+    let freed: u64 = 0
+    for l in r.core.uploads.landed {
+        freed += if l.mesh {
+            assets.strip_mesh(bitey.Handle { index: l.index, generation: l.generation }, l.version)
+        } else {
+            assets.strip_image(bitey.Handle { index: l.index, generation: l.generation }, l.version)
+        }
+    }
+    r.core.uploads.landed.clear()
+    for l in r.core.uploads.lacking {
+        if l.mesh {
+            assets.restore_mesh(bitey.Handle { index: l.index, generation: l.generation }, l.version)
+        } else {
+            assets.restore_image(bitey.Handle { index: l.index, generation: l.generation }, l.version)
+        }
+    }
+    r.core.uploads.lacking.clear()
+    freed
+}

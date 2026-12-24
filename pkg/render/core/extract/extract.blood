@@ -1,0 +1,344 @@
+namespace bitey.render
+
+pub struct Tracking {
+    pub meshes: bitey.Seen<MeshInstance> = bitey.Seen {}
+    pub globals: bitey.Seen<bitey.GlobalTransform> = bitey.Seen {}
+    pub before: bitey.Seen<bitey.PreviousTransform> = bitey.Seen {}
+    pub visibility: bitey.Seen<Visibility> = bitey.Seen {}
+    pub ranges: bitey.Seen<VisibleRange> = bitey.Seen {}
+    pub wireframes: bitey.Seen<Wireframe> = bitey.Seen {}
+    pub asleep: bitey.Seen<bitey.Asleep> = bitey.Seen {}
+    pub moving: Vec<u64> = []
+    pub assets: Vec<u64> = []
+    pub materials: Vec<u64> = []
+    pub ordered: u32 = 0
+}
+
+
+pub fn extract(mut frame: Frame, engine: bitey.engine.World, scene: World, assets: bitey.content.World) {
+    frame.time = engine.time
+    frame.shift = engine.origin.between(engine.origin.cell, frame.origin)
+    frame.origin = engine.origin.cell
+    frame.whole = engine.origin.at()
+    frame.pattern = pattern_origin(frame.whole, engine.origin.size)
+    frame.settings = scene.settings.clone()
+    let size = if frame.size.x > 0 && frame.size.y > 0 { frame.size } else { engine.window.now.pixels }
+    frame.hidden.update(engine, scene)
+    frame.layers.update(engine, scene)
+    extract_instances(mut frame, engine, scene, assets)
+    frame.ordered = frame.tracking.ordered > 0
+    extract_skinned(mut frame, scene)
+    extract_views(mut frame, engine, scene, assets, size)
+    for look in mut frame.looks { look_at_origin(mut look, frame.whole) }
+    extract_lights(mut frame, engine, scene)
+    extract_baked(mut frame, engine, scene)
+    extract_sprites(mut frame, engine, scene, assets)
+    extract_emitters(mut frame, engine, scene)
+    extract_wires(mut frame, scene)
+    extract_decals(mut frame, engine, scene, assets)
+    extract_fog_boxes(mut frame, engine, scene)
+    extract_grids(mut frame, engine, scene)
+    extract_lines(mut frame, engine, scene, assets)
+    if !frame.ordered {
+        for l in frame.lines {
+            if l.order != 0.0 {
+                frame.ordered = true
+                break
+            }
+        }
+    }
+    if !frame.ordered {
+        for row in frame.grids {
+            if row.grid.order != 0.0 {
+                frame.ordered = true
+                break
+            }
+        }
+    }
+    if !frame.ordered {
+        for set in frame.line_sets {
+            if set.order != 0.0 {
+                frame.ordered = true
+                break
+            }
+        }
+    }
+    if frame.poses_print != scene.poses.print
+        || frame.joints.len() != scene.poses.joints.len()
+        || frame.weights.len() != scene.poses.weights.len() {
+        frame.poses_print = scene.poses.print
+        frame.joints = scene.poses.joints.clone()
+        frame.weights = scene.poses.weights.clone()
+    }
+}
+
+pub fn shown_at(engine: bitey.engine.World, i: u64, t: f32) -> bitey.Affine3 {
+    let .Some(now) = engine.globals.get(i) else { return bitey.Affine3 {} }
+    if t >= 1.0 { return now.affine }
+    if engine.before.get(i) is .Some(before) { if before.affine != now.affine { return before.affine.lerp(now.affine, t) } }
+    now.affine
+}
+
+priv fn mark_words(mut set: Vec<u64>, words: [u32]) {
+    for w in words {
+        let i = w.to_u64()
+        while set.len() <= i / 64 { set.push(0) }
+        set[i / 64] |= 1u64 << (i % 64)
+    }
+}
+
+priv fn extract_instances(mut frame: Frame, engine: bitey.engine.World, scene: World, assets: bitey.content.World) {
+    frame.changed.clear()
+    let visit = std.mem.take(mut frame.tracking.moving)
+    let news = scene.meshes.news_words(mut frame.tracking.meshes)
+    mark_words(mut visit, news)
+    news = engine.globals.news_words(mut frame.tracking.globals)
+    mark_words(mut visit, news)
+    news = engine.before.news_words(mut frame.tracking.before)
+    mark_words(mut visit, news)
+    news = scene.visibility.news_words(mut frame.tracking.visibility)
+    mark_words(mut visit, news)
+    mark_words(mut visit, frame.hidden.changed)
+    frame.layers.mark(frame.instances.len(), mut visit)
+    news = scene.ranges.news_words(mut frame.tracking.ranges)
+    mark_words(mut visit, news)
+    news = scene.wireframes.news_words(mut frame.tracking.wireframes)
+    mark_words(mut visit, news)
+    news = engine.asleep.news_words(mut frame.tracking.asleep)
+    mark_words(mut visit, news)
+    mark_changed(mut frame, mut visit, assets)
+    let t = engine.time.overstep
+    let moving: Vec<u32> = []
+    for block in 0..visit.len() {
+        let bits = visit[block]
+        while bits != 0 {
+            let w = block * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            if extract_word(mut frame, engine, scene, assets, w, t) { moving.push(w.to_u32()) }
+        }
+    }
+    mark_words(mut frame.tracking.moving, moving)
+}
+
+priv fn changed_since(mut known: Vec<u64>, stamps: Vec<u64>) -> Vec<bool> {
+    let changed: Vec<bool> = []
+    let any = false
+    for i in 0..stamps.len() {
+        if i >= known.len() { known.push(0) }
+        let differs = known[i] != stamps[i]
+        known[i] = stamps[i]
+        changed.push(differs)
+        if differs { any = true }
+    }
+    if !any { changed.clear() }
+    changed
+}
+
+priv fn mark_changed(mut frame: Frame, mut visit: Vec<u64>, assets: bitey.content.World) {
+    let stamps: Vec<u64> = []
+    for i in 0..assets.meshes.items.len() {
+        stamps.push((assets.meshes.items[i].generation.to_u64() << 32) | assets.meshes.items[i].version.to_u64())
+    }
+    let meshes = changed_since(mut frame.tracking.assets, stamps)
+    stamps.clear()
+    for i in 0..assets.materials.items.len() { stamps.push(assets.materials.items[i].generation.to_u64()) }
+    let materials = changed_since(mut frame.tracking.materials, stamps)
+    if meshes.is_empty() && materials.is_empty() { return }
+    let words: Vec<u32> = []
+    for k in 0..frame.instances.len() {
+        if frame.instances[k].layers == 0 { continue }
+        let mesh = frame.instances[k].mesh.to_u64()
+        let row = frame.instances[k].material.to_u64()
+        if (mesh < meshes.len() && meshes[mesh]) || (row > 0 && row <= materials.len() && materials[row - 1]) {
+            words.push((k / 64).to_u32())
+        }
+    }
+    mark_words(mut visit, words)
+}
+
+priv fn extract_word(mut frame: Frame, engine: bitey.engine.World, scene: World, assets: bitey.content.World, word: u64, t: f32) -> bool {
+    let first = word * 64
+    let page = word / bitey.WORDS
+    let slot = word % bitey.WORDS
+    let there = scene.meshes.page(page).marks.bits[slot] & engine.globals.page(page).marks.bits[slot] & (
+        engine.asleep.page(page).marks.bits[slot] ^ std.u64.MAX
+    )
+    let moving = false
+    if there != 0 { while frame.instances.len() < first + 64 { frame.instances.push(Instance { layers: 0 }) } }
+    if frame.instances.len() <= first { return false }
+    for k in 0..64 {
+        let i = first + k
+        if (there >> k) & 1 == 0 {
+            if frame.instances[i].layers != 0 {
+                if frame.instances[i].order != 0.0 { frame.tracking.ordered -= 1 }
+                frame.instances[i] = Instance { layers: 0 }
+                frame.maps.forget(i.to_u32())
+                frame.changed.push(i.to_u32())
+            }
+            continue
+        }
+        let .Some(item) = scene.meshes.get(i) else { continue }
+        let see = if scene.visibility.get(i) is .Some(v) { v.to_owned() } else { Visibility {} }
+        let now = shown_at(engine, i, t)
+        if t < 1.0 && engine.before.get(i) is .Some(before) {
+            if engine.globals.get(i) is .Some(global) { if before.affine != global.affine { moving = true } }
+        }
+        let bounds = bitey.Sphere { center: now.at, radius: 0.0 }
+        let flat = false
+        if assets.meshes.get(item.mesh) is .Some(mesh) {
+            bounds = bitey.Sphere { center: now.point(mesh.bounds.center()), radius: mesh.bounds.half().length() * now.max_scale() }
+            if item.facing != .Flat {
+                bounds = bitey.Sphere {
+                    center: now.at
+                    radius: (mesh.bounds.center().length() + mesh.bounds.half().length()) * now.max_scale()
+                }
+            }
+            flat = item.facing == .Flat && mesh.bounds.min.z == mesh.bounds.max.z && now.x.z == 0.0 && now.y.z == 0.0
+        }
+        let flags = extract_range(mut frame, engine, scene, i, now.at) | wire_flags(scene, i)
+        flags |= frame.maps.flag(i.to_u32(), item.baked)
+        if see.shadows { flags |= InstanceFlags.CASTS }
+        if !see.cull { flags |= InstanceFlags.ALWAYS }
+        if item.forward { flags |= InstanceFlags.FORWARD }
+        if now.x.dot(now.y.cross(now.z)) < 0.0 { flags |= InstanceFlags.MIRRORED }
+        if flat { flags |= InstanceFlags.FLAT }
+        if !item.receives_shadows { flags |= InstanceFlags.UNSHADED }
+        flags |= match item.facing { .Flat => 0, .Camera => InstanceFlags.FACES, .Upright => InstanceFlags.UPRIGHT }
+        if frame.instances[i].order != 0.0 { frame.tracking.ordered -= 1 }
+        if item.order != 0.0 { frame.tracking.ordered += 1 }
+        frame.instances[i] = Instance {
+            entity: i.to_u32()
+            mesh: if assets.meshes.has(item.mesh) { item.mesh.index } else { NO_MESH }
+            material: if assets.materials.has(item.material) { item.material.index + 1 } else { 0 }
+            flags
+            layers: if frame.hidden.has(i) { 0 } else { frame.layers.word(scene, i, see.layers) }
+            order: item.order
+            bounds
+            now
+        }
+        frame.changed.push(i.to_u32())
+    }
+    moving
+}
+
+priv fn extract_views(mut frame: Frame, engine: bitey.engine.World, scene: World, assets: bitey.content.World, size: bitey.UVec2) {
+    frame.views.clear()
+    frame.looks = [scene.settings.look.clone()]
+    let window = frame.sides_only
+    let seen: Vec<bool> = Vec.filled(frame.sides.len(), false)
+    for i in scene.cameras.rows().without(engine.asleep) {
+        let .Some(camera) = scene.cameras.get(i) else { continue }
+        if !camera.active { continue }
+        let area = size
+        let image: Option<u32> = .None
+        let side = bitey.WindowId.MAIN
+        match camera.output {
+            .Image(target) => {
+                let .Some(picture) = assets.images.get(target) else { continue }
+                area = bitey.UVec2 { x: picture.width, y: picture.height }
+                image = .Some(target.index)
+            }
+            .Side { window: id } => {
+                let .Some(at) = side_at(frame.sides, id) else { continue }
+                area = bitey.UVec2 { x: frame.sides[at].surface.width, y: frame.sides[at].surface.height }
+                seen[at] = true
+                side = id
+            }
+            .Window => {
+                if frame.sides_only || (window && scene.visit.eye.is_some()) { continue }
+                window = true
+            }
+        }
+        let shown = camera.to_owned()
+        let at = shown_at(engine, i, engine.time.overstep)
+        if camera.output is .Window {
+            shown.viewport = scene.visit.part(camera)
+            shown.projection = scene.visit.lens(camera)
+            at = scene.visit.eye ?? at
+        }
+        let view = shown.view(at, area)
+        view.entity = .Some(i)
+        view.image = image
+        view.window = side
+        if view.sharpness is .Auto { view.sharpness = scene.settings.sharpness }
+        view.settle_sharpness()
+        if camera.look is .Some(look) {
+            view.look = frame.looks.len().to_u32()
+            frame.looks.push(look.clone())
+        }
+        frame.views.push(view)
+    }
+    if !window && scene.visit.eye is .Some(eye) {
+        window = true
+        let view = Camera.view(Camera { viewport: scene.visit.room }, eye, size)
+        view.sharpness = scene.settings.sharpness
+        view.settle_sharpness()
+        frame.views.push(view)
+    }
+    if !window { frame.views.push(blank_view(bitey.WindowId.MAIN, size)) }
+    for k in 0..seen.len() {
+        let s = frame.sides[k]
+        if !seen[k] { frame.views.push(blank_view(s.window, bitey.UVec2 { x: s.surface.width, y: s.surface.height })) }
+    }
+    for v in mut frame.views {
+        let mask = scene.view_mask(v, v.plain)
+        v.plain = mask.plain
+        v.layers = frame.layers.viewer(mask)
+        v.lit = frame.layers.on_mask(mask)
+    }
+    frame.views.sort_by { a, b =>
+        if a.image.is_some() == b.image.is_some() {
+            a.order.cmp(b.order)
+        } else if a.image.is_some() {
+            Ordering.Less
+        } else {
+            Ordering.Greater
+        }
+    }
+}
+
+priv fn side_at(sides: [SideSurface], id: bitey.WindowId) -> Option<u64> {
+    for k in 0..sides.len() { if sides[k].window == id { return .Some(k) } }
+    .None
+}
+
+priv fn blank_view(window: bitey.WindowId, size: bitey.UVec2) -> View {
+    let view = Camera.view(
+        Camera { layers: 0, clear: .Some(bitey.Color.linear(0.0, 0.0, 0.0)), order: std.i32.MAX },
+        bitey.Affine3 {},
+        size,
+    )
+    view.window = window
+    view
+}
+
+priv fn extract_lights(mut frame: Frame, engine: bitey.engine.World, scene: World) {
+    frame.lights.clear()
+    for i in scene.lights.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(light) = scene.lights.get(i) else { continue }
+        let layers = frame.visibility(scene, i).layers
+        if layers == 0 || frame.hidden.has(i) { continue }
+        let now = shown_at(engine, i, engine.time.overstep)
+        let shown = light.to_owned()
+        shown.layers = frame.layers.viewer(scene.mask_of(i, light.layers))
+        frame.lights.push(LightRow { light: shown, at: now.at, direction: now.forward(), entity: i.to_u32(), layers, now })
+    }
+}
+
+priv fn extract_emitters(mut frame: Frame, engine: bitey.engine.World, scene: World) {
+    frame.emitters.clear()
+    for i in scene.emitters.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(emitter) = scene.emitters.get(i) else { continue }
+        if emitter.order != 0.0 { frame.ordered = true }
+        if frame.hidden.has(i) { continue }
+        frame.emitters.push(
+            EmitterRow {
+                emitter: emitter.to_owned()
+                entity: i.to_u32()
+                layers: frame.visibility(scene, i).layers
+                at: shown_at(engine, i, engine.time.overstep)
+                rides: engine.rides_origin(i)
+            },
+        )
+    }
+}

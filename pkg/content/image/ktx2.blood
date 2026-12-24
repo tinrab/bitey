@@ -1,0 +1,369 @@
+namespace bitey.content
+
+priv const KTX_HEADER: u64 = 80
+priv const KTX_LEVEL: u64 = 24
+priv const KTX_MAGIC: [u8; 12] = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a]
+
+@derive(Copy, std.Eq) priv enum KtxPart { Same, Byte, SwappedByte, Short, Half, Float, SharedExponent, Packed565, Packed4, Packed10 }
+@derive(Copy, std.Eq) priv enum BlockKind { Plain, SignedOne, SignedTwo, SignedHigh, SignedEac, SignedEacTwo, HalfTile }
+@derive(Copy) priv struct KtxLayout { format: ImageFormat, part: KtxPart = .Same, parts: u64 = 4, bytes: u64, kind: BlockKind = .Plain }
+priv const KTX_TILES: [AstcTile; 14] = [
+    .T4x4, .T5x4, .T5x5, .T6x5, .T6x6, .T8x5, .T8x6, .T8x8, .T10x5, .T10x6, .T10x8, .T10x10, .T12x10, .T12x12,
+]
+
+priv fn image_is_ktx2(bytes: [u8]) -> bool {
+    if bytes.len() < 12 { return false }
+    for i in 0..12u64 {
+        if bytes[i] != KTX_MAGIC[i] { return false }
+    }
+    true
+}
+
+priv fn ktx_same(format: ImageFormat) -> Option<KtxLayout> {
+    .Some(KtxLayout { format, bytes: format.block_bytes() })
+}
+
+priv fn ktx_parts(format: ImageFormat, part: KtxPart, parts: u64, bytes: u64) -> Option<KtxLayout> {
+    .Some(KtxLayout { format, part, parts, bytes })
+}
+
+priv fn ktx_odd(format: ImageFormat, kind: BlockKind) -> Option<KtxLayout> {
+    .Some(KtxLayout { format, bytes: format.block_bytes(), kind })
+}
+
+priv fn ktx_layout(code: u32) -> Option<KtxLayout> {
+    if code >= 157 && code <= 184 {
+        let tile = KTX_TILES[(code - 157) / 2]
+        return ktx_same(if code % 2 == 0 { .AstcSrgb(tile) } else { .Astc(tile) })
+    }
+    if code >= 1000066000 && code <= 1000066013 { return ktx_odd(.Astc(KTX_TILES[code - 1000066000]), .HalfTile) }
+    match code {
+        2 => ktx_parts(.Rgba8Srgb, .Packed4, 4, 2)
+        4 => ktx_parts(.Rgba8Srgb, .Packed565, 3, 2)
+        9 => ktx_same(.R8)
+        15 => ktx_parts(.Rgba8Srgb, .Byte, 1, 1)
+        16 => ktx_same(.Rg8)
+        22 => ktx_parts(.Rgba8Srgb, .Byte, 2, 2)
+        23 => ktx_parts(.Rgba8, .Byte, 3, 3)
+        29 => ktx_parts(.Rgba8Srgb, .Byte, 3, 3)
+        30 => ktx_parts(.Rgba8, .SwappedByte, 3, 3)
+        36 => ktx_parts(.Rgba8Srgb, .SwappedByte, 3, 3)
+        37 => ktx_same(.Rgba8)
+        43 => ktx_same(.Rgba8Srgb)
+        44 => ktx_parts(.Rgba8, .SwappedByte, 4, 4)
+        50 => ktx_parts(.Rgba8Srgb, .SwappedByte, 4, 4)
+        64 => ktx_parts(.Rgba16, .Packed10, 4, 4)
+        70 => ktx_same(.R16)
+        76 => ktx_same(.R16Float)
+        77 => ktx_same(.Rg16)
+        83 => ktx_same(.Rg16Float)
+        84 => ktx_parts(.Rgba16, .Short, 3, 6)
+        90 => ktx_parts(.Rgba16Float, .Half, 3, 6)
+        91 => ktx_same(.Rgba16)
+        97 => ktx_same(.Rgba16Float)
+        100 => ktx_same(.R32Float)
+        103 => ktx_parts(.Rgba32Float, .Float, 2, 8)
+        106 => ktx_parts(.Rgba32Float, .Float, 3, 12)
+        109 => ktx_same(.Rgba32Float)
+        122 => ktx_same(.Rg11b10Float)
+        123 => ktx_parts(.Rgba16Float, .SharedExponent, 3, 4)
+        131 | 133 => ktx_same(.Bc1)
+        132 | 134 => ktx_same(.Bc1Srgb)
+        135 => ktx_same(.Bc2)
+        136 => ktx_same(.Bc2Srgb)
+        137 => ktx_same(.Bc3)
+        138 => ktx_same(.Bc3Srgb)
+        139 => ktx_same(.Bc4)
+        140 => ktx_odd(.Bc4, .SignedOne)
+        141 => ktx_same(.Bc5)
+        142 => ktx_odd(.Bc5, .SignedTwo)
+        143 => ktx_same(.Bc6h)
+        144 => ktx_odd(.Bc6h, .SignedHigh)
+        145 => ktx_same(.Bc7)
+        146 => ktx_same(.Bc7Srgb)
+        147 => ktx_same(.Etc2)
+        148 => ktx_same(.Etc2Srgb)
+        149 => ktx_same(.Etc2Mask)
+        150 => ktx_same(.Etc2MaskSrgb)
+        151 => ktx_same(.Etc2Alpha)
+        152 => ktx_same(.Etc2AlphaSrgb)
+        153 => ktx_same(.EacR)
+        154 => ktx_odd(.EacR, .SignedEac)
+        155 => ktx_same(.EacRg)
+        156 => ktx_odd(.EacRg, .SignedEacTwo)
+        _ => .None
+    }
+}
+
+priv fn blocks_odd(i: Image, kind: BlockKind) -> Image fails { Image.Error } {
+    match kind {
+        .Plain => i.clone()
+        .SignedOne => blocks_unpack(i, .R16Float) { block, mut out => bc4_signed_decode(block, 1, 0, mut out) }?
+        .SignedTwo => blocks_unpack(i, .Rg16Float) { block, mut out =>
+            bc4_signed_decode(block, 2, 0, mut out)
+            bc4_signed_decode(block[8..16], 2, 1, mut out)
+        }?
+        .SignedHigh => blocks_unpack(i, .Rgba16Float) { block, mut out => bc6_decode(block, true, mut out) }?
+        .SignedEac => blocks_unpack(i, .R16Float) { block, mut out => eac_wide_decode(block, true, 1, 0, mut out) }?
+        .SignedEacTwo => blocks_unpack(i, .Rg16Float) { block, mut out =>
+            eac_wide_decode(block, true, 2, 0, mut out)
+            eac_wide_decode(block[8..16], true, 2, 1, mut out)
+        }?
+        .HalfTile => {
+            let (across, down) = i.format.block()
+            blocks_unpack(i, .Rgba16Float) { block, mut out => astc_decode(block, across, down, false, true, mut out) }?
+        }
+    }
+}
+
+priv fn ktx_convert(src: [u8], layout: KtxLayout, mut out: Vec<u8>) {
+    let count = src.len() / layout.bytes
+    let parts = layout.parts
+    match layout.part {
+        .Same => out.push_bytes(src),
+        .Byte => {
+            for i in 0..count {
+                let at = i * layout.bytes
+                for c in 0..4u64 { out.push(if c < parts { src[at + c] } else if c == 3 { 255 } else { 0 }) }
+            }
+        }
+        .SwappedByte => {
+            for i in 0..count {
+                let at = i * layout.bytes
+                out.push(src[at + 2])
+                out.push(src[at + 1])
+                out.push(src[at])
+                out.push(if parts == 4 { src[at + 3] } else { 255 })
+            }
+        }
+        .Short => {
+            for i in 0..count {
+                let at = i * layout.bytes
+                for c in 0..4u64 {
+                    out.push_u16_le(if c < parts { std.bytes.load_u16_le(src, at + c * 2) } else if c == 3 { 65535 } else { 0 })
+                }
+            }
+        }
+        .Packed565 | .Packed4 => {
+            for i in 0..count {
+                let bits = std.bytes.load_u16_le(src, i * 2).to_u32()
+                if layout.part == KtxPart.Packed4 {
+                    for c in 0..4u32 { out.push((bits >> (12 - c * 4) & 15).to_u8() * 17) }
+                } else {
+                    let color = bc1_color(bits)
+                    for c in 0..3u32 { out.push(color[c].to_u8()) }
+                    out.push(255)
+                }
+            }
+        }
+        .Packed10 => {
+            for i in 0..count {
+                let bits = std.bytes.load_u32_le(src, i * 4)
+                for c in 0..3u32 { out.push_u16_le(((bits >> (c * 10) & 1023) * 65535 / 1023).to_u16()) }
+                out.push_u16_le(((bits >> 30) * 21845).to_u16())
+            }
+        }
+        .Half => {
+            for i in 0..count {
+                let at = i * layout.bytes
+                for c in 0..4u64 {
+                    out.push_u16_le(if c < parts { std.bytes.load_u16_le(src, at + c * 2) } else if c == 3 { 0x3c00 } else { 0 })
+                }
+            }
+        }
+        .Float => {
+            for i in 0..count {
+                let at = i * layout.bytes
+                for c in 0..4u64 {
+                    out.push_u32_le(if c < parts { std.bytes.load_u32_le(src, at + c * 4) } else if c == 3 { 0x3f800000 } else { 0 })
+                }
+            }
+        }
+        .SharedExponent => {
+            let scales: Vec<f32> = Vec.from_fn(32) { e => std.f32.exp2(e.to_f32() - 24.0f32) }
+            for i in 0..count {
+                let packed = std.bytes.load_u32_le(src, i * 4)
+                let scale = scales[packed >> 27]
+                out.push_u16_le(image_to_half((packed & 0x1ff).to_f32() * scale))
+                out.push_u16_le(image_to_half(((packed >> 9) & 0x1ff).to_f32() * scale))
+                out.push_u16_le(image_to_half(((packed >> 18) & 0x1ff).to_f32() * scale))
+                out.push_u16_le(0x3c00)
+            }
+        }
+    }
+}
+
+priv fn ktx_inflate(level: [u8], packing: u32, wanted: u64) -> Option<Vec<u8>> {
+    let options = std.compress.deflate.Options { max_out: wanted }
+    let read = if packing == 2 {
+        (try std.compress.zstd.decompress(level, wanted)).ok()
+    } else {
+        (try std.compress.deflate.inflate_zlib(level, options)).ok()
+    }
+    let .Some(plain) = move read else { return .None }
+    if plain.len() == wanted { .Some(plain) } else { .None }
+}
+
+priv fn image_decode_ktx2(bytes: [u8], path: str, linear: bool, reads: ImageReads) -> Image fails { Image.Error } {
+    if bytes.len() < KTX_HEADER { fail image_malformed(path, "the ktx2 header is cut off") }
+    let code = std.bytes.load_u32_le(bytes, 12)
+    let width = std.bytes.load_u32_le(bytes, 20)
+    let height = std.num.max<u32>(std.bytes.load_u32_le(bytes, 24), 1)
+    let depth = std.num.max<u32>(std.bytes.load_u32_le(bytes, 28), 1)
+    let elements = std.num.max<u32>(std.bytes.load_u32_le(bytes, 32), 1)
+    let faces = std.bytes.load_u32_le(bytes, 36)
+    let stored = std.bytes.load_u32_le(bytes, 40)
+    let packing = std.bytes.load_u32_le(bytes, 44)
+    if faces != 1 && faces != 6 { fail image_malformed(path, "a ktx2 image has one face or six, not $faces") }
+    if faces == 6 && width != height { fail image_malformed(path, "the faces of a cube map must be square") }
+    if elements > IMAGE_MAX_LAYERS { fail image_unsupported(path, "an image can have at most $IMAGE_MAX_LAYERS layers, not $elements") }
+    let plan = BasisPlan {
+        width
+        height
+        layers: elements * faces
+        depth
+        mips: std.num.max<u32>(stored, 1)
+        cube: faces == 6
+        srgb: !linear
+    }
+    if code == 0 || packing == 1 { return ktx_universal(bytes, path, packing, plan, reads)? }
+    let .Some(layout) = ktx_layout(code) else { fail image_unsupported(path, "the ktx2 pixel format $code isn't supported") }
+    if packing > 3 { fail image_unsupported(path, "the ktx2 compression $packing isn't supported") }
+    image_check_size(path, layout.format, width, height, plan.layers, plan.mips, depth)?
+    let out: Vec<u8> = []
+    for mip in 0..plan.mips {
+        let level = ktx_level(bytes, path, mip, plan.mips)?
+        let blocks = layout.format.layer_size(image_mip_side(width, mip), image_mip_side(height, mip)) / layout.format.block_bytes()
+        let wanted = blocks * layout.bytes * image_slices(plan.layers, depth, mip)
+        let damaged = "mip level $mip of the ktx2 file is damaged"
+        if packing == 0 {
+            if level.len != wanted { fail image_malformed(path, damaged) }
+            ktx_convert(bytes[level.at..level.at + level.len], layout, mut out)
+            continue
+        }
+        let .Some(plain) = ktx_inflate(bytes[level.at..level.at + level.len], packing, wanted) else { fail image_malformed(path, damaged) }
+        ktx_convert(plain.view_of(), layout, mut out)
+    }
+    let result = Image {
+        width
+        height
+        layers: plan.layers
+        depth
+        mips: plan.mips
+        format: layout.format
+        cube: plan.cube
+        bytes: move out
+    }
+    if stored == 0 { result.build_mips() }
+    if layout.kind == BlockKind.Plain { result } else { blocks_odd(result, layout.kind)? }
+}
+
+priv fn ktx_level(bytes: [u8], path: str, mip: u32, mips: u32) -> BasisSpan fails { Image.Error } {
+    if (bytes.len() - KTX_HEADER) / KTX_LEVEL < mips.to_u64() { fail image_malformed(path, "the ktx2 level index is cut off") }
+    let entry = KTX_HEADER + mip.to_u64() * KTX_LEVEL
+    let at = std.bytes.load_u64_le(bytes, entry)
+    let len = std.bytes.load_u64_le(bytes, entry + 8)
+    if at > bytes.len() || len > bytes.len() - at { fail image_malformed(path, "mip level $mip lies outside the ktx2 file") }
+    BasisSpan { at, len }
+}
+
+priv fn ktx_universal(bytes: [u8], path: str, packing: u32, source: BasisPlan, reads: ImageReads) -> Image fails { Image.Error } {
+    let plan = source
+    let facts = std.bytes.load_u32_le(bytes, 48).to_u64()
+    if facts > bytes.len() || bytes.len() - facts < 44 { fail image_malformed(path, "the ktx2 file doesn't describe its pixels") }
+    let model = bytes[facts + 12]
+    let first = bytes[facts + 31] & 15
+    let samples = (std.bytes.load_u32_le(bytes, facts + 8) >> 16).to_u64()
+    plan.srgb = plan.srgb && bytes[facts + 14] == 2
+    image_check_size(path, .Rgba8, plan.width, plan.height, plan.layers, plan.mips, plan.depth)?
+    let damaged = image_malformed(path, "the universal texture in the ktx2 file is damaged")
+    if model == 163 && packing == 1 {
+        plan.alpha = samples >= 24 + 32
+        return try { ktx_small(bytes, plan, reads)? } catch {
+            ImageBroken { .. } => fail damaged
+            _ => ?
+        }
+    }
+    if packing == 1 || packing > 3 { fail image_unsupported(path, "the ktx2 compression $packing isn't supported") }
+    if model != 166 && model != 167 { fail image_unsupported(path, "the ktx2 color model $model isn't supported") }
+    plan.alpha = first == 3 || first == 5
+    let data: Vec<u8> = []
+    let spans: Vec<BasisSpan> = []
+    for mip in 0..plan.mips {
+        let level = ktx_level(bytes, path, mip, plan.mips)?
+        let size = ImageFormat.Bc7.layer_size(image_mip_side(plan.width, mip), image_mip_side(plan.height, mip))
+        let slices = image_slices(plan.layers, plan.depth, mip)
+        for slice in 0..slices { spans.push(BasisSpan { at: data.len() + slice * size, len: size }) }
+        if packing == 0 {
+            if level.len != size * slices { fail damaged }
+            data.push_bytes(bytes[level.at..level.at + level.len])
+            continue
+        }
+        let .Some(plain) = ktx_inflate(bytes[level.at..level.at + level.len], packing, size * slices) else { fail damaged }
+        data.push_bytes(plain)
+    }
+    if model == 167 {
+        return blocks_odd(
+            Image {
+                width: plan.width
+                height: plan.height
+                layers: plan.layers
+                depth: plan.depth
+                mips: plan.mips
+                format: .Astc(.T4x4)
+                cube: plan.cube
+                bytes: move data
+            },
+            .HalfTile,
+        )?
+    }
+    try { basis_fine(plan, reads, data, spans)? } catch { _ => fail damaged }
+}
+
+priv fn ktx_is_video(bytes: [u8], shared: [u8], count: u64) -> bool fails { ImageBroken } {
+    for k in 0..count { if std.bytes.load_u32_le(shared, 20 + k * 20) & 2 != 0 { return true } }
+    let at = std.bytes.load_u32_le(bytes, 56).to_u64()
+    let end = at + std.bytes.load_u32_le(bytes, 60).to_u64()
+    while at + 4 < end {
+        let len = file_u32(bytes, at)?.to_u64()
+        if std.bytes.starts_with(file_part(bytes, at + 4, len)?, b"KTXanimData") { return true }
+        at += (len + 7) / 4 * 4
+    }
+    false
+}
+
+priv fn ktx_small(bytes: [u8], source: BasisPlan, reads: ImageReads) -> Image fails { Image.Error, ImageBroken } {
+    let at = std.bytes.load_u64_le(bytes, 64)
+    let plan = source
+    let shared = file_part(bytes, at, std.bytes.load_u64_le(bytes, 72))?
+    let count: u64 = 0
+    for mip in 0..plan.mips { count += image_slices(plan.layers, plan.depth, mip) }
+    if shared.len() < 20 || (shared.len() - 20) / 20 < count { fail ImageBroken {} }
+    plan.video = ktx_is_video(bytes, shared, count)?
+    let ends = std.bytes.load_u32_le(shared, 4).to_u64()
+    let picks = std.bytes.load_u32_le(shared, 8).to_u64()
+    let tables = std.bytes.load_u32_le(shared, 12).to_u64()
+    let from = 20 + count * 20
+    let book = basis_book(
+        file_part(shared, from, ends)?
+        std.bytes.load_u16_le(shared, 0).to_u32()
+        file_part(shared, from + ends, picks)?
+        std.bytes.load_u16_le(shared, 2).to_u32()
+        file_part(shared, from + ends + picks, tables)?
+    )?
+    let colors: Vec<BasisSpan> = []
+    let alphas: Vec<BasisSpan> = []
+    let next: u64 = 20
+    for mip in 0..plan.mips {
+        let level = ktx_level(bytes, "", mip, plan.mips)?
+        for _ in 0..image_slices(plan.layers, plan.depth, mip) {
+            let numbers: [u64; 4] = [0; 4]
+            for k in 0..4u64 { numbers[k] = std.bytes.load_u32_le(shared, next + 4 + k * 4).to_u64() }
+            next += 20
+            if numbers[0] + numbers[1] > level.len || numbers[2] + numbers[3] > level.len { fail ImageBroken {} }
+            colors.push(BasisSpan { at: level.at + numbers[0], len: numbers[1] })
+            alphas.push(BasisSpan { at: level.at + numbers[2], len: numbers[3] })
+        }
+    }
+    basis_small(book, plan, reads, bytes, colors, alphas)?
+}

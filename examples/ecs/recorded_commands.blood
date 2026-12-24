@@ -1,0 +1,71 @@
+namespace ecs.recorded_commands
+
+@derive(Copy, std.Eq, Default) pub struct Place { pub x: i32 = 0 }
+@derive(Copy, std.Eq, Default) pub struct Fuse { pub ticks: u32 = 3 }
+@derive(Copy, std.Eq) pub enum Part { Place(Place), Fuse(Fuse) }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub places: bitey.Column<Place>
+    pub fuses: bitey.Column<Fuse>
+    pub children: bitey.Tree<bitey.ChildOf>
+}
+
+@derive(bitey.Parts)
+pub service Parts { fn world(mut w: World, part: Part) }
+
+pub fn burn(w: World, rows: Vec<u64>) -> bitey.Commands<Part> {
+    let out: bitey.Commands<Part> = bitey.Commands.new()
+    for i in rows {
+        let .Some(fuse) = w.fuses.get(i) else { continue }
+        let .Some(place) = w.places.get(i) else { continue }
+        let (left, x) = (fuse.ticks, place.x)
+        let me = bitey.Target.Entity(w.entities.at(i))
+        if left > 1 {
+            out.insert(me, .Fuse(Fuse { ticks: left - 1 }))
+            continue
+        }
+        out.despawn(me)
+        if x > 20 || x < -20 { continue }
+        for side in [-1i32, 1] {
+            let spark = out.spawn_with(.Place(Place { x: x + side * 5 }))
+            if side > 0 { out.insert(spark, .Fuse(Fuse { ticks: 2 })) }
+        }
+    }
+    out
+}
+
+pub fn World.report(w: World, when: str) needs { std.sys.Stdio } {
+    let all: Vec<str> = []
+    for i in w.places.rows() { if w.places.get(i) is .Some(p) { all.push(if w.fuses.has(i) { "${p.x}*" } else { "${p.x}" }) } }
+    show.print("$when: ${std.text.join(all, " ")}")
+}
+
+pub fn both(w: World, left: Vec<u64>, right: Vec<u64>) -> bitey.Commands<Part> needs { std.tasks.Tasks } {
+    let all: bitey.Commands<Part> = bitey.Commands.new()
+    scope {
+        let one = fork { burn(w, left) }
+        let two = fork { burn(w, right) }
+        all.join(std.tasks.Task.join_ok(move one))
+        all.join(std.tasks.Task.join_ok(move two))
+    }
+    all
+}
+
+pub fn run() needs { std.sys.Stdio, std.tasks.Tasks } {
+    let w = World.default()
+    for k in 0..4i32 {
+        let i = Parts.spawn(mut w, .Place(Place { x: k * 10 }))
+        Parts.insert(mut w, i, .Fuse(Fuse { ticks: 1 + k.to_u32() % 2 }))
+    }
+    w.report("at first")
+    for tick in 1..5 {
+        let rows: Vec<u64> = [i for i in w.fuses.rows()]
+        let half = rows.len() / 2
+        let (left, right): (Vec<u64>, Vec<u64>) = ([rows[k] for k in 0..half], [rows[k] for k in half..rows.len()])
+        let all = both(w, left, right)
+        let done = Parts.apply(mut w, all)
+        bitey.reap(mut w)
+        w.report("tick $tick, ${all.len()} commands, ${done.born.len()} born")
+    }
+}

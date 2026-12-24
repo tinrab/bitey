@@ -1,0 +1,397 @@
+namespace bitey.ui
+
+pub fn Ui.touch(u: Ui, id: Id) -> Touch {
+    let t = Touch { id, over: u.input.under == id, hot: u.input.hot == id, held: u.input.down_on[1] == id, focused: u.focus == id }
+    t.ring = t.focused && u.ring
+    if u.focusing.seen != u.focusing.was && id != Id.NONE {
+        if u.focusing.seen == id { t.gained = .Some(u.focusing.by) }
+        t.lost = u.focusing.was == id
+    }
+    for p in u.input.presses {
+        if p.id == id && p.button == bitey.Button.LEFT {
+            t.pressed = true
+            t.count = p.count
+        }
+    }
+    for p in u.input.releases {
+        if p.id == id && p.button == bitey.Button.LEFT { t.released = true }
+    }
+    for p in u.input.clicks {
+        if p.id != id { continue }
+        if p.button == bitey.Button.LEFT {
+            t.clicked = true
+            t.count = p.count
+        }
+        if p.button == bitey.Button.RIGHT { t.menu = true }
+    }
+    for w in u.input.turned {
+        if w.id == id { t.wheel = bitey.Vec2 { x: t.wheel.x + w.by.x, y: t.wheel.y + w.by.y } }
+    }
+    let place = if ui_find(u, id) is .Some(s) { u.table[s].place } else { 0 }
+    let back = ui_is_mirrored(u, id)
+    if t.held || t.released {
+        t.drag = ui_turn_back(u, place, u.input.moved)
+        if back { t.drag.x = -t.drag.x }
+        t.dragging = u.input.press_far
+    }
+    t.rect = u.rect_of(id)
+    t.at = u.local(id, u.pointer)
+    t
+}
+
+priv fn ui_is_mirrored(u: Ui, id: Id) -> bool { if ui_find(u, id) is .Some(s) { u.table[s].mirrored } else { false } }
+
+pub fn Ui.local(u: Ui, id: Id, point: bitey.Vec2) -> bitey.Vec2 {
+    let r = u.rect_of(id)
+    let p = ui_inside(u, id, point)
+    bitey.Vec2 { x: if ui_is_mirrored(u, id) { r.max.x - p.x } else { p.x - r.min.x }, y: p.y - r.min.y }
+}
+
+pub fn Ui.straight(mut u: Ui) -> bool {
+    let before = u.mirrored
+    u.mirrored = false
+    before
+}
+
+pub fn Ui.key_back(u: Ui) -> bitey.Key { if u.mirrored { bitey.Key.RIGHT } else { bitey.Key.LEFT } }
+pub fn Ui.key_ahead(u: Ui) -> bitey.Key { if u.mirrored { bitey.Key.LEFT } else { bitey.Key.RIGHT } }
+
+priv fn ui_sided(u: Ui, style: bitey.text.Style) -> bitey.text.Style {
+    if !u.mirrored { return style }
+    match style.block.align {
+        .Start => bitey.text.Style { block: bitey.text.Block { align: .End, sided: true, ..style.block }, ..style }
+        .End => bitey.text.Style { block: bitey.text.Block { align: .Start, sided: true, ..style.block }, ..style }
+        .Center => style
+    }
+}
+
+pub fn Ui.clicked(u: Ui, id: Id) -> bool {
+    for p in u.input.clicks {
+        if p.id == id && p.button == bitey.Button.LEFT { return true }
+    }
+    false
+}
+
+pub fn Ui.click_mods(u: Ui, id: Id) -> bitey.Mods {
+    for p in u.input.clicks {
+        if p.id == id { return p.mods }
+    }
+    bitey.Mods.NONE
+}
+
+pub fn Ui.dismissed(mut u: Ui, id: Id) -> bool {
+    u.input.outside.contains(id) || ui_escaped(mut u, id)
+}
+
+priv fn ui_top_layer(u: Ui) -> Id {
+    let top = Id.NONE
+    let rank: u32 = 0
+    for l in u.work.layers {
+        if l.flags & BLOCK == 0 || l.rank < rank { continue }
+        rank = l.rank
+        top = l.id
+    }
+    top
+}
+
+priv fn ui_escaped(mut u: Ui, layer: Id) -> bool { ui_top_layer(u) == layer && u.take_key(bitey.Key.ESCAPE) }
+
+pub fn Ui.layer_open(u: Ui, id: Id) -> bool {
+    for l in u.work.layers {
+        if l.id == id { return true }
+    }
+    false
+}
+
+pub fn Ui.is_focused(u: Ui, id: Id) -> bool { u.focus == id && id != Id.NONE }
+
+pub fn Ui.set_focus(mut u: Ui, id: Id) {
+    let flags: u32 = 0
+    for s in u.focusing.stops_before {
+        if s.id == id { flags = s.flags }
+    }
+    for s in u.tree.stops {
+        if s.id == id { flags = s.flags }
+    }
+    if u.focus != id {
+        ui_leave(mut u)
+        u.focusing.by = .Program
+    }
+    u.focus = id
+    u.focusing.flags = flags
+    u.focusing.reveal = id
+}
+
+pub fn Ui.blur(mut u: Ui) {
+    ui_leave(mut u)
+    u.focus = Id.NONE
+    u.focusing.flags = 0
+    u.ring = false
+}
+
+pub fn Ui.focus_order(mut u: Ui, order: i32, body: (mut Ui) -> ()) {
+    let before = u.focusing.order
+    u.focusing.order = order
+    body(mut u)
+    u.focusing.order = before
+}
+
+pub fn Ui.focus_skip(mut u: Ui, body: (mut Ui) -> ()) { u.focus_order(-1, body) }
+
+pub fn Ui.focus_group(mut u: Ui, place: i32, body: (mut Ui) -> ()) {
+    let before = u.focusing.tab_place
+    u.focusing.tab_place = place
+    body(mut u)
+    u.focusing.tab_place = before
+}
+
+pub fn Ui.focus_new(mut u: Ui, key: u64) -> bool {
+    let id = u.id(key)
+    for s in u.focusing.stops_before { if s.id == id { return false } }
+    for s in u.tree.stops {
+        if s.id == id {
+            u.set_focus(id)
+            return true
+        }
+    }
+    false
+}
+
+priv fn ui_tab_before(a: Stop, i: u64, b: Stop, j: u64) -> bool {
+    if a.group != b.group { return a.group < b.group }
+    let x = std.num.max(a.order, 0)
+    let y = std.num.max(b.order, 0)
+    if x != y { return x < y }
+    i < j
+}
+
+priv fn ui_tab_end(u: Ui, first: bool) -> Option<u64> {
+    let (from, to) = ui_focus_range(u)
+    let best: Option<u64> = .None
+    for i in from..to {
+        if u.tree.stops[i].order < 0 { continue }
+        if best is .Some(b) && ui_tab_before(u.tree.stops[i], i, u.tree.stops[b], b) != first { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+pub fn Ui.focus_first(mut u: Ui) { ui_focus_end(mut u, true) }
+
+pub fn Ui.focus_last(mut u: Ui) { ui_focus_end(mut u, false) }
+
+priv fn ui_focus_end(mut u: Ui, first: bool) { if ui_tab_end(u, first) is .Some(i) { ui_focus_stop(mut u, i) } }
+
+pub fn Ui.focus_next(mut u: Ui) { ui_focus_step(mut u, true) }
+
+pub fn Ui.focus_previous(mut u: Ui) { ui_focus_step(mut u, false) }
+
+priv fn ui_focus_step(mut u: Ui, forward: bool) {
+    let (from, to) = ui_focus_range(u)
+    let at: Option<u64> = .None
+    for i in from..to { if u.tree.stops[i].id == u.focus { at = .Some(i) } }
+    let next: Option<u64> = .None
+    if at is .Some(now) {
+        for i in from..to {
+            if u.tree.stops[i].order < 0 || i == now || ui_tab_before(u.tree.stops[now], now, u.tree.stops[i], i) != forward { continue }
+            if next is .Some(b) && ui_tab_before(u.tree.stops[i], i, u.tree.stops[b], b) != forward { continue }
+            next = .Some(i)
+        }
+    }
+    if next is .Some(i) { ui_focus_stop(mut u, i) } else { ui_focus_end(mut u, forward) }
+}
+
+priv fn ui_focus_range(u: Ui) -> (u64, u64) {
+    if u.focusing.trap is .Some(t) { (t.0.to_u64(), std.num.min(t.1.to_u64(), u.tree.stops.len())) } else { (0, u.tree.stops.len()) }
+}
+
+priv fn ui_focus_stop(mut u: Ui, i: u64) {
+    let s = u.tree.stops[i]
+    if u.focus != s.id {
+        ui_leave(mut u)
+        u.focusing.by = .Keys
+    }
+    u.focus = s.id
+    u.focusing.flags = s.flags
+    u.ring = true
+    u.focusing.reveal = s.id
+}
+
+pub fn Ui.focus_toward(mut u: Ui, by: bitey.Vec2) {
+    let (from, end) = ui_focus_range(u)
+    let at: Option<u64> = .None
+    for i in from..end {
+        if u.tree.stops[i].id == u.focus { at = .Some(i) }
+    }
+    let .Some(now) = at else {
+        u.focus_next()
+        return
+    }
+    if ui_steered(u, by) is .Some(to) {
+        if to == Id.NONE { return }
+        for i in from..end {
+            if u.tree.stops[i].id == to {
+                ui_focus_stop(mut u, i)
+                return
+            }
+        }
+    }
+    let slanted = by.x != 0.0 && by.y != 0.0
+    if !slanted {
+        let area = u.tree.stops[now].area
+        while area != 0 && area.to_u64() <= u.tree.areas.len() {
+            if ui_step_within(u, now, by, from, end, area) is .Some(i) {
+                ui_focus_stop(mut u, i)
+                return
+            }
+            area = u.tree.areas[area - 1].up
+        }
+    }
+    let a = u.tree.stops[now].at
+    let best: Option<u64> = .None
+    let least: f32 = std.f32.MAX
+    for i in from..end {
+        if i == now || !u.tree.stops[i].placed { continue }
+        let .Some(b) = ui_stop_seen(u, i, 0) else { continue }
+        if !ui_in_reach(u, a, b, by) { continue }
+        let dx = (b.min.x + b.max.x - a.min.x - a.max.x) * 0.5
+        let dy = (b.min.y + b.max.y - a.min.y - a.max.y) * 0.5
+        let ahead = dx * by.x + dy * by.y
+        if ahead <= 0.5 { continue }
+        if slanted {
+            let cost = ahead + std.f32.abs(dx * by.y - dy * by.x) * 2.0
+            if std.f32.abs(dx * by.y - dy * by.x) < ahead && cost < least {
+                least = cost
+                best = .Some(i)
+            }
+            continue
+        }
+        let aside = if by.x != 0.0 { ui_apart(a.min.y, a.max.y, b.min.y, b.max.y) } else { ui_apart(a.min.x, a.max.x, b.min.x, b.max.x) }
+        let drift = if by.x != 0.0 { std.f32.abs(dy) } else { std.f32.abs(dx) }
+        let cost = ahead + if u.steering_ways.aligned { aside * 4.0 + drift * 0.25 } else { aside }
+        if cost < least {
+            least = cost
+            best = .Some(i)
+        }
+    }
+    if best is .Some(i) { ui_focus_stop(mut u, i) }
+}
+
+priv fn ui_stop_seen(u: Ui, i: u64, within: u32) -> Option<bitey.Rect> {
+    let r = u.tree.stops[i].at
+    let area = u.tree.stops[i].area
+    while area != within {
+        if area == 0 || area.to_u64() > u.tree.areas.len() { return .None }
+        let a = u.tree.areas[area - 1]
+        let n: view Node = u.tree.nodes[a.node]
+        r = rect_both(r, ui_bounds(u, ui_place_of(u, n.clip), node_rect(n)))
+        if r.max.x <= r.min.x || r.max.y <= r.min.y { return .None }
+        area = a.up
+    }
+    .Some(r)
+}
+
+priv fn ui_step_within(u: Ui, now: u64, by: bitey.Vec2, from: u64, end: u64, area: u32) -> Option<u64> {
+    let a = u.tree.stops[now].at
+    let best: Option<u64> = .None
+    let least: f32 = std.f32.MAX
+    for i in from..end {
+        if i == now || !u.tree.stops[i].placed { continue }
+        let .Some(b) = ui_stop_seen(u, i, area) else { continue }
+        if !ui_in_reach(u, a, b, by) { continue }
+        let ahead = if by.x > 0.0 {
+            b.min.x - a.max.x
+        } else if by.x < 0.0 {
+            a.min.x - b.max.x
+        } else if by.y > 0.0 {
+            b.min.y - a.max.y
+        } else {
+            a.min.y - b.max.y
+        }
+        if ahead < -1.0 { continue }
+        let aside = if by.x != 0.0 { ui_apart(a.min.y, a.max.y, b.min.y, b.max.y) } else { ui_apart(a.min.x, a.max.x, b.min.x, b.max.x) }
+        if by.x != 0.0 && aside > 0.0 { continue }
+        let drift = if by.x != 0.0 {
+            std.f32.abs(b.min.y + b.max.y - a.min.y - a.max.y)
+        } else {
+            std.f32.abs(b.min.x + b.max.x - a.min.x - a.max.x)
+        }
+        let cost = std.f32.max(ahead, 0.0) + if u.steering_ways.aligned { aside * 4.0 + drift * 0.125 } else { aside }
+        if cost < least {
+            least = cost
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn ui_in_reach(u: Ui, a: bitey.Rect, b: bitey.Rect, by: bitey.Vec2) -> bool {
+    let ways = u.steering_ways
+    let x = ui_apart(a.min.x, a.max.x, b.min.x, b.max.x)
+    let y = ui_apart(a.min.y, a.max.y, b.min.y, b.max.y)
+    if x * x + y * y > ways.farthest * ways.farthest { return false }
+    if ways.overlap <= 0.0 || (by.x != 0.0 && by.y != 0.0) { return true }
+    let (a0, a1, b0, b1) = if by.x != 0.0 { (a.min.y, a.max.y, b.min.y, b.max.y) } else { (a.min.x, a.max.x, b.min.x, b.max.x) }
+    std.f32.min(a1, b1) - std.f32.max(a0, b0) >= std.f32.min(a1 - a0, b1 - b0) * ways.overlap - 0.01
+}
+
+priv fn ui_apart(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 { std.f32.max(std.f32.max(b0 - a1, a0 - b1), 0.0) }
+
+pub fn Ui.rows_in_view(u: Ui, id: Id, count: u64, height: f32) -> (u64, u64) {
+    if height <= 0.0 { return (0, count) }
+    let s = u.scroll_ahead(id)
+    let tall = if s.view.y > 0.0 { s.view.y } else { u.size.y }
+    let first = std.f32.floor(std.f32.max(s.at.y, 0.0) / height).to_u64()
+    let shown = std.f32.ceil(tall / height).to_u64() + 2
+    let from = std.num.min(if first > 0 { first - 1 } else { 0 }, count)
+    (from, std.num.min(from + shown + 1, count))
+}
+
+priv fn ui_settle_focus(mut u: Ui) {
+    for i in 0..u.tree.stops.len() {
+        let n = u.tree.nodes[u.tree.stops[i].node].clone()
+        let at = ui_bounds(u, ui_place_of(u, n.clip), node_rect(n))
+        u.tree.stops[i].placed = n.flags & NODE_PLACED != 0
+        u.tree.stops[i].at = at
+    }
+    let steered = u.nav || u.ring
+    if u.focusing.trap is .Some(_) {
+        if u.focusing.trap_before is .None { u.focusing.saved = if u.ring { u.focus } else { Id.NONE } }
+    } else if u.focusing.trap_before is .Some(_) && u.focusing.saved != Id.NONE {
+        let back = u.focusing.saved
+        u.focusing.saved = Id.NONE
+        for i in 0..u.tree.stops.len() {
+            if u.tree.stops[i].id == back { ui_focus_stop(mut u, i) }
+        }
+    }
+    if u.focus == Id.NONE && u.focusing.trap is .None { return }
+    let found = false
+    for i in 0..u.tree.stops.len() {
+        if u.tree.stops[i].id == u.focus && ui_reachable(u, i) {
+            found = true
+            u.focusing.flags = u.tree.stops[i].flags
+            u.focusing.area = u.tree.stops[i].area
+        }
+    }
+    let escaped = false
+    let read = u.input.keep_keys ?? u.keys.len()
+    for i in 0..std.num.min(read, u.keys.len()) {
+        if u.keys[i].key == bitey.Key.ESCAPE && !u.keys[i].used { escaped = true }
+    }
+    if !found || (escaped && u.focusing.trap is .None) { u.blur() }
+    if u.focusing.trap is .Some(t) && !found && steered && t.0 < t.1 {
+        let first = t.0.to_u64()
+        ui_focus_stop(mut u, first)
+    }
+}
+
+priv fn ui_reachable(u: Ui, stop: u64) -> bool {
+    if u.focusing.trap is .Some(t) { stop >= t.0.to_u64() && stop < t.1.to_u64() } else { true }
+}
+
+pub fn Ui.set_focus_quiet(mut u: Ui, id: Id) {
+    let before = u.focusing.reveal
+    u.set_focus(id)
+    u.focusing.reveal = before
+    u.ring = false
+}

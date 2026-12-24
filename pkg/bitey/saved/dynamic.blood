@@ -1,0 +1,52 @@
+namespace bitey
+
+pub fn Derived.read_dynamic(d: Dynamic, name: str, i: u64) -> Option<str> {
+    if name == "" { return if d.holds(i) { .Some(std.json.encode<Value>(d.record(i))) } else { .None } }
+    if d.get(i, name) is .Some(v) { .Some(std.json.encode<Value>(v)) } else { .None }
+}
+pub fn Derived.write_dynamic(mut d: Dynamic, name: str, i: u64, text: str) -> bool {
+    if i >= bitey.MOST_ROWS { return false }
+    let .Ok(value) = (try std.json.decode<Value>(text)) else { return false }
+    if name == "" { return d.set_record(i, value) }
+    d.set(i, name, move value)
+    true
+}
+pub fn Derived.remove_dynamic(mut d: Dynamic, name: str, i: u64) -> bool {
+    if name != "" { return d.remove(i, name) }
+    let had = d.holds(i)
+    d.clear_row(i)
+    had
+}
+
+impl bitey.Leafy for Dynamic {
+    fn kind() -> bitey.LeafKind { .Dynamic }
+    fn holds(c: Self, i: u64) -> bool { c.holds(i) }
+    fn read(c: Self, i: u64) -> Option<str> { bitey.Derived.read_dynamic(c, "", i) }
+    fn write(mut c: Self, i: u64, text: str) -> bool {
+        bitey.Derived.write_dynamic(mut c, "", i, text)
+    }
+    fn remove(mut c: Self, i: u64) -> bool {
+        bitey.Derived.remove_dynamic(mut c, "", i)
+    }
+    fn store(c: Self, mut out: std.json.Writer) {
+        out.begin_object()
+        for one in c.columns { bitey.Derived.leaf_store<bitey.Sparse<Value>>(one.cells, "", one.name, mut out) }
+        out.end_object()
+    }
+    fn restore(mut c: Self, data: [u8], mut state: bitey.Restore) fails { bitey.SaveError } {
+        if state.entities { return }
+        let from = std.json.Pull.new(data)
+        try {
+            from.enter_object()?
+            while from.next_field_key()? is .Some(raw) {
+                let name = std.json.key_str(raw)?
+                let cells = from.read_raw()?
+                let k = c.define(name)
+                bitey.Leafy.restore(mut c.columns[k].cells, cells, mut state)?
+            }
+        } catch {
+            std.json.Bad { at, expected, .. } => fail leaf_error(state, at, expected)
+            _ => ?
+        }
+    }
+}

@@ -1,0 +1,80 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum OcclusionLevel { Low, Medium, High, Ultra }
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Occlusion {
+    @bitey.Saved(range: "0..1") pub strength: f32 = 0.0
+    @bitey.Saved(range: "0..", unit: "m") pub radius: f32 = 0.6
+    pub level: OcclusionLevel = .High
+    @bitey.Saved(range: "0..1", tip: "how little thin things darken what is behind them") pub thin: f32 = 0.0
+}
+
+@derive(Copy, Default) pub struct OcclusionMade {
+    pub rough: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub smooth: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+}
+pub struct OcclusionPass {
+    pub find: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub blur: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub full: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub views: Vec<ViewKept<EffectView, OcclusionMade>> = []
+}
+
+fn OcclusionPass.new(mut core: Core) -> OcclusionPass { OcclusionPass {} }
+
+fn OcclusionPass.fetch(mut f: OcclusionPass, mut core: Core) needs { bitey.gpu.Gpu } {
+    f.find = core.screen("bitey::occlusion", "occlusion_fragment", occlusion_one(), .R8Unorm, .Opaque)
+    f.blur = core.screen("bitey::occlusion_blur", "occlusion_blur", occlusion_two(), .R8Unorm, .Opaque)
+    f.full = core.screen("bitey::occlusion_full", "occlusion_full", occlusion_two(), .R8Unorm, .Opaque)
+}
+
+priv fn occlusion_one() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.DEPTH] }
+priv fn occlusion_two() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.DEPTH, bitey.gpu.Slot.FLOAT] }
+
+priv fn occlusion_made(core: Core, target: EffectView, mut parts: ViewParts) -> OcclusionMade needs { bitey.gpu.Gpu } {
+    let uniform = core.effects.uniform(target)
+    let depth = bitey.gpu.Binding.texture(target.depth)
+    let (wide, high) = ((target.width + 1) / 2, (target.height + 1) / 2)
+    let rough = parts.image(lens_image("occlusion rough", wide, high, .R8Unorm))
+    let smooth = parts.image(lens_image("occlusion smooth", wide, high, .R8Unorm))
+    let _ = parts.group(bitey.gpu.GroupDesc { label: "occlusion", slots: occlusion_one(), bindings: [uniform.clone(), depth.clone()] })
+    for (label, source) in [("occlusion blur", rough), ("occlusion full", smooth)] {
+        let _ = parts.group(bitey.gpu.GroupDesc {
+            label: label.clone()
+            slots: occlusion_two()
+            bindings: [uniform.clone(), depth.clone(), bitey.gpu.Binding.texture(source)]
+        })
+    }
+    OcclusionMade { rough, smooth }
+}
+
+fn OcclusionPass.prepare(mut f: OcclusionPass, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.targets[v].wants.occlusion { any = true } }
+    fit_views(mut f.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    f.fetch(mut core)
+    for v in 0..core.cameras {
+        if !core.targets[v].wants.occlusion {
+            f.views[v].release()
+            continue
+        }
+        let target = core.effects.rows[v].view
+        if f.views[v].renews(target) { f.views[v].made = occlusion_made(core, target, mut f.views[v].parts) }
+        core.effects.rows[v].around.occlusion = core.targets[v].occlusion
+    }
+}
+
+fn OcclusionPass.record(f: OcclusionPass, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= f.views.len() || !f.views[view].on() { return }
+    let made = f.views[view].made
+    effect_pass(mut out, "occlusion", bitey.gpu.Target { texture: made.rough }, f.find, f.views[view].parts.groups[0])
+    effect_pass(mut out, "occlusion blur", bitey.gpu.Target { texture: made.smooth }, f.blur, f.views[view].parts.groups[1])
+    effect_pass(
+        mut out,
+        "occlusion full",
+        bitey.gpu.Target { texture: core.targets[view].occlusion },
+        f.full,
+        f.views[view].parts.groups[2],
+    )
+}

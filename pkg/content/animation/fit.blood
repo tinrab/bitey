@@ -1,0 +1,196 @@
+namespace bitey.content
+
+@derive(Default) pub struct Rename { pub from_name: str = "", pub to_name: str = "" }
+@derive(Default) pub struct Fit { pub hips: str = "", pub scaled: bool = true, pub renames: Vec<Rename> = [] }
+@derive(Default) pub struct Fitted { pub clip: Clip = Clip {}, pub missing: Vec<str> = [] }
+
+@derive(Copy) priv struct FitFrame {
+    turn_above: bitey.Quat = bitey.Quat {}
+    size_above: f32 = 1.0
+    at: bitey.Vec3 = bitey.Vec3 {}
+    length: f32 = 0.0
+    leg: f32 = 0.0
+}
+
+priv fn bone_key(name: str) -> str {
+    let first: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == ':' || name.byte(i) == '|' || name.byte(i) == '/' { first = i + 1 } }
+    let out = std.bytes.Bytes.new()
+    for i in first..name.len() {
+        let b = name.byte(i)
+        if b == ' ' || b == '_' || b == '-' || b == '.' { continue }
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? name.clone()
+}
+
+pub fn match_bones(ours: [Bone], theirs: [Bone], renames: [Rename]) -> Vec<Option<u32>> {
+    let exact: Map<str, u32> = Map.new()
+    let loose: Map<str, u32> = Map.new()
+    for i in 0..theirs.len() {
+        if theirs[i].name.len() == 0 { continue }
+        if !exact.contains(theirs[i].name) { exact.insert(theirs[i].name.clone(), i.to_u32()) }
+        let key = bone_key(theirs[i].name)
+        if key.len() > 0 && !loose.contains(key) { loose.insert(key, i.to_u32()) }
+    }
+    let out: Vec<Option<u32>> = []
+    for bone in ours {
+        let name = bone.name.clone()
+        for r in renames { if r.from_name == bone.name { name = r.to_name.clone() } }
+        let found = if name.len() == 0 { Option<u32>.None } else { exact.lookup(name) }
+        if found is .None && name.len() > 0 { found = loose.lookup(bone_key(name)) }
+        out.push(found)
+    }
+    out
+}
+
+priv fn fit_frames(bones: [Bone]) -> Vec<FitFrame> {
+    let spaces = rest_spaces(bones)
+    let lows: Vec<f32> = [s.at.y for s in spaces]
+    for i in 0..bones.len() {
+        let at = i
+        for _ in 0..bones.len() {
+            let .Some(up) = bones[at].parent else { break }
+            if up.to_u64() >= bones.len() { break }
+            at = up.to_u64()
+            lows[at] = std.f32.min(lows[at], spaces[i].at.y)
+        }
+    }
+    let out: Vec<FitFrame> = []
+    for i in 0..bones.len() {
+        let frame = FitFrame { at: spaces[i].at, leg: spaces[i].at.y - lows[i] }
+        let turn = bitey.Quat {}
+        let at = i
+        for _ in 0..bones.len() {
+            let .Some(up) = bones[at].parent else { break }
+            if up.to_u64() >= bones.len() { break }
+            at = up.to_u64()
+            turn = bones[at].rest.rotation.mul(turn)
+        }
+        frame.turn_above = turn.normalized()
+        if bones[i].parent is .Some(up) {
+            if up.to_u64() < bones.len() {
+                frame.size_above = std.f32.max(spaces[up.to_u64()].max_scale(), 1.0e-9f32)
+                frame.length = spaces[i].at.distance(spaces[up.to_u64()].at)
+            }
+        }
+        out.push(frame)
+    }
+    out
+}
+
+priv fn bone_within(bones: [Bone], node: u64, above: u64) -> bool {
+    let at = node
+    for _ in 0..bones.len() + 1 {
+        if at == above { return true }
+        let .Some(up) = bones[at].parent else { return false }
+        if up.to_u64() >= bones.len() { return false }
+        at = up.to_u64()
+    }
+    false
+}
+
+pub fn Clip.hips(clip: Clip, name: str) -> Option<u64> {
+    let frames = fit_frames(clip.bones)
+    let best: Option<u64> = .None
+    for i in 0..clip.bones.len() { if name.len() > 0 && clip.bones[i].name == name { return .Some(i) } }
+    for track in clip.tracks {
+        let node = track.node.to_u64()
+        if !(track.channel is .Translation) || node >= frames.len() { continue }
+        if best is .Some(b) { if frames[node].leg > frames[b].leg { best = .Some(node) } } else { best = .Some(node) }
+    }
+    best
+}
+
+pub fn Clip.fitted(clip: Clip, model: Model, how: Fit) -> Fitted {
+    let bones = model.bones()
+    let places = match_bones(clip.bones, bones, how.renames)
+    let (ours, theirs) = (fit_frames(clip.bones), fit_frames(bones))
+    let hips = clip.hips(how.hips)
+    let stride: f32 = 1.0
+    if how.scaled && hips is .Some(h) {
+        if places[h] is .Some(t) { if ours[h].leg > 1.0e-5f32 && theirs[t].leg > 1.0e-5f32 { stride = theirs[t].leg / ours[h].leg } }
+    }
+    let out = Fitted { clip: Clip { name: clip.name.clone(), length: clip.length, events: clip.events.clone() } }
+    for track in clip.tracks {
+        if track.node == OWN_NODE {
+            out.clip.tracks.push(track.clone())
+            continue
+        }
+        let node = track.node.to_u64()
+        let place = if node < places.len() { places[node] } else { Option<u32>.None }
+        let .Some(target) = place else {
+            let name = if node < clip.bones.len() { clip.bones[node].name.clone() } else { "node ${track.node}" }
+            if !out.missing.contains(name) { out.missing.push(name) }
+            continue
+        }
+        let copy = track.clone()
+        copy.node = target
+        let share = stride
+        if hips is .Some(h) {
+            if how.scaled && !bone_within(clip.bones, h, node) && ours[node].length > 1.0e-5f32 && theirs[target].length > 1.0e-5f32 {
+                share = theirs[target].length / ours[node].length
+            }
+        }
+        if track.usable() { fit_track(mut copy, clip.bones[node].rest, bones[target.to_u64()].rest, ours[node], theirs[target], share) }
+        out.clip.tracks.push(move copy)
+    }
+    out.clip.bones = move bones
+    out
+}
+
+priv fn fit_track(mut track: Track, own: bitey.Transform, rest: bitey.Transform, a: FitFrame, b: FitFrame, share: f32) {
+    let cubic = track.interpolation is .Cubic
+    let rows = track.times.len() * if cubic { 3 } else { 1 }
+    match track.channel {
+        .Rotation => {
+            let left = b.turn_above.inverse().mul(a.turn_above)
+            let right = own.rotation.inverse().mul(a.turn_above.inverse()).mul(b.turn_above).mul(rest.rotation)
+            for row in 0..rows {
+                let at = row * 4
+                let q = bitey.Quat { x: track.values[at], y: track.values[at + 1], z: track.values[at + 2], w: track.values[at + 3] }
+                let turned = left.mul(q).mul(right)
+                track.values[at] = turned.x
+                track.values[at + 1] = turned.y
+                track.values[at + 2] = turned.z
+                track.values[at + 3] = turned.w
+            }
+        }
+        .Translation => {
+            let turn = b.turn_above.inverse().mul(a.turn_above)
+            let size = a.size_above / b.size_above * share
+            for row in 0..rows {
+                let at = row * 3
+                let place = !cubic || row % 3 == 1
+                let v = bitey.Vec3 { x: track.values[at], y: track.values[at + 1], z: track.values[at + 2] }
+                if place { v = v.sub(own.translation) }
+                v = turn.rotate(v).scaled(size)
+                if place { v = v.add(rest.translation) }
+                track.values[at] = v.x
+                track.values[at + 1] = v.y
+                track.values[at + 2] = v.z
+            }
+        }
+        .Scale => {
+            let by: [f32; 3] = [
+                fit_over(rest.scale.x, own.scale.x),
+                fit_over(rest.scale.y, own.scale.y),
+                fit_over(rest.scale.z, own.scale.z),
+            ]
+            for row in 0..rows { for c in 0..3 { track.values[row * 3 + c] *= by[c] } }
+        }
+        .Weights | .Field | .Turn => {}
+    }
+}
+priv fn fit_over(a: f32, b: f32) -> f32 { if b.abs() > 1.0e-9f32 { a / b } else { 1.0 } }
+
+pub fn World.fit_clip(mut w: World, clip: bitey.Handle<Clip>, model: bitey.Handle<Model>, how: Fit = Fit {}) -> bitey.Handle<Clip> {
+    let fitted = Fitted {}
+    if w.clips.get(clip) is .Some(from) { if w.models.get(model) is .Some(to) { fitted = from.fitted(to, how) } }
+    if fitted.clip.bones.len() == 0 { return bitey.Handle {} }
+    let key = "fit/${clip.id()}-${w.clips.version(clip)}/${model.id()}-${w.models.version(model)}/${how.hips}/${how.scaled}"
+    for r in how.renames { key.push("/${r.from_name}=${r.to_name}") }
+    let groups: Vec<Group> = [w.work.group]
+    for name in fitted.missing { w.troubles.push("the clip '${fitted.clip.name}' moves '$name', which the other model doesn't have") }
+    w.clips.put(key, move fitted.clip, groups)
+}

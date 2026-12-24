@@ -1,0 +1,106 @@
+namespace ecs.component_hooks
+
+priv const BAGS: u64 = 1
+
+@derive(Copy, Default) pub struct Guest { pub nights: u32 = 1 }
+@derive(Copy, std.Eq, Default) pub struct Stay { pub room: u32 = 0 }
+@derive(Copy, Default) pub struct Bag { pub kilos: u32 = 10 }
+@derive(Copy) pub struct Carried {}
+@derive(Copy, Default) pub struct Desk { pub rooms: [Option<bitey.Entity>; 4] = [.None; 4], pub stored: u32 = 0, pub moves: u32 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub guests: bitey.Column<Guest>
+    pub stays: bitey.Column<Stay>
+    pub old_stays: bitey.Kept<Stay>
+    pub bags: bitey.Column<Bag>
+    pub carried: bitey.Tree<Carried>
+    pub desk: Desk
+}
+
+pub fn take_room(mut w: World, i: u64) {
+    let .Some(stay) = w.stays.get(i) else { return }
+    let room = stay.room.to_u64()
+    w.desk.rooms[room] = .Some(w.entities.at(i))
+}
+pub fn free_room(mut w: World, i: u64, lost: Option<Stay>) { if lost is .Some(stay) { w.desk.rooms[stay.room.to_u64()] = .None } }
+pub fn change_room(mut w: World, i: u64, was: Stay) {
+    w.desk.rooms[was.room.to_u64()] = .None
+    w.desk.moves += 1
+    take_room(mut w, i)
+}
+pub fn store_bag(mut w: World, i: u64) {
+    if w.bags.get(i) is .Some(bag) {
+        let kilos = bag.kilos
+        w.desk.stored += kilos
+    }
+}
+pub fn hand_out(mut w: World, i: u64, lost: Option<Bag>) { if lost is .Some(bag) { w.desk.stored -= bag.kilos } }
+
+@derive(bitey.Hooks)
+pub service Hooks {
+    fn world(mut w: World)
+    @bitey.hook(added: take_room, changed: change_room, removed: free_room) fn stays(of: bitey.Column<Stay>)
+    @bitey.hook(added: store_bag, removed: hand_out) fn bags(of: bitey.Column<Bag>)
+}
+
+pub fn check_in(mut w: World, nights: u32, bags: [u32]) -> Option<bitey.Entity> {
+    Hooks.run(mut w)
+    let room = for r in 0..4u64 { if w.desk.rooms[r].is_none() { break r } } else { return .None }
+    let guest = w.entities.spawn()
+    w.guests.insert(guest, Guest { nights })
+    w.stays.insert(guest, Stay { room: room.to_u32() })
+    for kilos in bags {
+        let bag = w.entities.spawn_in(BAGS)
+        w.bags.insert(bag, Bag { kilos })
+        w.carried.attach(bag, guest)
+    }
+    .Some(w.entities.at(guest))
+}
+
+@derive(bitey.System)
+pub fn sleep(mut guests: bitey.Column<Guest>, mut entities: bitey.Entities) {
+    for i in guests.rows() {
+        let guest = guests.on(i)
+        guest[0].nights -= 1
+        if guest[0].nights == 0 { entities.despawn(i) }
+    }
+}
+
+@derive(bitey.System)
+pub fn hooks(mut w: World) { Hooks.run(mut w) }
+
+@derive(bitey.Systems)
+pub service Night {
+    fn world(mut w: World)
+    @bitey.add(call: sleep) fn sleep(p: sleep.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+    @bitey.add(call: hooks) fn hooks(p: hooks.Inputs)
+}
+
+pub fn World.report(w: World, when: str) needs { std.sys.Stdio } {
+    let rooms = ""
+    for r in 0..4u64 { rooms.push(if w.desk.rooms[r].is_some() { "#" } else { "." }) }
+    show.print("$when: rooms $rooms, ${w.desk.stored} kg in the store, ${w.desk.moves} moves, ${w.entities.count()} entities")
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    let _ = check_in(mut w, 1, [12, 7])
+    let long = check_in(mut w, 3, [20])
+    let _ = check_in(mut w, 2, [])
+    let _ = check_in(mut w, 1, [5, 5, 5])
+    let fifth = check_in(mut w, 1, [])
+    show.print("a fifth guest ${if fifth.is_some() { "gets a room" } else { "is turned away" }}")
+    w.report("evening")
+    for night in 1..4 {
+        Night.step(mut w)
+        w.report("after night $night")
+        if night != 1 { continue }
+        if long is .Some(e) && w.entities.row(e) is .Some(i) {
+            w.stays.edit(i) { mut stay => stay.room = 0 }
+            Hooks.run(mut w)
+            w.report("a guest asks for room 1")
+        }
+    }
+}

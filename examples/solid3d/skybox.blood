@@ -1,0 +1,95 @@
+namespace solid3d.skybox
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub skies: Vec<bitey.Handle<bitey.content.Image>> = []
+    pub shown: u64 = 0
+}
+
+const NAMES: [str; 5] = [
+    "A panorama of 16-bit floats",
+    "A panorama with 8 bits a color",
+    "A cube map of 16-bit floats",
+    "The cube map in blocks of BC6H, with its bright moon",
+    "The cube map in blocks of BC7, which end at white",
+]
+
+fn hash(x: u32, y: u32) -> f32 {
+    let h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77)
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D)
+    ((h ^ (h >> 13)) & 0xFFFF).to_f32() / 65535.0
+}
+
+fn night(x: u32, y: u32, width: u32) -> bitey.Color {
+    let turn = x.to_f32() / width.to_f32() * std.f32.TAU
+    let up = 0.5 - y.to_f32() * 2.0 / width.to_f32()
+    let ridge = 0.03 + 0.03 * (turn * 5.0).sin() + 0.02 * (turn * 13.0 + 1.0).sin() + 0.008 * (turn * 41.0).sin()
+    let texel = 2.0 / width.to_f32()
+    let hill = bitey.Color.hex(0x0B1220).lerp(bitey.Color.hex(0x18253A), bitey.saturate((ridge - up) * 4.0))
+    let land = bitey.saturate((ridge - up) / texel * 0.7 + 0.5)
+    if land >= 1.0 { return hill }
+    let sky = bitey.Color.hex(0xF08A5D).lerp(bitey.Color.hex(0x41386B), bitey.saturate(up * 5.0)).lerp(
+        bitey.Color.hex(0x0D1026),
+        bitey.saturate(up * 2.6 - 0.2),
+    )
+    let ribbon = bitey.saturate(1.0 - (up - 0.2 - 0.04 * (turn * 2.0).sin()).abs() * 14.0) * (0.6 + 0.4 * (turn * 9.0).sin())
+    let glow = sky.lerp(bitey.Color.linear(0.10, 0.75, 0.45), bitey.saturate(ribbon * 0.45))
+    let moon = bitey.Vec2 { x: (turn - 3.6) * (up * std.f32.PI).cos(), y: (up - 0.13) * std.f32.PI }.length()
+    if moon < 0.09 { glow = glow.lerp(bitey.Color.linear(3.0, 2.8, 2.4), bitey.saturate((0.08 - moon) / (texel * std.f32.PI) + 0.5)) }
+    let star = hash(x, y)
+    if star > 0.9993 && up > 0.1 { bitey.Color.linear(1.6, 1.7, 2.0) } else { glow.lerp(hill, land) }
+}
+
+fn panorama(format: bitey.content.ImageFormat) -> bitey.content.Image {
+    let image = bitey.content.Image.new(2048, 1024, format)
+    for y in 0..1024u32 { for x in 0..2048u32 { image.set_pixel(x, y, night(x, y, 2048)) } }
+    image
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let wide = panorama(.Rgba16Float)
+        let cube = wide.cube_from_equirect(384) ?? bitey.content.Image.solid(bitey.Color.GRAY)
+        w.skies.push(s.assets.images.add(move wide))
+        w.skies.push(s.assets.images.add(panorama(.Rgba8Srgb)))
+        let packs: [bitey.content.ImageFormat; 2] = [.Bc6h, .Bc7Srgb]
+        let packed: Vec<bitey.content.Image> = [
+            (try cube.compressed(format)).ok() ?? bitey.content.Image.solid(bitey.Color.GRAY) for format in packs
+        ]
+        w.skies.push(s.assets.images.add(move cube))
+        for image in packed { w.skies.push(s.assets.images.add(image.clone())) }
+        w.scene.settings.look.ambient = bitey.Color.linear(0.0, 0.0, 0.0)
+        let chrome = bitey.content.Material { color: bitey.Color.hex(0xF2F2F2), metallic: 1.0, roughness: 0.05 }
+        let _ = solid3d.kit.dress(
+            mut w.engine,
+            mut w.scene,
+            mut s.assets,
+            bitey.content.Mesh.sphere(1.0, 48, 96),
+            move chrome,
+            bitey.Transform {},
+        )
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let angle = w.engine.time.elapsed.to_f32() * 0.1 - 0.55
+        let eye = bitey.Vec3 { x: angle.sin() * 5.0, y: -0.7, z: angle.cos() * 5.0 }
+        w.engine.transforms.insert(s.eye, bitey.Transform.from_translation(eye).looking_at(bitey.Vec3 { y: 1.1 }, bitey.Vec3.UP))
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.SPACE) { w.shown = (w.shown + 1) % NAMES.len() }
+        w.scene.settings.look.environment.image = w.skies[w.shown]
+        s.note(NAMES[w.shown])
+        if s.assets.images.get(w.skies[w.shown]) is .Some(image) {
+            s.note("${image.width} by ${image.height}, ${image.bytes.len() / 1024} KB")
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options {
+        view: .Solid { eye: bitey.Vec3 { y: -0.7, z: 5.0 }, target: bitey.Vec3 { y: 1.1 } }
+        sun: false
+        help: "The sky is one picture that also lights the ball; Space changes how it is stored"
+        ..show.solid("Sky")
+    })
+}

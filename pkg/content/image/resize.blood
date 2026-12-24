@@ -1,0 +1,119 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, std.Show) pub enum Resampling { Nearest, Smooth, Sharp }
+
+priv struct ImageTaps { starts: Vec<u64>, counts: Vec<u64>, shares: Vec<f32>, stride: u64 }
+
+priv fn image_kernel(x: f32, how: Resampling) -> f32 {
+    let d = x.abs()
+    if how == Resampling.Smooth { return std.num.max<f32>(1.0 - d, 0.0) }
+    if d < 1.0 { return (1.5 * d - 2.5) * d * d + 1.0 }
+    if d < 2.0 { return ((-0.5 * d + 2.5) * d - 4.0) * d + 2.0 }
+    0.0
+}
+
+priv fn image_taps(from: u64, to: u64, how: Resampling) -> ImageTaps {
+    let scale = from.to_f32() / to.to_f32()
+    if how == Resampling.Nearest || from == to {
+        let starts = Vec.from_fn(to) { i => std.num.min<u64>((i * 2 + 1) * from / (to * 2), from - 1) }
+        return ImageTaps { starts: move starts, counts: Vec.filled(to, 1), shares: Vec.filled(to, 1.0), stride: 1 }
+    }
+    let widen = std.num.max<f32>(scale, 1.0)
+    let reach = widen * (if how == Resampling.Smooth { 1.0f32 } else { 2.0f32 })
+    let stride = (reach * 2.0).ceil().to_u64() + 2
+    let taps = ImageTaps { starts: Vec.with_capacity(to), counts: Vec.with_capacity(to), shares: Vec.filled(to * stride, 0.0), stride }
+    for i in 0..to {
+        let center = (i.to_f32() + 0.5) * scale
+        let first = std.num.max<f32>((center - reach).floor(), 0.0).to_u64()
+        let start = std.num.min<u64>(first, from - 1)
+        let last = std.num.max<f32>((center + reach).ceil(), 1.0).to_u64()
+        let end = std.num.min<u64>(std.num.max<u64>(std.num.min<u64>(last, from), start + 1), start + stride)
+        let total: f32 = 0.0
+        for n in start..end {
+            let share = image_kernel((n.to_f32() + 0.5 - center) / widen, how)
+            taps.shares[i * stride + n - start] = share
+            total += share
+        }
+        if total.abs() < 0.00001f32 {
+            taps.shares[i * stride] = 1.0
+            total = 1.0
+        }
+        for n in 0..end - start { taps.shares[i * stride + n] /= total }
+        taps.starts.push(start)
+        taps.counts.push(end - start)
+    }
+    taps
+}
+
+pub fn Image.resize(i: Image, width: u32, height: u32, how: Resampling = .Smooth) -> Image fails { Image.Error } {
+    if i.format.is_compressed() { fail image_unsupported("", "a block compressed image can't be resized") }
+    if i.depth != 1 { fail image_unsupported("", "an image with depth can't be resized") }
+    image_check(i)?
+    image_check_size("", i.format, width, height, i.layers, 1)?
+    if i.cube && width != height { fail image_unsupported("", "the faces of a cube map must stay square") }
+    let format = i.format
+    let across = image_taps(i.width.to_u64(), width.to_u64(), how)
+    let down = image_taps(i.height.to_u64(), height.to_u64(), how)
+    let decode = image_decode_table(format)
+    let encode = image_encode_table(format)
+    let weighted = format == ImageFormat.Rgba8Srgb && how != Resampling.Nearest
+    let to_width = width.to_u64()
+    let from_row = format.row_bytes(i.width)
+    let to_row = format.row_bytes(width)
+    let values = to_width * 4
+    let out = image_like(i, width, height, format, 1)
+    let loaded: Vec<f32> = Vec.filled(i.width.to_u64() * 4, 0.0)
+    let keep = down.stride
+    let ring: Vec<f32> = Vec.filled(keep * values, 0.0)
+    let line: Vec<f32> = Vec.filled(values, 0.0)
+    for layer in 0..i.layers {
+        let source = i.layer_bytes(0, layer)
+        let base = layer.to_u64() * out.format.layer_size(width, height)
+        let ready: u64 = 0
+        for y in 0..height.to_u64() {
+            let start = down.starts[y]
+            let count = down.counts[y]
+            ready = std.num.max<u64>(ready, start)
+            while ready < start + count {
+                image_load_row(
+                    source[ready * from_row..(ready + 1) * from_row],
+                    format,
+                    decode.view_of(),
+                    i.width.to_u64(),
+                    mut loaded.view_of_mut(),
+                )
+                if weighted { image_weigh_row(mut loaded.view_of_mut(), i.width.to_u64()) }
+                let slot = ready % keep * values
+                for x in 0..to_width {
+                    let first = across.starts[x] * 4
+                    let shares = x * across.stride
+                    let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                    for n in 0..across.counts[x] {
+                        let share = across.shares[shares + n]
+                        for c in 0..4u64 { sum[c] += loaded[first + n * 4 + c] * share }
+                    }
+                    for c in 0..4u64 { ring[slot + x * 4 + c] = sum[c] }
+                }
+                ready += 1
+            }
+            for n in 0..values { line[n] = 0.0 }
+            for tap in 0..count {
+                let share = down.shares[y * down.stride + tap]
+                let slot = (start + tap) % keep * values
+                for n in 0..values { line[n] += ring[slot + n] * share }
+            }
+            if weighted { image_unweigh_row(mut line.view_of_mut(), to_width) }
+            if how == Resampling.Sharp {
+                for n in 0..values { line[n] = std.num.max<f32>(line[n], 0.0) }
+            }
+            image_store_row(
+                line.view_of(),
+                format,
+                encode.view_of(),
+                to_width,
+                mut out.bytes.slice_mut(base + y * to_row, base + (y + 1) * to_row),
+            )
+        }
+    }
+    out
+}

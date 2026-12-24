@@ -1,0 +1,213 @@
+namespace skirmish.view
+
+const FOV: f32 = 0.7
+
+@derive(bitey.System)
+pub fn steer(
+    mut rig: Rig,
+    mut sight: Sight,
+    keys: Keys,
+    input: bitey.Input,
+    time: bitey.Time,
+    window: bitey.Window,
+    ground: skirmish.land.Ground,
+    scenery: bitey.Column<Scenery>,
+    mut transforms: bitey.Column<bitey.Transform>,
+) {
+    let dt = std.num.min(time.real_delta, 0.1)
+    let pan = keys.map.vector(input, .Pan)
+    rig.yaw = bitey.wrap_angle(rig.yaw + keys.map.value(input, .Turn) * 1.8 * dt)
+    rig.wanted = std.num.clamp(rig.wanted * std.f32.exp(-0.14 * keys.map.value(input, .Zoom)), 9.0, 48.0)
+    rig.distance = bitey.damp(rig.distance, rig.wanted, 10.0, dt)
+    let step = bitey.Vec2 { x: pan.x, y: -pan.y }.rotated(-rig.yaw).scaled(rig.distance * 0.9 * dt)
+    rig.focus = skirmish.land.inside(rig.focus.add(step), 4.0)
+    if keys.map.pressed(input, .Home) { rig.focus = Rig {}.focus }
+    let at = eye_of(rig, ground)
+    for i in scenery.rows() {
+        if scenery.get(i) is .Some(kind) && kind is .Eye { transforms.insert(i, at) }
+    }
+    sight.view = bitey.render.Camera.view(
+        bitey.render.Camera { projection: .Perspective { fov_y: FOV, near: 0.5 } },
+        bitey.Affine3.from_transform(at),
+        window.now.pixels,
+    )
+}
+
+pub fn eye_of(rig: Rig, ground: skirmish.land.Ground) -> bitey.Transform {
+    let focus = rig.focus.x0y()
+    if ground.ready() { focus.y = std.num.max(ground.height(rig.focus), skirmish.land.WATER) * 0.5 }
+    let back = bitey.Quat.from_rotation_y(rig.yaw).rotate(bitey.Vec3 { x: 0.0, y: rig.pitch.sin(), z: rig.pitch.cos() })
+    let eye = focus.add_scaled(back, rig.distance)
+    if ground.ready() { eye.y = std.num.max(eye.y, ground.height(skirmish.land.inside(eye.xz(), 1.0)) + 3.0) }
+    bitey.Transform.from_translation(eye).looking_at(focus, bitey.Vec3.UP)
+}
+
+pub fn unit_under(
+    ray: bitey.Ray,
+    units: bitey.Column<skirmish.units.Unit>,
+    transforms: bitey.Column<bitey.Transform>,
+    entities: bitey.Entities,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.f32.MAX
+    for i in units.rows().with(transforms) {
+        let .Some(unit) = units.get(i) else { continue }
+        let .Some(t) = transforms.get(i) else { continue }
+        if !entities.is_alive(i) { continue }
+        let hit = ray.sphere(
+            bitey.Sphere {
+                center: t.translation.add(bitey.Vec3 { x: 0.0, y: unit.radius * 0.8 + 0.2, z: 0.0 })
+                radius: unit.radius + 0.35
+            },
+        )
+        if hit is .Some(d) && d < least {
+            least = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+@derive(bitey.System)
+pub fn command(
+    mut view: World,
+    engine: bitey.engine.World,
+    ground: skirmish.land.Ground,
+    units: bitey.Column<skirmish.units.Unit>,
+    orders: bitey.Column<skirmish.units.Order>,
+    diggers: bitey.Column<skirmish.units.Digger>,
+    mut commands: bitey.Events<skirmish.units.Command>,
+    mut heard: bitey.FrameEvents<skirmish.units.Cue>,
+) {
+    if !ground.ready() { return }
+    let input = engine.input
+    let pointer = input.pointer.scaled(engine.window.now.scale)
+    let ray = view.sight.view.ray(pointer)
+    let click = skirmish.units.Cue { noise: .Click }
+    if view.keys.map.pressed(input, .Dig) { view.tool.digging = !view.tool.digging }
+    if view.keys.map.pressed(input, .Stop) {
+        commands.send(.Give { who: chosen(view.selected, units, engine.entities), order: .Idle })
+        heard.send(click)
+    }
+    if view.keys.map.pressed(input, .TrainDigger) {
+        commands.send(.Train { kind: .Digger })
+        heard.send(click)
+    }
+    if view.keys.map.pressed(input, .TrainTrooper) {
+        commands.send(.Train { kind: .Trooper })
+        heard.send(click)
+    }
+
+    let adding = view.keys.map.pressed(input, .Add)
+    if view.keys.map.pressed(input, .Select) || adding {
+        if view.tool.digging && !adding {
+            view.tool.digging = false
+            if ground.cast(ray) is .Some(p) {
+                commands.send(.Give { who: chosen(view.selected, units, engine.entities), order: .Dig { at: p.xz() } })
+                view.pings.all.push(Ping { at: p, left: 0.8, color: bitey.Color.hex(0xF2A93B) })
+                heard.send(skirmish.units.Cue { noise: .Order })
+            }
+        } else {
+            if !adding { view.selected.clear() }
+            view.band.from = .Some(pointer)
+        }
+    }
+    view.band.to = pointer
+    if view.band.from is .Some(from) && !input.button_held(bitey.Button.LEFT) {
+        view.band.from = .None
+        if from.distance(pointer) < 6.0 {
+            let first = view.sight.view.ray(from)
+            if unit_under(first, units, engine.transforms, engine.entities) is .Some(i)
+                && units.get(i) is .Some(unit)
+                && unit.side is .Blue {
+                view.selected.insert(i, Selected {})
+                heard.send(click)
+            }
+        } else {
+            let area = bitey.Rect { min: from.min(pointer), max: from.max(pointer) }
+            for i in orders.rows().with(units) {
+                let .Some(unit) = units.get(i) else { continue }
+                let .Some(t) = engine.transforms.get(i) else { continue }
+                if !(unit.side is .Blue) { continue }
+                if view.sight.view.project(t.translation) is .Some(p) && area.contains(p) { view.selected.insert(i, Selected {}) }
+            }
+        }
+    }
+
+    let moving = view.keys.map.pressed(input, .Move)
+    if view.keys.map.pressed(input, .Order) || moving {
+        let who = chosen(view.selected, units, engine.entities)
+        if who.len() == 0 { return }
+        view.tool.digging = false
+        if !moving
+            && unit_under(ray, units, engine.transforms, engine.entities) is .Some(i)
+            && units.get(i) is .Some(unit)
+            && unit.side is .Red {
+            let at = if engine.transforms.get(i) is .Some(t) { t.translation } else { bitey.Vec3 {} }
+            commands.send(.Give { who, order: .Attack { who: engine.entities.at(i) } })
+            view.pings.all.push(Ping { at, left: 0.8, color: bitey.Color.hex(0xFF4B3A) })
+            heard.send(skirmish.units.Cue { noise: .Order })
+        } else if ground.cast(ray) is .Some(p) {
+            let digs = false
+            for e in who { if diggers.has(e.index.to_u64()) { digs = true } }
+            let rich = digs && !moving && ground.ore_at(p.xz()) > 0.3
+            let order: skirmish.units.Order = if moving {
+                .Move { to: p.xz() }
+            } else if rich {
+                .Dig { at: p.xz() }
+            } else {
+                .March { to: p.xz() }
+            }
+            commands.send(.Give { who, order })
+            view.pings.all.push(
+                Ping { at: p, left: 0.8, color: if rich { bitey.Color.hex(0xF2A93B) } else { bitey.Color.hex(0x7DF08A) } },
+            )
+            heard.send(skirmish.units.Cue { noise: .Order })
+        }
+    }
+}
+
+pub fn chosen(
+    selected: bitey.Column<Selected>,
+    units: bitey.Column<skirmish.units.Unit>,
+    entities: bitey.Entities,
+) -> Vec<bitey.Entity> {
+    [entities.at(i) for i in selected.rows().with(units) if entities.is_alive(i)]
+}
+
+@derive(bitey.System)
+pub fn mark(
+    mut lines: bitey.render.Lines,
+    mut pings: Pings,
+    selected: bitey.Column<Selected>,
+    units: bitey.Column<skirmish.units.Unit>,
+    orders: bitey.Column<skirmish.units.Order>,
+    engine: bitey.engine.World,
+    ground: skirmish.land.Ground,
+) {
+    lines.clear()
+    if !ground.ready() { return }
+    let up = bitey.Vec3 { x: 0.0, y: 0.08, z: 0.0 }
+    let ring = bitey.Color.hex(0x8CFF9A)
+    for i in selected.rows().with(units) {
+        let .Some(unit) = units.get(i) else { continue }
+        let at = bitey.render.shown_at(engine, i, engine.time.overstep).at
+        lines.circle(at.add(up), ground.normal(at.xz()), unit.radius + 0.18, ring)
+        let to: Option<bitey.Vec2> = if orders.get(i) is .Some(order) {
+            match order { .Move { to } => .Some(to), .March { to } => .Some(to), .Dig { at } => .Some(at), _ => .None }
+        } else { .None }
+        if to is .Some(p) { lines.line(at.add(up), ground.on(p).add(up), ring.with_alpha(0.35)) }
+    }
+    for ping in mut pings.all {
+        ping.left -= std.num.min(engine.time.real_delta, 0.1)
+        if ping.left > 0.0 {
+            lines.circle(
+                ping.at.add(up),
+                ground.normal(ping.at.xz()),
+                0.25 + ping.left * 1.1,
+                ping.color.with_alpha(bitey.saturate(ping.left * 2.0)),
+            )
+        }
+    }
+    pings.all.retain { p => p.left > 0.0 }
+}

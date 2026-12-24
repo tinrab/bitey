@@ -1,0 +1,66 @@
+namespace diagnostics.custom_diagnostic
+
+@derive(Copy, Default) pub struct Runner { pub place: f32 = 0.0, pub speed: f32 = 0.0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub runners: bitey.Column<Runner>
+}
+
+priv fn join(mut w: World, mut random: bitey.Random, count: u64) {
+    for _ in 0..count {
+        let i = w.engine.entities.spawn()
+        w.runners.insert(i, Runner { place: random.range(0.0, 50.0), speed: random.range(2.0, 6.0) })
+    }
+}
+
+@derive(bitey.Each)
+pub fn race(mut runner: Runner, @bitey.Each(is: .Shared) time: bitey.Time) { runner.place += runner.speed * time.delta }
+
+priv fn ranking(runners: bitey.Column<Runner>) -> Vec<(u64, f32)> {
+    let order: Vec<(u64, f32)> = []
+    for i in runners.rows() { if runners.get(i) is .Some(r) { order.push((i, r.place)) } }
+    order.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+    order
+}
+
+pub fn run() needs { std.sys.Clock, std.sys.Stdio } {
+    let w = World.default()
+    let random = bitey.Random.seeded(5)
+    let numbers = bitey.Diagnostics.new()
+    let (runners, lead) = (numbers.track("runners", ""), numbers.track("lead", "m"))
+    let (ranked, leaders) = (numbers.track("ranking", "ms"), numbers.track("new leaders a second", ""))
+    let leader: Option<u64> = .None
+    let changes: u64 = 0
+    for _ in 0..4 {
+        join(mut w, mut random, 500)
+        for _ in 0..60 {
+            bitey.step_frame(mut w.engine, bitey.TICK, [])
+            race.each(mut w.runners, w.engine.time)
+            let start = std.sys.Clock.now()
+            let order = ranking(w.runners)
+            let spent = std.sys.Clock.now() - start
+            if leader != .Some(order[0].0) {
+                leader = .Some(order[0].0)
+                changes += 1
+            }
+            numbers.record(runners, w.runners.count().to_f64())
+            numbers.record(lead, (order[0].1 - order[1].1).to_f64())
+            numbers.record(ranked, spent.to_f64() / 1.0e6)
+        }
+        numbers.record(leaders, changes.to_f64())
+        changes = 0
+    }
+    for s in numbers.series {
+        if s.name == "ranking" { continue }
+        show.print("${s.name}: now ${std.text.fmt_f64_fixed(s.last(), 2)} ${s.unit}")
+        show.print(
+            "  the last ${s.len()} of ${s.total}: average ${std.text.fmt_f64_fixed(s.average(), 2)}, from ${std.text.fmt_f64_fixed(s.min(), 2)} to ${std.text.fmt_f64_fixed(s.max(), 2)}, 95 of 100 below ${std.text.fmt_f64_fixed(s.percentile(95.0), 2)}",
+        )
+    }
+    if numbers.get("ranking") is .Some(s) {
+        show.print(
+            "ranking was measured ${s.total} times in ${s.unit}, and ${if s.average() > 0.0 { "took some time" } else { "took no time" }}",
+        )
+    }
+}

@@ -1,0 +1,226 @@
+namespace bitey.render
+
+const ROW_CRISP: u32 = 4
+const ROW_FLIP_X: u32 = 8
+const ROW_FLIP_Y: u32 = 16
+const ROW_LIT: u32 = 32
+const ROW_MASK: u32 = 64
+const ROW_ADD: u32 = 128
+const ROW_LETTER: u32 = 0x100
+const ROW_LETTER_PIXELS: u32 = 0x200
+const ROW_LETTER_ON_TOP: u32 = 0x400
+const ROW_LETTER_COLORS: u32 = 0x800
+const ROW_TURNED: u32 = 0x1000
+const ROW_ALWAYS: u32 = 0x2000
+const ROW_CASTS: u32 = 0x4000
+const ROW_OPAQUE: u32 = 0x8000
+
+fn sprite_center(row: SpriteRow) -> bitey.Vec3 {
+    let x = 0.5 - row.anchor.x
+    let y = 0.5 - row.anchor.y
+    match row.facing {
+        .Flat => row.center.add(row.right.scaled(x)).add(row.up.scaled(y))
+        _ => row.center
+    }
+}
+
+fn sprite_radius(row: SpriteRow) -> f32 {
+    let x = std.num.max(row.anchor.x.abs(), (1.0 - row.anchor.x).abs())
+    let y = std.num.max(row.anchor.y.abs(), (1.0 - row.anchor.y).abs())
+    let w = row.right.length() * if row.facing is .Flat { 0.5 } else { x }
+    let h = row.up.length() * if row.facing is .Flat { 0.5 } else { y }
+    (w * w + h * h).sqrt()
+}
+
+fn flat_visibility(scene: World, i: u64) -> Visibility {
+    let found = Visibility {}
+    if scene.visibility.get(i) is .Some(v) { found = v.to_owned() }
+    found
+}
+
+fn extract_sprites(mut frame: Frame, engine: bitey.engine.World, scene: World, assets: bitey.content.World) {
+    let t = engine.time.overstep
+    extract_clips(mut frame, engine, scene, t)
+    extract_flat_lights(mut frame, engine, scene, t)
+    extract_tiles(mut frame, engine, scene, t)
+    frame.sprites.clear()
+    frame.sprite_more.clear()
+    for i in scene.sprites.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(sprite) = scene.sprites.get(i) else { continue }
+        let shown = frame.visibility(scene, i)
+        if frame.hidden.has(i) { continue }
+        if sprite.order != 0.0 || sprite.by_row { frame.ordered = true }
+        let row = sprite_row(sprite, shown_at(engine, i, t), shown, assets)
+        if sprite_needs_more(sprite) {
+            let more = sprite_more(sprite, frame.clip_row(sprite.clip))
+            if sprite.fit is .Own {
+                let own = sprite_size(sprite, assets)
+                more.size = if sprite.turned {
+                    bitey.Vec2 { x: own.y.abs(), y: own.x.abs() }
+                } else {
+                    bitey.Vec2 { x: own.x.abs(), y: own.y.abs() }
+                }
+            }
+            frame.sprite_more.push(more)
+            row.more = frame.sprite_more.len().to_u32()
+        }
+        frame.sprites.push(row)
+    }
+    let first = frame.sprites.len()
+    frame.sprites.append_cloned(scene.letters.rows)
+    if !frame.layers.wide { return }
+    let at: u64 = 0
+    for own in scene.letters.owners {
+        let end = std.num.min(own.end, scene.letters.rows.len())
+        while at < end {
+            let layers = frame.sprites[first + at].layers
+            frame.sprites[first + at].layers = if own.entity is .Some(i) { frame.layers.word(scene, i, layers) } else {
+                frame.layers.on_word(layers)
+            }
+            at += 1
+        }
+    }
+}
+
+priv fn sprite_needs_more(s: Sprite) -> bool {
+    if s.normals.is_some() || s.glow != 0.0 || s.slice.is_some() || s.clip.generation != 0 || s.cutoff != 0.5 { return true }
+    if s.repeat.x != 1.0 || s.repeat.y != 1.0 || s.scroll.x != 0.0 || s.scroll.y != 0.0 || s.drift.x != 0.0 || s.drift.y != 0.0 {
+        return true
+    }
+    match s.effect { .None => false, _ => true }
+}
+
+priv fn sprite_more(s: Sprite, clip: u32) -> SpriteMore {
+    let more = SpriteMore {
+        normals: s.normals, cutoff: s.cutoff, glow: s.glow
+        repeat: s.repeat, scroll: s.scroll, drift: s.drift, size: bitey.Vec2 { x: s.size.x.abs(), y: s.size.y.abs() }, slice: s.slice, clip
+    }
+    if s.turned {
+        more.repeat = bitey.Vec2 { x: s.repeat.y, y: s.repeat.x }
+        more.scroll = bitey.Vec2 { x: -s.scroll.y, y: s.scroll.x }
+        more.drift = bitey.Vec2 { x: -s.drift.y, y: s.drift.x }
+        more.size = bitey.Vec2 { x: s.size.y.abs(), y: s.size.x.abs() }
+    }
+    match s.effect {
+        .None => {}
+        .Flash { color, amount } => {
+            more.kind = SPRITE_FLASH
+            more.params = bitey.Vec4 { x: color.r, y: color.g, z: color.b, w: amount * color.a }
+        }
+        .Outline { color, width } => {
+            more.kind = SPRITE_OUTLINE
+            more.params = bitey.Vec4 { x: color.r, y: color.g, z: color.b, w: color.a }
+            more.others.x = width
+        }
+        .Glow { color, width } => {
+            more.kind = SPRITE_GLOW
+            more.params = bitey.Vec4 { x: color.r, y: color.g, z: color.b, w: color.a }
+            more.others.x = width
+        }
+        .Dissolve { amount, edge, color, grain } => {
+            more.kind = SPRITE_DISSOLVE
+            more.params = bitey.Vec4 { x: color.r, y: color.g, z: color.b, w: color.a }
+            more.others = bitey.Vec4 { x: amount, y: edge, z: grain }
+        }
+        .Palette { image, row } => {
+            more.kind = SPRITE_PALETTE
+            more.others.x = row
+            more.image = image
+        }
+        .Kind { kind, params, more: others, image } => {
+            more.kind = if kind.number > 0 { SPRITE_OWN + kind.number - 1 } else { 0 }
+            more.params = params
+            more.others = others
+            more.image = image
+        }
+    }
+    more
+}
+
+pub fn sprite_size(sprite: Sprite, assets: bitey.content.World) -> bitey.Vec2 {
+    if !(sprite.fit is .Own) { return sprite.size }
+    let .Some(image) = assets.images.get(sprite.image) else { return sprite.size }
+    let wide = (sprite.uv.max.x - sprite.uv.min.x).abs() * image.width.to_f32()
+    let high = (sprite.uv.max.y - sprite.uv.min.y).abs() * image.height.to_f32()
+    let part = if sprite.turned { bitey.Vec2 { x: high, y: wide } } else { bitey.Vec2 { x: wide, y: high } }
+    part.mul(sprite.size)
+}
+
+pub fn fit_sprite(
+    fit: SpriteFit,
+    at: bitey.Vec2,
+    mut size: bitey.Vec2,
+    mut uv: bitey.Rect,
+    mut anchor: bitey.Vec2,
+    image: bitey.Vec2,
+) {
+    let wide = (uv.max.x - uv.min.x).abs() * image.x
+    let high = (uv.max.y - uv.min.y).abs() * image.y
+    if !(wide > 0.0) || !(high > 0.0) || size.x == 0.0 || size.y == 0.0 { return }
+    let by_width = size.x.abs() / wide
+    let by_height = size.y.abs() / high
+    if fit is .Inside {
+        let scale = std.num.min(by_width, by_height)
+        let share = bitey.Vec2 { x: wide * scale / size.x.abs(), y: high * scale / size.y.abs() }
+        anchor = bitey.Vec2 { x: (anchor.x - (1.0 - share.x) * at.x) / share.x, y: (anchor.y - (1.0 - share.y) * (1.0 - at.y)) / share.y }
+        size = bitey.Vec2 { x: size.x * share.x, y: size.y * share.y }
+    } else if fit is .Cover {
+        let scale = std.num.max(by_width, by_height)
+        let share = bitey.Vec2 { x: size.x.abs() / (wide * scale), y: size.y.abs() / (high * scale) }
+        let from = bitey.Vec2 {
+            x: uv.min.x + (uv.max.x - uv.min.x) * (1.0 - share.x) * at.x
+            y: uv.min.y + (uv.max.y - uv.min.y) * (1.0 - share.y) * at.y
+        }
+        let to = bitey.Vec2 { x: from.x + (uv.max.x - uv.min.x) * share.x, y: from.y + (uv.max.y - uv.min.y) * share.y }
+        uv = bitey.Rect { min: from, max: to }
+    }
+}
+
+priv fn sprite_row(sprite: Sprite, at: bitey.Affine3, shown: Visibility, assets: bitey.content.World) -> SpriteRow {
+    let size = sprite_size(sprite, assets)
+    let uv = sprite.uv
+    let anchor = sprite.anchor
+    if sprite.fit is (.Inside | .Cover) {
+        if assets.images.get(sprite.image) is .Some(image) {
+            let pixels = bitey.Vec2 { x: image.width.to_f32(), y: image.height.to_f32() }
+            if sprite.turned {
+                let side = bitey.Vec2 { x: size.y, y: size.x }
+                let hold = bitey.Vec2 { x: anchor.y, y: 1.0 - anchor.x }
+                fit_sprite(sprite.fit, bitey.Vec2 { x: 1.0 - sprite.fit_at.y, y: sprite.fit_at.x }, mut side, mut uv, mut hold, pixels)
+                size = bitey.Vec2 { x: side.y, y: side.x }
+                anchor = bitey.Vec2 { x: 1.0 - hold.y, y: hold.x }
+            } else {
+                fit_sprite(sprite.fit, sprite.fit_at, mut size, mut uv, mut anchor, pixels)
+            }
+        }
+    }
+    let flags: u32 = if sprite.lit { ROW_LIT } else { 0 }
+    let (flip_x, flip_y) = (sprite.flip_x, sprite.flip_y)
+    if !(sprite.facing is .Flat) {
+        if (size.x < 0.0) != (at.x.dot(at.y.cross(at.z)) < 0.0) {
+            flip_x = !flip_x
+            anchor.x = 1.0 - anchor.x
+        }
+        if size.y < 0.0 {
+            flip_y = !flip_y
+            anchor.y = 1.0 - anchor.y
+        }
+    }
+    if flip_x { flags |= if sprite.turned { ROW_FLIP_Y } else { ROW_FLIP_X } }
+    if flip_y { flags |= if sprite.turned { ROW_FLIP_X } else { ROW_FLIP_Y } }
+    if sprite.turned { flags |= ROW_TURNED }
+    if sprite.blend is .Mask { flags |= ROW_MASK }
+    if sprite.blend is .Add { flags |= ROW_ADD }
+    if sprite.blend is .Opaque { flags |= ROW_OPAQUE }
+    if !shown.cull { flags |= ROW_ALWAYS }
+    if shown.shadows { flags |= ROW_CASTS }
+    SpriteRow {
+        center: at.at, right: at.x.scaled(size.x), up: at.y.scaled(size.y)
+        uv, color: sprite.color, image: sprite.image, layers: shown.layers, order: if sprite.by_row {
+            row_order(sprite.order, at.at.y)
+        } else {
+            sprite.order
+        }
+        anchor, facing: sprite.facing, crisp: sprite.crisp, flags
+    }
+}

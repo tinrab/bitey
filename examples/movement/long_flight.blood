@@ -1,0 +1,153 @@
+namespace movement.long_flight
+
+const GOAL: f64 = 1_000_000.0
+const CRUISE: f64 = 24_000.0
+const LANDING: f64 = 90.0
+const GATE: f64 = 100.0
+const GATES: u64 = 24
+const ISLANDS: u64 = 40
+const ISLAND: f64 = 180.0
+const SEA: i32 = 3
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub plane: u64 = 0
+    pub flown: f64 = 0.0
+    pub speed: f64 = LANDING
+    pub gates: Vec<u64> = []
+    pub islands: Vec<u64> = []
+    pub sea: Vec<u64> = []
+    pub cell: bitey.IVec3
+    pub moves: u64 = 0
+    pub worst: f64 = 0.0
+}
+
+fn path(x: f64) -> bitey.DVec3 {
+    let (s, c) = std.f64.sin_cos(x * 0.004)
+    bitey.DVec3 { x, y: 24.0 + s * 3.0, z: c * 14.0 }
+}
+
+fn part(
+    mut w: World,
+    mesh: bitey.Handle<bitey.content.Mesh>,
+    paint: bitey.Handle<bitey.content.Material>,
+    at: bitey.Vec3,
+    scale: bitey.Vec3,
+) {
+    let i = w.spawn_mesh(mesh, paint, bitey.Transform.from_translation(at).with_scale(scale))
+    w.engine.children.attach(i, w.plane)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let cube = s.assets.meshes.add(bitey.content.Mesh.cube(1.0))
+        let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(1.0, 16, 24))
+        let ring = s.assets.meshes.add(bitey.content.Mesh.torus(16.0, 0.6, 12, 64))
+        let tile = s.assets.meshes.add(bitey.content.Mesh.plane(w.engine.origin.size, 1))
+        let white = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xF4F1EA), roughness: 0.6 })
+        let red = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xE4572E), roughness: 0.6 })
+        let green = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x5E9C5A), roughness: 0.6 })
+        let blues = [
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x2C6E9B), roughness: 0.6 }),
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x2F75A5), roughness: 0.6 }),
+        ]
+        w.plane = w.engine.entities.spawn()
+        w.engine.set_whole(w.plane, path(0.0))
+        part(mut w, ball, white, bitey.Vec3 {}, bitey.Vec3 { x: 3.2, y: 0.55, z: 0.55 })
+        part(mut w, cube, red, bitey.Vec3 { x: 0.4 }, bitey.Vec3 { x: 1.1, y: 0.12, z: 8.0 })
+        part(mut w, cube, red, bitey.Vec3 { x: -2.7, y: 0.1 }, bitey.Vec3 { x: 0.7, y: 0.1, z: 2.8 })
+        part(mut w, cube, red, bitey.Vec3 { x: -2.8, y: 0.7 }, bitey.Vec3 { x: 0.7, y: 1.3, z: 0.12 })
+        let smoke = w.engine.entities.spawn()
+        w.engine.transforms.insert(smoke, bitey.Transform.new(-3.3, 0.0, 0.0))
+        w.scene.emitters.insert(
+            smoke,
+            bitey.render.Emitter {
+                rate: 90.0
+                life: .around(2.2, 0.3)
+                speed: .around(0.4, 0.2)
+                size: .over(0.5, 2.4)
+                gravity: 0.0
+                color: .over(bitey.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 }, bitey.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 })
+            },
+        )
+        w.engine.children.attach(smoke, w.plane)
+        w.engine.children.attach(s.eye, w.plane)
+        w.engine.origin.follow = w.engine.entities.at(s.eye)
+        for k in 0..GATES {
+            w.gates.push(
+                w.spawn_mesh(
+                    ring,
+                    if k % 10 == 0 { red } else { white },
+                    bitey.Transform.from_rotation(bitey.Quat.from_rotation_z(std.f32.HALF_PI)),
+                ),
+            )
+        }
+        for _ in 0..ISLANDS { w.islands.push(w.spawn_mesh(ball, green, bitey.Transform {})) }
+        for x in 0 - SEA..=SEA { for z in 0 - SEA..=SEA {
+            let i = w.spawn_mesh(tile, blues[((x + z + 2 * SEA) % 2).to_u64()], bitey.Transform {})
+            w.engine.places.insert(i, bitey.Place.at(bitey.IVec3 { x, y: 0, z }))
+            w.sea.push(i)
+        } }
+        w.scene.settings.look.fog = bitey.render.Fog { color: s.options.clear, density: 0.00055 }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let dt = w.engine.time.delta.to_f64()
+        let left = GOAL - w.flown
+        let wanted = std.f64.clamp(std.f64.min(w.flown, left) * 0.5, LANDING, CRUISE)
+        w.speed = if left > 0.0 { wanted } else { 0.0 }
+        w.flown = std.f64.min(w.flown + w.speed * dt, GOAL)
+        w.engine.set_whole(w.plane, path(w.flown))
+        let first = std.f64.floor(w.flown / GATE) - 2.0
+        for k in 0..GATES {
+            let n = first + (k.to_f64() + GATES.to_f64() - first % GATES.to_f64()) % GATES.to_f64()
+            stand(mut w.engine, w.gates[k], path(n * GATE))
+        }
+        let near = std.f64.floor(w.flown / ISLAND) - 3.0
+        for k in 0..ISLANDS {
+            let n = near + k.to_f64()
+            let far = std.f64.fract(std.f64.abs(std.f64.sin(n * 12.9898)) * 43758.5453)
+            let side = if far > 0.5 { 1.0f64 } else { -1.0 }
+            stand(mut w.engine, w.islands[k], bitey.DVec3 { x: n * ISLAND, y: -4.0, z: side * (60.0 + far * 420.0) })
+            w.engine.transforms.edit(w.islands[k]) { mut t =>
+                t.scale = bitey.Vec3 { x: 30.0 + 40.0 * far.to_f32(), y: 9.0 + 22.0 * far.to_f32(), z: 34.0 }
+            }
+        }
+        let under = w.engine.origin.split(path(w.flown)).0.x
+        for k in 0..w.sea.len() {
+            let x = under + (k / (2 * SEA + 1).to_u64()).to_i32() - SEA
+            let z = (k % (2 * SEA + 1).to_u64()).to_i32() - SEA
+            w.engine.places.insert(w.sea[k], bitey.Place.at(bitey.IVec3 { x, y: 0, z }))
+        }
+    }
+    fn posed(mut w: World, mut s: show.Stage) {
+        if w.cell != w.engine.origin.cell {
+            w.cell = w.engine.origin.cell
+            w.moves += 1
+        }
+        let .Some(plane) = w.engine.global_at(w.plane, 1.0) else { return }
+        let .Some(gate) = w.engine.global_at(w.gates[0], 1.0) else { return }
+        let shown = gate.at.sub(plane.at).to_double()
+        let whole = w.engine.whole(w.gates[0]).at.sub(w.engine.whole(w.plane).at)
+        w.worst = std.f64.max(w.worst, shown.distance(whole))
+        s.note("${(w.flown / 1000.0).to_i64()} km at ${w.speed.to_i64()} m/s")
+        s.note("the origin moved ${w.moves} times, now to cell ${w.engine.origin.cell.x}")
+        s.note("largest error of a position on screen: ${(w.worst * 1000000.0).to_i64()} micrometers")
+    }
+}
+
+fn stand(mut engine: bitey.engine.World, i: u64, at: bitey.DVec3) {
+    let there = engine.whole(i).at
+    if engine.globals.has(i) && there.near(at, 0.01) { return }
+    engine.jump_whole(i, at)
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options {
+        view: .Solid { eye: bitey.Vec3 { x: -15.0, y: 5.0, z: 9.0 }, target: bitey.Vec3 { x: 6.0, y: 0.0, z: 0.0 } }
+        clear: bitey.Color.hex(0xA9D3E8)
+        drawn: 420
+        help: "A thousand kilometers in one world, with nothing that shakes or jumps"
+        ..show.solid("Long flight")
+    })
+}

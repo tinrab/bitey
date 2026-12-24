@@ -1,0 +1,163 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub struct Warp {
+    pub shift: bitey.Vec2 = bitey.Vec2 {}
+    pub angle: f32 = 0.0
+    pub scale: bitey.Vec2 = bitey.Vec2 { x: 1.0, y: 1.0 }
+    pub pivot: bitey.Vec2 = bitey.Vec2 { x: 0.5, y: 0.5 }
+}
+@derive(Copy) priv struct PaintUse { kind: u32 = 0, row: u32 = 0 }
+
+pub fn Ui.warp(mut u: Ui, w: Warp) {
+    if u.work.open.len() == 0 || w == (Warp {}) { return }
+    let i = u.work.open[u.work.open.len() - 1].node.to_u64()
+    u.tree.warps.push(w)
+    u.tree.nodes[i].warp = u.tree.warps.len().to_u32()
+}
+
+priv fn ui_warp(mut u: Ui, i: u64) {
+    let n = u.tree.nodes[i].clone()
+    let w = u.tree.warps[n.warp - 1]
+    let pivot = bitey.Vec2 { x: n.x + n.w * w.pivot.x, y: n.y + n.h * w.pivot.y }
+    let own = bitey.Affine2.around(pivot, w.shift, w.angle, w.scale)
+    let outer = ui_place_of(u, n.clip)
+    let bound = own.inverse().bounds(u.work.clips[n.clip])
+    u.work.places.push(if outer == 0 { own } else { u.work.places[outer - 1].mul(own) })
+    u.work.clips.push(bound)
+    u.work.links.push(bitey.render.ClipLink { place: u.work.places.len().to_u32(), up: n.clip })
+    u.tree.nodes[i].clip = (u.work.clips.len() - 1).to_u32()
+}
+
+@inline priv fn ui_place_of(u: Ui, clip: u32) -> u32 { if clip.to_u64() < u.work.links.len() { u.work.links[clip].place } else { 0 } }
+
+priv fn ui_into(u: Ui, place: u32, p: bitey.Vec2) -> bitey.Vec2 {
+    if place == 0 || place.to_u64() > u.work.places.len() { return p }
+    let own = u.work.places[place - 1]
+    if own.area() == 0.0 { bitey.Vec2.splat(-1.0e9) } else { own.inverse().point(p) }
+}
+
+priv fn ui_turn_back(u: Ui, place: u32, v: bitey.Vec2) -> bitey.Vec2 {
+    if place == 0 || place.to_u64() > u.work.places.len() { return v }
+    u.work.places[place - 1].inverse().vector(v)
+}
+
+priv fn ui_bounds(u: Ui, place: u32, r: bitey.Rect) -> bitey.Rect {
+    if place == 0 || place.to_u64() > u.work.places.len() { return r }
+    u.work.places[place - 1].bounds(r)
+}
+
+priv fn ui_under(u: Ui, h: Hit, p: bitey.Vec2) -> bool {
+    if h.clip == 0 { return h.at.contains(p) }
+    if h.clip.to_u64() >= u.work.links.len() { return false }
+    let link = u.work.links[h.clip]
+    if !h.at.contains(ui_into(u, link.place, p)) { return false }
+    let up = link.up
+    while up != 0 {
+        let outer = u.work.links[up]
+        if !u.work.clips[up].contains(ui_into(u, outer.place, p)) { return false }
+        up = outer.up
+    }
+    true
+}
+
+pub fn Ui.bounds_of(u: Ui, id: Id) -> bitey.Rect {
+    if ui_find(u, id) is .Some(s) { ui_bounds(u, u.table[s].place, u.table[s].rect) } else { bitey.Rect {} }
+}
+
+pub fn Ui.pointer_in(u: Ui, id: Id) -> bitey.Vec2 { ui_inside(u, id, u.pointer) }
+
+priv fn ui_inside(u: Ui, id: Id, p: bitey.Vec2) -> bitey.Vec2 {
+    if ui_find(u, id) is .Some(s) { ui_into(u, u.table[s].place, p) } else { p }
+}
+
+pub fn Ui.gradient(mut u: Ui, move g: bitey.render.Gradient) -> u32 {
+    let stamp = if u.work.open.len() > 0 { u.frame } else { std.u64.MAX }
+    let key = gradient_key(g)
+    while u.looks.gradient_index.lookup(key) is .Some(i) {
+        if u.looks.gradients[i] == g {
+            if u.looks.gradient_used[i] < stamp { u.looks.gradient_used[i] = stamp }
+            return i + 1
+        }
+        key = key.wrapping_add(1)
+    }
+    let i = u.looks.gradient_free.try_pop() ?? u.looks.gradients.len().to_u32()
+    if i.to_u64() == u.looks.gradients.len() {
+        u.looks.gradients.push(move g)
+        u.looks.gradient_used.push(stamp)
+    } else {
+        u.looks.gradients[i] = move g
+        u.looks.gradient_used[i] = stamp
+    }
+    u.looks.gradient_index.insert(key, i)
+    i + 1
+}
+
+priv fn gradient_key(g: bitey.render.Gradient) -> u64 {
+    let h = std.hash.FNV_BASIS
+    let words: Vec<u32> = [g.under, if g.repeat { 1 } else { 0 }, g.stops.len().to_u32()]
+    match g.shape {
+        .Linear { angle } => words.push(angle.to_bits())
+        .Radial { at, .. } => for v in [at.x.to_bits(), at.y.to_bits(), 1] { words.push(v) }
+        .Conic { at, angle } => for v in [at.x.to_bits(), at.y.to_bits(), angle.to_bits(), 2] { words.push(v) }
+    }
+    for s in g.stops { for v in [s.color, (s.at ?? -1.0).to_bits(), s.px.to_bits(), s.hint.to_bits()] { words.push(v) } }
+    for v in words { h = bitey.hash_mix(h, v.to_u64()) }
+    h
+}
+
+pub fn Ui.gradient_now(mut u: Ui, move g: bitey.render.Gradient) -> u32 {
+    u.tree.gradients.push(move g)
+    u.tree.gradients.len().to_u32() | LOOK_NOW
+}
+
+priv fn ui_gradient_index(u: Ui, id: u32) -> u32 {
+    if id & LOOK_NOW != 0 { (id & 0x7FFF_FFFF) + u.looks.gradients.len().to_u32() } else { id }
+}
+
+priv fn ui_paint_row<T: bitey.gpu.Row>(mut u: Ui, kind: bitey.render.PaintId, value: T) -> u32 {
+    let k = kind.number.to_u64()
+    while u.work.rows.len() <= k { u.work.rows.push([]) }
+    let row = u.work.rows[k].len() / std.num.max(bitey.gpu.stride_words<T>(), 1)
+    let align = T.align_words()
+    bitey.gpu.Row.push_words(value, mut u.work.rows[k])
+    bitey.gpu.pad(mut u.work.rows[k], align)
+    u.tree.paints.push(PaintUse { kind: kind.number, row: row.to_u32() })
+    u.tree.paints.len().to_u32()
+}
+
+pub fn Ui.paint<T: bitey.gpu.Row>(mut u: Ui, w: Len, h: Len, look: Look, paint: bitey.render.PaintOf<T>, value: T) {
+    let row = ui_paint_row(mut u, paint.id, value)
+    ui_leaf(mut u, Node { wl: w, hl: h, w: len_fits(w, 0.0), h: len_fits(h, 0.0), look: look.rest, paint: row })
+}
+
+pub fn Ui.paint_open<T: bitey.gpu.Row>(mut u: Ui, paint: bitey.render.PaintOf<T>, value: T) {
+    if u.work.open.len() == 0 { return }
+    let row = ui_paint_row(mut u, paint.id, value)
+    let i = u.work.open[u.work.open.len() - 1].node.to_u64()
+    u.tree.nodes[i].paint = row
+}
+
+priv fn ui_hand_over(u: Ui, mut overlay: bitey.render.Overlay) {
+    let s = u.scale
+    overlay.gradients.clear()
+    for g in u.looks.gradients { overlay.gradients.push(g.scaled(s)) }
+    for g in u.tree.gradients { overlay.gradients.push(g.scaled(s)) }
+    for g in mut overlay.gradients { g.under = ui_gradient_index(u, g.under) }
+    overlay.places.clear()
+    for p in u.work.places { overlay.places.push(bitey.Affine2 { at: bitey.Vec2 { x: p.at.x * s, y: p.at.y * s }, ..p }) }
+    overlay.links.clear()
+    for l in u.work.links {
+        overlay.links.push(
+            bitey.render.ClipLink { corners: l.corners.scaled(s), down: if l.down is .Some(d) { .Some(d.scaled(s)) } else { .None }, ..l },
+        )
+    }
+    while overlay.rows.len() < u.work.rows.len() { overlay.rows.push([]) }
+    for i in 0..overlay.rows.len() {
+        overlay.rows[i].clear()
+        if i < u.work.rows.len() { overlay.rows[i].append_copy(u.work.rows[i]) }
+    }
+    for l in mut overlay.looks {
+        l.gradient = ui_gradient_index(u, l.gradient)
+        l.border_gradient = ui_gradient_index(u, l.border_gradient)
+    }
+}

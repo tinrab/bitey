@@ -1,0 +1,270 @@
+namespace bitey.render
+
+pub const TILE_CHUNK: u32 = 32
+const TILE_CHUNK_WORDS: u64 = 1024
+
+@derive(Default) pub struct TileChunk {
+    pub at: bitey.IVec2 = bitey.IVec2 {}
+    pub tiles: Vec<u32> = []
+    pub colors: Vec<u32> = []
+    pub used: u32 = 0
+    pub digest: u64 = 0
+    pub color_digest: u64 = 0
+}
+
+@derive(Default) pub struct TileChunks { pub list: Vec<TileChunk> = [], pub of: Map<bitey.IVec2, u32> = Map.new() }
+
+@derive(std.Json) priv struct SavedChunk {
+    at: bitey.IVec2 = bitey.IVec2 {}
+    tiles: Vec<u32> = []
+    colors: Vec<u32> = []
+}
+
+impl std.Json for TileChunks {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let saved: Vec<SavedChunk> = []
+        for c in x.list { saved.push(SavedChunk { at: c.at, tiles: c.tiles.clone(), colors: c.colors.clone() }) }
+        std.Json.to_json(saved, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TileChunks fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0u64)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TileChunks fails { std.json.Bad } {
+        let saved: Vec<SavedChunk> = std.Json.from_json_at(bytes, mut at, depth)?
+        let out = TileChunks {}
+        for c in saved {
+            if out.of.contains(c.at) { continue }
+            let made = tile_chunk_from(c.at, c.tiles, c.colors)
+            if made.used == 0 { continue }
+            out.of.insert(c.at, out.list.len().to_u32())
+            out.list.push(move made)
+        }
+        out
+    }
+    fn absent() -> TileChunks fails { std.json.Bad } { TileChunks {} }
+}
+
+@derive(Default, bitey.content.Refers, std.Json) pub struct TileMap {
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub sheet: bitey.content.Sheet = bitey.content.Sheet {}
+    pub tile_size: bitey.Vec2 = bitey.Vec2 { x: 1.0, y: 1.0 }
+    pub shape: bitey.content.TileShape = .Square
+    pub side: f32 = 0.5
+    pub picture: bitey.Vec2 = bitey.Vec2 {}
+    pub offset: bitey.Vec2 = bitey.Vec2 {}
+    pub color: bitey.Color = bitey.Color {}
+    pub order: f32 = 0.0
+    pub by_row: bool = false
+    pub crisp: bool = false
+    pub glow: f32 = 0.0
+    pub normals: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub clip: bitey.Entity = bitey.Entity {}
+    pub motions: Vec<bitey.content.TileMotion> = []
+    pub speed: f32 = 1.0
+    pub traits: Vec<bitey.content.TileTrait> = []
+    pub chunks: TileChunks = TileChunks {}
+}
+
+@derive(Copy, std.Eq, std.Show) pub enum TileParts { Whole, Cells, Rows }
+
+@derive(Copy) pub struct TileLattice {
+    pub across: bitey.Vec2 = bitey.Vec2 { x: 1.0 }
+    pub up: bitey.Vec2 = bitey.Vec2 { y: 1.0 }
+    pub odd_row: bitey.Vec2 = bitey.Vec2 {}
+    pub odd_column: bitey.Vec2 = bitey.Vec2 {}
+    pub corner: bitey.Vec2 = bitey.Vec2 {}
+}
+
+pub struct TileRow {
+    pub at: bitey.Affine3 = bitey.Affine3 {}
+    pub color: bitey.Color = bitey.Color {}
+    pub sheet: bitey.content.Sheet = bitey.content.Sheet {}
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub layers: u32 = 1
+    pub order: f32 = 0.0
+    pub entity: u32 = 0
+    pub crisp: bool = false
+    pub shape: bitey.content.TileShape = .Square
+    pub lattice: TileLattice = TileLattice {}
+    pub picture: bitey.Rect = bitey.Rect {}
+    pub parts: TileParts = .Whole
+    pub by_row: bool = false
+    pub strips: u64 = 0
+    pub foot: f32 = 0.0
+    pub foot_step: f32 = 0.0
+    pub bounds: bitey.Sphere = bitey.Sphere {}
+    pub words: u32 = TILE_NONE
+    pub colors: u32 = TILE_NONE
+    pub motion: u32 = TILE_NONE
+    pub always: bool = false
+    pub glow: f32 = 0.0
+    pub normals: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub clip: u32 = 0
+}
+
+pub const TILE_NONE: u32 = 0xFFFF_FFFF
+
+pub fn TileMap.new(move image: bitey.Handle<bitey.content.Image>, sheet: bitey.content.Sheet, tile_size: bitey.Vec2) -> TileMap {
+    TileMap { image: move image, sheet, tile_size }
+}
+
+pub fn TileMap.find(m: TileMap, chunk: bitey.IVec2) -> Option<u64> {
+    if m.chunks.of.lookup(chunk) is .Some(k) { .Some(k.to_u64()) } else { .None }
+}
+
+priv fn tile_split(x: i32) -> (i32, u64) { (x >> 5, (x & 31).to_u64()) }
+
+priv fn tile_place(at: bitey.IVec2) -> (bitey.IVec2, u64) {
+    let (cx, tx) = tile_split(at.x)
+    let (cy, ty) = tile_split(at.y)
+    (bitey.IVec2 { x: cx, y: cy }, ty * TILE_CHUNK.to_u64() + tx)
+}
+
+pub fn TileMap.word(m: TileMap, at: bitey.IVec2) -> u32 {
+    let (chunk, k) = tile_place(at)
+    match m.find(chunk) { .Some(i) => m.chunks.list[i].tiles[k], .None => 0 }
+}
+
+pub fn TileMap.get(m: TileMap, at: bitey.IVec2) -> Option<u32> {
+    let word = m.word(at) & bitey.content.TILE_INDEX
+    if word == 0 { .None } else { .Some(word - 1) }
+}
+
+pub fn TileMap.set(mut m: TileMap, at: bitey.IVec2, tile: u32) { m.set_word(at, (tile & bitey.content.TILE_INDEX) + 1) }
+
+pub fn TileMap.set_turned(mut m: TileMap, at: bitey.IVec2, tile: u32, turns: u32) {
+    let both = bitey.content.TILE_FLIP_X | bitey.content.TILE_FLIP_Y
+    let flags = if m.shape is .HexPointy | .HexFlat {
+        match turns % 6 {
+            1 => bitey.content.TILE_THIRD | both
+            2 => bitey.content.TILE_TURN | both
+            3 => both
+            4 => bitey.content.TILE_THIRD
+            5 => bitey.content.TILE_TURN
+            _ => 0
+        }
+    } else {
+        match turns % 4 {
+            1 => bitey.content.TILE_TURN | bitey.content.TILE_FLIP_Y
+            2 => both
+            3 => bitey.content.TILE_TURN | bitey.content.TILE_FLIP_X
+            _ => 0
+        }
+    }
+    m.set_word(at, (tile & bitey.content.TILE_INDEX) + 1 | flags)
+}
+
+pub fn TileMap.clear(mut m: TileMap, at: bitey.IVec2) { m.set_word(at, 0) }
+
+pub fn TileMap.set_word(mut m: TileMap, at: bitey.IVec2, word: u32) {
+    let (chunk, k) = tile_place(at)
+    let i = m.chunks.list.len()
+    if m.find(chunk) is .Some(found) {
+        i = found
+    } else {
+        if word == 0 { return }
+        m.chunks.of.insert(chunk, i.to_u32())
+        m.chunks.list.push(TileChunk { at: chunk, tiles: [0u32 for _ in 0..TILE_CHUNK_WORDS] })
+    }
+    let old = m.chunks.list[i].tiles[k]
+    if old == word { return }
+    if old == 0 { m.chunks.list[i].used += 1 }
+    if word == 0 { m.chunks.list[i].used -= 1 }
+    m.chunks.list[i].tiles[k] = word
+    m.chunks.list[i].digest = m.chunks.list[i].digest ^ tile_mix(k, old) ^ tile_mix(k, word)
+    if m.chunks.list[i].used == 0 { m.drop_chunk(i) }
+}
+
+priv fn TileMap.drop_chunk(mut m: TileMap, i: u64) {
+    let gone = m.chunks.list[i].at
+    let _ = m.chunks.of.remove(gone)
+    let last = m.chunks.list.len() - 1
+    m.chunks.list.swap(i, last)
+    let _ = m.chunks.list.try_pop()
+    if i < m.chunks.list.len() {
+        let moved = m.chunks.list[i].at
+        m.chunks.of.insert(moved, i.to_u32())
+    }
+}
+
+pub fn TileMap.set_color(mut m: TileMap, at: bitey.IVec2, color: bitey.Color) {
+    let (chunk, k) = tile_place(at)
+    let .Some(i) = m.find(chunk) else { return }
+    let word = color.packed()
+    if m.chunks.list[i].colors.len() == 0 {
+        if word == TILE_WHITE { return }
+        m.chunks.list[i].colors = [TILE_WHITE for _ in 0..TILE_CHUNK_WORDS]
+        m.chunks.list[i].color_digest = 1
+    }
+    let old = m.chunks.list[i].colors[k]
+    if old == word { return }
+    m.chunks.list[i].colors[k] = word
+    m.chunks.list[i].color_digest = m.chunks.list[i].color_digest ^ tile_mix(k, old ^ TILE_WHITE) ^ tile_mix(k, word ^ TILE_WHITE)
+}
+
+pub fn TileMap.color_at(m: TileMap, at: bitey.IVec2) -> bitey.Color {
+    let (chunk, k) = tile_place(at)
+    let .Some(i) = m.find(chunk) else { return bitey.Color {} }
+    if m.chunks.list[i].colors.len() == 0 { bitey.Color {} } else { bitey.Color.from_packed(m.chunks.list[i].colors[k]) }
+}
+
+priv const TILE_WHITE: u32 = 0xFFFF_FFFF
+
+priv fn tile_mix(k: u64, word: u32) -> u64 {
+    if word == 0 { return 0 }
+    let h = ((k << 32) | word.to_u64()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let g = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    g ^ (g >> 32)
+}
+
+priv fn tile_chunk_from(at: bitey.IVec2, tiles: Vec<u32>, colors: Vec<u32>) -> TileChunk {
+    let out = TileChunk { at, tiles: [0u32 for _ in 0..TILE_CHUNK_WORDS] }
+    for k in 0..std.num.min(tiles.len(), TILE_CHUNK_WORDS) {
+        if tiles[k] == 0 { continue }
+        out.tiles[k] = tiles[k]
+        out.used += 1
+        out.digest = out.digest ^ tile_mix(k, tiles[k])
+    }
+    if colors.is_empty() { return out }
+    out.colors = [TILE_WHITE for _ in 0..TILE_CHUNK_WORDS]
+    out.color_digest = 1
+    for k in 0..std.num.min(colors.len(), TILE_CHUNK_WORDS) {
+        out.colors[k] = colors[k]
+        out.color_digest = out.color_digest ^ tile_mix(k, colors[k] ^ TILE_WHITE)
+    }
+    out
+}
+
+pub fn TileMap.fill(mut m: TileMap, from: bitey.IVec2, to: bitey.IVec2, tile: u32) {
+    for y in from.y..to.y { for x in from.x..to.x { m.set(bitey.IVec2 { x, y }, tile) } }
+}
+
+pub fn TileMap.clear_all(mut m: TileMap) {
+    m.chunks.list.clear()
+    m.chunks.of.clear()
+}
+
+pub fn TileMap.len(m: TileMap) -> u64 {
+    let out: u64 = 0
+    for c in m.chunks.list { out += c.used.to_u64() }
+    out
+}
+
+pub fn TileMap.reach(m: TileMap) -> Option<(bitey.IVec2, bitey.IVec2)> {
+    let low = bitey.IVec2 { x: std.i32.MAX, y: std.i32.MAX }
+    let high = bitey.IVec2 { x: std.i32.MIN, y: std.i32.MIN }
+    for c in m.chunks.list {
+        for k in 0..TILE_CHUNK_WORDS {
+            if c.tiles[k] == 0 { continue }
+            let at = bitey.IVec2 { x: c.at.x * 32 + (k % 32).to_i32(), y: c.at.y * 32 + (k / 32).to_i32() }
+            low = low.min(at)
+            high = high.max(at)
+        }
+    }
+    if m.chunks.list.len() == 0 { .None } else { .Some((low, high.add(bitey.IVec2 { x: 1, y: 1 }))) }
+}
+
+pub fn TileMap.animate(mut m: TileMap, tile: u32, frames: [u32], seconds: f32) {
+    let steps: Vec<bitey.content.TileFrame> = []
+    for f in frames { steps.push(bitey.content.TileFrame { tile: f, seconds }) }
+    m.motions.retain { x => x.tile != tile }
+    m.motions.push(bitey.content.TileMotion { tile, frames: move steps })
+}

@@ -1,0 +1,98 @@
+namespace bitey.text
+
+@derive(Copy) priv struct PickedGlyph { font: u32 = 0, glyph: u32 = 0 }
+
+pub fn Fonts.add_fallback(mut fonts: Fonts, font: Font) {
+    let code = font_code(font)
+    if !fonts.fallbacks.contains(code) { fonts.fallbacks.push(code) }
+    fonts.missing = Set.new()
+    fonts.forget()
+}
+
+pub fn Fonts.add_words(mut fonts: Fonts, list: str) {
+    fonts.words.add(list)
+    fonts.forget()
+}
+
+pub fn Fonts.take_missing(mut fonts: Fonts) -> Vec<u32> {
+    let out = fonts.missing.items_view().to_vec()
+    fonts.missing = Set.new()
+    out
+}
+
+pub fn Fonts.covers_letter(fonts: Fonts, font: Font, code: u32) -> bool {
+    fonts_glyph_in(fonts, fonts_actual(fonts, font_code(font)), code) != 0
+}
+
+priv fn fonts_covers(fonts: Fonts, font: u32, chars: Vec<Char>, from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let c = chars[i].code
+        i += 1
+        if text_hidden(c) || fonts_glyph_in(fonts, font, c) != 0 { continue }
+        let other = font_alias(c)
+        if other != 0 && fonts_glyph_in(fonts, font, other) != 0 { continue }
+        if shape_parts(c) is .Some(parts) {
+            let third = parts.third ?? parts.second
+            if fonts_glyph_in(fonts, font, parts.first) != 0
+                && fonts_glyph_in(fonts, font, parts.second) != 0
+                && fonts_glyph_in(fonts, font, third) != 0 {
+                continue
+            }
+        }
+        let whole = if i >= from + 2 { shape_whole(chars[i - 2].code, c) } else { 0 }
+        if whole != 0 && fonts_glyph_in(fonts, font, whole) != 0 { continue }
+        return false
+    }
+    true
+}
+
+priv fn fonts_pick_for(mut fonts: Fonts, chosen: u32, look: TextLook, chars: Vec<Char>, from: u64, to: u64) -> u32 {
+    let base = chars[from].code
+    let emoji = text_emoji(chars, from, to)
+    let others: Vec<u32> = []
+    if emoji {
+        if fonts_colored(fonts, chosen) && fonts_glyph_in(fonts, chosen, base) != 0 { return chosen }
+        for i in 0..fonts.fallbacks.len() {
+            let wanted = fonts.fallbacks[i]
+            let font = fonts_choose(mut fonts, wanted, 0, false, 0.0)
+            fonts_ready(mut fonts, font)
+            if fonts_colored(fonts, font) && fonts_glyph_in(fonts, font, base) != 0 { return font }
+        }
+    }
+    if fonts_covers(fonts, chosen, chars, from, to) { return chosen }
+    for i in 0..fonts.fallbacks.len() {
+        let wanted = fonts.fallbacks[i]
+        let font = fonts_choose(mut fonts, wanted, look.face.weight ?? 0, look.face.italic, look.face.stretch ?? 0.0)
+        fonts_ready(mut fonts, font)
+        others.push(font)
+        if fonts_covers(fonts, font, chars, from, to) { return font }
+    }
+    fonts_ready(mut fonts, FONT_DRAWN)
+    let drawn = if look.font == FONT_BOLD || (look.face.weight ?? 0) >= 600 { FONT_DRAWN_BOLD } else { FONT_DRAWN }
+    if fonts_covers(fonts, drawn, chars, from, to) { return drawn }
+    if fonts_glyph_in(fonts, chosen, base) != 0 { return chosen }
+    for font in others { if fonts_glyph_in(fonts, font, base) != 0 { return font } }
+    if fonts.drawn.glyph(base) != 0 { return drawn }
+    if fonts.missing.len() < 256 { let _ = fonts.missing.insert(base) }
+    chosen
+}
+
+priv fn fonts_pick(mut fonts: Fonts, font: u32, code: u32) -> PickedGlyph {
+    let first = if fonts_is_face(fonts, font) || font == FONT_DRAWN_BOLD { font } else { fonts_choose(mut fonts, font, 0, false, 0.0) }
+    fonts_ready(mut fonts, first)
+    let glyph = fonts_glyph_in(fonts, first, code)
+    if glyph != 0 { return PickedGlyph { font: first, glyph } }
+    for i in 0..fonts.fallbacks.len() {
+        let wanted = fonts.fallbacks[i]
+        let other = fonts_choose(mut fonts, wanted, 0, false, 0.0)
+        fonts_ready(mut fonts, other)
+        let found = fonts_glyph_in(fonts, other, code)
+        if found != 0 { return PickedGlyph { font: other, glyph: found } }
+    }
+    fonts_ready(mut fonts, FONT_DRAWN)
+    let plain = fonts.drawn.glyph(code)
+    if plain != 0 { return PickedGlyph { font: if font == FONT_BOLD { FONT_DRAWN_BOLD } else { FONT_DRAWN }, glyph: plain } }
+    if fonts.missing.len() < 256 { let _ = fonts.missing.insert(code) }
+    PickedGlyph { font: first }
+}

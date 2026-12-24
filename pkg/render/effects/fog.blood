@@ -1,0 +1,112 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show, Default) pub enum FogShape { @std.Default(default) Exponential, Squared, Linear }
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Fog {
+    pub color: bitey.Color = bitey.Color { r: 0.6, g: 0.7, b: 0.8 }
+    pub density: f32 = 0.0
+    pub height_falloff: f32 = 0.0
+    pub start: f32 = 0.0
+    pub shape: FogShape = .Exponential
+    pub end: f32 = 100.0
+    pub sun: f32 = 0.0
+    pub sun_sharpness: f32 = 8.0
+    @bitey.Saved(
+        tip: "how fast red, green, and blue fade, compared with the density",
+    ) pub fades: bitey.Vec3 = bitey.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+@derive(Copy, std.Eq, Default) pub struct VolumeShown { pub slices: u32 = 0, pub near: f32 = 0.0, pub reach: f32 = 1.0 }
+
+const SEEN_LEAST: f32 = 0.05
+
+pub fn Fog.seeing(f: Fog, distance: f32) -> Fog {
+    let far = std.num.max(distance, 0.0001)
+    let depth = 0.0 - SEEN_LEAST.ln()
+    match f.shape {
+        .Exponential => Fog { density: depth / far, ..f }
+        .Squared => Fog { density: depth.sqrt() / far, ..f }
+        .Linear => Fog { end: f.start + far / (1.0 - SEEN_LEAST), ..f }
+    }
+}
+
+pub fn Fog.is_on(f: Fog) -> bool { f.density > 0.0 || f.shape == .Linear }
+
+@derive(Copy, bitey.gpu.Row) pub struct SceneAirRow {
+    pub sun: bitey.Vec3
+    pub haze_reach: f32
+    pub fog_sun: bitey.Vec3
+    pub fog_sharpness: f32
+    pub fog_end: f32
+    pub fog_shape: f32
+    pub fog_on: f32
+    pub any: f32
+    pub volume_near: f32
+    pub volume_reach: f32
+    pub volume_slices: f32
+    pub haze_slices: f32
+    pub fog_fades: bitey.Vec3
+    pub spare: f32 = 0.0
+}
+
+fn scene_air_row(look: Look, view: View, sun: LightRow, volume: VolumeShown) -> SceneAirRow {
+    let reach: f32 = if look.air is .Some(air) { air.haze_reach() / std.num.max(air.kilometers, 0.00000001) } else { 0.0 }
+    let fog = look.fog
+    let tint = look.sunlight(sun.direction, view.eye)
+    let c = sun.light.color
+    let power = sun.light.intensity * fog.sun
+    SceneAirRow {
+        sun: sun.direction.normalized().neg()
+        haze_reach: reach
+        fog_sun: bitey.Vec3 { x: c.r * tint.r * power, y: c.g * tint.g * power, z: c.b * tint.b * power }
+        fog_sharpness: std.num.max(fog.sun_sharpness, 0.01)
+        fog_end: fog.end
+        fog_shape: match fog.shape { .Exponential => 0.0, .Squared => 1.0, .Linear => 2.0 }
+        fog_on: if fog.is_on() { 1.0 } else { 0.0 }
+        any: if reach > 0.0 || fog.is_on() || volume.slices > 0 { 1.0 } else { 0.0 }
+        volume_near: volume.near
+        volume_reach: volume.reach
+        volume_slices: volume.slices.to_f32()
+        haze_slices: HAZE_SIDE.to_f32()
+        fog_fades: bitey.Vec3 { x: std.num.max(fog.fades.x, 0.0), y: std.num.max(fog.fades.y, 0.0), z: std.num.max(fog.fades.z, 0.0) }
+    }
+}
+
+@derive(Copy, std.Eq) pub struct AirPassKey { pub target: EffectView, pub fog: bitey.gpu.TextureId, pub rows: bitey.gpu.BufferId }
+@derive(Default) pub struct AirPass {
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub views: Vec<ViewKept<AirPassKey, bitey.gpu.GroupId>> = []
+}
+
+priv fn air_pass_slots() -> Vec<bitey.gpu.Slot> {
+    [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.DEPTH, bitey.gpu.Slot.SOLID, bitey.gpu.Slot.SAMPLER, bitey.gpu.Slot.Uniform]
+}
+
+fn AirPass.prepare(mut a: AirPass, mut core: Core, environment: Environment) needs { bitey.gpu.Gpu } {
+    fit_views(mut a.views, core.cameras)
+    for v in 0..core.cameras {
+        let row = core.effects.rows[v]
+        if !core.look(v).fog.is_on() && row.volume.slices == 0 {
+            a.views[v].release()
+            continue
+        }
+        a.pipeline = core.screen("bitey::air_pass", "air_fragment", air_pass_slots(), HDR, .Premultiplied)
+        if !a.views[v].renews(AirPassKey { target: row.view, fog: row.around.fog, rows: environment.rows.id() }) { continue }
+        a.views[v].made = a.views[v].parts.group(bitey.gpu.GroupDesc {
+            label: "fog"
+            slots: air_pass_slots()
+            bindings: [
+                core.effects.uniform(row.view)
+                bitey.gpu.Binding.texture(row.view.depth)
+                bitey.gpu.Binding.texture(row.around.fog)
+                bitey.gpu.Binding.sampler(core.clamp)
+                environment.rows.row<SceneAirRow>(v)
+            ]
+        })
+    }
+}
+
+fn AirPass.record(a: AirPass, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= a.views.len() || !a.views[view].on() { return }
+    effect_pass(mut out, "fog", bitey.gpu.Target { texture: core.effects.rows[view].view.color }, a.pipeline, a.views[view].made)
+}

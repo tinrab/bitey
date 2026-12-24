@@ -1,0 +1,197 @@
+namespace bitey.host
+
+priv fn spi_count(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+priv fn spi_chars_to(text: str, byte: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(byte, text.len()) { if text.byte(i) & 0xC0 != 0x80 { n += 1 } }
+    n
+}
+
+priv fn spi_byte_at(text: str, chars: i64) -> u64 {
+    if chars < 0 { return text.len() }
+    let n: i64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) & 0xC0 == 0x80 { continue }
+        if n == chars { return i }
+        n += 1
+    }
+    text.len()
+}
+
+priv fn spi_part(text: str, from: i64, to: i64) -> str {
+    let a = spi_byte_at(text, std.num.max(from, 0))
+    let b = std.num.max(spi_byte_at(text, to), a)
+    text[a..b].clone()
+}
+
+@derive(Copy) pub enum SpiUnit { Letter, Word, Line, Whole }
+
+priv fn spi_gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+
+priv fn spi_unit(text: str, chars: i64, unit: SpiUnit) -> (u64, u64) {
+    let at = spi_byte_at(text, std.num.max(chars, 0))
+    let from = at
+    let to = at
+    match unit {
+        .Letter => {
+            if to < text.len() {
+                to += 1
+                while to < text.len() && text.byte(to) & 0xC0 == 0x80 { to += 1 }
+            }
+        }
+        .Word => {
+            while from > 0 && !(spi_gap(text.byte(from - 1)) && (from >= text.len() || !spi_gap(text.byte(from)))) { from -= 1 }
+            while to < text.len() && !spi_gap(text.byte(to)) { to += 1 }
+            while to < text.len() && spi_gap(text.byte(to)) { to += 1 }
+        }
+        .Line => {
+            while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+            while to < text.len() && text.byte(to) != '\n' { to += 1 }
+            if to < text.len() { to += 1 }
+        }
+        .Whole => {
+            from = 0
+            to = text.len()
+        }
+    }
+    (from, to)
+}
+
+priv fn spi_unit_of(member: str, code: u32) -> SpiUnit {
+    if member == "GetStringAtOffset" { return match code { 0 => .Letter, 1 => .Word, 4 => .Whole, _ => .Line } }
+    match code { 0 => .Letter, 1 | 2 => .Word, _ => .Line }
+}
+
+priv fn spi_write_part(mut a: SpiAnswer, text: str, from: u64, to: u64) {
+    a.kind = "sii"
+    a.body.text(text[from..to])
+    a.body.i32(spi_chars_to(text, from).to_i32())
+    a.body.i32(spi_chars_to(text, to).to_i32())
+}
+
+fn SpiTree.reading(mut t: SpiTree, m: BusMessage, at: SpiTarget) -> SpiAnswer {
+    let .Node { window, node } = at else { return SpiAnswer { known: false } }
+    let text = t.windows[window].nodes[node].value.clone()
+    let caret = t.windows[window].nodes[node].caret ?? bitey.AccessCaret {}
+    let a = SpiAnswer {}
+    let body = m.body.clone()
+    match m.member {
+        "GetText" => {
+            let from = body.i32().to_i64()
+            a.kind = "s"
+            a.body.text(spi_part(text, from, body.i32().to_i64()))
+        }
+        "GetStringAtOffset" | "GetTextAtOffset" => {
+            let offset = body.i32().to_i64()
+            let (from, to) = spi_unit(text, offset, spi_unit_of(m.member, body.u32()))
+            spi_write_part(mut a, text, from, to)
+        }
+        "GetTextBeforeOffset" => {
+            let offset = body.i32().to_i64()
+            let unit = spi_unit_of(m.member, body.u32())
+            let (here, _) = spi_unit(text, offset, unit)
+            let (from, to) = if here == 0 { (0u64, 0u64) } else { spi_unit(text, spi_chars_to(text, here).to_i64() - 1, unit) }
+            spi_write_part(mut a, text, from, to)
+        }
+        "GetTextAfterOffset" => {
+            let offset = body.i32().to_i64()
+            let unit = spi_unit_of(m.member, body.u32())
+            let (_, here) = spi_unit(text, offset, unit)
+            let (from, to) = spi_unit(text, spi_chars_to(text, here).to_i64(), unit)
+            spi_write_part(mut a, text, from, to)
+        }
+        "GetCharacterAtOffset" => {
+            let (from, to) = spi_unit(text, body.i32().to_i64(), .Letter)
+            a.kind = "i"
+            a.body.i32(if from < to { std.text.decode_char(text, from).c.to_i32() } else { 0 })
+        }
+        "GetNSelections" => {
+            a.kind = "i"
+            a.body.i32(if caret.to > caret.from { 1 } else { 0 })
+        }
+        "GetSelection" => {
+            a.kind = "ii"
+            a.body.i32(spi_chars_to(text, caret.from.to_u64()).to_i32())
+            a.body.i32(spi_chars_to(text, caret.to.to_u64()).to_i32())
+        }
+        "SetCaretOffset" => {
+            let to = spi_byte_at(text, body.i32().to_i64()).to_u32()
+            t.ask(at, .Select { from: to, to })
+            a.kind = "b"
+            a.body.flag(true)
+        }
+        "AddSelection" | "SetSelection" => {
+            if m.member == "SetSelection" { let _ = body.i32() }
+            let from = spi_byte_at(text, body.i32().to_i64()).to_u32()
+            let to = spi_byte_at(text, body.i32().to_i64()).to_u32()
+            t.ask(at, .Select { from, to })
+            a.kind = "b"
+            a.body.flag(true)
+        }
+        "RemoveSelection" => {
+            t.ask(at, .Select { from: caret.at, to: caret.at })
+            a.kind = "b"
+            a.body.flag(true)
+        }
+        "GetCharacterExtents" | "GetRangeExtents" => {
+            a.kind = "iiii"
+            let _ = body.i32()
+            if m.member == "GetRangeExtents" { let _ = body.i32() }
+            spi_write_rect(mut a.body, t.rect(at, body.u32()))
+        }
+        "GetOffsetAtPoint" => {
+            a.kind = "i"
+            a.body.i32(-1)
+        }
+        "GetAttributes" | "GetAttributeRun" => {
+            a.kind = "a{ss}ii"
+            a.body.nothing(8)
+            a.body.i32(0)
+            a.body.i32(spi_count(text).to_i32())
+        }
+        "GetDefaultAttributes" | "GetDefaultAttributeSet" => {
+            a.kind = "a{ss}"
+            a.body.nothing(8)
+        }
+        "GetAttributeValue" => {
+            a.kind = "s"
+            a.body.text("")
+        }
+        _ => a.known = false
+    }
+    a
+}
+
+fn SpiTree.writing(mut t: SpiTree, m: BusMessage, at: SpiTarget) -> SpiAnswer {
+    let .Node { window, node } = at else { return SpiAnswer { known: false } }
+    let text = t.windows[window].nodes[node].value.clone()
+    let allowed = !t.windows[window].nodes[node].state.read_only && !t.windows[window].nodes[node].state.off
+    let body = m.body.clone()
+    let next: Option<str> = .None
+    match m.member {
+        "SetTextContents" => next = .Some(body.text())
+        "InsertText" => {
+            let place = body.i32().to_i64()
+            let more = body.text()
+            next = .Some("${spi_part(text, 0, place)}$more${spi_part(text, place, -1)}")
+        }
+        "DeleteText" => {
+            let from = body.i32().to_i64()
+            let to = body.i32().to_i64()
+            next = .Some("${spi_part(text, 0, from)}${spi_part(text, to, -1)}")
+        }
+        "CopyText" => return SpiAnswer {}
+        "CutText" | "PasteText" => {}
+        _ => return SpiAnswer { known: false }
+    }
+    let a = SpiAnswer { kind: "b" }
+    let done = allowed && next is .Some(_) && !t.windows[window].nodes[node].state.secret
+    if done && next is .Some(written) { t.ask(at, .Write { text: written.clone() }) }
+    a.body.flag(done)
+    a
+}

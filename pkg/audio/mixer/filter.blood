@@ -1,0 +1,82 @@
+namespace bitey.audio
+
+priv const OPEN: f32 = 20000.0
+priv const SHUT: f32 = 10.0
+
+@derive(Copy, Default) priv struct Filter {
+    high: bool = false
+    cutoff: f32 = 20000.0
+    target: f32 = 20000.0
+    running: bool = false
+    left_a: f32 = 0.0
+    left_b: f32 = 0.0
+    right_a: f32 = 0.0
+    right_b: f32 = 0.0
+}
+
+priv fn filter_hertz(hz: f32, idle: f32) -> f32 { sane(hz, SHUT, OPEN, idle) }
+
+priv fn lowpass_hertz(hertz: Option<f32>) -> f32 { filter_hertz(hertz ?? OPEN, OPEN) }
+priv fn highpass_hertz(hertz: Option<f32>) -> f32 { filter_hertz(hertz ?? SHUT, SHUT) }
+
+priv fn lowpass_at(hertz: Option<f32>) -> Filter {
+    let cutoff = lowpass_hertz(hertz)
+    Filter { cutoff, target: cutoff }
+}
+
+priv fn highpass_open() -> Filter { Filter { high: true, cutoff: SHUT, target: SHUT } }
+
+priv fn filter_settle(x: f32) -> f32 { if x.abs() < 0.000000000001f32 { 0.0 } else { x } }
+
+priv fn filter_side(mut samples: [f32], stride: u64, side: u64, g: f32, high: bool, start_a: f32, start_b: f32) -> (f32, f32) {
+    let k: f32 = 1.4142135
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let a2 = g * a1
+    let a3 = g * a2
+    let a = start_a
+    let b = start_b
+    let at = side
+    while at < samples.len() {
+        let x = samples[at]
+        let v3 = x - b
+        let v1 = a1 * a + a2 * v3
+        let v2 = b + a2 * a + a3 * v3
+        a = 2.0 * v1 - a
+        b = 2.0 * v2 - b
+        samples[at] = if high { x - k * v1 - v2 } else { v2 }
+        at += stride
+    }
+    (filter_settle(a), filter_settle(b))
+}
+
+priv fn filter_run(mut f: Filter, mut samples: [f32], stride: u64) {
+    if f.cutoff != f.target {
+        f.cutoff = f.cutoff * (f.target / f.cutoff).pow(0.4)
+        if (f.cutoff / f.target - 1.0).abs() < 0.01 { f.cutoff = f.target }
+    }
+    let idle = if f.high { f.cutoff <= SHUT && f.target <= SHUT } else { f.cutoff >= OPEN && f.target >= OPEN }
+    if idle {
+        f.running = false
+        return
+    }
+    if samples.len() < stride { return }
+    if !f.running {
+        f.running = true
+        f.left_a = 0.0
+        f.left_b = samples[0]
+        f.right_a = 0.0
+        f.right_b = samples[stride - 1]
+    }
+    let g = (std.f32.PI * f.cutoff / RATE.to_f32()).tan()
+    let (left_a, left_b) = filter_side(mut samples, stride, 0, g, f.high, f.left_a, f.left_b)
+    f.left_a = left_a
+    f.left_b = left_b
+    if stride < 2 {
+        f.right_a = left_a
+        f.right_b = left_b
+        return
+    }
+    let (right_a, right_b) = filter_side(mut samples, stride, 1, g, f.high, f.right_a, f.right_b)
+    f.right_a = right_a
+    f.right_b = right_b
+}

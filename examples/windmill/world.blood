@@ -1,0 +1,200 @@
+namespace windmill
+
+priv const PROPS: u64 = 2
+priv const STAGE: u64 = 3
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Action { Look, Zoom, Chime, Pause, Quit }
+@derive(Copy, Default) pub struct Bob { pub rest: f32 = 0.0, pub reach: f32 = 0.2, pub speed: f32 = 1.0, pub phase: f32 = 0.0 }
+@derive(Copy, Default) pub struct Day { pub hour: f32 = 16.6, pub runs: bool = false }
+@derive(Copy, Default) pub struct Wind { pub speed: f32 = 1.0 }
+@derive(Copy, Default) pub struct Orbit { pub yaw: f32 = 0.62, pub pitch: f32 = 0.2, pub distance: f32 = 14.0 }
+@derive(Copy, Default) pub struct Cast { pub eye: u64 = 0, pub sun: u64 = 0, pub lamp: u64 = 0, pub mill: u64 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub bobs: bitey.Column<Bob>
+    pub day: Day
+    pub wind: Wind
+    pub orbit: Orbit
+    pub cast: Cast
+}
+
+@derive(bitey.Each)
+pub fn bob(mut at: bitey.Transform, bob: Bob, @bitey.Each(is: .Shared) time: bitey.Time) {
+    at.translation.y = bob.rest + (time.elapsed.to_f32() * bob.speed + bob.phase).sin() * bob.reach
+    at.rotation = bitey.Quat.from_rotation_y(time.elapsed.to_f32() * bob.speed * 0.4)
+}
+
+pub fn Day.direction(day: Day) -> bitey.Vec3 {
+    let angle = (day.hour - 6.0) / 12.0 * std.f32.PI
+    bitey.Vec3 { x: -angle.cos(), y: -angle.sin(), z: -0.55 }.normalized()
+}
+
+@derive(bitey.System)
+pub fn shine(
+    mut day: Day,
+    wind: Wind,
+    cast: Cast,
+    time: bitey.Time,
+    mut transforms: bitey.Column<bitey.Transform>,
+    mut lights: bitey.Column<bitey.render.Light>,
+    mut players: bitey.Column<bitey.render.Player>,
+) {
+    if day.runs { day.hour = 6.5 + (day.hour - 6.5 + time.delta * 0.5) % 11.5 }
+    let direction = day.direction()
+    transforms.insert(cast.sun, bitey.Transform {}.looking_to(direction, bitey.Vec3.UP))
+    lights.insert(cast.sun, bitey.render.Light { kind: .Directional, intensity: 6.0, shadows: true })
+    let dusk = bitey.saturate(1.0 + direction.y * 2.2)
+    lights.insert(
+        cast.lamp,
+        bitey.render.Light {
+            kind: .Point
+            color: bitey.Color.hex(0xFFB45C)
+            intensity: 300.0 + 1500.0 * dusk
+            range: 9.0
+            shadows: true
+        },
+    )
+    players.edit(cast.mill) { mut player => player.speed = wind.speed }
+}
+
+pub fn look(
+    mut orbit: Orbit,
+    cast: Cast,
+    keys: bitey.Actions<Action>,
+    input: bitey.Input,
+    time: bitey.Time,
+    mut transforms: bitey.Column<bitey.Transform>,
+) {
+    let dt = std.num.min(time.real_delta, 0.1)
+    let by = keys.vector(input, .Look)
+    orbit.yaw = bitey.wrap_angle(orbit.yaw + by.x * dt * 1.5)
+    orbit.pitch = std.num.clamp(orbit.pitch + by.y * dt, 0.06, 1.3)
+    orbit.distance = std.num.clamp(orbit.distance * std.f32.exp(-0.12 * keys.value(input, .Zoom)), 5.0, 30.0)
+    let focus = bitey.Vec3 { x: 0.4, y: 3.2, z: 0.0 }
+    let back = bitey.Vec3 { x: orbit.yaw.sin() * orbit.pitch.cos(), y: orbit.pitch.sin(), z: orbit.yaw.cos() * orbit.pitch.cos() }
+    transforms.insert(cast.eye, bitey.Transform.from_translation(focus.add_scaled(back, orbit.distance)).looking_at(focus, bitey.Vec3.UP))
+}
+
+pub fn default_keys() -> bitey.Actions<Action> {
+    let m: bitey.Actions<Action> = bitey.Actions {}
+    m.bind(.Look, .keys(bitey.Key.W, bitey.Key.A, bitey.Key.S, bitey.Key.D))
+    m.bind(.Look, .keys(bitey.Key.UP, bitey.Key.LEFT, bitey.Key.DOWN, bitey.Key.RIGHT))
+    m.bind(.Look, .right_stick())
+    m.bind(.Zoom, .axis(.WheelDown, .WheelUp))
+    m.bind(.Chime, .key(bitey.Key.C))
+    m.bind(.Pause, .key(bitey.Key.SPACE))
+    m.bind(.Quit, .key(bitey.Key.ESCAPE))
+    m
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: bob.each) fn bob(p: bob.Inputs)
+    @bitey.add(call: shine) fn shine(p: shine.Inputs)
+    @bitey.include(run: bitey.transform.Systems.run, plan: bitey.transform.Systems.plan, lent: bitey.transform.Systems.lent)
+    fn transforms(mut engine: bitey.engine.World)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn run_tick(mut w: World) { Tick.step(mut w) }
+
+pub fn run_frame(mut w: World, mut assets: bitey.content.World, keys: bitey.Actions<Action>) {
+    look(mut w.orbit, w.cast, keys, w.engine.input, w.engine.time, mut w.engine.transforms)
+    bitey.render.animate(mut w.engine, mut w.scene, assets)
+    bitey.render.animate_materials(mut w.scene, mut assets)
+    bitey.transform.FrameSystems.step(mut w.engine)
+}
+
+priv fn add_thing(
+    mut w: World,
+    mesh: bitey.Handle<bitey.content.Mesh>,
+    material: bitey.Handle<bitey.content.Material>,
+    at: bitey.Transform,
+) -> u64 {
+    let i = w.engine.entities.spawn_in(PROPS)
+    w.engine.transforms.insert(i, at)
+    w.scene.meshes.insert(i, bitey.render.MeshInstance { mesh, material })
+    i
+}
+
+pub fn begin(mut w: World, mut assets: bitey.content.World) {
+    let paint = assets.materials.add(bitey.content.Material { name: "paint", roughness: 0.8 })
+    let grass = assets.materials.add(bitey.content.Material { name: "grass", roughness: 0.95, reflectance: 0.2 })
+    let brass = assets.materials.add(
+        bitey.content.Material { name: "brass", color: bitey.Color.hex(0xE6B25A), metallic: 1.0, roughness: 0.22 },
+    )
+    let glass = assets.materials.add(
+        bitey.content.Material { name: "glass", color: bitey.Color.hex(0xCFEFFF), transmission: 0.95, roughness: 0.05 },
+    )
+    let flame = assets.materials.add(
+        bitey.content.Material { name: "flame", color: bitey.Color.hex(0xFFC87A), emissive: bitey.Vec3 { x: 12.0, y: 6.5, z: 2.0 } },
+    )
+    let hill = assets.meshes.add(hill())
+    let tree = assets.meshes.add(tree_mesh())
+    let ball = assets.meshes.add(bitey.content.Mesh.sphere(0.6, 24, 36))
+    let bead = assets.meshes.add(bitey.content.Mesh.sphere(0.15, 12, 16))
+    let lamp = assets.meshes.add(lamp_mesh())
+
+    let _ = add_thing(mut w, hill, grass, bitey.Transform {})
+    let random = bitey.Random.seeded(21)
+    for k in 0..26 {
+        let d = bitey.Vec2.from_angle(k.to_f32() * 2.4)
+        let far = 8.5 + random.range(0.0, 17.0)
+        if d.y * far > 5.0 && far < 17.0 { continue }
+        let size = random.range(0.8, 1.7)
+        let _ = add_thing(
+            mut w,
+            tree,
+            paint,
+            bitey.Transform.new(d.x * far, height(d.x * far, d.y * far) - 0.1, d.y * far).with_scale(
+                bitey.Vec3 { x: size, y: size, z: size },
+            ),
+        )
+    }
+    let brassy = add_thing(mut w, ball, brass, bitey.Transform.new(3.3, 1.7, 2.6))
+    w.bobs.insert(brassy, Bob { rest: 1.75, reach: 0.16, speed: 1.1 })
+    let glassy = add_thing(mut w, ball, glass, bitey.Transform.new(-2.5, 1.7, 3.4))
+    w.bobs.insert(glassy, Bob { rest: 1.75, reach: 0.16, speed: 0.9, phase: 1.7 })
+
+    let post = bitey.Vec3 { x: 1.5, y: height(1.5, 3.6), z: 3.6 }
+    let _ = add_thing(mut w, lamp, paint, bitey.Transform.from_translation(post))
+    w.cast.lamp = add_thing(mut w, bead, flame, bitey.Transform.new(post.x + 0.55, post.y + 2.0, post.z))
+    w.scene.visibility.insert(w.cast.lamp, bitey.render.Visibility { shadows: false })
+    w.scene.emitters.insert(
+        w.cast.lamp,
+        bitey.render.Emitter {
+            rate: 7.0
+            life: .around(3.0, 0.3)
+            speed: .around(0.5, 0.2)
+            cone: 1.4
+            size: .over(0.035, 0.01)
+            color: .over(bitey.Color.hex(0xFFD98A), bitey.Color.hex(0xFF9A3C).with_alpha(0.0))
+            glow: 5.0
+        },
+    )
+
+    let mill = mill_model(mut assets)
+    w.cast.mill = bitey.render.spawn_model(
+        mut w.engine,
+        mut w.scene,
+        assets,
+        mill,
+        bitey.Transform.new(0.0, height(0.0, 0.0) - 0.15, 0.0),
+        bitey.render.SpawnOptions { play: .First },
+    ) ?? 0
+
+    w.cast.sun = w.engine.entities.spawn_in(STAGE)
+    w.engine.transforms.insert(w.cast.sun, bitey.Transform {})
+    w.cast.eye = w.engine.entities.spawn_in(STAGE)
+    w.engine.transforms.insert(w.cast.eye, bitey.Transform {})
+    w.scene.cameras.insert(w.cast.eye, bitey.render.Camera { projection: .Perspective { fov_y: 0.72, near: 0.1 } })
+
+    w.scene.settings.look.air = .Some(bitey.render.Air { ground: bitey.Color.linear(0.34, 0.38, 0.32) })
+    w.scene.settings.look.fog = bitey.render.Fog { color: bitey.Color.hex(0xB4BECB), density: 0.004, start: 16.0 }
+    w.scene.settings.look.occlusion.strength = 0.7
+    w.scene.settings.look.bloom.strength = 0.15
+    w.scene.settings.cascades.distance = 40.0
+}

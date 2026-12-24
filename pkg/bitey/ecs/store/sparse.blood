@@ -1,0 +1,147 @@
+namespace bitey
+
+pub struct Packed<T> { pub marks: Marks = Marks {}, pub at: Vec<T> = [], priv place: Vec<u16> = [], priv owners: Vec<u16> = [] }
+pub struct Sparse<T> { pub pages: Vec<Packed<T>> = [], pub none: Packed<T>, pub clock: u64 = 1, pub notes: bitey.Notes<T> }
+
+@inline pub fn Packed.has<T>(p: Packed<T>, k: u64) -> bool { p.marks.has(k) }
+@inline pub fn Packed.peek<T>(p: Packed<T>, i: u64) -> Option<view T> {
+    let k = i % PAGE
+    if p.marks.has(k) { p.at.get_view(p.place[k].to_u64()) } else { .None }
+}
+@inline pub fn Packed.slot<T>(p: Packed<T>, k: u64) -> u64 { p.place[k].to_u64() }
+
+pub fn Sparse.new<T>() -> Sparse<T> { Sparse<T> { none: Packed<T> {}, notes: bitey.Notes.new() } }
+impl<T> Default for Sparse<T> { fn default() -> Sparse<T> { Sparse.new() } }
+pub fn Sparse.insert<T: std.Storable>(mut c: Sparse<T>, i: u64, move value: T) {
+    let (p, k) = (i / PAGE, i % PAGE)
+    while c.pages.len() <= p { c.pages.push(Packed<T> {}) }
+    if c.pages[p].marks.has(k) {
+        c.pages[p].marks.touch(k)
+        if c.notes.on { c.notes.swapped.push(i.to_u32()) }
+        let r = c.pages[p].slot(k)
+        c.pages[p].at[r] = move value
+        return
+    }
+    while c.pages[p].place.len() <= k { for _ in 0..64 { c.pages[p].place.push(0) } }
+    c.pages[p].marks.set(k)
+    let r = c.pages[p].at.len()
+    c.pages[p].place[k] = r.to_u16()
+    c.pages[p].at.push(move value)
+    c.pages[p].owners.push(k.to_u16())
+    if c.notes.on { c.notes.came.push(i.to_u32()) }
+}
+pub fn Sparse.remove<T: std.Storable>(mut c: Sparse<T>, i: u64) {
+    let old = c.pull(i)
+    if c.notes.on && old.is_some() {
+        c.notes.went.push(i.to_u32())
+        c.notes.lost.push(move old)
+    }
+}
+pub fn Sparse.take<T: std.Storable>(mut c: Sparse<T>, i: u64) -> Option<T> {
+    let old = c.pull(i)
+    if c.notes.on && old.is_some() {
+        c.notes.went.push(i.to_u32())
+        c.notes.lost.push(.None)
+    }
+    move old
+}
+fn Sparse.pull<T: std.Storable>(mut c: Sparse<T>, i: u64) -> Option<T> {
+    let (p, k) = (i / PAGE, i % PAGE)
+    if p >= c.pages.len() || !c.pages[p].marks.has(k) { return .None }
+    c.pages[p].marks.unset(k)
+    let r = c.pages[p].slot(k)
+    let gone = (try c.pages[p].at.swap_remove(r)).ok()
+    let last = c.pages[p].owners.len() - 1
+    let moved = c.pages[p].owners[last]
+    c.pages[p].owners[r] = moved
+    c.pages[p].owners.truncate(last)
+    if r < last { c.pages[p].place[moved.to_u64()] = r.to_u16() }
+    if last == 0 { c.pages[p].place = [] }
+    move gone
+}
+pub fn Sparse.rows<T>(c: Sparse<T>) -> bitey.Rows {
+    let (words, at): (Vec<u64>, Vec<u32>) = ([], [])
+    for p in 0..c.pages.len() { c.pages[p].marks.rows_into(p, mut words, mut at) }
+    bitey.Rows.of(move words, move at)
+}
+@inline pub fn Sparse.page<T>(c: Sparse<T>, p: u64) -> view Packed<T> { if p < c.pages.len() { c.pages[p] } else { c.none } }
+pub fn Sparse.size<T>(c: Sparse<T>) -> u64 { c.pages.len() }
+pub fn Sparse.count<T>(c: Sparse<T>) -> u64 {
+    let n: u64 = 0
+    for p in c.pages { n += p.marks.live }
+    n
+}
+pub fn Sparse.lift<T: std.Storable>(mut c: Sparse<T>, p: u64) -> Packed<T> {
+    if p < c.pages.len() { std.mem.replace(mut c.pages[p], Packed<T> {}) } else { Packed<T> {} }
+}
+pub fn Sparse.swap<T: std.Storable>(mut c: Sparse<T>, p: u64, mut page: Packed<T>) {
+    if p < c.pages.len() { std.mem.swap(mut c.pages[p], mut page) }
+}
+pub fn Sparse.has<T>(c: Sparse<T>, i: u64) -> bool {
+    let p = i / PAGE
+    p < c.pages.len() && c.pages[p].marks.has(i % PAGE)
+}
+pub fn Sparse.get<T>(c: Sparse<T>, i: u64) -> Option<view T> { c.page(i / PAGE).peek(i) }
+pub fn Sparse.owned<T: std.Clone + std.Storable>(c: Sparse<T>, i: u64) -> Option<T> {
+    if !c.has(i) { return .None }
+    let (p, r) = (i / PAGE, c.pages[i / PAGE].slot(i % PAGE))
+    .Some(c.pages[p].at[r].clone())
+}
+pub fn Sparse.on<T>(mut c: Sparse<T>, i: u64) -> [T] {
+    let (p, k) = (i / PAGE, i % PAGE)
+    if p >= c.pages.len() || !c.pages[p].marks.has(k) { return c.none.at.slice_mut(0, 0) }
+    c.pages[p].marks.touch(k)
+    let r = c.pages[p].slot(k)
+    c.pages[p].at.slice_mut(r, r + 1)
+}
+pub fn Sparse.edit<T>(mut c: Sparse<T>, i: u64, change: (mut T) -> ()) {
+    let row = c.on(i)
+    if row.len() > 0 { change(mut row[0]) }
+}
+pub fn Sparse.clear<T: std.Storable>(mut c: Sparse<T>) { for i in c.rows() { c.remove(i) } }
+
+impl<T> bitey.News for Sparse<T> {
+    fn clock(c: Self) -> u64 { c.clock }
+    fn since(c: Self, clock: u64) -> Vec<u32> {
+        let out: Vec<u32> = []
+        for p in 0..c.pages.len() { c.pages[p].marks.news_into(p, clock, mut out) }
+        out
+    }
+}
+impl<T: std.Storable + std.Clone> bitey.Components<T> for Sparse<T> {
+    fn get(c: Self, i: u64) -> Option<view T> { c.get(i) }
+    fn repeat(mut c: Self, i: u64, to: u64) -> bool {
+        let .Some(value) = c.owned(i) else { return false }
+        c.insert(to, move value)
+        true
+    }
+    fn remove(mut c: Self, i: u64) { c.remove(i) }
+    fn rows(c: Self) -> bitey.Rows { c.rows() }
+    fn heed(mut c: Self) -> bitey.Heard<T> {
+        if c.notes.on && c.notes.is_empty() { return bitey.Heard<T> {} }
+        let (rows, still) = (c.rows(), mask_words(c))
+        heard_from(mut c.notes, move rows, still)
+    }
+}
+impl<T: std.Storable + std.Clone> bitey.World for Sparse<T> {
+    fn wipe(mut c: Self, dead: [u64]) { for i in dead { c.remove(i) } }
+    fn sweep(mut c: Self, alive: [u64], name: str, mut out: Vec<bitey.Stray>) {
+        let gone: Vec<u64> = []
+        for p in 0..c.pages.len() { c.pages[p].marks.strays_into(p, alive, mut gone) }
+        for i in gone {
+            c.remove(i)
+            bitey.stray(mut out, i, name)
+        }
+    }
+    fn turn(mut c: Self) {
+        let clock = c.clock
+        for page in mut c.pages { page.marks.turn(clock) }
+        c.clock += 1
+    }
+    fn clear(mut c: Self) { c.clear() }
+    fn twin(mut c: Self, mut all: bitey.Copies, component: str) { twin_rows<T, Sparse<T>>(mut c, mut all, component) }
+}
+
+pub fn Sparse.is_empty<T>(c: bitey.Sparse<T>) -> bool { c.count() == 0 }
+pub fn Sparse.first<T>(c: bitey.Sparse<T>) -> Option<u64> { c.rows().first() }
+pub fn Sparse.only<T>(c: bitey.Sparse<T>) -> Option<u64> { if c.count() == 1 { c.rows().first() } else { .None } }

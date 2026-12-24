@@ -1,0 +1,113 @@
+namespace ecs.iter_combinations
+
+const STEP: f32 = 0.0166667
+
+@derive(Copy, Default) pub struct Body { pub mass: f32 = 1.0 }
+@derive(Copy, Default) pub struct Velocity { pub by: bitey.Vec3 = bitey.Vec3 {} }
+@derive(Copy, Default) pub struct Pull { pub by: bitey.Vec3 = bitey.Vec3 {} }
+@derive(Default) pub struct Trail { pub points: Vec<bitey.Vec3> = [] }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub bodies: bitey.Column<Body>
+    pub velocities: bitey.Column<Velocity>
+    pub pulls: bitey.Column<Pull>
+    pub trails: bitey.Column<Trail>
+}
+
+@derive(Copy) pub struct Weight { pub row: u64, pub at: bitey.Vec3, pub mass: f32, pub pull: bitey.Vec3 = bitey.Vec3 {} }
+
+@derive(bitey.System)
+pub fn attract(places: bitey.Column<bitey.Transform>, bodies: bitey.Column<Body>, mut pulls: bitey.Column<Pull>) {
+    let all: Vec<Weight> = []
+    for i in bodies.rows() {
+        if places.get(i) is .Some(place) && bodies.get(i) is .Some(body) {
+            all.push(Weight { row: i, at: place.translation, mass: body.mass })
+        }
+    }
+    for a in 0..all.len() {
+        for b in a + 1..all.len() {
+            let way = all[b].at.sub(all[a].at)
+            let square = way.dot(way) + 0.05
+            let force = way.scaled(1.0 / (square * std.f32.sqrt(square)))
+            all[a].pull = all[a].pull.add_scaled(force, all[b].mass)
+            all[b].pull = all[b].pull.add_scaled(force, -all[a].mass)
+        }
+    }
+    for one in all { pulls.insert(one.row, Pull { by: one.pull }) }
+}
+
+@derive(bitey.Each)
+pub fn drift(mut place: bitey.Transform, mut velocity: Velocity, pull: Pull) {
+    velocity.by = velocity.by.add_scaled(pull.by, STEP)
+    place.translation = place.translation.add_scaled(velocity.by, STEP)
+}
+
+@derive(bitey.Each)
+pub fn leave_trail(place: bitey.Transform, mut trail: Trail) {
+    if trail.points.len() == 40 { let _ = trail.points.try_remove(0) }
+    trail.points.push(place.translation)
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: attract) fn attract(p: attract.Inputs)
+    @bitey.add(call: drift.each) fn drift(p: drift.Inputs)
+    @bitey.add(call: leave_trail.each) fn leave_trail(p: leave_trail.Inputs)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.scene.settings.look.bloom.strength = 0.25
+        let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(1.0, 16, 24))
+        let glow = s.assets.materials.add(
+            bitey.content.Material { color: bitey.Color.hex(0xFFD27A), emissive: bitey.Vec3 { x: 6.0, y: 3.4, z: 1.0 } },
+        )
+        let sun = w.spawn_mesh(ball, glow, bitey.Transform {}.with_scale(bitey.Vec3 { x: 0.5, y: 0.5, z: 0.5 }))
+        w.bodies.insert(sun, Body { mass: 60.0 })
+        w.velocities.insert(sun, Velocity {})
+        let paints: Vec<bitey.Handle<bitey.content.Material>> = [
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(c), roughness: 0.6 }) for c in [
+                0xE4572Eu32,
+                0x3A86C8,
+                0x4CB782,
+                0xE8E4D8,
+            ]
+        ]
+        let random = bitey.Random.seeded(11)
+        for k in 0..120 {
+            let far = random.range(1.8, 6.5)
+            let way = random.on_circle()
+            let mass = random.range(0.01, 0.12)
+            let size = 0.32 * std.f32.cbrt(mass)
+            let at = bitey.Vec3 { x: way.x * far, y: random.range(-0.35, 0.35), z: way.y * far }
+            let speed = std.f32.sqrt(60.0 / far)
+            let i = w.spawn_mesh(
+                ball,
+                paints[k % 4],
+                bitey.Transform.from_translation(at).with_scale(bitey.Vec3 { x: size, y: size, z: size }),
+            )
+            w.bodies.insert(i, Body { mass })
+            w.velocities.insert(i, Velocity { by: bitey.Vec3 { x: -way.y * speed, y: 0.0, z: way.x * speed } })
+            w.trails.insert(i, Trail {})
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) { Tick.step(mut w) }
+    fn frame(mut w: World, mut s: show.Stage) {
+        for i in w.trails.rows() { if w.trails.get(i) is .Some(trail) { w.scene.lines.path(trail.points, bitey.Color.hex(0x55708F)) } }
+        let n = w.bodies.count()
+        s.note("$n bodies, ${n * (n - 1) / 2} pairs in every tick")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { x: 0.0, y: 7.0, z: 10.5 }, target: bitey.Vec3 { y: -0.6 } }
+            fly: true
+            ..show.solid("Every pair of bodies")
+        },
+    )
+}

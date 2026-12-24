@@ -1,0 +1,146 @@
+namespace bitey.render
+
+@derive(Copy, bitey.gpu.Row) pub struct PyramidLevelRow {
+    pub from_offset: u32 = 0
+    pub from_width: u32 = 0
+    pub to_offset: u32 = 0
+    pub to_width: u32 = 0
+    pub to_height: u32 = 0
+    pub depth_width: u32 = 0
+    pub depth_height: u32 = 0
+    pub from_height: u32 = 0
+}
+
+pub struct DepthPyramid {
+    pub depth: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub levels: Vec<PyramidLevelRow> = []
+    pub rows: bitey.gpu.Pool
+    pub values: bitey.gpu.Pool
+    pub groups: Vec<bitey.gpu.GroupId> = []
+    pub source: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+
+@derive(Copy, Default) pub struct PyramidPipelines {
+    pub first: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub next: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+priv const PYRAMID_STRIDE: u64 = 256
+priv const PYRAMID_SLOTS: [bitey.gpu.Slot; 2] = [.Uniform, .Storage { writable: true }]
+priv const PYRAMID_DEPTH_SLOTS: [bitey.gpu.Slot; 1] = [.Texture { shape: .D2, depth: true, filterable: false }]
+
+priv fn power_above(n: u32) -> u32 {
+    let size: u32 = 1
+    while size < n { size = size * 2 }
+    size
+}
+
+fn pyramid_levels(width: u32, height: u32) -> Vec<PyramidLevelRow> {
+    let out: Vec<PyramidLevelRow> = []
+    let level = PyramidLevelRow {
+        to_width: power_above((width + 1) / 2)
+        to_height: power_above((height + 1) / 2)
+        depth_width: width
+        depth_height: height
+    }
+    out.push(level)
+    while level.to_width > 1 || level.to_height > 1 {
+        level = PyramidLevelRow {
+            from_offset: level.to_offset
+            from_width: level.to_width
+            from_height: level.to_height
+            to_offset: level.to_offset + level.to_width * level.to_height
+            to_width: std.num.max(level.to_width / 2, 1)
+            to_height: std.num.max(level.to_height / 2, 1)
+            depth_width: width
+            depth_height: height
+        }
+        out.push(level)
+    }
+    out
+}
+
+fn PyramidPipelines.new(mut core: Core) -> PyramidPipelines needs { bitey.gpu.Gpu } {
+    let first = core.compute(
+        "bitey::cull_pyramid",
+        ["FIRST_LEVEL"],
+        bitey.gpu.ComputeDesc {
+            label: "depth pyramid base"
+            entry: "cull_pyramid_compute"
+            groups: [PYRAMID_SLOTS.to_vec(), PYRAMID_DEPTH_SLOTS.to_vec()]
+        },
+    )
+    let next = core.compute(
+        "bitey::cull_pyramid",
+        [],
+        bitey.gpu.ComputeDesc { label: "depth pyramid level", entry: "cull_pyramid_compute", groups: [PYRAMID_SLOTS.to_vec()] },
+    )
+    PyramidPipelines { first, next }
+}
+
+fn DepthPyramid.new() -> DepthPyramid {
+    DepthPyramid {
+        rows: bitey.gpu.Pool.new("depth pyramid levels", bitey.gpu.BufferUsage.UNIFORM)
+        values: bitey.gpu.Pool.new("depth pyramid", bitey.gpu.BufferUsage.STORAGE)
+    }
+}
+
+fn DepthPyramid.fit(mut p: DepthPyramid, depth: bitey.gpu.TextureId, width: u32, height: u32) -> bool needs { bitey.gpu.Gpu } {
+    if p.depth == depth && p.width == width && p.height == height { return false }
+    p.release_groups()
+    p.depth = depth
+    p.width = width
+    p.height = height
+    p.levels = pyramid_levels(width, height)
+    let words: Vec<u32> = []
+    for level in p.levels {
+        bitey.gpu.Row.push_words(level, mut words)
+        bitey.gpu.pad(mut words, PYRAMID_STRIDE / 4)
+    }
+    let last = p.levels[p.levels.len() - 1]
+    p.rows.write(0, words)
+    p.values.reserve((last.to_offset + 1).to_u64())
+    for i in 0..p.levels.len() {
+        let binding = p.rows.row(i, PYRAMID_STRIDE, 32)
+        p.groups.push(
+            bitey.gpu.Gpu.create_group(
+                bitey.gpu.GroupDesc { label: "depth pyramid", slots: PYRAMID_SLOTS.to_vec(), bindings: [binding, p.values.binding()] },
+            ),
+        )
+    }
+    p.source = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+        label: "depth pyramid source"
+        slots: PYRAMID_DEPTH_SLOTS.to_vec()
+        bindings: [bitey.gpu.Binding.texture(depth)]
+    })
+    true
+}
+
+priv fn DepthPyramid.release_groups(mut p: DepthPyramid) needs { bitey.gpu.Gpu } {
+    for id in p.groups { id.release() }
+    p.groups.clear()
+    p.source.release()
+    p.source = bitey.gpu.GroupId {}
+}
+
+fn DepthPyramid.release(mut p: DepthPyramid) needs { bitey.gpu.Gpu } {
+    p.release_groups()
+    p.rows.release()
+    p.values.release()
+    p.levels.clear()
+    p.depth = bitey.gpu.TextureId {}
+}
+
+fn DepthPyramid.record(p: DepthPyramid, pipelines: PyramidPipelines, mut out: Vec<bitey.gpu.Command>) {
+    out.push(.BeginCompute { label: "depth pyramid" })
+    for i in 0..p.levels.len() {
+        let level = p.levels[i]
+        out.push(.SetPipeline { id: if i == 0 { pipelines.first } else { pipelines.next } })
+        out.push(.SetGroup { index: 0, id: p.groups[i] })
+        if i == 0 { out.push(.SetGroup { index: 1, id: p.source }) }
+        out.push(.Dispatch { x: (level.to_width + 7) / 8, y: (level.to_height + 7) / 8, z: 1 })
+    }
+    out.push(.EndCompute)
+}

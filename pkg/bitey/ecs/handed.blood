@@ -1,0 +1,146 @@
+namespace bitey
+
+@derive(Copy, std.Eq, Default, std.Show, std.Json) pub struct Handed<T> { pub value: T }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum HandLimit { Over, Stop }
+@derive(Default) pub struct HandMarks {
+    priv given: bitey.Seen<HandMarks> = bitey.Seen {}
+    priv tree: bitey.Seen<HandMarks> = bitey.Seen {}
+    priv limits: bitey.Seen<HandMarks> = bitey.Seen {}
+}
+@derive(Copy) priv struct HandStep { hold: u64, pass: u64 }
+
+pub fn HandMarks.new() -> HandMarks { HandMarks {} }
+priv fn hand_same<T: std.Eq>(held: bitey.Column<Handed<T>>, i: u64, value: T) -> bool {
+    if held.get(i) is .Some(h) { h.value == value } else { false }
+}
+
+pub fn hand_down<T: Default + std.Eq + std.Clone + std.Storable, L>(
+    given: bitey.Column<T>,
+    tree: bitey.Tree<L>,
+    mut held: bitey.Column<Handed<T>>,
+    mut marks: HandMarks,
+) -> u64 {
+    let limits: bitey.Sparse<HandLimit> = bitey.Sparse.new()
+    bitey.hand_down_within(given, tree, limits, mut held, mut marks)
+}
+priv fn hand_passed<T: Default + std.Eq + std.Clone + std.Storable, L>(
+    given: bitey.Column<T>,
+    tree: bitey.Tree<L>,
+    limits: bitey.Sparse<HandLimit>,
+    held: bitey.Column<Handed<T>>,
+    from: Map<u64, HandStep>,
+    i: u64,
+    mut line: Vec<T>,
+) -> u64 {
+    let up = tree.parent(i)
+    while up is .Some(at) {
+        if from.lookup(at) is .Some(step) { return step.pass }
+        let limit = limits.owned(at)
+        if limit is .Some(.Stop) { return NOWHERE }
+        if given.owned(at) is .Some(v) {
+            line.push(move v)
+            return line.len() - 1
+        }
+        if limit is .Some(.Over) {
+            up = tree.parent(at)
+            continue
+        }
+        if held.owned(at) is .Some(h) {
+            line.push(h.value.clone())
+            return line.len() - 1
+        }
+        return NOWHERE
+    }
+    NOWHERE
+}
+pub fn hand_down_within<T: Default + std.Eq + std.Clone + std.Storable, L>(
+    given: bitey.Column<T>,
+    tree: bitey.Tree<L>,
+    limits: bitey.Sparse<HandLimit>,
+    mut held: bitey.Column<Handed<T>>,
+    mut marks: HandMarks,
+) -> u64 {
+    let all = bitey.news_words(given, mut marks.given)
+    let known: Set<u32> = Set.new()
+    for w in all { let _ = known.insert(w) }
+    for w in bitey.news_words(tree, mut marks.tree) { if known.insert(w) { all.push(w) } }
+    let forced: Set<u64> = Set.new()
+    for w in bitey.news_words(limits, mut marks.limits) {
+        if known.insert(w) { all.push(w) }
+        for i in w.to_u64() * 64..w.to_u64() * 64 + 64 { let _ = forced.insert(i) }
+    }
+    if all.len() == 0 { return 0 }
+    let starts: Vec<u64> = []
+    for w in all {
+        let first = w.to_u64() * 64
+        for i in first..first + 64 {
+            if given.has(i) || tree.has(i) || held.has(i) || limits.has(i) || forced.contains(i) { starts.push(i) }
+        }
+    }
+    let line: Vec<T> = []
+    let from: Map<u64, HandStep> = Map.new()
+    for start in starts {
+        let stack: Vec<u64> = [start]
+        while stack.try_pop() is .Some(i) {
+            let own = if given.owned(i) is .Some(v) {
+                line.push(move v)
+                line.len() - 1
+            } else {
+                hand_passed(given, tree, limits, held, from, i, mut line)
+            }
+            let limit = limits.owned(i)
+            let same = if from.lookup(i) is .Some(was) {
+                let old = if was.hold == NOWHERE { was.pass } else { was.hold }
+                if own == NOWHERE || old == NOWHERE { own == old } else { line[own] == line[old] }
+            } else if limit is .Some(.Over) || forced.contains(i) {
+                false
+            } else if own == NOWHERE {
+                !held.has(i)
+            } else {
+                hand_same(held, i, line[own])
+            }
+            if same { continue }
+            from.insert(
+                i,
+                HandStep {
+                    hold: if limit is .Some(.Over) { NOWHERE } else { own }
+                    pass: if limit is .Some(.Stop) { NOWHERE } else { own }
+                },
+            )
+            for kid in tree.children(i) { stack.push(kid) }
+        }
+    }
+    let (gone, fresh): (Vec<u64>, Vec<(u64, u64)>) = ([], [])
+    from.for_each { i, step => if step.hold != NOWHERE { fresh.push((i, step.hold)) } else if held.has(i) { gone.push(i) } }
+    let changed = gone.len()
+    for i in gone { held.remove(i) }
+    for (i, at) in fresh {
+        if hand_same(held, i, line[at]) { continue }
+        held.insert(i, Handed<T> { value: line[at].clone() })
+        changed += 1
+    }
+    changed
+}
+pub fn Tree.orphans<L, M: bitey.Mask>(tree: bitey.Tree<L>, needed: M) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in tree.rows() {
+        let .Some(up) = tree.parent(i) else { continue }
+        let (mine, theirs) = (bitey.Mask.word(needed, i / 64), bitey.Mask.word(needed, up / 64))
+        if (mine >> (i % 64)) & 1 == 1 && (theirs >> (up % 64)) & 1 == 0 { out.push((i, up)) }
+    }
+    out
+}
+pub fn Tree.warn_orphans<L, M: bitey.Mask>(
+    tree: bitey.Tree<L>,
+    needed: M,
+    entities: bitey.Entities,
+    what: str,
+    mut logs: bitey.Logs,
+) -> u64 {
+    let found = tree.orphans(needed)
+    for pair in found {
+        let (child, parent) = (entities.at(pair.0), entities.at(pair.1))
+        logs.warn("ecs", "$child has $what, and its parent $parent doesn't")
+    }
+    found.len()
+}

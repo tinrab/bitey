@@ -1,0 +1,249 @@
+namespace bitey.host
+
+priv const PART_AUDIO: sdl.InitFlags = sdl.InitFlags { bits: 0x10 }
+priv const PART_WINDOW: sdl.InitFlags = sdl.InitFlags { bits: 0x2020 }
+
+priv const FLAG_FULLSCREEN: u64 = 0x1
+priv const FLAG_BORDERLESS: u64 = 0x10
+priv const FLAG_ON_TOP: u64 = 0x1_0000
+priv const FLAG_UTILITY: u64 = 0x2_0000
+priv const FLAG_TRANSPARENT: u64 = 0x4000_0000
+priv const PLACE_CENTERED: u32 = 0x2FFF_0000
+priv const FLAG_HIDDEN: u64 = 0x8
+priv const FLAG_RESIZABLE: u64 = 0x20
+priv const FLAG_HIGH_DENSITY: u64 = 0x2000
+
+pub enum Error {
+    NoVideo { text: str }
+    NoWindow { text: str }
+}
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NoVideo { text } => "no display: $text"
+        .NoWindow { text } => "no window: $text"
+    }
+}
+
+@derive(Copy, std.Eq, Default, std.Show)
+pub struct Geometry {
+    pub size: bitey.UVec2 = bitey.UVec2 {}
+    pub pixels: bitey.UVec2 = bitey.UVec2 {}
+    pub scale: f32 = 1.0
+    pub units: f32 = 1.0
+    pub safe: bitey.Insets = bitey.Insets {}
+}
+
+@derive(Copy)
+priv struct ShellState { window: Option<sdl.Window> = .None, open: bool = false, times: u32 = 0 }
+@derive(Copy)
+priv struct SideShell { id: bitey.WindowId, window: sdl.Window, drawn: bool = false, closing: bool = false }
+
+pub shareable service Shell {
+    fn open(window: bitey.Window) fails { Error }
+    fn close()
+    fn window() -> Option<sdl.Window>
+    fn is_open() -> bool
+    fn times() -> u32
+    fn open_side(id: bitey.WindowId, window: bitey.Window) -> sdl.Window fails { Error }
+    fn close_side(id: bitey.WindowId)
+    fn side(id: bitey.WindowId) -> Option<sdl.Window>
+    fn draw_side(id: bitey.WindowId) -> Option<sdl.Window>
+    fn closing_sides() -> Vec<bitey.WindowId>
+    fn free_side(id: bitey.WindowId)
+}
+
+pub layer Shell.Live: Shell needs { Metal, sdl.Api } {
+    let state: std.sync.Mutex<ShellState> = std.sync.Mutex.new<ShellState>(ShellState {})
+    let sides: std.sync.Mutex<Vec<SideShell>> = std.sync.Mutex.new<Vec<SideShell>>([])
+    defer shell_release(state, sides)
+    fn open(window: bitey.Window) fails { Error } {
+        let at = match shell_state(state).window {
+            .Some(w) => w
+            .None => shell_create(window)?
+        }
+        shell_set(state, ShellState { window: .Some(at), open: true, times: shell_state(state).times.wrapping_add(1) })
+        if !window.hidden { let _ = sdl.Api.show_window(at) }
+        if window.cursor == .Locked { let _ = sdl.Api.set_window_relative_mouse_mode(at, true) }
+    }
+    fn close() {
+        let s = shell_state(state)
+        if s.open && s.window is .Some(at) {
+            let _ = sdl.Api.set_window_relative_mouse_mode(at, false)
+            let _ = sdl.Api.hide_window(at)
+        }
+        shell_set(state, ShellState { open: false, ..s })
+        for side in sides_of(sides) { shell_close_side(sides, side.id) }
+    }
+    fn window() -> Option<sdl.Window> { shell_state(state).window }
+    fn is_open() -> bool { shell_state(state).open }
+    fn times() -> u32 { shell_state(state).times }
+    fn open_side(id: bitey.WindowId, window: bitey.Window) -> sdl.Window fails { Error } {
+        let at = shell_window(window)?
+        sides.with { mut held => held.push(SideShell { id, window: at }) }
+        if !window.hidden { let _ = sdl.Api.show_window(at) }
+        at
+    }
+    fn close_side(id: bitey.WindowId) { shell_close_side(sides, id) }
+    fn side(id: bitey.WindowId) -> Option<sdl.Window> {
+        for s in sides_of(sides) { if s.id == id && !s.closing { return .Some(s.window) } }
+        .None
+    }
+    fn draw_side(id: bitey.WindowId) -> Option<sdl.Window> {
+        sides.with { mut held => for s in mut held { if s.id == id && !s.closing { s.drawn = true } } }
+        for s in sides_of(sides) { if s.id == id && !s.closing { return .Some(s.window) } }
+        .None
+    }
+    fn closing_sides() -> Vec<bitey.WindowId> {
+        let out: Vec<bitey.WindowId> = []
+        for s in sides_of(sides) { if s.closing { out.push(s.id) } }
+        out
+    }
+    fn free_side(id: bitey.WindowId) {
+        for s in sides_of(sides) { if s.id == id && s.closing { drop_window(s.window) } }
+        sides.with { mut held => held.retain { s => s.id != id || !s.closing } }
+    }
+}
+
+priv fn shell_state(state: std.sync.Mutex<ShellState>) -> ShellState { state.with { mut held => held } }
+priv fn shell_set(state: std.sync.Mutex<ShellState>, next: ShellState) { state.with { mut held => { held = next } } }
+priv fn sides_of(sides: std.sync.Mutex<Vec<SideShell>>) -> Vec<SideShell> { sides.with { mut held => held.clone() } }
+
+priv fn shell_close_side(sides: std.sync.Mutex<Vec<SideShell>>, id: bitey.WindowId) needs { Metal, sdl.Api } {
+    for s in sides_of(sides) {
+        if s.id != id || s.closing { continue }
+        let _ = sdl.Api.set_window_relative_mouse_mode(s.window, false)
+        if s.drawn { let _ = sdl.Api.hide_window(s.window) } else { drop_window(s.window) }
+    }
+    sides.with { mut held =>
+        held.retain { s => s.id != id || s.closing || s.drawn }
+        for s in mut held { if s.id == id { s.closing = true } }
+    }
+}
+
+priv fn shell_release(state: std.sync.Mutex<ShellState>, sides: std.sync.Mutex<Vec<SideShell>>) needs { Metal, sdl.Api } {
+    for s in sides_of(sides) { drop_window(s.window) }
+    sides.with { mut held => held.clear() }
+    if shell_state(state).window is .Some(at) {
+        drop_window(at)
+        sdl.Api.quit_sub_system(PART_WINDOW)
+    }
+    shell_set(state, ShellState {})
+}
+
+priv fn shell_create(window: bitey.Window) -> sdl.Window needs { sdl.Api } fails { Error } {
+    let _ = sdl.Api.set_hint(c"SDL_IME_IMPLEMENTED_UI", c"composition")
+    let _ = sdl.Api.set_hint(c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0")
+    let _ = sdl.Api.set_hint(c"SDL_PEN_TOUCH_EVENTS", c"0")
+    let _ = sdl.Api.set_hint(c"SDL_IOS_HIDE_HOME_INDICATOR", match window.home_bar { .Shown => c"0", .Hidden => c"1", .Faint => c"2" })
+    let _ = sdl.Api.set_hint(c"SDL_VIDEO_MAC_FULLSCREEN_SPACES", if window.mac.own_space { c"1" } else { c"0" })
+    provide { std.mem.Arena } {
+        let _ = sdl.Api.set_app_metadata_property(c"SDL.app.metadata.name", c_string(window.title))
+        if !window.app.is_empty() { let _ = sdl.Api.set_app_metadata_property(c"SDL.app.metadata.identifier", c_string(window.app)) }
+        let _ = sdl.Api.set_app_metadata_property(c"SDL.app.metadata.type", c"game")
+    }
+    if !sdl.Api.init_sub_system(PART_WINDOW) { fail .NoVideo { text: sdl_error() } }
+    try { shell_window(window)? } catch { e => {
+        sdl.Api.quit_sub_system(PART_WINDOW)
+        fail e
+    } }
+}
+
+priv fn shell_window(window: bitey.Window) -> sdl.Window needs { sdl.Api } fails { Error } {
+    let flags = FLAG_HIDDEN | FLAG_HIGH_DENSITY
+    if window.resizable { flags |= FLAG_RESIZABLE }
+    if window.fullscreen { flags |= FLAG_FULLSCREEN }
+    if window.transparent { flags |= FLAG_TRANSPARENT }
+    if !window.decorated { flags |= FLAG_BORDERLESS }
+    if window.level == .Above { flags |= FLAG_ON_TOP }
+    if !window.in_taskbar { flags |= FLAG_UTILITY }
+    let made = sdl.Api.create_window(c"", window_side(window.size.x, 1.0), window_side(window.size.y, 1.0), sdl.WindowFlags { bits: flags })
+    let .Some(at) = made else { fail .NoWindow { text: sdl_error() } }
+    set_title(at, window.title)
+    set_window_vsync(at, window.vsync)
+    set_window_hdr(at, window.hdr)
+    set_window_color(at, window.color)
+    set_window_frames(at, window.frames_ahead)
+    if window.transparent { set_window_transparent(at) }
+    set_window_fixed_scale(at, window.fixed_scale)
+    let g = measure(at)
+    if g.units != 1.0 { set_size(at, window.size, g.units) }
+    place_window(at, window.place)
+    at
+}
+
+priv fn set_title(at: sdl.Window, title: str) needs { sdl.Api } {
+    provide { std.mem.Arena } { let _ = sdl.Api.set_window_title(at, c_string(title)) }
+}
+
+priv fn window_side(side: u32, units: f32) -> i32 {
+    let v = (side.to_f64() * units.to_f64()).round()
+    std.num.clamp(v, 1.0, 16384.0).to_i32()
+}
+
+priv fn set_size(at: sdl.Window, size: bitey.UVec2, units: f32) needs { sdl.Api } {
+    let _ = sdl.Api.set_window_size(at, window_side(size.x, units), window_side(size.y, units))
+}
+
+priv fn place_window(at: sdl.Window, place: bitey.Placement) needs { sdl.Api } {
+    match place {
+        .Anywhere => {}
+        .Centered => { let _ = sdl.Api.set_window_position(at, PLACE_CENTERED.to_i32(), PLACE_CENTERED.to_i32()) }
+        .At { at: spot } => { let _ = sdl.Api.set_window_position(at, spot.x, spot.y) }
+        .On { monitor } => {
+            let code = (PLACE_CENTERED | (monitor & 0xFFFF)).to_i32()
+            let _ = sdl.Api.set_window_position(at, code, code)
+        }
+    }
+}
+
+priv fn window_place(at: sdl.Window) -> bitey.IVec2 needs { sdl.Api } {
+    let x = [0i32]
+    let y = [0i32]
+    let _ = sdl.Api.get_window_position(at, mut x, mut y)
+    bitey.IVec2 { x: x[0], y: y[0] }
+}
+
+priv fn measure(at: sdl.Window) -> Geometry needs { sdl.Api } {
+    let w = [0i32]
+    let h = [0i32]
+    let _ = sdl.Api.get_window_size_in_pixels(at, mut w, mut h)
+    let pixels = bitey.UVec2 { x: std.num.max(w[0], 1).to_u32(), y: std.num.max(h[0], 1).to_u32() }
+    let density = positive_or_one(sdl.Api.get_window_pixel_density(at))
+    let scale = window_fixed_scale(at) ?? positive_or_one(sdl.Api.get_window_display_scale(at))
+    let units = scale / density
+    if units == 1.0 {
+        let _ = sdl.Api.get_window_size(at, mut w, mut h)
+        let size = bitey.UVec2 { x: std.num.max(w[0], 1).to_u32(), y: std.num.max(h[0], 1).to_u32() }
+        return Geometry { size, pixels, scale, units, safe: safe_insets(at, units) }
+    }
+    Geometry {
+        size: bitey.UVec2 { x: shrunk(pixels.x, scale), y: shrunk(pixels.y, scale) }
+        pixels
+        scale
+        units
+        safe: safe_insets(at, units)
+    }
+}
+
+priv fn positive_or_one(v: f32) -> f32 { if v.is_finite() && v > 0.0 { v } else { 1.0 } }
+priv fn shrunk(pixels: u32, scale: f32) -> u32 { std.num.max((pixels.to_f64() / scale.to_f64()).round(), 1.0).to_u32() }
+
+pub fn window_handle() -> Option<sdl.Window> needs { Shell } { Shell.window() }
+
+pub fn window_geometry() -> Geometry needs { Shell, sdl.Api } {
+    match Shell.window() { .Some(at) => measure(at), .None => Geometry {} }
+}
+
+priv fn safe_insets(at: sdl.Window, units: f32) -> bitey.Insets needs { sdl.Api } {
+    let area = sdl.Rect {}
+    let w = [0i32]
+    let h = [0i32]
+    if !sdl.Api.get_window_safe_area(at, mut area) || !sdl.Api.get_window_size(at, mut w, mut h) { return bitey.Insets {} }
+    bitey.Insets {
+        left: inset(area.x, units)
+        top: inset(area.y, units)
+        right: inset(w[0] - area.x - area.w, units)
+        bottom: inset(h[0] - area.y - area.h, units)
+    }
+}
+priv fn inset(side: i32, units: f32) -> f32 { std.num.max(side, 0).to_f32() / units }

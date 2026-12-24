@@ -1,0 +1,102 @@
+namespace bitey.host.webgpu
+
+pub enum Error { NoAdapter { status: u32 }, NoDevice { status: u32 }, MapFailed { status: u32 }, Null { what: str } }
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NoAdapter { status } => "no graphics adapter, status $status"
+        .NoDevice { status } => "the graphics device could not be opened, status $status"
+        .MapFailed { status } => "a buffer could not be mapped, status $status"
+        .Null { what } => "the driver returned no $what"
+    }
+}
+
+pub fn got<T>(move o: Option<T>, what: str) -> T fails { Error } {
+    match move o { .Some(v) => v, .None => fail .Null { what: what.clone() } }
+}
+
+const ERROR_SLOTS: u32 = 16
+const ERROR_BYTES: u64 = 4096
+
+@derive(Copy)
+@repr(C)
+pub struct ErrorHead { pub count: u32 = 0, pub seen: u32 = 0, pub lost: u32 = 0, pub pad: u32 = 0 }
+
+@derive(Copy)
+pub struct Errors { raw: u64 }
+
+pub fn Errors.open() -> Errors needs { Cells, bitey.host.c.C } {
+    let raw = bitey.host.c.reserve(16 + ERROR_SLOTS.to_u64() * ERROR_BYTES)
+    let e = Errors { raw }
+    if raw != 0 { e.put(ErrorHead {}) }
+    e
+}
+
+pub fn Errors.none() -> Errors { Errors { raw: 0 } }
+pub fn Errors.is_none(e: Errors) -> bool { e.raw == 0 }
+pub fn Errors.close(e: Errors) needs { bitey.host.c.C } { bitey.host.c.release(e.raw) }
+
+pub fn Errors.put(e: Errors, head: ErrorHead) needs { Cells } {
+    let _ = Cells.put_head(e.raw, head, std.ffi.CSize.from_u64(16))
+}
+
+pub fn Errors.head(e: Errors) -> ErrorHead needs { Cells } {
+    let head = ErrorHead {}
+    if e.raw != 0 { let _ = Cells.get_head(mut head, e.raw, std.ffi.CSize.from_u64(16)) }
+    head
+}
+
+priv fn Errors.slot(e: Errors, n: u32) -> u64 { e.raw + 16 + (n % ERROR_SLOTS).to_u64() * ERROR_BYTES }
+
+pub fn Errors.write(e: Errors, message: StringView, lost: bool) needs { Cells, bitey.host.c.C } {
+    if e.raw == 0 { return }
+    let head = e.head()
+    let at = e.slot(head.count)
+    let length = if message.length > 0xFFFF_FFFF || message.data == 0 { 0 } else { std.num.min(message.length, ERROR_BYTES - 8) }
+    bitey.host.c.put_word(at, length)
+    bitey.host.c.carry(at + 8, message.data, length)
+    e.put(ErrorHead { count: head.count + 1, lost: if lost { 1 } else { head.lost }, ..head })
+}
+
+pub fn Errors.message(e: Errors, n: u32) -> str needs { bitey.host.c.C } {
+    let bytes = bitey.host.c.read(e.slot(n) + 8, bitey.host.c.word(e.slot(n)))
+    while bytes.len() > 0 {
+        let t = std.text.from_utf8_slice(bytes) ?? ""
+        if !t.is_empty() { return t }
+        let _ = bytes.pop() ?? 0
+    }
+    "unknown error"
+}
+
+pub fn Errors.drain(e: Errors, mut out: Vec<str>) needs { Cells, bitey.host.c.C } {
+    let head = e.head()
+    if head.count == head.seen { return }
+    let missed = if head.count - head.seen > ERROR_SLOTS { head.count - head.seen - ERROR_SLOTS } else { 0 }
+    if missed > 0 { out.push("$missed earlier errors were dropped") }
+    for n in head.seen + missed..head.count { out.push(e.message(n)) }
+    e.put(ErrorHead { seen: head.count, ..head })
+}
+
+pub fn Errors.recover(e: Errors) needs { Cells } {
+    let head = e.head()
+    if e.raw != 0 { e.put(ErrorHead { lost: 0, ..head }) }
+}
+
+pub fn Errors.take_since(e: Errors, before: u32) -> Option<str> needs { Cells, bitey.host.c.C } {
+    let head = e.head()
+    if head.count == before { return .None }
+    let first = if head.count - before > ERROR_SLOTS { head.count - ERROR_SLOTS } else { before }
+    let text = e.message(first)
+    e.put(ErrorHead { count: before, ..head })
+    .Some(text.trim().clone())
+}
+
+@c_fn("bitey_wgpu_on_error")
+fn on_error(device: Option<Device.At>, kind: ErrorType, move message: StringView, a: u64, b: u64) needs { Cells, bitey.host.c.C } {
+    Errors { raw: a }.write(message, false)
+}
+
+@c_fn("bitey_wgpu_on_lost")
+fn on_lost(device: Option<Device.At>, reason: DeviceLostReason, move message: StringView, a: u64, b: u64) needs { Cells, bitey.host.c.C } {
+    if reason == DeviceLostReason.Unknown { Errors { raw: a }.write(message, true) }
+}

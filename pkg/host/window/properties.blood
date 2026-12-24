@@ -1,0 +1,118 @@
+namespace bitey.host
+
+priv const MOST_FRAMES: u32 = 3
+priv const USUAL_FRAMES: i64 = 2
+
+priv fn window_number(at: sdl.Window, name: std.ffi.CStr, usual: i64) -> i64 needs { sdl.Api } {
+    sdl.Api.get_number_property(sdl.Api.get_window_properties(at), name, usual)
+}
+priv fn set_window_number(at: sdl.Window, name: std.ffi.CStr, value: i64) needs { sdl.Api } {
+    let _ = sdl.Api.set_number_property(sdl.Api.get_window_properties(at), name, value)
+}
+priv fn window_flag(at: sdl.Window, name: std.ffi.CStr) -> bool needs { sdl.Api } { window_number(at, name, 0) != 0 }
+priv fn set_window_flag(at: sdl.Window, name: std.ffi.CStr, on: bool) needs { sdl.Api } {
+    set_window_number(at, name, if on { 1 } else { 0 })
+}
+priv fn window_real(at: sdl.Window, name: std.ffi.CStr) -> Option<f32> needs { sdl.Api } {
+    let bits = window_number(at, name, 0)
+    if bits > 0 { .Some(f32.from_bits(bits.to_u32())) } else { .None }
+}
+priv fn set_window_real(at: sdl.Window, name: std.ffi.CStr, value: Option<f32>) needs { sdl.Api } {
+    set_window_number(at, name, match value { .Some(v) => v.to_bits().to_i64(), .None => 0 })
+}
+priv fn window_pointer(at: sdl.Window, name: std.ffi.CStr) -> u64 needs { sdl.Api } {
+    sdl.Api.get_pointer_property(sdl.Api.get_window_properties(at), name, 0)
+}
+
+priv fn window_vsync(at: sdl.Window) -> bitey.Vsync needs { sdl.Api } {
+    match window_number(at, c"bitey.vsync", 1) {
+        0 => .Off
+        2 => .Relaxed
+        3 => .Newest
+        _ => .On
+    }
+}
+priv fn set_window_vsync(at: sdl.Window, sync: bitey.Vsync) needs { sdl.Api } {
+    set_window_number(at, c"bitey.vsync", match sync { .Off => 0, .On => 1, .Relaxed => 2, .Newest => 3 })
+}
+
+priv fn window_frames(at: sdl.Window) -> u32 needs { sdl.Api } {
+    std.num.clamp(window_number(at, c"bitey.frames", USUAL_FRAMES), 1, MOST_FRAMES.to_i64()).to_u32()
+}
+priv fn set_window_frames(at: sdl.Window, frames: u32) needs { sdl.Api } {
+    set_window_number(at, c"bitey.frames", std.num.clamp(frames, 1, MOST_FRAMES).to_i64())
+}
+
+priv fn window_wants_hdr(at: sdl.Window) -> bool needs { sdl.Api } { window_flag(at, c"bitey.hdr") }
+priv fn set_window_hdr(at: sdl.Window, on: bool) needs { sdl.Api } { set_window_flag(at, c"bitey.hdr", on) }
+
+priv fn window_is_transparent(at: sdl.Window) -> bool needs { sdl.Api } { window_flag(at, c"bitey.transparent") }
+priv fn set_window_transparent(at: sdl.Window) needs { sdl.Api } { set_window_flag(at, c"bitey.transparent", true) }
+
+priv fn window_is_asleep(at: sdl.Window) -> bool needs { sdl.Api } { window_flag(at, c"bitey.asleep") }
+priv fn set_window_asleep(at: sdl.Window, asleep: bool) needs { sdl.Api } { set_window_flag(at, c"bitey.asleep", asleep) }
+
+priv fn window_white(at: sdl.Window) -> Option<f32> needs { sdl.Api } { window_real(at, c"bitey.white") }
+priv fn set_window_white(at: sdl.Window, white: f32) needs { sdl.Api } {
+    set_window_real(at, c"bitey.white", if white.is_finite() && white > 0.0 { .Some(white) } else { .None })
+}
+
+priv fn window_fixed_scale(at: sdl.Window) -> Option<f32> needs { sdl.Api } { window_real(at, c"bitey.scale") }
+priv fn set_window_fixed_scale(at: sdl.Window, scale: Option<f32>) needs { sdl.Api } {
+    let wanted = scale ?? 0.0
+    set_window_real(at, c"bitey.scale", if wanted.is_finite() && wanted > 0.0 { .Some(std.num.clamp(wanted, 0.1, 16.0)) } else { .None })
+}
+
+priv fn window_color(at: sdl.Window) -> bitey.ScreenColor needs { sdl.Api } {
+    screen_color_of(window_number(at, c"bitey.color", 0), .Auto)
+}
+priv fn set_window_color(at: sdl.Window, color: bitey.ScreenColor) needs { sdl.Api } {
+    set_window_number(at, c"bitey.color", color.bit().to_i64())
+}
+priv fn set_window_shown_color(at: sdl.Window, color: bitey.ScreenColor, offers: bitey.ScreenColors) needs { sdl.Api } {
+    set_window_number(at, c"bitey.color.shown", color.bit().to_i64())
+    set_window_number(at, c"bitey.color.offers", offers.bits.to_i64())
+}
+
+priv fn at_least_one(v: f32) -> f32 { if v.is_finite() && v > 1.0 { v } else { 1.0 } }
+
+fn screen_color_of(bit: i64, other: bitey.ScreenColor) -> bitey.ScreenColor {
+    for c in bitey.SCREEN_COLORS { if c != .Auto && c.bit().to_i64() == bit { return c } }
+    other
+}
+
+fn window_glow(at: sdl.Window) -> bitey.Glow needs { sdl.Api } {
+    let props = sdl.Api.get_window_properties(at)
+    let color = screen_color_of(window_number(at, c"bitey.color.shown", 0), .Standard)
+    let offers = bitey.ScreenColors { bits: window_number(at, c"bitey.color.offers", 0).to_u32() }
+    if !sdl.Api.get_boolean_property(props, c"SDL.window.HDR_enabled", false) { return bitey.Glow { color, offers } }
+    bitey.Glow {
+        hdr: true
+        white: at_least_one(sdl.Api.get_float_property(props, c"SDL.window.SDR_white_level", 1.0))
+        peak: at_least_one(sdl.Api.get_float_property(props, c"SDL.window.HDR_headroom", 1.0))
+        color
+        offers
+    }
+}
+
+priv fn window_metal_view(at: sdl.Window) -> u64 needs { sdl.Api } { window_pointer(at, c"bitey.metal") }
+priv fn set_window_metal_view(at: sdl.Window, view: u64) needs { sdl.Api } {
+    let _ = sdl.Api.set_pointer_property(sdl.Api.get_window_properties(at), c"bitey.metal", view)
+}
+
+priv fn wayland_display(at: sdl.Window) -> u64 needs { sdl.Api } { window_pointer(at, c"SDL.window.wayland.display") }
+priv fn wayland_surface(at: sdl.Window) -> u64 needs { sdl.Api } { window_pointer(at, c"SDL.window.wayland.surface") }
+priv fn x11_display(at: sdl.Window) -> u64 needs { sdl.Api } { window_pointer(at, c"SDL.window.x11.display") }
+priv fn x11_window(at: sdl.Window) -> i64 needs { sdl.Api } { window_number(at, c"SDL.window.x11.window", 0) }
+priv fn win32_window(at: sdl.Window) -> u64 needs { sdl.Api } { window_pointer(at, c"SDL.window.win32.hwnd") }
+priv fn win32_program(at: sdl.Window) -> u64 needs { sdl.Api } { window_pointer(at, c"SDL.window.win32.instance") }
+priv fn android_window(at: sdl.Window) -> u64 needs { sdl.Api } { window_pointer(at, c"SDL.window.android.window") }
+priv fn cocoa_window(at: sdl.Window) -> u64 needs { sdl.Api } { window_pointer(at, c"SDL.window.cocoa.window") }
+priv fn uikit_window(at: sdl.Window) -> u64 needs { sdl.Api } { window_pointer(at, c"SDL.window.uikit.window") }
+
+priv fn is_apple(at: sdl.Window) -> bool needs { sdl.Api } { cocoa_window(at) != 0 || uikit_window(at) != 0 }
+priv fn native_window(at: sdl.Window) -> u64 needs { sdl.Api } {
+    let handles = [wayland_surface(at), x11_display(at), win32_window(at), android_window(at), cocoa_window(at), uikit_window(at)]
+    for handle in handles { if handle != 0 { return handle } }
+    0
+}

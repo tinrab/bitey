@@ -1,0 +1,94 @@
+namespace bitey
+
+fn Entities.rebuild(mut s: Entities) -> bool {
+    let slots = s.slots()
+    if s.generations.len() != slots { return false }
+    for g in s.home { if g.to_u64() >= s.free.len() { return false } }
+    s.alive = [std.u64.MAX for _ in 0..slots / 64]
+    s.dying = [0u64 for _ in 0..slots / 64]
+    for g in 0..s.free.len() { for i in s.free[g] {
+        let k = i.to_u64()
+        if k >= slots || !bitey.holds(s.alive, k) || s.home[k / bitey.PAGE].to_u64() != g { return false }
+        bitey.unset(mut s.alive, k)
+    } }
+    for i in s.resting {
+        let k = i.to_u64()
+        if k >= slots || !bitey.holds(s.alive, k) { return false }
+        bitey.unset(mut s.alive, k)
+    }
+    for i in s.doomed {
+        if !bitey.holds(s.alive, i) || bitey.holds(s.dying, i) { return false }
+        s.dying[i / 64] |= 1u64 << (i % 64)
+    }
+    true
+}
+
+impl bitey.Leafy for Entities {
+    fn kind() -> bitey.LeafKind { .Entities }
+    fn holds(c: Self, i: u64) -> bool { c.is_alive(i) }
+    fn read(c: Self, i: u64) -> Option<str> { if c.is_alive(i) { .Some(std.json.encode<bitey.Entity>(c.at(i))) } else { .None } }
+    fn remove(mut c: Self, i: u64) -> bool {
+        c.try_despawn(i)
+    }
+    fn store(c: Self, mut out: std.json.Writer) {
+        out.begin_object()
+        out.key("groups")
+        out.value<Vec<u32>>(c.home)
+        out.key("generations")
+        out.begin_array()
+        let k: u64 = 0
+        while k < c.generations.len() {
+            let n: u64 = 1
+            while k + n < c.generations.len() && c.generations[k + n] == c.generations[k] { n += 1 }
+            out.u64(c.generations[k].to_u64())
+            out.u64(n)
+            k += n
+        }
+        out.end_array()
+        out.key("free")
+        out.begin_array()
+        for list in c.free { put_runs(mut out, list, true) }
+        out.end_array()
+        out.key("resting")
+        put_runs(mut out, c.resting, false)
+        out.key("doomed")
+        out.value<Vec<u64>>(c.doomed)
+        out.end_object()
+    }
+    fn restore(mut c: Self, data: [u8], mut state: bitey.Restore) fails { bitey.SaveError } {
+        if !state.entities { return }
+        let next = Entities.new()
+        let from = std.json.Pull.new(data)
+        try {
+            from.enter_object()?
+            while from.next_field_key()? is .Some(key) {
+                if std.json.key_eq(key, "groups") { next.home = from.decode<Vec<u32>>()? }
+                else if std.json.key_eq(key, "doomed") { next.doomed = from.decode<Vec<u64>>()? }
+                else if std.json.key_eq(key, "resting") { next.resting = read_runs(mut from, false, bitey.MOST_ROWS, state.path)? }
+                else if std.json.key_eq(key, "generations") {
+                    from.enter_array()?
+                    while from.next_elem_kind()?.is_some() {
+                        let value = from.read_u64()?
+                        if from.next_elem_kind()?.is_none() { fail bitey.SaveError.Rows { path: state.path.clone() } }
+                        let n = from.read_u64()?
+                        if value > 0xFFFF_FFFF || n > bitey.MOST_ROWS || next.generations.len() + n > bitey.MOST_ROWS {
+                            fail bitey.SaveError.Rows { path: state.path.clone() }
+                        }
+                        for _ in 0..n { next.generations.push(value.to_u32()) }
+                    }
+                }
+                else if std.json.key_eq(key, "free") {
+                    from.enter_array()?
+                    while from.next_elem_kind()?.is_some() { next.free.push(read_runs(mut from, true, bitey.MOST_ROWS, state.path)?) }
+                }
+                else { from.skip_value()? }
+            }
+        } catch {
+            std.json.Bad { at, expected, .. } => fail leaf_error(state, at, expected)
+            _ => ?
+        }
+        if !next.rebuild() { fail bitey.SaveError.Rows { path: state.path.clone() } }
+        state.rows = next.slots()
+        c = move next
+    }
+}

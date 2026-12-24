@@ -1,0 +1,88 @@
+namespace bitey.host
+
+priv const ACCESS_CODE: i32 = 0x626C_6163
+
+priv const ACT_PRESS: u64 = 1
+priv const ACT_FOCUS: u64 = 2
+priv const ACT_MENU: u64 = 3
+priv const ACT_REVEAL: u64 = 4
+priv const ACT_SET: u64 = 5
+priv const ACT_WRITE: u64 = 6
+priv const ACT_SELECT: u64 = 7
+
+priv const PANE_USES: u64 = 0
+priv const PANE_WINDOW: u64 = 8
+priv const PANE_TREE: u64 = 24
+priv const PANE_FROM: u64 = 32
+priv const PANE_TO: u64 = 40
+priv const PANE_KIT: u64 = 48
+priv const PANE_ASKS: u64 = 64
+priv const PANE_ROOM: u64 = 32
+priv const PANE_ASK: u64 = 64
+
+pub struct NativePane { id: bitey.WindowId, window: u64, at: u64, was: AccessWindow, objects: Map<u64, u64> }
+
+priv fn pane_new(id: bitey.WindowId, window: u64, kit: u64) -> u64 needs { bitey.host.c.C } {
+    let at = bitey.host.c.reserve(PANE_ASKS + PANE_ROOM * PANE_ASK)
+    bitey.host.c.put_words(at, [1, window, id.id.to_u64(), 0, 0, 0, kit, 0])
+    at
+}
+
+priv fn pane_swap(pane: u64, tree: u64) needs { bitey.host.c.C } {
+    let old = bitey.host.c.word(pane + PANE_TREE)
+    bitey.host.c.put_word(pane + PANE_TREE, tree)
+    if old != 0 { bitey.host.c.release(old) }
+}
+
+priv fn pane_leave(pane: u64) needs { bitey.host.c.C } {
+    let uses = bitey.host.c.word(pane + PANE_USES)
+    if uses > 1 {
+        bitey.host.c.put_word(pane + PANE_USES, uses - 1)
+        return
+    }
+    pane_swap(pane, 0)
+    for i in bitey.host.c.word(pane + PANE_FROM)..bitey.host.c.word(pane + PANE_TO) {
+        let text = bitey.host.c.word(pane + PANE_ASKS + i % PANE_ROOM * PANE_ASK + 40)
+        if text != 0 { bitey.host.c.release(text) }
+    }
+    bitey.host.c.release(pane)
+}
+
+priv fn pane_ask(pane: u64, ask: [u64; 7]) needs { sdl.Api, sdl.Memory, bitey.host.c.C } {
+    let to = bitey.host.c.word(pane + PANE_TO)
+    if to - bitey.host.c.word(pane + PANE_FROM) >= PANE_ROOM {
+        if ask[5] != 0 { bitey.host.c.release(ask[5]) }
+        return
+    }
+    bitey.host.c.put_words(pane + PANE_ASKS + to % PANE_ROOM * PANE_ASK, ask)
+    bitey.host.c.put_word(pane + PANE_TO, to + 1)
+    let note = sdl.Event.of_user(sdl.UserEvent { type_: sdl.EventType.EVENT_USER.bits, code: ACCESS_CODE })
+    let _ = sdl.Api.push_event(mut note)
+}
+
+priv fn pane_do(pane: u64, id: u64, act: u64) needs { sdl.Api, sdl.Memory, bitey.host.c.C } { pane_ask(pane, [act, id, 0, 0, 0, 0, 0]) }
+priv fn pane_set(pane: u64, id: u64, number: f64) needs { sdl.Api, sdl.Memory, bitey.host.c.C } {
+    pane_ask(pane, [ACT_SET, id, number.to_bits(), 0, 0, 0, 0])
+}
+
+priv fn pane_asks(p: NativePane, mut out: Vec<AccessAsk>) needs { bitey.host.c.C } {
+    let to = bitey.host.c.word(p.at + PANE_TO)
+    for i in bitey.host.c.word(p.at + PANE_FROM)..to {
+        let w: [u64; 7] = [0; 7]
+        bitey.host.c.read_words(mut w, p.at + PANE_ASKS + i % PANE_ROOM * PANE_ASK)
+        let text = if w[5] == 0 { "" } else { std.utf16.utf16_to_utf8_lossy(bitey.host.c.read_units(w[5], w[6])) }
+        if w[5] != 0 { bitey.host.c.release(w[5]) }
+        let act: bitey.AccessAct = match w[0] {
+            ACT_PRESS => .Press
+            ACT_FOCUS => .Focus
+            ACT_MENU => .Menu
+            ACT_REVEAL => .Reveal
+            ACT_SET => .Set { number: f64.from_bits(w[2]) }
+            ACT_WRITE => .Write { text: text.clone() }
+            ACT_SELECT => .Select { from: w[3].to_u32(), to: w[4].to_u32() }
+            _ => continue
+        }
+        out.push(AccessAsk { window: p.id, id: w[1], act: move act })
+    }
+    bitey.host.c.put_word(p.at + PANE_FROM, to)
+}

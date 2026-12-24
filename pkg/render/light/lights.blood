@@ -1,0 +1,369 @@
+namespace bitey.render
+
+pub const LIGHT_ROW_WORDS: u64 = 16
+const LIGHT_PARAM_WORDS: u64 = 64
+const LIGHT_PARAM_BYTES: u64 = 176
+priv const LIGHT_PLACES: u64 = 20
+
+@derive(Copy, Default) pub struct DepthCopy {
+    pub id: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+pub struct Lights {
+    pub clusters: Clusters = Clusters {}
+    pub words: bitey.gpu.Pool = bitey.gpu.Pool.new("light words", bitey.gpu.BufferUsage.STORAGE)
+    pub params: bitey.gpu.Pool = bitey.gpu.Pool.new("light params", bitey.gpu.BufferUsage.UNIFORM)
+    pub row_words: Vec<u32> = []
+    pub param_words: Vec<u32> = []
+    pub groups: Vec<bitey.gpu.GroupId> = []
+    pub frames: bitey.gpu.Pool = bitey.gpu.Pool.new("light frames", bitey.gpu.BufferUsage.UNIFORM)
+    pub frame_words: Vec<u32> = []
+    pub none: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub depths: Vec<DepthCopy> = []
+    pub contact: bool = false
+    pub shadow_version: u64 = 0
+    pub flat: FlatLights = FlatLights {}
+    pub flat_version: u64 = 0
+}
+
+fn light_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        .Uniform
+        .Read { stages: bitey.gpu.Stages { fragment: true, compute: true } }
+        .Read { stages: bitey.gpu.Stages.FRAGMENT }
+        .Uniform
+        .Texture { shape: .D2Array, depth: true, filterable: false }
+        .Texture { shape: .D2, depth: true, filterable: false }
+        .Sampler { compare: true }
+        .Texture { shape: .D2, depth: false, filterable: true }
+        .Uniform
+        .Texture { shape: .D2, depth: true, filterable: false }
+    ]
+}
+
+const LIGHT_CONTACT: u32 = 4
+const LIGHT_SOFT: u32 = 8
+const LIGHT_VOLUMETRIC: u32 = 16
+const LIGHT_PICTURE: u32 = 32
+const LIGHT_BAKED: u32 = 64
+const LIGHT_FRAME_WORDS: u64 = 12
+const LIGHT_FRAMES: u64 = 1024
+
+pub fn Light.is_rect(l: Light) -> bool { l.kind is .Point && l.shape is .Rect { .. } }
+
+fn light_kind_word(l: Light) -> u32 {
+    let out: u32 = match l.kind { .Directional => 0, .Point => 1, .Spot => 2 }
+    if l.is_rect() { out = 3 }
+    if l.contact { out |= LIGHT_CONTACT }
+    if l.soft { out |= LIGHT_SOFT }
+    if l.volumetric { out |= LIGHT_VOLUMETRIC }
+    if l.baked { out |= LIGHT_BAKED }
+    out
+}
+
+fn light_strength(l: Light) -> f32 {
+    if l.kind is .Directional { return l.intensity }
+    if l.is_rect() && l.shape is .Rect {
+        width, height
+    } {
+        return l.intensity / (std.f32.PI * std.num.max((width * height).abs(), 0.000001))
+    }
+    l.intensity / (4.0 * std.f32.PI)
+}
+
+@derive(Copy) pub struct LightFacts {
+    pub strength: f32
+    pub cone_scale: f32
+    pub cone_offset: f32
+    pub lens: f32
+    pub size: f32
+}
+
+pub fn Light.lens(l: Light) -> f32 { 1.0 / std.num.clamp(l.outer, 0.01, 1.5).tan() }
+
+fn light_facts(l: Light) -> LightFacts {
+    let outer = std.num.clamp(l.outer, 0.01, 1.5).cos()
+    let inner = std.num.clamp(l.inner, 0.0, 1.5).cos()
+    let scale = 1.0 / std.num.max(inner - outer, 0.0001)
+    LightFacts {
+        strength: light_strength(l)
+        cone_scale: scale
+        cone_offset: -outer * scale
+        lens: l.lens()
+        size: if l.kind is .Directional { sun_spread(l.size) } else { light_radius(l) }
+    }
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct LightWords {
+    pub at: bitey.Vec3
+    pub range: f32
+    pub color: bitey.Vec3
+    pub kind: u32
+    pub direction: bitey.Vec3
+    pub cone_scale: f32
+    pub cone_offset: f32
+    pub shadow: u32
+    pub size: f32
+    pub layers: u32
+}
+
+fn light_words(row: LightRow, shadow: u32, more: u32) -> LightWords {
+    let l = row.light
+    let facts = light_facts(l)
+    LightWords {
+        at: row.at
+        range: l.range
+        color: bitey.Vec3 { x: l.color.r * facts.strength, y: l.color.g * facts.strength, z: l.color.b * facts.strength }
+        kind: light_kind_word(l) | more
+        direction: row.direction
+        cone_scale: facts.cone_scale
+        cone_offset: facts.cone_offset
+        shadow
+        size: facts.size
+        layers: l.layers
+    }
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct LightFrameWords {
+    pub right: bitey.Vec3
+    pub wide: f32
+    pub up: bitey.Vec3
+    pub tall: f32
+    pub slot: u32
+    pub lens: f32
+    pub texels: f32
+    pub levels: f32
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct LightParamRow {
+    pub depth_line: bitey.Vec4
+    pub contact_length: f32
+    pub flat_head: f32
+    pub tiles: bitey.Vec2
+    pub slice_scale: f32
+    pub slice_bias: f32
+    pub perspective: f32
+    pub ambient: bitey.Vec3
+    pub ambient_share: f32 = 1.0
+    pub sun_count: u32
+    pub first_cluster: u32
+    pub chosen: u32
+    pub around: u32
+    pub places: [u32; 4] = [0; 4]
+    pub suns: [u32; 16] = [0; 16]
+    pub contact_steps: f32
+    pub contact_thickness: f32
+}
+
+priv fn Lights.frame_of(mut l: Lights, mut core: Core, row: LightRow) -> u32 {
+    let light = row.light
+    let rect = light.is_rect()
+    let slot = core.texture_slot_or(light.image, WHITE_SLOT)
+    if !rect && slot == WHITE_SLOT { return 0 }
+    if l.frame_words.len() >= LIGHT_FRAMES * LIGHT_FRAME_WORDS {
+        core.problem("$LIGHT_FRAMES lights can be rectangles or have pictures, and more are there")
+        return 0
+    }
+    core.share_picture(slot)
+    let wide: f32 = row.now.x.length() * 0.5
+    let tall: f32 = row.now.y.length() * 0.5
+    if rect && light.shape is .Rect { width, height } {
+        wide = width.abs() * 0.5
+        tall = height.abs() * 0.5
+    }
+    let texels: f32 = 1.0
+    let index = light.image.index.to_u64()
+    if slot != WHITE_SLOT && index < core.images.len() { texels = std.num.max(core.images[index].width, 1).to_f32() }
+    let at = (l.frame_words.len() / LIGHT_FRAME_WORDS).to_u32()
+    let words = LightFrameWords {
+        right: row.now.right()
+        wide: std.num.max(wide, 0.0001)
+        up: row.now.up()
+        tall: std.num.max(tall, 0.0001)
+        slot
+        lens: light.lens()
+        texels
+        levels: texels.log2()
+    }
+    bitey.gpu.Row.push_words(words, mut l.frame_words)
+    (at << 8) | (if slot == WHITE_SLOT { 0 } else { LIGHT_PICTURE })
+}
+
+fn Lights.plan(mut l: Lights, mut core: Core, views: Vec<View>, frame: Frame, shadows: Shadows, boxes: Vec<BakedBox>) {
+    l.row_words.clear()
+    l.frame_words.clear()
+    l.param_words.clear()
+    l.clusters.clear()
+    for i in 0..frame.lights.len() {
+        let more = l.frame_of(mut core, frame.lights[i])
+        bitey.gpu.Row.push_words(light_words(frame.lights[i], shadows.locals[i], more), mut l.row_words)
+    }
+    if frame.lights.is_empty() { bitey.gpu.Row.push_words(light_words(LightRow {}, NO_SHADOW, 0), mut l.row_words) }
+    while l.frame_words.len() < LIGHT_FRAME_WORDS { l.frame_words.push(0) }
+    let chosen: u32 = 0
+    for row in frame.lights { if row.light.layers != std.u32.MAX { chosen += 1 } }
+    for v in 0..views.len() {
+        let view = views[v]
+        let ambient = frame.looks[view.look].ambient
+        let base = (l.clusters.offsets.len() / 2).to_u32()
+        let grid = l.clusters.assign(view, frame.lights, frame.decals)
+        let around: u32 = 0
+        if boxes.len() > 0 {
+            around = (l.clusters.offsets.len() / 2).to_u32()
+            l.clusters.assign_boxes(view, grid, boxes)
+        }
+        let m = view.world_to_view
+        let suns: [u32; 16] = [0; 16]
+        for k in 0..std.num.min(shadows.suns[v].len(), 4) {
+            let shadow = shadows.suns[v][k]
+            suns[k * 4] = shadow.light
+            suns[k * 4 + 1] = shadow.first
+            suns[k * 4 + 2] = shadow.count
+            suns[k * 4 + 3] = sun_tint_word(frame.looks[view.look].sunlight(frame.lights[shadow.light].direction, view.eye))
+        }
+        let contact = frame.settings.contact
+        let row = LightParamRow {
+            depth_line: bitey.Vec4 { x: -m.x.z, y: -m.y.z, z: -m.z.z, w: -m.w.z }
+            contact_length: contact.length
+            flat_head: l.flat.head(v).to_f32()
+            tiles: bitey.Vec2 { x: 16.0 / view.width.to_f32(), y: 9.0 / view.height.to_f32() }
+            slice_scale: grid.scale
+            slice_bias: grid.bias
+            perspective: if grid.perspective { 1.0 } else { 0.0 }
+            ambient: bitey.Vec3 { x: ambient.r, y: ambient.g, z: ambient.b }
+            sun_count: shadows.suns[v].len().to_u32()
+            first_cluster: base
+            chosen
+            around
+            suns
+            contact_steps: std.num.clamp(contact.steps, 1, 64).to_f32()
+            contact_thickness: std.num.max(contact.thickness, 0.0)
+        }
+        bitey.gpu.Row.push_words(row, mut l.param_words)
+        bitey.gpu.pad(mut l.param_words, LIGHT_PARAM_WORDS)
+    }
+    if l.clusters.indices.is_empty() { l.clusters.indices.push(0) }
+}
+
+priv fn Lights.fit_depths(mut l: Lights, core: Core, views: u64, contact: bool) -> bool needs { bitey.gpu.Gpu } {
+    let fresh = contact != l.contact
+    l.contact = contact
+    let count: u64 = if contact { views } else { 0 }
+    for v in count..std.num.max(l.depths.len(), count) { l.depths[v].id.release() }
+    if l.depths.len() > count { l.depths.truncate(count) }
+    for v in 0..count {
+        let (width, height) = (core.targets[v].width, core.targets[v].height)
+        if v < l.depths.len() && l.depths[v].width == width && l.depths[v].height == height { continue }
+        let made = DepthCopy {
+            id: bitey.gpu.Gpu.create_texture(
+                bitey.gpu.TextureDesc {
+                    label: "contact depth"
+                    width
+                    height
+                    format: DEPTH
+                    usage: bitey.gpu.TextureUsage { sampled: true, target: true, copied: true }
+                },
+            )
+            width
+            height
+        }
+        if v < l.depths.len() {
+            l.depths[v].id.release()
+            l.depths[v] = made
+        } else {
+            l.depths.push(made)
+        }
+        fresh = true
+    }
+    fresh
+}
+
+fn Lights.copy_depth(l: Lights, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= l.depths.len() { return }
+    out.push(
+        .CopyTexture { from: core.targets[view].depth, to: l.depths[view].id, width: l.depths[view].width, height: l.depths[view].height },
+    )
+}
+
+fn Lights.upload(mut l: Lights, core: Core, frame: Frame, shadows: Shadows, decals: Decals) needs { bitey.gpu.Gpu } {
+    let views = l.param_words.len() / LIGHT_PARAM_WORDS
+    if views == 0 { return }
+    let clusters_at = l.row_words.len()
+    let indices_at = bitey.gpu.round_up(clusters_at + l.clusters.offsets.len(), 4)
+    let decals_at = bitey.gpu.round_up(indices_at + l.clusters.indices.len(), 4)
+    let flat_at = decals_at + decals.words.len()
+    for v in 0..views {
+        let at = v * LIGHT_PARAM_WORDS + LIGHT_PLACES
+        l.param_words[at] = (clusters_at / 4).to_u32()
+        l.param_words[at + 1] = (indices_at / 4).to_u32()
+        l.param_words[at + 2] = (decals_at / 4).to_u32()
+        l.param_words[at + 3] = (flat_at / 4).to_u32()
+    }
+    let moved = l.words.reserve(bitey.gpu.round_up(flat_at + l.flat.made.len(), 4))
+    moved = l.words.write(0, l.row_words) || moved
+    moved = l.words.write(clusters_at, l.clusters.offsets) || moved
+    moved = l.words.write(indices_at, l.clusters.indices) || moved
+    moved = l.words.write(decals_at, decals.words) || moved
+    moved = l.words.write(flat_at, l.flat.made) || moved
+    moved = l.params.replace(l.param_words) || moved
+    moved = l.frames.reserve(LIGHT_FRAMES * LIGHT_FRAME_WORDS) || moved
+    moved = l.frames.write(0, l.frame_words) || moved
+    let contact = core.binds_pictures && frame.emitters.len() > 0
+    for row in frame.lights { if row.light.contact { contact = true } }
+    let fresh = l.fit_depths(core, views, contact)
+    if !moved && !fresh && l.shadow_version == shadows.version && l.groups.len() == views && l.flat_version == l.flat.version { return }
+    for g in l.groups { g.release() }
+    l.groups.clear()
+    l.shadow_version = shadows.version
+    l.flat_version = l.flat.version
+    for v in 0..views {
+        l.groups.push(bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+            label: "lights"
+            slots: light_slots()
+            bindings: [
+                l.params.row(v, LIGHT_PARAM_WORDS * 4, LIGHT_PARAM_BYTES)
+                l.words.binding()
+                l.flat.reach.binding()
+                bitey.gpu.Binding.buffer(shadows.rows.id, SHADOW_ROWS * SHADOW_ROW_WORDS * 4)
+                bitey.gpu.Binding.texture(shadows.cascades)
+                bitey.gpu.Binding.texture(shadows.atlas)
+                .Sampler { id: shadows.sampler }
+                bitey.gpu.Binding.texture(core.tables)
+                bitey.gpu.Binding.buffer(l.frames.id, LIGHT_FRAMES * LIGHT_FRAME_WORDS * 4)
+                bitey.gpu.Binding.texture(if contact { l.depths[v].id } else { l.none })
+            ]
+        }))
+    }
+}
+
+fn Lights.new(mut core: Core) -> Lights needs { bitey.gpu.Gpu } {
+    let l = Lights {}
+    let bytes: Vec<u8> = Vec.with_capacity(AREA_TABLE_SIZE.to_u64() * AREA_TABLE_SIZE.to_u64() * 8)
+    for w in AREA_TABLE { for k in 0..4u32 { bytes.push(((w >> (k * 8)) & 255).to_u8()) } }
+    bitey.gpu.Gpu.write_texture(core.tables, bitey.gpu.TextureRegion { width: AREA_TABLE_SIZE, height: AREA_TABLE_SIZE }, bytes)
+    l.none = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "no depth"
+            width: 1
+            height: 1
+            format: .Depth32Float
+            usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+        },
+    )
+    l
+}
+fn Lights.prepare(
+    mut l: Lights,
+    mut core: Core,
+    frame: Frame,
+    shadows: Shadows,
+    decals: Decals,
+    assets: bitey.content.World,
+) needs { bitey.gpu.Gpu } {
+    l.flat.prepare(mut core, frame, assets)
+    l.plan(mut core, core.camera_views(), frame, shadows, core.near_boxes)
+    l.upload(core, frame, shadows, decals)
+}
+fn Lights.group(l: Lights, view: u64) -> bitey.gpu.GroupId { if view < l.groups.len() { l.groups[view] } else { bitey.gpu.GroupId {} } }

@@ -1,0 +1,354 @@
+namespace bitey.ui
+
+pub struct Tab { pub id: u64 = 0, pub name: str = "", pub closable: bool = true, pub fixed: bool = false, pub marked: bool = false }
+
+@derive(Copy) pub struct TabOptions {
+    pub moves: bool = true
+    pub closes: bool = true
+    pub tears: bool = false
+    pub group: u64 = 0
+    pub w: Len = .Fill(1.0)
+    pub most: f32 = 200.0
+    pub upright: bool = false
+    pub follows: bool = false
+}
+
+pub struct TabNews {
+    pub chosen: bool = false
+    pub moved: bool = false
+    pub closed: Option<u64> = .None
+    pub came: Option<u64> = .None
+    pub left: Option<u64> = .None
+    pub torn: Option<Tab> = .None
+}
+
+priv struct TabDrag { tab: Tab, strip: Id, group: u64, seen: u64 = 0, done: u64 = 0, taken: bool = false }
+
+pub fn Tab.new(id: u64, name: str) -> Tab { Tab { id, name: name.clone() } }
+
+priv fn tab_goods(id: u64) -> u64 { part_of(Id { bits: id }, .TabGoods).bits }
+
+priv fn tab_find(tabs: [Tab], id: u64) -> Option<u64> {
+    for i in 0..tabs.len() { if tabs[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn tab_fixed(tabs: [Tab]) -> u64 {
+    let n: u64 = 0
+    while n < tabs.len() && tabs[n].fixed { n += 1 }
+    n
+}
+
+priv fn tab_take(mut tabs: Vec<Tab>, i: u64, mut chosen: u64) -> Tab {
+    let t = tabs[i].clone()
+    let _ = tabs.try_remove(i)
+    if chosen == t.id { chosen = if tabs.len() == 0 { 0 } else { tabs[std.num.min(i, tabs.len() - 1)].id } }
+    t
+}
+
+priv fn tab_put(mut tabs: Vec<Tab>, at: u64, move t: Tab) {
+    let to = std.num.clamp(at, tab_fixed(tabs), tabs.len())
+    tabs.push(move t)
+    let i = tabs.len() - 1
+    while i > to {
+        tabs.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+pub fn Ui.tab_strip(mut u: Ui, key: u64, mut tabs: Vec<Tab>, mut chosen: u64, ways: TabOptions = TabOptions {}) -> TabNews {
+    let theme = u.theme
+    let news = TabNews {}
+    let id = u.id(key)
+    tab_settle(mut u, id, mut tabs, mut chosen, ways, mut news)
+    let upright = ways.upright
+    let _ = if upright {
+        u.open(key, .Col, Box { w: ways.w, gap: 2.0, h: .Fill(1.0) }, Flags { bits: SCROLL | CLIP | NO_BARS | TRACK })
+    } else {
+        u.open(key, .Row, Box { w: ways.w, gap: 2.0, align: .End }, Flags { bits: SCROLL_X | CLIP | NO_BARS | TRACK })
+    }
+    let strip = u.current()
+    u.describe(strip, .Tabs, "", "")
+    let shut: Option<u64> = .None
+    let shift: i32 = 0
+    let shift_of: u64 = 0
+    for i in 0..tabs.len() {
+        let mine = tabs[i].id == chosen
+        let closes = ways.closes && tabs[i].closable && !tabs[i].fixed
+        let b = theme.button(.Quiet)
+        let tab_id = tabs[i].id
+        let t = selectable_open(
+            mut u,
+            tab_id,
+            mine,
+            Box {
+                right: if closes { 4.0 } else { b.right }
+                max_w: ways.most
+                w: if upright { .Fill(1.0) } else { b.w }
+                justify: if upright { .Start } else { b.justify }
+                ..b
+            },
+            Flags.FOCUS,
+        )
+        u.describe_as(
+            bitey.AccessNode { id: t.id.bits, role: .Tab, name: tabs[i].name.clone(), state: bitey.AccessState { chosen: mine } },
+        )
+        if tabs[i].marked { u.mark(.Dot, 12.0, theme.skin.fill) }
+        u.text(tabs[i].name, (if mine { theme.body() } else { theme.muted() }).cut(), if upright { FILL } else { .Fit })
+        if closes {
+            let x = press_open(
+                mut u,
+                1,
+                .Stack,
+                Box {
+                    w: .Fixed(theme.row * 0.7)
+                    h: .Fixed(theme.row * 0.7)
+                    look: Look { rest: theme.skin.quiet.rest, hot: theme.skin.quiet.held }
+                    align: .Center
+                    justify: .Center
+                },
+                Flags {},
+            )
+            u.describe(x.id, .Button, Mark.Cross.word(), "")
+            u.mark(.Cross, 8.0, if x.over { theme.skin.mark } else { theme.skin.mark_faint })
+            u.end()
+            if x.clicked { shut = .Some(tab_id) }
+        }
+        if mine {
+            let thin: Len = .Fixed(2.0 * theme.grow)
+            if upright {
+                ui_pin(mut u, 2, bitey.Vec2 { y: 0.5 }, bitey.Vec2 {}, .Row, Box { w: thin, h: FILL, look: theme.skin.fill })
+            } else {
+                ui_pin(mut u, 2, bitey.Vec2 { x: 0.5, y: 1.0 }, bitey.Vec2 {}, .Row, Box { w: FILL, h: thin, look: theme.skin.fill })
+            }
+            u.end()
+        }
+        u.end()
+        if (t.clicked || ways.follows && t.focused && u.ring) && !mine {
+            chosen = tab_id
+            news.chosen = true
+        }
+        if closes {
+            for c in u.input.clicks { if c.id == t.id && c.button == bitey.Button.MIDDLE { shut = .Some(tab_id) } }
+            u.claim_key(t.id, bitey.Key.DELETE)
+            if t.focused && u.take_key(bitey.Key.DELETE) { shut = .Some(tab_id) }
+        }
+        if !ways.moves || tabs[i].fixed { continue }
+        let (back, ahead) = if upright { (bitey.Key.UP, bitey.Key.DOWN) } else { (u.key_back(), u.key_ahead()) }
+        u.claim_key(t.id, back, bitey.Mods.CONTROL)
+        u.claim_key(t.id, ahead, bitey.Mods.CONTROL)
+        if t.focused {
+            if u.take_key(back, bitey.Mods.CONTROL) {
+                shift = -1
+                shift_of = tab_id
+            }
+            if u.take_key(ahead, bitey.Mods.CONTROL) {
+                shift = 1
+                shift_of = tab_id
+            }
+        }
+        if t.held && t.dragging && u.keep.tab_drag is .None && !u.input.carry_stopped {
+            u.keep.tab_drag = .Some(TabDrag { tab: tabs[i].clone(), strip: id, group: ways.group, seen: u.frame })
+            u.carry(tab_goods(tab_id))
+        }
+    }
+    tab_line(mut u, id, tabs, ways)
+    u.end()
+    tab_ghost(mut u, id)
+    if shut is .Some(which) && tab_find(tabs, which) is .Some(i) {
+        let _ = tab_take(mut tabs, i, mut chosen)
+        news.closed = .Some(which)
+    }
+    if shift != 0 && tab_find(tabs, shift_of) is .Some(i) {
+        let first = tab_fixed(tabs)
+        if shift < 0 && i > first {
+            tabs.swap(i, i - 1)
+            news.moved = true
+        }
+        if shift > 0 && i + 1 < tabs.len() {
+            tabs.swap(i, i + 1)
+            news.moved = true
+        }
+        u.focusing.reveal = id.child(shift_of)
+    }
+    let shown = part_of(id, .ShownTab)
+    if u.recall(shown) != chosen {
+        u.remember(shown, chosen)
+        u.focusing.reveal = id.child(chosen)
+        u.moving = true
+    }
+    news
+}
+
+priv fn tab_slot(u: Ui, id: Id, tabs: [Tab], upright: bool) -> (u64, f32) {
+    let r = u.bounds_of(id)
+    let back = u.mirrored && !upright
+    let at = if upright { u.pointer.y } else { u.pointer.x }
+    let x = if upright { r.min.y + 1.0 } else if back { r.max.x - 1.0 } else { r.min.x + 1.0 }
+    for i in 0..tabs.len() {
+        let t = u.bounds_of(id.child(tabs[i].id))
+        let (low, high) = if upright { (t.min.y, t.max.y) } else { (t.min.x, t.max.x) }
+        if high <= low { continue }
+        let middle = (low + high) * 0.5
+        if back {
+            if at > middle { return (i, high + 1.0) }
+            x = low - 1.0
+        } else {
+            if at < middle { return (i, low - 1.0) }
+            x = high + 1.0
+        }
+    }
+    (tabs.len(), x)
+}
+
+priv fn tab_welcome(u: Ui, id: Id, ways: TabOptions) -> bool {
+    let .Some(d) = u.keep.tab_drag else { return false }
+    if !ways.moves || (d.strip != id && (ways.group == 0 || d.group != ways.group)) { return false }
+    let r = u.bounds_of(id).grown(6.0)
+    r.contains(u.pointer)
+}
+
+priv fn tab_settle(mut u: Ui, id: Id, mut tabs: Vec<Tab>, mut chosen: u64, ways: TabOptions, mut news: TabNews) {
+    let .Some(d) = u.keep.tab_drag else { return }
+    let mine = d.strip == id
+    let tab = d.tab.clone()
+    let (done, taken) = (d.done, d.taken)
+    if mine {
+        u.moving = true
+        tab_seen(mut u)
+    }
+    if done == 0 {
+        if u.dropped is .Some(what) && what == tab_goods(tab.id) {
+            tab_done(mut u, false)
+            done = u.frame
+        } else if u.carried is .None && mine {
+            u.keep.tab_drag = .None
+            return
+        }
+    }
+    if done == 0 { return }
+    if done == u.frame && !taken && tab_welcome(u, id, ways) {
+        let (at, _) = tab_slot(u, id, tabs, ways.upright)
+        if mine {
+            if tab_find(tabs, tab.id) is .Some(i) {
+                let to = if at > i { at - 1 } else { at }
+                if to != i {
+                    let keep = chosen
+                    let moved = tab_take(mut tabs, i, mut keep)
+                    tab_put(mut tabs, to, move moved)
+                    news.moved = true
+                }
+            }
+            u.keep.tab_drag = .None
+            return
+        }
+        news.came = .Some(tab.id)
+        chosen = tab.id
+        tab_put(mut tabs, at, move tab)
+        tab_done(mut u, true)
+        return
+    }
+    if !mine || (!taken && done == u.frame) { return }
+    if (taken || ways.tears) && tab_find(tabs, tab.id) is .Some(i) {
+        let gone = tab_take(mut tabs, i, mut chosen)
+        if taken { news.left = .Some(gone.id) } else { news.torn = .Some(move gone) }
+    }
+    u.keep.tab_drag = .None
+}
+
+priv fn tab_seen(mut u: Ui) {
+    let frame = u.frame
+    let .Some(d) = std.mem.take(mut u.keep.tab_drag) else { return }
+    d.seen = frame
+    u.keep.tab_drag = .Some(move d)
+}
+
+priv fn tab_done(mut u: Ui, taken: bool) {
+    let frame = u.frame
+    let .Some(d) = std.mem.take(mut u.keep.tab_drag) else { return }
+    d.done = frame
+    d.taken = taken
+    u.keep.tab_drag = .Some(move d)
+}
+
+priv fn tab_line(mut u: Ui, id: Id, tabs: [Tab], ways: TabOptions) {
+    if u.carried is .None || !tab_welcome(u, id, ways) { return }
+    let (_, x) = tab_slot(u, id, tabs, ways.upright)
+    let r = u.bounds_of(id)
+    let scrolled = u.scrolled(id)
+    let edge: f32 = 24.0
+    let step = 600.0 * u.dt
+    let fill = u.theme.skin.fill
+    if ways.upright {
+        let over = u.pointer.y - r.min.y
+        if over < edge {
+            u.scroll_to(id, bitey.Vec2 { y: std.f32.max(scrolled.at.y - step, 0.0) })
+        } else if over > r.height() - edge {
+            u.scroll_to(id, bitey.Vec2 { y: scrolled.at.y + step })
+        }
+        let at = x - r.min.y + scrolled.at.y
+        u.rect_at(bitey.Rect { min: bitey.Vec2 { x: 2.0, y: at - 1.5 }, max: bitey.Vec2 { x: r.width() - 2.0, y: at + 1.5 } }, fill)
+        return
+    }
+    let over = if u.mirrored { r.max.x - u.pointer.x } else { u.pointer.x - r.min.x }
+    if over < edge {
+        u.scroll_to(id, bitey.Vec2 { x: std.f32.max(scrolled.at.x - step, 0.0) })
+    } else if over > r.width() - edge {
+        u.scroll_to(id, bitey.Vec2 { x: scrolled.at.x + step })
+    }
+    let at = (if u.mirrored { r.max.x - x } else { x - r.min.x }) + scrolled.at.x
+    u.rect_at(bitey.Rect { min: bitey.Vec2 { x: at - 1.5, y: 2.0 }, max: bitey.Vec2 { x: at + 1.5, y: r.height() - 2.0 } }, fill)
+}
+
+priv fn tab_ghost(mut u: Ui, id: Id) {
+    if u.carried is .None { return }
+    let .Some(d) = u.keep.tab_drag else { return }
+    if d.strip != id { return }
+    let name = d.tab.name.clone()
+    let theme = u.theme
+    let _ = ui_layer(mut u, part_of(id, .TabGhost).bits, .Pointer, .Col, Box { look: theme.skin.tip }.pad(10.0, 6.0), 0)
+    u.text(name, theme.body())
+    u.end()
+    u.shape = .Move
+}
+
+pub fn Ui.tabs<T: std.Eq + std.Clone>(mut u: Ui, key: u64, options: [(T, str)], mut chosen: T) {
+    let names = option_names(options)
+    let now = option_at(options, chosen)
+    let picked = tab_row(mut u, key, names, now)
+    if picked is .Some(i) { chosen = options[i].0.clone() }
+    u.keep.changed = picked is .Some(_)
+}
+
+priv fn tab_row(mut u: Ui, key: u64, names: [str], chosen: Option<u64>) -> Option<u64> {
+    let theme = u.theme
+    let picked: Option<u64> = .None
+    let _ = u.open(key, .Row, Box { gap: 2.0, align: .End }, Flags { bits: SCROLL_X | CLIP | NO_BARS })
+    let bar = u.current()
+    u.describe(bar, .Tabs, "", "")
+    for i in 0..names.len() {
+        let mine = chosen == .Some(i)
+        let look = if mine { theme.skin.tab } else { theme.skin.tab.with_rest(theme.skin.quiet) }
+        let t = press_open(mut u, i, .Row, Box { look, ..theme.button(.Quiet) }, Flags.FOCUS)
+        u.describe_as(bitey.AccessNode { id: t.id.bits, role: .Tab, state: bitey.AccessState { chosen: mine } })
+        u.text(names[i], if mine { theme.title() } else { bitey.text.Style { color: theme.palette.muted, ..theme.title() } })
+        if mine {
+            ui_pin(
+                mut u,
+                1,
+                bitey.Vec2 { x: 0.5, y: 1.0 },
+                bitey.Vec2 {},
+                .Row,
+                Box { w: FILL, h: .Fixed(2.0 * theme.grow), look: theme.skin.accent_line },
+            )
+            u.end()
+        }
+        u.end()
+        if t.clicked && !mine {
+            picked = .Some(i)
+            u.focusing.reveal = t.id
+        }
+    }
+    u.end()
+    picked
+}

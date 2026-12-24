@@ -1,0 +1,142 @@
+namespace bitey.content
+
+priv const TRACK_RATE: f32 = 60.0
+pub const TRACK_TOLERANCE: f32 = 0.0002
+
+pub fn Track.for_field(path: str) -> Track { Track { node: OWN_NODE, channel: .Field, path: path.clone() } }
+pub fn Track.for_turn(path: str) -> Track { Track { node: OWN_NODE, channel: .Turn, path: path.clone() } }
+
+pub fn Track.key(mut track: Track, time: f32, values: [f32]) {
+    track.times.push(time)
+    for v in values { track.values.push(v) }
+}
+pub fn Track.key_vector(mut track: Track, time: f32, v: bitey.Vec3) { track.key(time, [v.x, v.y, v.z]) }
+pub fn Track.key_turn(mut track: Track, time: f32, q: bitey.Quat) { track.key(time, [q.x, q.y, q.z, q.w]) }
+pub fn Track.key_color(mut track: Track, time: f32, c: bitey.Color) { track.key(time, [c.r, c.g, c.b, c.a]) }
+
+pub fn Track.ease_to(mut track: Track, time: f32, values: [f32], ease: (f32) -> f32) {
+    let width = values.len()
+    let count = track.times.len()
+    if count == 0 || track.values.len() < width || !(time > track.times[count - 1]) {
+        track.key(time, values)
+        return
+    }
+    let first = track.times[count - 1]
+    let before: Vec<f32> = track.values.view_of()[track.values.len() - width..track.values.len()].to_vec()
+    let steps = track_steps(time - first)
+    for i in 1..steps + 1 {
+        let t = i.to_f32() / steps.to_f32()
+        let part = ease(t)
+        track.times.push(if i == steps { time } else { first + (time - first) * t })
+        for k in 0..width { track.values.push(before[k] + (values[k] - before[k]) * part) }
+    }
+}
+
+priv fn track_steps(seconds: f32) -> u64 { std.num.max(std.f32.ceil(std.f32.clamp(seconds, 0.0, 36000.0) * TRACK_RATE).to_u64(), 1) }
+priv fn track_time(seconds: f32, i: u64, steps: u64) -> f32 { seconds * i.to_f32() / steps.to_f32() }
+
+pub fn Track.moving(node: u32, seconds: f32, place: (f32) -> bitey.Vec3) -> Track {
+    let track = Track { node, channel: .Translation }
+    let steps = track_steps(seconds)
+    for i in 0..steps + 1 {
+        let t = track_time(seconds, i, steps)
+        track.key_vector(t, place(t))
+    }
+    track.thin(TRACK_TOLERANCE)
+    track
+}
+pub fn Track.turning(node: u32, seconds: f32, turn: (f32) -> bitey.Quat) -> Track {
+    let track = Track { node, channel: .Rotation }
+    let steps = track_steps(seconds)
+    let before = bitey.Quat {}
+    for i in 0..steps + 1 {
+        let t = track_time(seconds, i, steps)
+        let q = turn(t)
+        if i > 0 && q.dot(before) < 0.0 { q = q.neg() }
+        before = q
+        track.key_turn(t, q)
+    }
+    track.thin(TRACK_TOLERANCE * 0.1)
+    track
+}
+pub fn Track.scaling(node: u32, seconds: f32, size: (f32) -> bitey.Vec3) -> Track {
+    let track = Track { node, channel: .Scale }
+    let steps = track_steps(seconds)
+    for i in 0..steps + 1 {
+        let t = track_time(seconds, i, steps)
+        track.key_vector(t, size(t))
+    }
+    track.thin(TRACK_TOLERANCE)
+    track
+}
+pub fn Track.weighing(node: u32, seconds: f32, weights: (f32) -> Vec<f32>) -> Track {
+    let track = Track { node, channel: .Weights }
+    let steps = track_steps(seconds)
+    for i in 0..steps + 1 {
+        let t = track_time(seconds, i, steps)
+        track.key(t, weights(t))
+    }
+    track.thin(TRACK_TOLERANCE)
+    track
+}
+pub fn Track.changing(path: str, seconds: f32, values: (f32) -> Vec<f32>) -> Track {
+    let track = Track { node: OWN_NODE, channel: .Field, path: path.clone() }
+    let steps = track_steps(seconds)
+    for i in 0..steps + 1 {
+        let t = track_time(seconds, i, steps)
+        track.key(t, values(t))
+    }
+    track.thin(TRACK_TOLERANCE)
+    track
+}
+pub fn Track.on(move track: Track, node: u32) -> Track {
+    let own = move track
+    own.node = node
+    own
+}
+
+pub fn Track.thin(mut track: Track, tolerance: f32) {
+    let count = track.times.len()
+    if !(track.interpolation is .Linear) || count < 3 || !track.usable() { return }
+    let width = track.width()
+    let kept: Vec<bool> = Vec.filled(count, false)
+    kept[0] = true
+    kept[count - 1] = true
+    let spans: Vec<(u64, u64)> = [(0u64, count - 1)]
+    while spans.len() > 0 {
+        let (from, to) = spans[spans.len() - 1]
+        spans.truncate(spans.len() - 1)
+        if to - from < 2 { continue }
+        let (worst, at): (f32, u64) = (tolerance, 0)
+        let seconds = track.times[to] - track.times[from]
+        for i in from + 1..to {
+            let part = if seconds > 0.0 { (track.times[i] - track.times[from]) / seconds } else { 0.0 }
+            for k in 0..width {
+                let (a, b) = (track.values[from * width + k], track.values[to * width + k])
+                let off = (a + (b - a) * part - track.values[i * width + k]).abs()
+                if off > worst {
+                    worst = off
+                    at = i
+                }
+            }
+        }
+        if at == 0 { continue }
+        kept[at] = true
+        spans.push((from, at))
+        spans.push((at, to))
+    }
+    let (times, values): (Vec<f32>, Vec<f32>) = ([], [])
+    for i in 0..count {
+        if !kept[i] { continue }
+        times.push(track.times[i])
+        for k in 0..width { values.push(track.values[i * width + k]) }
+    }
+    track.times = move times
+    track.values = move values
+}
+
+pub fn Clip.made(name: str, move tracks: Vec<Track>) -> Clip {
+    let clip = Clip { name: name.clone(), tracks: move tracks }
+    clip.finish()
+    clip
+}

@@ -1,0 +1,121 @@
+namespace bitey.render
+
+pub fn Core.record_clear(c: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let t = c.targets[view]
+    let color: Option<bitey.Color> = if t.starts_clear { .Some(bitey.Color.CLEAR) } else { c.views[view].cleared() }
+    if c.views[view].blending == .Linear && !t.starts_clear {
+        if color is .Some(back) {
+            let scale = if c.effects.rows[view].measures { 0.0 } else { c.views[view].exposure }
+            color = .Some(bitey.Color { r: back.r * scale, g: back.g * scale, b: back.b * scale, a: back.a })
+        }
+    }
+    out.push(
+        .BeginRender {
+            label: "clear"
+            colors: [bitey.gpu.Target { texture: t.color, clear: color }]
+            depth: .Some(bitey.gpu.DepthTarget { texture: t.depth, clear: .Some(0.0) })
+        },
+    )
+    out.push(.EndRender)
+    if !t.wants.normals && !t.wants.motion { return }
+    let colors: Vec<bitey.gpu.Target> = []
+    if t.wants.normals {
+        colors.push(bitey.gpu.Target { texture: t.normals, clear: .Some(bitey.Color { r: 0.0, g: 0.0, b: 1.0, a: 0.0 }) })
+    }
+    if t.wants.motion {
+        colors.push(bitey.gpu.Target { texture: t.motion, clear: .Some(bitey.Color { r: NO_MOTION, g: NO_MOTION, b: 0.0, a: 0.0 }) })
+    }
+    out.push(.BeginRender { label: "clear prepass", colors, depth: .None })
+    out.push(.EndRender)
+}
+
+pub fn Core.whole(c: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let t = c.targets[view]
+    out.push(.SetViewport { x: 0.0, y: 0.0, width: t.width.to_f32(), height: t.height.to_f32() })
+    out.push(.SetScissor { x: 0, y: 0, width: t.width, height: t.height })
+}
+
+pub fn Core.whole_ldr(c: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let t = c.targets[view]
+    out.push(.SetViewport { x: 0.0, y: 0.0, width: t.ldr_width.to_f32(), height: t.ldr_height.to_f32() })
+    out.push(.SetScissor { x: 0, y: 0, width: t.ldr_width, height: t.ldr_height })
+}
+
+pub fn Core.begin_depth(c: Core, view: u64, label: str, mut out: Vec<bitey.gpu.Command>) {
+    out.push(.BeginRender { label: label.clone(), colors: [], depth: .Some(bitey.gpu.DepthTarget { texture: c.targets[view].depth }) })
+    c.whole(view, mut out)
+}
+
+pub fn Core.begin_scene(c: Core, view: u64, label: str, mut out: Vec<bitey.gpu.Command>) {
+    let t = c.targets[view]
+    out.push(
+        .BeginRender {
+            label: label.clone()
+            colors: [bitey.gpu.Target { texture: t.color }]
+            depth: .Some(bitey.gpu.DepthTarget { texture: t.depth, read_only: true })
+        },
+    )
+    c.whole(view, mut out)
+}
+
+pub fn Core.begin_glass(c: Core, view: u64, label: str, mut out: Vec<bitey.gpu.Command>) {
+    let t = c.targets[view]
+    out.push(
+        .BeginRender {
+            label: label.clone()
+            colors: [bitey.gpu.Target { texture: t.color }]
+            depth: .Some(bitey.gpu.DepthTarget { texture: t.depth })
+        },
+    )
+    c.whole(view, mut out)
+}
+
+pub fn Core.begin_hdr(c: Core, view: u64, label: str, mut out: Vec<bitey.gpu.Command>) {
+    out.push(.BeginRender { label: label.clone(), colors: [bitey.gpu.Target { texture: c.targets[view].color }], depth: .None })
+    c.whole(view, mut out)
+}
+
+pub fn Core.begin_ldr(c: Core, view: u64, label: str, mut out: Vec<bitey.gpu.Command>) {
+    out.push(
+        .BeginRender {
+            label: label.clone()
+            colors: [bitey.gpu.Target { texture: c.targets[view].ldr, clear: .Some(bitey.Color.linear(0.0, 0.0, 0.0)) }]
+            depth: .None
+        },
+    )
+    c.whole_ldr(view, mut out)
+}
+
+pub fn Core.begin_output(c: Core, view: u64, label: str, mut out: Vec<bitey.gpu.Command>) {
+    let t = c.targets[view]
+    let v = c.views[view]
+    let clear: Option<bitey.Color> = if t.output_clear { .Some(v.bars) } else { .None }
+    out.push(.BeginRender { label: label.clone(), colors: [bitey.gpu.Target { texture: t.output, clear }], depth: .None })
+    out.push(.SetViewport { x: v.x.to_f32(), y: v.y.to_f32(), width: v.shown_width.to_f32(), height: v.shown_height.to_f32() })
+    out.push(.SetScissor { x: v.x, y: v.y, width: v.shown_width, height: v.shown_height })
+}
+
+pub fn Core.use_meshes(c: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    c.use_view(view, mut out)
+    out.push(.SetIndex { id: c.geometry.indices.id })
+}
+
+pub fn Core.draw_batch(c: Core, batch: Batch, mut out: Vec<bitey.gpu.Command>) {
+    if batch.draws == 0 { return }
+    if c.direct {
+        for k in batch.first_draw.to_u64()..(batch.first_draw + batch.draws).to_u64() {
+            let at = k * DRAW_WORDS
+            out.push(
+                .DrawIndexed {
+                    indices: c.batches.draw_list[at]
+                    instances: c.batches.draw_list[at + 1]
+                    first_index: c.batches.draw_list[at + 2]
+                    base_vertex: c.batches.draw_list[at + 3].to_i32()
+                    first_instance: c.batches.draw_list[at + 4]
+                },
+            )
+        }
+        return
+    }
+    out.push(.DrawIndexedIndirect { id: c.batches.draws.id, offset: batch.first_draw.to_u64() * DRAW_WORDS * 4, count: batch.draws })
+}

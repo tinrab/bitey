@@ -1,0 +1,212 @@
+namespace rover
+
+pub const LEVEL: str = "levels/start.json"
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Action { Drive, Menu, Save, Load, Picture, Inspect }
+@derive(Copy, std.Eq, std.Json) pub enum Cue { Gem, End }
+pub struct Keys { pub map: bitey.Actions<Action> }
+
+@derive(Copy, Default, std.Json) pub struct Spin { @bitey.Saved(range: "-10..10", unit: "rad/s") pub speed: f32 = 1.0 }
+@derive(Copy, Default, std.Json) pub struct Gem { @bitey.Saved(unit: "s") pub left: f32 = 7.0 }
+@derive(Copy, Default, std.Json) pub struct Rover { @bitey.Saved(unit: "m/s") pub velocity: bitey.Vec3 = bitey.Vec3 {} }
+@derive(Default, std.Json) pub struct Body { pub model: bitey.Handle<bitey.content.Model> = bitey.Handle {} }
+
+@derive(Default, std.Json) pub struct Kit {
+    pub gem: bitey.Handle<bitey.content.Mesh> = bitey.Handle {}
+    pub gold: bitey.Handle<bitey.content.Material> = bitey.Handle {}
+    pub pick: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub end: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+}
+@derive(Copy, Default, std.Json) pub struct Rules {
+    pub seconds: f32 = 45.0
+    pub every: f32 = 0.9
+    pub life: f32 = 7.0
+    pub reach: f32 = 1.1
+    pub speed: f32 = 7.0
+    pub field: bitey.Vec2 = bitey.Vec2 { x: 9.0, y: 6.0 }
+}
+@derive(Copy, Default, std.Json) pub struct Round {
+    pub left: f32 = 45.0
+    pub next: f32 = 0.0
+    pub score: u32 = 0
+    pub best: u32 = 0
+    pub over: bool = false
+}
+@derive(Copy, Default, std.Json) pub struct Course { pub way: bitey.Vec2 = bitey.Vec2 {} }
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub spins: bitey.Column<Spin>
+    pub gems: bitey.Column<Gem>
+    pub rovers: bitey.Column<Rover>
+    pub bodies: bitey.Sparse<Body>
+    pub kit: Kit
+    pub rules: Rules
+    pub round: Round
+    pub course: Course
+    pub cues: bitey.FrameEvents<Cue>
+    @bitey.Saved(skip: true) pub keys: Keys = default_keys()
+}
+
+pub fn default_keys() -> Keys {
+    let map: bitey.Actions<Action> = bitey.Actions {}
+    map.bind(.Drive, .keys(bitey.Key.W, bitey.Key.A, bitey.Key.S, bitey.Key.D))
+    map.bind(.Drive, .keys(bitey.Key.UP, bitey.Key.LEFT, bitey.Key.DOWN, bitey.Key.RIGHT))
+    map.bind(.Drive, .left_stick())
+    map.bind(.Menu, .key(bitey.Key.ESCAPE))
+    map.bind(.Menu, .pad(bitey.PadButton.START))
+    map.bind(.Save, .key(bitey.Key.F5))
+    map.bind(.Load, .key(bitey.Key.F9))
+    map.bind(.Picture, .key(bitey.Key.F10))
+    map.bind(.Inspect, .key(bitey.Key.F12))
+    Keys { map: move map }
+}
+
+@derive(bitey.System)
+pub fn steer(keys: Keys, input: bitey.Input, round: Round, mut course: Course) {
+    course.way = keys.map.vector(input, .Drive)
+    for touch in input.touches {
+        let by = touch.moved().scaled(0.02)
+        if touch.down { course.way = bitey.Vec2 { x: by.x, y: -by.y } }
+    }
+    course.way = if round.over { bitey.Vec2 {} } else { course.way.clamp_length(1.0) }
+}
+
+@derive(bitey.Each)
+pub fn drive(
+    mut at: bitey.Transform,
+    mut rover: Rover,
+    @bitey.Each(is: .Shared) course: Course,
+    @bitey.Each(is: .Shared) rules: Rules,
+    @bitey.Each(is: .Shared) time: bitey.Time,
+) {
+    let wanted = bitey.Vec3 { x: course.way.x, z: -course.way.y }.scaled(rules.speed)
+    let edge = rules.field.x0y()
+    rover.velocity = rover.velocity.lerp(wanted, bitey.saturate(8.0 * time.delta))
+    at.translation = at.translation.add_scaled(rover.velocity, time.delta).clamp(edge.neg(), edge)
+    if wanted.length_squared() > 0.01 {
+        let facing = bitey.Quat.from_rotation_y(std.f32.atan2(wanted.x, wanted.z))
+        at.rotation = at.rotation.slerp(facing, bitey.saturate(12.0 * time.delta)).normalized()
+    }
+}
+
+@derive(bitey.Each)
+pub fn spin(mut at: bitey.Transform, spin: Spin, @bitey.Each(is: .Shared) time: bitey.Time) {
+    at.rotation = bitey.Quat.from_rotation_y(spin.speed * time.delta).mul(at.rotation).normalized()
+}
+
+@derive(bitey.Each)
+pub fn age(mut at: bitey.Transform, mut gem: Gem, @bitey.Each(is: .Shared) time: bitey.Time) {
+    gem.left -= time.delta
+    at.scale = bitey.Vec3.splat(bitey.saturate(gem.left))
+}
+
+@derive(bitey.System)
+pub fn gather(
+    gems: bitey.Column<Gem>,
+    rovers: bitey.Column<Rover>,
+    transforms: bitey.Column<bitey.Transform>,
+    rules: Rules,
+    mut round: Round,
+    mut cues: bitey.FrameEvents<Cue>,
+    mut entities: bitey.Entities,
+) {
+    for i in gems.rows().with(transforms) {
+        let .Some(gem) = gems.get(i) else { continue }
+        let .Some(at) = transforms.get(i) else { continue }
+        let found = false
+        for k in rovers.rows().with(transforms) {
+            if transforms.get(k) is .Some(rover) && rover.translation.xz().distance(at.translation.xz()) < rules.reach {
+                found = !round.over
+            }
+        }
+        if found {
+            round.score += 1
+            cues.send(.Gem)
+        }
+        if found || gem.left <= 0.0 { entities.despawn(i) }
+    }
+}
+
+@derive(bitey.System)
+pub fn play(mut w: World) {
+    if w.round.over { return }
+    w.round.left -= w.engine.time.delta
+    w.round.next -= w.engine.time.delta
+    if w.round.next <= 0.0 {
+        w.round.next += w.rules.every
+        add_gem(mut w)
+    }
+    if w.round.left > 0.0 { return }
+    w.round.left = 0.0
+    w.round.over = true
+    w.round.best = std.num.max(w.round.best, w.round.score)
+    w.cues.send(.End)
+}
+
+fn add_gem(mut w: World) {
+    let at: bitey.Vec2 = w.engine.random.inside(bitey.Rect { min: w.rules.field.neg(), max: w.rules.field })
+    let i = bitey.render.spawn_mesh(mut w.engine, mut w.scene, w.kit.gem, w.kit.gold, bitey.Transform.new(at.x, 0.7, at.y))
+    w.spins.insert(i, Spin { speed: 2.5 })
+    w.gems.insert(i, Gem { left: w.rules.life })
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: steer) fn steer(p: steer.Inputs)
+    @bitey.add(call: drive.each) fn drive(p: drive.Inputs)
+    @bitey.add(call: spin.each) fn spin(p: spin.Inputs)
+    @bitey.add(call: age.each) fn age(p: age.Inputs)
+    @bitey.add(call: gather) fn gather(p: gather.Inputs)
+    @bitey.add(call: play) fn play(p: play.Inputs)
+    @bitey.include(run: bitey.transform.Systems.run, plan: bitey.transform.Systems.plan, lent: bitey.transform.Systems.lent)
+    fn transforms(mut engine: bitey.engine.World)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn tick(mut w: World, mut inspector: bitey.tools.Inspector) {
+    let held = inspector.hold_input(mut w.engine.input)
+    for entry in inspector.steps(Tick.entries(), mut w.engine.time) { Tick.run(entry.id, mut w) }
+    inspector.give_input(mut w.engine.input, move held)
+}
+
+pub fn again(mut w: World) {
+    for i in w.gems.rows() { w.engine.entities.despawn(i) }
+    w.round = Round { left: w.rules.seconds, best: w.round.best }
+}
+
+pub fn dress(mut w: World, assets: bitey.content.World) {
+    for i in w.bodies.rows() {
+        let .Some(body) = w.bodies.get(i) else { continue }
+        let model = body.model
+        if w.engine.children.first_child(i).is_some() || assets.models.get(model) is .None { continue }
+        let .Some(root) = bitey.render.spawn_model(mut w.engine, mut w.scene, assets, model, bitey.Transform {}) else { continue }
+        w.engine.children.attach(root, i)
+    }
+}
+
+pub fn start(mut w: World, mut assets: bitey.content.World, level: str) {
+    let read = try bitey.content.decode_scene(level, LEVEL, bitey.content.Prefabs.new())
+    match move read {
+        .Ok(found) => {
+            let scene = move found
+            for problem in scene.problems { w.engine.logs.warn("level", problem) }
+            let made = bitey.content.spawn_scene(mut w, scene, mut assets)
+            for problem in made.problems { w.engine.logs.warn("level", problem) }
+        }
+        .Err(e) => w.engine.logs.error("level", e.message())
+    }
+    again(mut w)
+}
+
+pub fn save(w: World, assets: bitey.content.World) -> bitey.content.SaveFile fails { bitey.content.SaveFile.Error } {
+    let file = bitey.content.SaveFile.new("rover", 1, "${w.round.score} gems")
+    let _ = file.save_world("world", w, assets)?
+    file
+}
+
+pub fn load(file: bitey.content.SaveFile, mut w: World, mut assets: bitey.content.World) fails { bitey.content.SaveFile.Error } {
+    let _ = file.load_world("world", mut w, mut assets)?
+}

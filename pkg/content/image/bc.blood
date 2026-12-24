@@ -1,0 +1,78 @@
+namespace bitey.content
+
+priv fn bc1_color(bits: u32) -> [i32; 3] {
+    let r = bits >> 11 & 31
+    let g = bits >> 5 & 63
+    let b = bits & 31
+    [((r << 3) | (r >> 2)).to_i32(), ((g << 2) | (g >> 4)).to_i32(), ((b << 3) | (b >> 2)).to_i32()]
+}
+
+priv fn bc1_palette(first: u32, second: u32, four: bool) -> [[i32; 4]; 4] {
+    let a = bc1_color(first)
+    let b = bc1_color(second)
+    let out: [[i32; 4]; 4] = [[a[0], a[1], a[2], 255], [b[0], b[1], b[2], 255], [0, 0, 0, 255], [0, 0, 0, 255]]
+    if four || first > second {
+        for c in 0..3u64 {
+            out[2][c] = (a[c] * 2 + b[c] + 1) / 3
+            out[3][c] = (a[c] + b[c] * 2 + 1) / 3
+        }
+    } else {
+        for c in 0..3u64 { out[2][c] = (a[c] + b[c]) / 2 }
+        out[3][3] = 0
+    }
+    out
+}
+
+priv fn bc1_decode(block: [u8], four: bool, mut out: [u8]) {
+    let palette = bc1_palette(std.bytes.load_u16_le(block, 0).to_u32(), std.bytes.load_u16_le(block, 2).to_u32(), four)
+    let picks = std.bytes.load_u32_le(block, 4)
+    for i in 0..16u32 {
+        let color = palette[picks >> (i * 2) & 3]
+        for c in 0..4u32 { out[i * 4 + c] = color[c].to_u8() }
+    }
+}
+
+priv fn bc2_decode(block: [u8], mut out: [u8]) {
+    bc1_decode(block[8..16], true, mut out)
+    let alpha = std.bytes.load_u64_le(block, 0)
+    for i in 0..16u32 { out[i * 4 + 3] = ((alpha >> (i * 4) & 15) * 17).to_u8() }
+}
+
+priv fn bc3_decode(block: [u8], mut out: [u8]) {
+    bc1_decode(block[8..16], true, mut out)
+    bc4_decode(block, 4, 3, mut out)
+}
+
+priv fn bc4_palette(a: i32, b: i32) -> [i32; 8] {
+    let out: [i32; 8] = [a, b, 0, 0, 0, 0, 0, 255]
+    if a > b {
+        for k in 1..7i32 { out[(k + 1).to_u32()] = (a * (7 - k) + b * k + 3) / 7 }
+    } else {
+        for k in 1..5i32 { out[(k + 1).to_u32()] = (a * (5 - k) + b * k + 2) / 5 }
+    }
+    out
+}
+
+priv fn bc4_decode(block: [u8], stride: u32, part: u32, mut out: [u8]) {
+    let palette = bc4_palette(block[0].to_i32(), block[1].to_i32())
+    let picks = std.bytes.load_u64_le(block, 0) >> 16
+    for i in 0..16u32 { out[i * stride + part] = palette[picks >> (i * 3) & 7].to_u8() }
+}
+
+priv fn bc4_signed_decode(block: [u8], parts: u32, part: u32, mut out: [u8]) {
+    let ends: [f32; 2] = [0.0, 0.0]
+    for k in 0..2u32 {
+        let raw = block[k].to_i32()
+        ends[k] = std.num.max<f32>((if raw > 127 { raw - 256 } else { raw }).to_f32() / 127.0, -1.0)
+    }
+    let palette: [f32; 8] = [ends[0], ends[1], 0.0, 0.0, 0.0, 0.0, -1.0, 1.0]
+    if ends[0] > ends[1] {
+        for k in 1..7u32 { palette[k + 1] = (ends[0] * (7 - k).to_f32() + ends[1] * k.to_f32()) / 7.0 }
+    } else {
+        for k in 1..5u32 { palette[k + 1] = (ends[0] * (5 - k).to_f32() + ends[1] * k.to_f32()) / 5.0 }
+    }
+    let picks = std.bytes.load_u64_le(block, 0) >> 16
+    for i in 0..16u32 {
+        std.bytes.store_u16_le_slice(mut out, ((i * parts + part) * 2).to_u64(), image_to_half(palette[picks >> (i * 3) & 7]))
+    }
+}

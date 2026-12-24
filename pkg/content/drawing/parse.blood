@@ -1,0 +1,553 @@
+namespace bitey.content
+
+priv const SVG_DEEPEST: u32 = 64
+
+priv struct SvgWork {
+    priv options: SvgOptions = SvgOptions {}
+    priv nodes: Vec<XmlNode> = []
+    priv ids: Map<str, u64> = Map.new()
+    priv rules: Vec<SvgRule> = []
+    priv window: bitey.Vec2 = bitey.Vec2 {}
+    priv visits: u64 = 0
+    priv open: Vec<u64> = []
+    priv d: Drawing = Drawing {}
+}
+
+@derive(Copy, std.Eq, std.Show) pub struct SvgOptions {
+    pub color: bitey.Color = bitey.Color.BLACK
+    pub most_elements: u64 = 1_000_000
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Drawing.Error { Broken { at: u64 }, Empty, TooLarge }
+
+priv fn svg_view_box(n: XmlNode) -> Option<bitey.Rect> {
+    let v = svg_numbers(svg_value(n, "viewBox"), 16.0)
+    if v.len() < 4 || v[2] <= 0.0 || v[3] <= 0.0 { return .None }
+    .Some(bitey.Rect.sized(bitey.Vec2.new(v[0], v[1]), bitey.Vec2.new(v[2], v[3])))
+}
+
+priv fn svg_span(size: bitey.Vec2) -> f32 { ((size.x * size.x + size.y * size.y) * 0.5).sqrt() }
+
+priv fn is_svg(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bytes.len() && (bytes[i] <= 32 || bytes[i] >= 0xBB) { i += 1 }
+    if i >= bytes.len() || bytes[i] != '<' { return false }
+    while i + 4 < bytes.len() && i < 65536 {
+        if bytes[i] == '<' && bytes[i + 1] == 's' && bytes[i + 2] == 'v' && bytes[i + 3] == 'g' { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn parse_svg(bytes: [u8], options: SvgOptions = SvgOptions {}) -> Drawing fails { Drawing.Error } {
+    let w = SvgWork { options }
+    w.nodes = svg_nodes(bytes)?
+    let root: u64 = 0
+    for i in 1..w.nodes.len() {
+        if root == 0 && w.nodes[i].tag == "svg" { root = i }
+        let id = svg_value(w.nodes[i], "id")
+        if !id.is_empty() && !w.ids.contains(id) { w.ids.insert(move id, i) }
+    }
+    if root == 0 { fail .Empty }
+    let sheet = ""
+    for n in w.nodes { if n.tag == "style" { sheet.push(n.text) } }
+    let problems: Vec<str> = []
+    svg_sheet(sheet, mut w.rules, mut problems)
+    w.d.problems = move problems
+    let box = svg_view_box(w.nodes[root])
+    let natural = box ?? bitey.Rect { max: bitey.Vec2 { x: 300.0, y: 150.0 } }
+    let wide = svg_length(svg_value(w.nodes[root], "width"), natural.width(), 16.0)
+    let high = svg_length(svg_value(w.nodes[root], "height"), natural.height(), 16.0)
+    let size = natural.size()
+    if wide is .Some(x) {
+        size = bitey.Vec2 { x, y: high ?? x * size.y / size.x }
+    } else if high is .Some(y) {
+        size = bitey.Vec2 { x: y * size.x / size.y, y }
+    }
+    w.d.size = size
+    w.d.view = box ?? bitey.Rect { max: size }
+    w.window = w.d.view.size()
+    svg_walk(mut w, root, .None, SvgStyle { color: options.color }, 0)
+    w.d
+}
+
+priv fn svg_drawn(tag: str) -> bool {
+    match tag {
+        "svg" | "g" | "a" | "switch" | "use" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => true
+        _ => false
+    }
+}
+
+priv fn svg_quiet(tag: str) -> bool {
+    match tag {
+        "defs" | "symbol" | "clipPath" | "linearGradient" | "radialGradient" | "pattern" | "mask" | "filter" | "marker" => true
+        "style" | "title" | "desc" | "metadata" | "stop" | "script" | "animate" | "animateTransform" | "animateMotion" | "set" => true
+        _ => false
+    }
+}
+
+priv fn svg_walk(mut w: SvgWork, i: u64, up: Option<u32>, style: SvgStyle, depth: u32) {
+    w.visits += 1
+    if depth > SVG_DEEPEST || w.visits > w.options.most_elements { return }
+    let n = w.nodes[i].clone()
+    if svg_quiet(n.tag) { return }
+    if !svg_drawn(n.tag) {
+        svg_problem(mut w.d.problems, "the element ${n.tag} isn't drawn")
+        return
+    }
+    let s = svg_styled(w.nodes, i, w.rules, style, svg_span(w.window))
+    let e = Element {
+        id: svg_value(n, "id")
+        class: svg_value(n, "class")
+        tag: n.tag.clone()
+        up
+        opacity: s.opacity
+        rule: s.rule
+        visible: !s.gone
+        mixing: s.mixing
+        isolated: s.isolated
+        stroke_first: s.stroke_first
+    }
+    if !s.place.is_empty() { e.place = parse_svg_transform(s.place) }
+    e.path = svg_shape(n, w.window, s.font, mut w.d.problems)
+    e.style = s.line.clone()
+    if s.hidden && !e.path.is_empty() { e.visible = false }
+    if !e.path.is_empty() {
+        let box = e.path.bounds()
+        e.fill = svg_ink(mut w, s.fill, s, s.fill_opacity, box, depth)
+        e.stroke = svg_ink(mut w, s.stroke, s, s.stroke_opacity, box, depth)
+    }
+    let index = w.d.elements.len().to_u32()
+    let path = e.path.clone()
+    w.d.elements.push(move e)
+    match n.tag {
+        "svg" => if depth > 0 {
+            let old = w.window
+            w.d.elements[index].place = w.d.elements[index].place.mul(svg_port(n, w.window, n, true))
+            if svg_view_box(n) is .Some(box) { w.window = box.size() }
+            let shift = svg_port(n, old, n, true)
+            if !s.shown { w.d.elements[index].clip = svg_window(mut w, n, n, old, shift) }
+            for k in n.kids { svg_walk(mut w, k, .Some(index), s, depth + 1) }
+            w.window = old
+        } else { for k in n.kids { svg_walk(mut w, k, .Some(index), s, depth + 1) } }
+        "use" => svg_use(mut w, n, index, s, depth)
+        "switch" => for k in n.kids {
+            if !svg_drawn(w.nodes[k].tag) || svg_has(w.nodes[k], "requiredExtensions") || svg_has(w.nodes[k], "systemLanguage") { continue }
+            svg_walk(mut w, k, .Some(index), s, depth + 1)
+            break
+        }
+        "g" | "a" => for k in n.kids { svg_walk(mut w, k, .Some(index), s, depth + 1) }
+        "path" | "line" | "polyline" | "polygon" => if !s.hidden { svg_marks(mut w, path, index, s, depth) }
+        _ => {}
+    }
+    svg_dress(mut w, index, s, depth)
+}
+
+priv fn svg_dress(mut w: SvgWork, index: u32, s: SvgStyle, depth: u32) {
+    if s.clip.is_empty() && s.mask.is_empty() && s.filter.is_empty() { return }
+    let box = w.d.box_of(index)
+    let known = w.ids.lookup(s.clip)
+    if known is .Some(c) { if w.nodes[c].tag == "clipPath" {
+        let old = w.d.elements[index].clip
+        let made = svg_clip(mut w, c, box, 0)
+        if made is .Some(at) {
+            let last = at.to_u64()
+            while w.d.clips[last].up is .Some(next) { last = next.to_u64() }
+            w.d.clips[last].up = old
+        }
+        w.d.elements[index].clip = made
+    } }
+    let shade = w.ids.lookup(s.mask)
+    if shade is .Some(m) { w.d.elements[index].mask = svg_mask(mut w, m, box, depth, 0) }
+    if s.filter.is_empty() || s.filter == "none" { return }
+    if svg_filter(mut w, s.filter, box, s) is .Some(filter) {
+        w.d.filters.push(filter)
+        w.d.elements[index].filter = .Some((w.d.filters.len() - 1).to_u32())
+    }
+}
+
+priv fn svg_window(mut w: SvgWork, sized: XmlNode, port: XmlNode, window: bitey.Vec2, place: bitey.Affine2) -> Option<u32> {
+    let wide = svg_length(svg_value(sized, "width"), window.x, 16.0) ?? window.x
+    let high = svg_length(svg_value(sized, "height"), window.y, 16.0) ?? window.y
+    let at = bitey.Vec2 {}
+    if port.tag == "svg" {
+        at = bitey.Vec2 {
+            x: svg_length(svg_value(port, "x"), window.x, 16.0) ?? 0.0
+            y: svg_length(svg_value(port, "y"), window.y, 16.0) ?? 0.0
+        }
+    }
+    let path = bitey.Path {}
+    path.rect(bitey.Rect.sized(bitey.Vec2.new(at.x, at.y), bitey.Vec2.new(wide, high)))
+    w.d.clips.push(Clip2 { path: path.transformed(place.inverse()) })
+    .Some((w.d.clips.len() - 1).to_u32())
+}
+
+priv fn svg_port(n: XmlNode, window: bitey.Vec2, sized: XmlNode, moved: bool) -> bitey.Affine2 {
+    let x = svg_length(svg_value(n, "x"), window.x, 16.0) ?? 0.0
+    let y = svg_length(svg_value(n, "y"), window.y, 16.0) ?? 0.0
+    let out = bitey.Affine2 { at: if moved { bitey.Vec2 { x, y } } else { bitey.Vec2 {} } }
+    let wide = svg_length(svg_value(sized, "width"), window.x, 16.0) ?? window.x
+    let high = svg_length(svg_value(sized, "height"), window.y, 16.0) ?? window.y
+    out.mul(svg_fitted(n, bitey.Vec2 { x: wide, y: high }))
+}
+
+priv fn svg_fitted(n: XmlNode, room: bitey.Vec2) -> bitey.Affine2 {
+    let .Some(box) = svg_view_box(n) else { return bitey.Affine2 {} }
+    let size = box.size()
+    let k = bitey.Vec2 { x: room.x / size.x, y: room.y / size.y }
+    let how = svg_value(n, "preserveAspectRatio")
+    let side = bitey.Vec2 {
+        x: if how.contains("xMin") { 0.0 } else if how.contains("xMax") { 1.0 } else { 0.5 }
+        y: if how.contains("YMin") { 0.0 } else if how.contains("YMax") { 1.0 } else { 0.5 }
+    }
+    if !how.contains("none") { k = bitey.Vec2.splat(if how.contains("slice") { k.max_element() } else { k.min_element() }) }
+    let shift = bitey.Vec2 { x: (room.x - size.x * k.x) * side.x - box.min.x * k.x, y: (room.y - size.y * k.y) * side.y - box.min.y * k.y }
+    bitey.Affine2 { x: bitey.Vec2 { x: k.x }, y: bitey.Vec2 { y: k.y }, at: shift }
+}
+
+priv fn svg_linked(w: SvgWork, n: XmlNode) -> Option<u64> {
+    let link = svg_value(n, "href")
+    if link.len() < 2 || !link.starts_with("#") { return .None }
+    w.ids.lookup(link[1..link.len()])
+}
+
+priv fn svg_use(mut w: SvgWork, n: XmlNode, index: u32, s: SvgStyle, depth: u32) {
+    let .Some(target) = svg_linked(w, n) else { return }
+    if w.open.contains(target) { return }
+    let x = svg_length(svg_value(n, "x"), w.window.x, s.font) ?? 0.0
+    let y = svg_length(svg_value(n, "y"), w.window.y, s.font) ?? 0.0
+    w.d.elements[index].place = w.d.elements[index].place.mul(bitey.Affine2 { at: bitey.Vec2 { x, y } })
+    w.open.push(target)
+    if w.nodes[target].tag != "symbol" { svg_walk(mut w, target, .Some(index), s, depth + 1) } else {
+        let symbol = w.nodes[target].clone()
+        let port = svg_port(symbol, w.window, n, false)
+        w.d.elements[index].place = w.d.elements[index].place.mul(port)
+        let own = svg_styled(w.nodes, target, w.rules, s, svg_span(w.window))
+        if !own.shown && svg_view_box(symbol) is .Some(_) { w.d.elements[index].clip = svg_window(mut w, n, symbol, w.window, port) }
+        for k in symbol.kids { svg_walk(mut w, k, .Some(index), own, depth + 1) }
+    }
+    let _ = w.open.pop() ?? 0
+}
+
+priv fn svg_apart(mut w: SvgWork, node: u64, window: bitey.Vec2, style: SvgStyle, depth: u32) -> Drawing {
+    let out = Drawing {}
+    if w.open.contains(node) || depth > SVG_DEEPEST { return out }
+    w.open.push(node)
+    let old = w.window
+    w.window = window
+    std.mem.swap(mut w.d, mut out)
+    let kids = w.nodes[node].kids.clone()
+    for k in kids { svg_walk(mut w, k, .None, style, depth + 1) }
+    std.mem.swap(mut w.d, mut out)
+    w.window = old
+    for text in out.problems { svg_problem(mut w.d.problems, text) }
+    out.problems.clear()
+    let _ = w.open.pop() ?? 0
+    out
+}
+
+priv fn svg_area(n: XmlNode, whole: bool, window: bitey.Vec2, box: bitey.Rect, rest: [f32; 4]) -> bitey.Rect {
+    let size = if whole { window } else { bitey.Vec2 { x: 1.0, y: 1.0 } }
+    let x = svg_given(n, "x", size.x, rest[0])
+    let y = svg_given(n, "y", size.y, rest[1])
+    let wide = svg_given(n, "width", size.x, rest[2])
+    let high = svg_given(n, "height", size.y, rest[3])
+    if whole { return bitey.Rect.sized(bitey.Vec2.new(x, y), bitey.Vec2.new(wide, high)) }
+    bitey.Rect.sized(
+        bitey.Vec2.new(box.min.x + x * box.width(), box.min.y + y * box.height()),
+        bitey.Vec2.new(wide * box.width(), high * box.height()),
+    )
+}
+
+priv fn svg_boxed(box: bitey.Rect) -> bitey.Affine2 {
+    bitey.Affine2 {
+        x: bitey.Vec2 { x: std.f32.max(box.width(), 0.000001f32) }
+        y: bitey.Vec2 { y: std.f32.max(box.height(), 0.000001f32) }
+        at: box.min
+    }
+}
+
+priv fn svg_mask(mut w: SvgWork, node: u64, box: bitey.Rect, depth: u32, nested: u32) -> Option<u32> {
+    if w.nodes[node].tag != "mask" || nested > 8 || w.open.contains(node) { return .None }
+    let n = w.nodes[node].clone()
+    let s = svg_styled(w.nodes, node, w.rules, SvgStyle { color: w.options.color }, svg_span(w.window))
+    let m = DrawnMask {
+        drawing: Drawing {}
+        area: svg_area(n, svg_value(n, "maskUnits") == "userSpaceOnUse", w.window, box, [-0.1, -0.1, 1.2, 1.2])
+        bright: !(
+            svg_value(n, "mask-type") == "alpha"
+                || svg_value(n, "style").contains("mask-type:alpha")
+                || svg_value(n, "style").contains("mask-type: alpha")
+        )
+    }
+    if svg_value(n, "maskContentUnits") == "objectBoundingBox" { m.place = svg_boxed(box) }
+    let window = w.window
+    m.drawing = svg_apart(mut w, node, window, s, depth)
+    let next = w.ids.lookup(s.mask)
+    if next is .Some(other) { m.up = svg_mask(mut w, other, box, depth, nested + 1) }
+    w.d.masks.push(move m)
+    .Some((w.d.masks.len() - 1).to_u32())
+}
+
+priv fn svg_tiles(mut w: SvgWork, first: u64, opacity: f32, box: bitey.Rect, depth: u32) -> Option<u32> {
+    if w.open.contains(first) || depth > SVG_DEEPEST { return .None }
+    let chain = svg_chain(w, first)
+    let pick = svg_gathered(w, chain)
+    let source = first
+    for c in chain {
+        if w.nodes[c].kids.is_empty() { continue }
+        source = c
+        break
+    }
+    let t = TilePaint {
+        drawing: Drawing {}
+        fade: opacity
+        area: svg_area(pick, svg_value(pick, "patternUnits") == "userSpaceOnUse", w.window, box, [0.0, 0.0, 0.0, 0.0])
+    }
+    if !(t.area.width() > 0.0) || !(t.area.height() > 0.0) { return .None }
+    if svg_has(pick, "patternTransform") { t.place = parse_svg_transform(svg_value(pick, "patternTransform")) }
+    let s = svg_styled(w.nodes, source, w.rules, SvgStyle { color: w.options.color }, svg_span(w.window))
+    let window = w.window
+    if svg_view_box(pick) is .Some(view) { window = view.size() }
+    t.drawing = svg_apart(mut w, source, window, s, depth + 1)
+    t.drawing.view = bitey.Rect { max: t.area.size() }
+    t.drawing.size = t.area.size()
+    let inner = bitey.Affine2 {}
+    if svg_view_box(pick) is .Some(_) {
+        inner = svg_fitted(pick, t.area.size())
+    } else if svg_value(pick, "patternContentUnits") == "objectBoundingBox" {
+        inner = bitey.Affine2 { at: bitey.Vec2 {}, ..svg_boxed(box) }
+    }
+    if inner != (bitey.Affine2 {}) { for e in mut t.drawing.elements { if e.up is .None { e.place = inner.mul(e.place) } } }
+    w.d.tiles.push(move t)
+    .Some((w.d.tiles.len() - 1).to_u32())
+}
+
+priv fn svg_shape(n: XmlNode, window: bitey.Vec2, font: f32, mut problems: Vec<str>) -> bitey.Path {
+    let p = bitey.Path {}
+    match n.tag {
+        "path" => p = svg_path(svg_value(n, "d"), mut problems)
+        "rect" => {
+            let r = bitey.Rect.sized(
+                bitey.Vec2.new(svg_at(n, "x", window.x, font), svg_at(n, "y", window.y, font)),
+                bitey.Vec2.new(svg_at(n, "width", window.x, font), svg_at(n, "height", window.y, font)),
+            )
+            if r.width() <= 0.0 || r.height() <= 0.0 { return p }
+            let rx = svg_length(svg_value(n, "rx"), window.x, font)
+            let ry = svg_length(svg_value(n, "ry"), window.y, font)
+            let a = std.f32.min(rx ?? ry ?? 0.0, r.width() * 0.5)
+            let b = std.f32.min(ry ?? rx ?? 0.0, r.height() * 0.5)
+            if a <= 0.0 || b <= 0.0 {
+                p.rect(r)
+            } else {
+                let unit = bitey.Path {}
+                unit.rounded(bitey.Rect { max: bitey.Vec2 { x: r.width() / a, y: r.height() / b } }, 1.0)
+                p.add(unit, bitey.Affine2 { x: bitey.Vec2 { x: a }, y: bitey.Vec2 { y: b }, at: r.min })
+            }
+        }
+        "circle" => {
+            let radius = svg_at(n, "r", svg_span(window), font)
+            if radius > 0.0 { p.circle(bitey.Vec2 { x: svg_at(n, "cx", window.x, font), y: svg_at(n, "cy", window.y, font) }, radius) }
+        }
+        "ellipse" => {
+            let rx = svg_length(svg_value(n, "rx"), window.x, font)
+            let ry = svg_length(svg_value(n, "ry"), window.y, font)
+            let radius = bitey.Vec2 { x: rx ?? ry ?? 0.0, y: ry ?? rx ?? 0.0 }
+            if radius.min_element() > 0.0 {
+                p.ellipse(bitey.Vec2 { x: svg_at(n, "cx", window.x, font), y: svg_at(n, "cy", window.y, font) }, radius)
+            }
+        }
+        "line" => {
+            p.move_to(bitey.Vec2 { x: svg_at(n, "x1", window.x, font), y: svg_at(n, "y1", window.y, font) })
+            p.line_to(bitey.Vec2 { x: svg_at(n, "x2", window.x, font), y: svg_at(n, "y2", window.y, font) })
+        }
+        "polyline" | "polygon" => {
+            let points: Vec<bitey.Vec2> = []
+            let text = svg_value(n, "points")
+            let at: u64 = 0
+            let v: Vec<f32> = []
+            while at < text.len() { if bitey.scan_number(text, mut at) is .Some(k) { v.push(k.to_f32()) } else { at += 1 } }
+            for i in 0..v.len() / 2 { points.push(bitey.Vec2 { x: v[i * 2], y: v[i * 2 + 1] }) }
+            if n.tag == "polygon" { p.polygon(points) } else { p.polyline(points) }
+        }
+        _ => {}
+    }
+    p
+}
+
+priv fn svg_at(n: XmlNode, name: str, whole: f32, font: f32) -> f32 { svg_length(svg_value(n, name), whole, font) ?? 0.0 }
+
+priv fn svg_path(text: str, mut problems: Vec<str>) -> bitey.Path {
+    if text.trim() == "none" { return bitey.Path {} }
+    let own = text.clone()
+    for _ in 0..2 {
+        let cut: u64 = 0
+        let out = try { bitey.Path.parse(own)? } catch {
+            bitey.Path.Error.Unexpected { at } => {
+                cut = at
+                svg_problem(mut problems, "a path has an unexpected character at $at, and the rest is left out")
+                bitey.Path {}
+            }
+            bitey.Path.Error.Unfinished => {
+                cut = own.len()
+                svg_problem(mut problems, "a path ends in the middle of a command")
+                bitey.Path {}
+            }
+        }
+        if cut == 0 { return out }
+        let from = cut
+        while from > 0 && !((own.byte(from - 1) | 32) >= 'a' && (own.byte(from - 1) | 32) <= 'z') { from -= 1 }
+        own = own[0..if from > 0 { from - 1 } else { 0 }].clone()
+    }
+    bitey.Path {}
+}
+
+priv fn svg_clip(mut w: SvgWork, c: u64, box: bitey.Rect, depth: u32) -> Option<u32> {
+    let n = w.nodes[c].clone()
+    let s = svg_styled(w.nodes, c, w.rules, SvgStyle { color: w.options.color }, svg_span(w.window))
+    let all = bitey.Path {}
+    let rule: bitey.FillRule = .Winding
+    let count: u32 = 0
+    for k in n.kids {
+        let kid = w.nodes[k].clone()
+        let place = bitey.Affine2 {}
+        let ks = svg_styled(w.nodes, k, w.rules, s, svg_span(w.window))
+        if ks.gone || ks.hidden { continue }
+        if !ks.place.is_empty() { place = parse_svg_transform(ks.place) }
+        if kid.tag == "use" {
+            let at = bitey.Vec2 { x: svg_at(kid, "x", w.window.x, 16.0), y: svg_at(kid, "y", w.window.y, 16.0) }
+            place = place.mul(bitey.Affine2 { at })
+            let .Some(target) = svg_linked(w, kid) else { continue }
+            kid = w.nodes[target].clone()
+            let ts = svg_styled(w.nodes, target, w.rules, ks, svg_span(w.window))
+            if !ts.place.is_empty() { place = place.mul(parse_svg_transform(ts.place)) }
+            ks.clip_rule = ts.clip_rule
+        }
+        let shape = svg_shape(kid, w.window, ks.font, mut w.d.problems)
+        if shape.is_empty() { continue }
+        count += 1
+        if ks.clip_rule == .EvenOdd { rule = .EvenOdd }
+        all.add(shape, place)
+    }
+    if count > 1 { rule = .Winding }
+    if !s.place.is_empty() { all = all.transformed(parse_svg_transform(s.place)) }
+    if svg_value(n, "clipPathUnits") == "objectBoundingBox" { all = all.transformed(svg_boxed(box)) }
+    let up: Option<u32> = .None
+    let known = w.ids.lookup(s.clip)
+    if known is .Some(next) { if depth < 8 && w.nodes[next].tag == "clipPath" { up = svg_clip(mut w, next, box, depth + 1) } }
+    w.d.clips.push(Clip2 { path: move all, rule, up })
+    .Some((w.d.clips.len() - 1).to_u32())
+}
+
+priv fn svg_ink(mut w: SvgWork, paint: SvgPaint, s: SvgStyle, opacity: f32, box: bitey.Rect, depth: u32) -> Paint {
+    match paint.ink {
+        .None => .None
+        .Color => .Color { color: paint.color.faded(opacity) }
+        .Current => .Color { color: s.color.faded(opacity) }
+        .AroundFill => if s.around_fill.ink is .AroundFill | .AroundStroke { .None } else {
+            svg_ink(mut w, s.around_fill, s, opacity, box, depth)
+        }
+        .AroundStroke => if s.around_stroke.ink is .AroundFill | .AroundStroke { .None } else {
+            svg_ink(mut w, s.around_stroke, s, opacity, box, depth)
+        }
+        .Link => {
+            let rest: Paint = if paint.color.a > 0.0 { .Color { color: paint.color.faded(opacity) } } else { .None }
+            let .Some(i) = w.ids.lookup(paint.link) else { return rest }
+            let tag = w.nodes[i].tag.clone()
+            if tag == "pattern" {
+                let made = svg_tiles(mut w, i, opacity, box, depth)
+                if made is .Some(index) { return .Tiles { index } }
+                return rest
+            }
+            if tag != "linearGradient" && tag != "radialGradient" {
+                svg_problem(mut w.d.problems, "the paint $tag isn't drawn")
+                return rest
+            }
+            let b = svg_blend(w, i, opacity, box)
+            if b.stops.is_empty() { return .None }
+            if b.stops.len() == 1 { return .Color { color: b.stops[0].color } }
+            w.d.blends.push(move b)
+            .Blend { index: (w.d.blends.len() - 1).to_u32() }
+        }
+    }
+}
+
+priv fn svg_chain(w: SvgWork, first: u64) -> Vec<u64> {
+    let chain: Vec<u64> = [first]
+    while chain.len() < 32 {
+        let .Some(next) = svg_linked(w, w.nodes[chain[chain.len() - 1]]) else { break }
+        if chain.contains(next) { break }
+        chain.push(next)
+    }
+    chain
+}
+
+priv fn svg_gathered(w: SvgWork, chain: Vec<u64>) -> XmlNode {
+    let pick = XmlNode { tag: w.nodes[chain[0]].tag.clone() }
+    for c in chain {
+        for k in 0..w.nodes[c].names.len() {
+            if pick.names.contains(w.nodes[c].names[k]) { continue }
+            pick.names.push(w.nodes[c].names[k].clone())
+            pick.values.push(w.nodes[c].values[k].clone())
+        }
+    }
+    pick
+}
+
+priv fn svg_blend(w: SvgWork, first: u64, opacity: f32, box: bitey.Rect) -> ColorBlend {
+    let chain = svg_chain(w, first)
+    let pick = svg_gathered(w, chain)
+    let b = ColorBlend {}
+    for c in chain {
+        if b.stops.len() > 0 { break }
+        let last: f32 = 0.0
+        let around = svg_styled(w.nodes, c, w.rules, SvgStyle { color: w.options.color }, 0.0)
+        for k in w.nodes[c].kids {
+            if w.nodes[k].tag != "stop" { continue }
+            let s = svg_styled(w.nodes, k, w.rules, around, 0.0)
+            last = std.f32.max(last, bitey.saturate(svg_number(svg_value(w.nodes[k], "offset")) ?? 0.0))
+            b.stops.push(BlendStop { at: last, color: s.stop.faded(s.stop_opacity * opacity) })
+        }
+    }
+    let user = svg_value(pick, "gradientUnits") == "userSpaceOnUse"
+    let window = if user { w.window } else { bitey.Vec2 { x: 1.0, y: 1.0 } }
+    if pick.tag == "linearGradient" {
+        b.shape = .Line {
+            from: bitey.Vec2 { x: svg_given(pick, "x1", window.x, 0.0), y: svg_given(pick, "y1", window.y, 0.0) }
+            to: bitey.Vec2 { x: svg_given(pick, "x2", window.x, 1.0), y: svg_given(pick, "y2", window.y, 0.0) }
+        }
+    } else {
+        let cx = svg_given(pick, "cx", window.x, 0.5)
+        let cy = svg_given(pick, "cy", window.y, 0.5)
+        let span = svg_span(window)
+        b.shape = .Circle {
+            center: bitey.Vec2 { x: cx, y: cy }
+            radius: svg_given(pick, "r", span, 0.5)
+            focus: bitey.Vec2 {
+                x: svg_length(svg_value(pick, "fx"), window.x, 16.0) ?? cx
+                y: svg_length(svg_value(pick, "fy"), window.y, 16.0) ?? cy
+            }
+            focus_radius: svg_given(pick, "fr", span, 0.0)
+        }
+    }
+    b.spread = match svg_value(pick, "spreadMethod") {
+        "reflect" => .Mirror
+        "repeat" => .Repeat
+        _ => .Hold
+    }
+    if svg_has(pick, "gradientTransform") { b.place = parse_svg_transform(svg_value(pick, "gradientTransform")) }
+    if !user { b.place = svg_boxed(box).mul(b.place) }
+    b
+}
+
+priv fn svg_given(n: XmlNode, name: str, whole: f32, fallback: f32) -> f32 {
+    svg_length(svg_value(n, name), whole, 16.0) ?? fallback * whole
+}
+
+pub fn Drawing.Error.message(e: Drawing.Error) -> str {
+    match e {
+        .Broken { at } => "the drawing isn't valid xml near byte $at"
+        .Empty => "the file has no svg element"
+        .TooLarge => "the drawing has too many elements"
+    }
+}

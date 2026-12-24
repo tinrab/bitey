@@ -1,0 +1,272 @@
+namespace bitey.gpu
+
+@deriver(bitey.gpu.derive_row)
+pub trait Row {
+    fn wgsl_type() -> str
+    fn wgsl_struct() -> str
+    fn align_words() -> u64
+    fn size_words() -> u64
+    fn push_words(value: Self, mut out: Vec<u32>)
+}
+
+priv const ROW_RESERVED: str = " NULL Self abstract active alias alignas alignof as asm asm_fragment async attribute auto await become break case cast catch class co_await co_return co_yield coherent column_major common compile compile_fragment concept const const_assert const_cast consteval constexpr constinit continue continuing crate debugger decltype default delete demote demote_to_helper diagnostic discard do dynamic_cast else enable enum explicit export extends extern external fallthrough false filter final finally fn for friend from fxgroup get goto groupshared highp if impl implements import inline instanceof interface layout let lowp loop macro macro_rules match mediump meta mod module move mut mutable namespace new nil noexcept noinline nointerpolation non_coherent noncoherent noperspective null nullptr of operator override package packoffset partial pass patch pixelfragment precise precision premerge priv protected pub public readonly ref regardless register reinterpret_cast require requires resource restrict return self set shared sizeof smooth snorm static static_assert static_cast std struct subroutine super switch target template this thread_local throw trait true try type typedef typeid typename typeof union unless unorm unsafe unsized use using var varying virtual volatile wgsl where while with writeonly yield "
+
+priv struct RowLeaf { ty: std.meta.Ty, lengths: Vec<u32> }
+
+priv fn row_leaf(s: std.meta.Schema, field: std.meta.Ty) -> RowLeaf {
+    let ty = field
+    let lengths: Vec<u32> = []
+    for _ in 0..8 {
+        if std.meta.ty_node(s, ty) is std.meta.TyNode.Array { len, elem } {
+            lengths.push(len)
+            ty = elem
+        } else {
+            break
+        }
+    }
+    RowLeaf { ty, lengths }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_row(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let row = s.trait_def
+    let info = std.meta.def_info(s, s.target)
+    let name = info.name
+    let fields = s.fields()
+    if fields.len() == 0 { return .Refuse { field: "", reason: "a row is a struct with at least one field" } }
+    if info.type_args.len() != 0 {
+        return .Refuse { field: "", reason: "a generic struct has no WGSL name; write one struct for each use" }
+    }
+    let structs = quote { "" }
+    let body_text = quote { "" }
+    let align = quote { 1u64 }
+    let size = quote { 0u64 }
+    let pushes: Vec<std.meta.Expr> = []
+    let value = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let depth_index: u64 = 0
+    for f in fields {
+        if ROW_RESERVED.contains(" ${f.name} ") || f.name.starts_with("_") {
+            return .Refuse { field: f.name.clone(), reason: "WGSL reserves this name; rename the field" }
+        }
+        let leaf = row_leaf(s, f.ty)
+        for n in leaf.lengths {
+            if n == 0 { return .Refuse { field: f.name.clone(), reason: "WGSL has no arrays of length zero" } }
+        }
+        let t = leaf.ty
+        let count: u64 = 1
+        let ty_text = quote { $row.wgsl_type::<$(t)>() }
+        let i = leaf.lengths.len()
+        while i > 0 {
+            i -= 1
+            let n = leaf.lengths[i].to_u64()
+            count *= n
+            let length = std.meta.u64_lit(mut b, n)
+            ty_text = quote { bitey.gpu.array_text($ty_text, $length) }
+        }
+        let many = std.meta.u64_lit(mut b, count)
+        let line = "    ${f.name}: "
+        let is_array = std.meta.bool_lit(mut b, leaf.lengths.len() > 0)
+        body_text = quote { bitey.gpu.field_text($body_text, $line, $ty_text) }
+        structs = quote { bitey.gpu.join_structs($structs, $row.wgsl_struct::<$(t)>()) }
+        align = quote { std.num.max($align, $row.align_words::<$(t)>()) }
+        size = quote { bitey.gpu.field_end($size, $row.align_words::<$(t)>(), $row.size_words::<$(t)>(), $many, $is_array) }
+        let field = std.meta.field_expr(mut b, value, f.name)
+        pushes.push(quote { bitey.gpu.pad(mut $out, $row.align_words::<$(t)>()) })
+        pushes.push(row_push(mut b, row, t, leaf.lengths, 0, depth_index, field, out))
+        depth_index += 1
+    }
+    pushes.push(quote { bitey.gpu.pad(mut $out, $align) })
+    let head = "struct ${name} {\n"
+    let text = quote { bitey.gpu.close_struct($structs, $head, $body_text) }
+    let total = quote { bitey.gpu.round_up($size, $align) }
+    let push = quote { ..$pushes; }
+    let ty = std.meta.str_lit(mut b, name)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "wgsl_type", overflow: std.meta.OverflowMode.Default, body: ty },
+        std.meta.ImplFn { name: "wgsl_struct", overflow: std.meta.OverflowMode.Default, body: text },
+        std.meta.ImplFn { name: "align_words", overflow: std.meta.OverflowMode.Default, body: align },
+        std.meta.ImplFn { name: "size_words", overflow: std.meta.OverflowMode.Default, body: total },
+        std.meta.ImplFn { name: "push_words", overflow: std.meta.OverflowMode.Default, body: push },
+    ])
+}
+
+priv fn row_push(
+    mut b: std.meta.Builder,
+    row: std.meta.Def,
+    t: std.meta.Ty,
+    lengths: Vec<u32>,
+    depth: u64,
+    field_index: u64,
+    value: std.meta.Expr,
+    out: std.meta.Expr,
+) -> std.meta.Expr {
+    if depth == lengths.len() { return quote { $row.push_words::<$(t)>($value, mut $out) } }
+    let name = "at_${field_index}_${depth}"
+    let index = std.meta.local(mut b, name)
+    let bind = std.meta.bind_pat(mut b, name)
+    let bound = std.meta.u64_lit(mut b, lengths[depth].to_u64())
+    let item = quote { $value[$index] }
+    let inner = row_push(mut b, row, t, lengths, depth + 1, field_index, item, out)
+    let stride = quote { bitey.gpu.pad(mut $out, $row.align_words::<$(t)>()) }
+    quote {
+        for $bind: u64 in 0u64..$bound {
+            $inner;
+            $stride
+        }
+    }
+}
+
+pub fn round_up(n: u64, align: u64) -> u64 { (n + align - 1) / align * align }
+pub fn pad(mut out: Vec<u32>, align: u64) {
+    while out.len() % align != 0 { out.push(0) }
+}
+pub fn array_text(ty: str, length: u64) -> str { "array<$ty, $length>" }
+pub fn field_text(before: str, name: str, ty: str) -> str { "$before$name$ty,\n" }
+pub fn field_end(at: u64, align: u64, size: u64, count: u64, is_array: bool) -> u64 {
+    let start = round_up(at, align)
+    if is_array { start + round_up(size, align) * count } else { start + size }
+}
+pub fn close_struct(before: str, head: str, fields: str) -> str { "$before$head$fields}\n" }
+pub fn join_structs(all: str, more: str) -> str {
+    if more.is_empty() { return all.clone() }
+    let out = all.clone()
+    let start: u64 = 0
+    while start < more.len() {
+        let end = (try { more.find_from("}\n", start)? } catch { std.NotFound { .. } => more.len() - 2 }) + 2
+        let one: view str = more[start..end]
+        if !out.contains(one) { out.push(one) }
+        start = end
+    }
+    out
+}
+
+impl Row for f32 {
+    fn wgsl_type() -> str { "f32" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 1 }
+    fn size_words() -> u64 { 1 }
+    fn push_words(value: f32, mut out: Vec<u32>) { out.push(value.to_bits()) }
+}
+impl Row for u32 {
+    fn wgsl_type() -> str { "u32" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 1 }
+    fn size_words() -> u64 { 1 }
+    fn push_words(value: u32, mut out: Vec<u32>) { out.push(value) }
+}
+impl Row for i32 {
+    fn wgsl_type() -> str { "i32" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 1 }
+    fn size_words() -> u64 { 1 }
+    fn push_words(value: i32, mut out: Vec<u32>) { out.push(value.cast_unsigned()) }
+}
+impl Row for bool {
+    fn wgsl_type() -> str { "u32" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 1 }
+    fn size_words() -> u64 { 1 }
+    fn push_words(value: bool, mut out: Vec<u32>) { out.push(if value { 1u32 } else { 0u32 }) }
+}
+impl Row for bitey.Vec2 {
+    fn wgsl_type() -> str { "vec2<f32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 2 }
+    fn size_words() -> u64 { 2 }
+    fn push_words(value: bitey.Vec2, mut out: Vec<u32>) {
+        out.push(value.x.to_bits())
+        out.push(value.y.to_bits())
+    }
+}
+impl Row for bitey.Vec3 {
+    fn wgsl_type() -> str { "vec3<f32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 4 }
+    fn size_words() -> u64 { 3 }
+    fn push_words(value: bitey.Vec3, mut out: Vec<u32>) {
+        out.push(value.x.to_bits())
+        out.push(value.y.to_bits())
+        out.push(value.z.to_bits())
+    }
+}
+impl Row for bitey.Vec4 {
+    fn wgsl_type() -> str { "vec4<f32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 4 }
+    fn size_words() -> u64 { 4 }
+    fn push_words(value: bitey.Vec4, mut out: Vec<u32>) { bitey.gpu.push_four(mut out, value.x, value.y, value.z, value.w) }
+}
+impl Row for bitey.Quat {
+    fn wgsl_type() -> str { "vec4<f32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 4 }
+    fn size_words() -> u64 { 4 }
+    fn push_words(value: bitey.Quat, mut out: Vec<u32>) { bitey.gpu.push_four(mut out, value.x, value.y, value.z, value.w) }
+}
+impl Row for bitey.Color {
+    fn wgsl_type() -> str { "vec4<f32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 4 }
+    fn size_words() -> u64 { 4 }
+    fn push_words(value: bitey.Color, mut out: Vec<u32>) { bitey.gpu.push_four(mut out, value.r, value.g, value.b, value.a) }
+}
+impl Row for bitey.Rect {
+    fn wgsl_type() -> str { "vec4<f32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 4 }
+    fn size_words() -> u64 { 4 }
+    fn push_words(value: bitey.Rect, mut out: Vec<u32>) {
+        bitey.gpu.push_four(mut out, value.min.x, value.min.y, value.max.x, value.max.y)
+    }
+}
+impl Row for bitey.IVec2 {
+    fn wgsl_type() -> str { "vec2<i32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 2 }
+    fn size_words() -> u64 { 2 }
+    fn push_words(value: bitey.IVec2, mut out: Vec<u32>) {
+        out.push(value.x.cast_unsigned())
+        out.push(value.y.cast_unsigned())
+    }
+}
+impl Row for bitey.UVec2 {
+    fn wgsl_type() -> str { "vec2<u32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 2 }
+    fn size_words() -> u64 { 2 }
+    fn push_words(value: bitey.UVec2, mut out: Vec<u32>) {
+        out.push(value.x)
+        out.push(value.y)
+    }
+}
+impl Row for bitey.IVec3 {
+    fn wgsl_type() -> str { "vec3<i32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 4 }
+    fn size_words() -> u64 { 3 }
+    fn push_words(value: bitey.IVec3, mut out: Vec<u32>) {
+        out.push(value.x.cast_unsigned())
+        out.push(value.y.cast_unsigned())
+        out.push(value.z.cast_unsigned())
+    }
+}
+impl Row for bitey.Mat4 {
+    fn wgsl_type() -> str { "mat4x4<f32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 4 }
+    fn size_words() -> u64 { 16 }
+    fn push_words(value: bitey.Mat4, mut out: Vec<u32>) {
+        bitey.gpu.push_matrix(mut out, value)
+    }
+}
+impl Row for bitey.Affine3 {
+    fn wgsl_type() -> str { "mat3x4<f32>" }
+    fn wgsl_struct() -> str { "" }
+    fn align_words() -> u64 { 4 }
+    fn size_words() -> u64 { 12 }
+    fn push_words(value: bitey.Affine3, mut out: Vec<u32>) {
+        bitey.gpu.push_affine(mut out, value)
+    }
+}

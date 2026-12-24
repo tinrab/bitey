@@ -1,0 +1,121 @@
+namespace skirmish.view
+
+pub const NOISES: u64 = 12
+
+pub fn noise_slot(noise: skirmish.units.Noise) -> u64 {
+    match noise {
+        .Shot => 0
+        .Hit => 1
+        .Blast => 2
+        .Dig => 3
+        .Unload => 4
+        .Trained => 5
+        .Alarm => 6
+        .Won => 7
+        .Lost => 8
+        .Order => 9
+        .Denied => 10
+        .Click => 11
+    }
+}
+
+priv fn chime(notes: [(f32, f32)], seconds: f32, volume: f32) -> bitey.audio.Sound {
+    let tones: Vec<bitey.audio.Tone> = []
+    for (from, hertz) in notes {
+        let length = std.num.min(seconds - from, 0.6)
+        tones.push(bitey.audio.Tone { from, hertz, seconds: length, volume, decay: length * 5.0 })
+    }
+    bitey.audio.Sound.tune(tones)
+}
+
+priv fn rumble(how: bitey.audio.Thump) -> bitey.audio.Sound { bitey.audio.Sound.thump(bitey.audio.Thump { grit: 0.64, ..how }) }
+
+pub fn noise_sound(slot: u64) -> bitey.audio.Sound {
+    match slot {
+        0 => rumble(bitey.audio.Thump { seconds: 0.16, from: 900.0, to: 160.0, volume: 0.69, brightness: 0.7 })
+        1 => rumble(bitey.audio.Thump { seconds: 0.1, from: 420.0, to: 200.0, volume: 0.44, brightness: 0.9 })
+        2 => rumble(bitey.audio.Thump { seconds: 1.1, from: 120.0, to: 32.0, volume: 1.6, decay: 5.0, brightness: 0.12 })
+        3 => rumble(bitey.audio.Thump { seconds: 0.3, from: 140.0, to: 70.0, volume: 0.75, brightness: 0.25 })
+        4 => chime([(0.0, 523.25), (0.07, 783.99), (0.14, 1046.5)], 0.6, 0.22)
+        5 => chime([(0.0, 392.0), (0.1, 587.33)], 0.6, 0.28)
+        6 => chime([(0.0, 220.0), (0.22, 207.65), (0.44, 220.0), (0.66, 207.65)], 1.2, 0.4)
+        7 => chime([(0.0, 392.0), (0.15, 493.88), (0.3, 587.33), (0.45, 783.99), (0.75, 987.77)], 1.8, 0.35)
+        8 => chime([(0.0, 392.0), (0.25, 311.13), (0.5, 261.63), (0.8, 196.0)], 1.8, 0.4)
+        9 => chime([(0.0, 659.25), (0.05, 880.0)], 0.25, 0.18)
+        10 => chime([(0.0, 164.81), (0.1, 155.56)], 0.35, 0.35)
+        _ => rumble(bitey.audio.Thump { seconds: 0.04, from: 1400.0, to: 900.0, volume: 0.38, brightness: 0.9 })
+    }
+}
+
+pub fn music_sound() -> bitey.audio.Sound {
+    let chords: [[f32; 4]; 4] = [
+        [110.0, 164.81, 220.0, 261.63],
+        [87.31, 130.81, 174.61, 220.0],
+        [130.81, 196.0, 261.63, 329.63],
+        [98.0, 146.83, 196.0, 246.94],
+    ]
+    let bar: f32 = 4.0
+    let tones: Vec<bitey.audio.Tone> = []
+    for c in 0..4 {
+        let from = c.to_f32() * bar
+        for k in 0..4 { tones.push(bitey.audio.Tone { from, hertz: chords[c][k], seconds: bar, volume: 0.05, decay: 1.4 }) }
+        for beat in 0..8 {
+            tones.push(
+                bitey.audio.Tone {
+                    from: from + beat.to_f32() * 0.5
+                    hertz: chords[c][(beat * 3 + 1) % 4] * 2.0
+                    seconds: 0.5
+                    volume: 0.045
+                    decay: 3.0
+                },
+            )
+        }
+    }
+    bitey.audio.Sound.tune(tones)
+}
+
+@derive(Default) pub struct Ears {
+    priv waits: [f32; 12] = [0.0; 12]
+    priv random: bitey.Random = bitey.Random.seeded(3)
+}
+
+priv fn gap_of(noise: skirmish.units.Noise) -> f32 {
+    match noise { .Shot => 0.12, .Hit => 0.2, .Blast => 0.3, .Dig => 0.15, _ => 0.0 }
+}
+priv fn volume_of(noise: skirmish.units.Noise) -> f32 { match noise { .Shot => 0.6, .Hit => 0.4, .Blast => 0.8, .Dig => 0.8, _ => 0.6 } }
+
+pub fn play_cues(
+    mut mixer: bitey.audio.Mixer,
+    mut ears: Ears,
+    kit: Kit,
+    cues: bitey.FrameEvents<skirmish.units.Cue>,
+    focus: bitey.Vec3,
+    seconds: f32,
+) {
+    let nearest: [Option<skirmish.units.Cue>; 12] = [.None; 12]
+    let least: [f32; 12] = [std.f32.MAX; 12]
+    for cue in cues.now {
+        let slot = noise_slot(cue.noise)
+        let far = if cue.at is .Some(at) { at.distance(focus) } else { 0.0 }
+        if far < least[slot] {
+            least[slot] = far
+            nearest[slot] = .Some(cue)
+        }
+    }
+    for slot in 0..NOISES {
+        ears.waits[slot] = std.num.max(ears.waits[slot] - seconds, 0.0)
+        let .Some(cue) = nearest[slot] else { continue }
+        if ears.waits[slot] > 0.0 || slot >= kit.noises.len() { continue }
+        ears.waits[slot] = gap_of(cue.noise) * ears.random.range(0.5, 1.7)
+        let placed = cue.at.is_some()
+        let _ = mixer.play(bitey.audio.Play {
+            sound: kit.noises[slot]
+            volume: volume_of(cue.noise) * (if placed { ears.random.range(0.7, 1.0) } else { 1.0 })
+            speed: if placed { ears.random.range(0.86, 1.14) } else { 1.0 }
+            at: cue.at
+            near: 10.0
+            far: 60.0
+            priority: if placed { 0 } else { 1 }
+        })
+    }
+}

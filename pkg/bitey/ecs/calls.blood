@@ -1,0 +1,212 @@
+namespace bitey
+
+pub enum CallError {
+    Unknown { name: str }
+    Args { name: str, reason: str }
+}
+pub fn CallError.message(e: CallError) -> str {
+    match e {
+        .Unknown { name } => "there is no function called `$name`"
+        .Args { name, reason } => "`$name`: $reason"
+    }
+}
+impl std.Show for CallError { fn show(x: Self, mut s: str) { s.push(x.message()) } }
+
+@derive(std.Eq, std.Json, std.Show) pub struct CallParam { pub name: str, pub kind: str }
+@derive(std.Eq, std.Json, std.Show) pub struct Callable { pub name: str, pub params: Vec<CallParam>, pub gives: str, pub about: str }
+pub fn Callable.shown(c: Callable) -> str {
+    let out = c.name.clone()
+    for p in c.params { out.push(" <${p.name}: ${p.kind}>") }
+    if c.gives.len() > 0 { out.push(" -> ${c.gives}") }
+    if c.about.len() > 0 { out.push("  ${c.about}") }
+    out
+}
+
+pub fn Derived.call_args(name: str, args: str) -> std.json.Value fails { CallError } {
+    if args.trim().len() == 0 { return .Null }
+    let read = try std.json.Value.parse(args)
+    match read {
+        .Ok(v) => v.clone()
+        .Err(bad) => fail CallError.Args {
+            name: name.clone()
+            reason: "the arguments aren't JSON: expected ${bad.expected} at byte ${bad.at}"
+        }
+    }
+}
+pub fn Derived.call_arg<T: std.Json>(args: std.json.Value, call: str, name: str, k: u64) -> T fails { CallError } {
+    let found: Option<std.json.Value> = .None
+    match args {
+        .Object { .. } => { if args.get_view(name) is .Some(v) { found = .Some(v.to_owned()) } }
+        .List { .. } => { if args.at_view(k) is .Some(v) { found = .Some(v.to_owned()) } }
+        .Null => {}
+        _ => { if k == 0 { found = .Some(args.clone()) } }
+    }
+    let made: Result<T, std.json.Bad> = if found is .Some(v) { try std.json.decode<T>(v.encode()) } else { try std.json.decode<T>("null") }
+    match move made {
+        .Ok(v) => move v
+        .Err(bad) => {
+            let inside = if bad.field is .Some(field) { " in `$field`" } else { "" }
+            fail CallError.Args {
+                name: call.clone()
+                reason: if found.is_some() { "`$name` must be ${bad.expected}$inside" } else { "`$name` is missing" }
+            }
+        }
+    }
+}
+pub fn Derived.call_unknown(name: str) -> str fails { CallError } { fail CallError.Unknown { name: name.clone() } }
+pub fn Derived.call_result<T: std.Json>(v: T) -> str { std.json.encode<T>(v) }
+pub fn Derived.call_nothing() -> str { "null" }
+pub fn Derived.callables() -> Vec<Callable> { [] }
+pub fn Derived.callable(mut out: Vec<Callable>, name: str, gives: str, about: str) {
+    out.push(Callable { name: name.clone(), params: [], gives: gives.clone(), about: about.clone() })
+}
+pub fn Derived.callable_param(mut out: Vec<Callable>, name: str, kind: str) {
+    let last = out.len() - 1
+    out[last].params.push(CallParam { name: name.clone(), kind: kind.clone() })
+}
+
+pub fn call_line(line: str) -> (str, str) {
+    let bytes: [u8] = line
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        while at < bytes.len() && bytes[at] == ' ' { at += 1 }
+        if at >= bytes.len() { break }
+        let start = at
+        let end = at
+        if bytes[at] == '"' || bytes[at] == '{' || bytes[at] == '[' {
+            if (try std.json.skip_value(bytes, mut end)) is .Err(_) { end = bytes.len() }
+        } else { while end < bytes.len() && bytes[end] != ' ' { end += 1 } }
+        words.push(line[start..end].clone())
+        at = end
+    }
+    if words.len() == 0 { return ("", "[]") }
+    let args = "["
+    for k in 1..words.len() {
+        if k > 1 { args.push(",") }
+        let word = words[k].clone()
+        let end: u64 = 0
+        let whole = (try std.json.skip_value(word, mut end)) is .Ok(_)
+        if whole && end == word.len() { args.push(word) } else { args.push(std.json.encode<str>(word)) }
+    }
+    args.push("]")
+    (words[0].clone(), args)
+}
+
+pub trait call {}
+
+@deriver(bitey.derive_calls, outputs: ["fn {T}.call", "fn {T}.list"], uses: [bitey.call, bitey.Callable, std.json.Value, std.Vec])
+pub trait Calls {}
+
+@budget(max_steps: 50000000)
+pub fn derive_calls(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { calls_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn call_kind(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Named { def, args } => {
+            let out = std.meta.def_info(s, def).name.clone()
+            if args.len() > 0 { out = "$out<${std.text.join([call_kind(s, a) for a in args], ", ")}>" }
+            out
+        }
+        std.meta.TyNode.Str => "text"
+        std.meta.TyNode.Bool => "bool"
+        std.meta.TyNode.Unit => ""
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.F32 | std.meta.Scalar.F64 | std.meta.Scalar.F16 => "number"
+            std.meta.Scalar.Bool => "bool"
+            _ => "whole number"
+        }
+        _ => "value"
+    }
+}
+
+priv fn calls_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (ops, first) = world_op(s, "a list of functions")?
+    let root = first.sig.params[0].clone()
+    let mark = std.meta.declared_use(s, "bitey.call")?
+    let b = std.meta.builder(s)
+    let all = seats_of(s, mut b, root, 0)
+    let str_t = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let value_t = plan_named(mut b, std.meta.declared_use(s, "std.json.Value")?, [])
+    let one_t = plan_named(mut b, std.meta.declared_use(s, "bitey.Callable")?, [])
+    let list_t = plan_named(mut b, std.meta.declared_use(s, "std.Vec")?, [one_t])
+    let (args, out) = (std.meta.local(mut b, "args"), std.meta.local(mut b, "out"))
+    let arms: Vec<std.meta.MatchArm> = []
+    let rows: Vec<std.meta.Expr> = []
+    for op in ops {
+        let name = op.sig.name.clone()
+        let .Some(a) = mark_on(op, mark) else { fail std.meta.Refused { field: name, reason: "needs `@bitey.call(call: ..)`" } }
+        let .Some(callee) = std.meta.attr_fn(a.args, "call")? else {
+            fail std.meta.Refused { field: name, reason: "`@bitey.call` needs `call:`" }
+        }
+        let about = std.meta.attr_str(a.args, "about", "")?
+        let gives = call_kind(s, op.sig.return_type)
+        rows.push(quote { bitey.Derived.callable(mut $out, $name, $gives, $about) })
+        let given: Vec<std.meta.CallArg> = []
+        let k: u64 = 0
+        for p in op.sig.params {
+            if seat_of_type(s, b, all, p.ty, name)? is .Some(seat) {
+                let place = seat_at(mut b, seat)
+                given.push(if std.meta.is_inout(p.convention) { std.meta.inout_arg(place) } else { std.meta.read_arg(place) })
+                continue
+            }
+            if std.meta.is_inout(p.convention) { fail std.meta.Refused { field: name, reason: "`mut ${p.name}` is no part of the world" } }
+            let (label, kind) = (p.name.clone(), call_kind(s, p.ty))
+            let read = quote { bitey.Derived.call_arg::<$(p.ty)>($args, $name, $label, $k) }
+            given.push(std.meta.read_arg(std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })))
+            rows.push(quote { bitey.Derived.callable_param(mut $out, $label, $kind) })
+            k += 1
+        }
+        let called = std.meta.fn_call(mut b, callee, given)
+        let body = if std.meta.ty_node(s, op.sig.return_type) is std.meta.TyNode.Unit {
+            let nothing = quote { bitey.Derived.call_nothing() }
+            std.meta.block_tail(mut b, [called], nothing)
+        } else { quote { bitey.Derived.call_result::<$(op.sig.return_type)>($called) } }
+        let pat = std.meta.str_pat(mut b, name)
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let asked = std.meta.param(mut b, 1)
+    let text = std.meta.param(mut b, 2)
+    let lost = quote { bitey.Derived.call_unknown($asked) }
+    let unknown = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: lost })
+    let any = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, any, unknown))
+    let run = std.meta.match_expr(mut b, asked, arms)
+    let read = quote { bitey.Derived.call_args($asked, $text) }
+    let read_all = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read })
+    let body = std.meta.let_expr(mut b, "args", value_t, read_all, run)
+    let listed = std.meta.block_tail(mut b, rows, out)
+    let empty = quote { bitey.Derived.callables() }
+    let list = std.meta.let_expr(mut b, "out", list_t, empty, listed)
+    let t = std.meta.def_info(s, s.target).name.clone()
+    std.meta.items(b, [
+        std.meta.Item.Fn {
+            name: t.concat(".call")
+            params: [plan_arg(root.name.clone(), root.ty, .Inout), plan_arg("name", str_t, .Read), plan_arg("args", str_t, .Read)]
+            return_type: str_t
+            needs: []
+            overflow: .Default
+            body
+        },
+        std.meta.Item.Fn { name: t.concat(".list"), params: [], return_type: list_t, needs: [], overflow: .Default, body: list },
+    ])
+}
+pub fn call_answer(r: Result<str, CallError>) -> Result<str, str> {
+    match r { .Ok(text) => .Ok(text.clone()), .Err(e) => .Err(e.message()) }
+}
+pub fn call_script<W: std.Storable>(mut w: W, text: str, run: (mut W, str, str) -> Result<str, str>) -> Result<Vec<str>, str> {
+    let (answers, number): (Vec<str>, u64) = ([], 0)
+    for line in text.lines() {
+        number += 1
+        let said = line.trim()
+        if said.len() == 0 || said.starts_with("#") { continue }
+        let (name, args) = bitey.call_line(said)
+        match run(mut w, name, args) {
+            .Ok(answer) => answers.push(answer.clone())
+            .Err(reason) => { return .Err("line $number: $reason") }
+        }
+    }
+    .Ok(answers)
+}

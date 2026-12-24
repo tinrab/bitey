@@ -1,0 +1,101 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum TouchPhase { Down, Moved, Up, Cancelled }
+@derive(Copy, Default) pub struct Touch {
+    pub id: u64 = 0
+    pub start: Vec2 = Vec2 {}
+    pub at: Vec2 = Vec2 {}
+    pub by: Vec2 = Vec2 {}
+    pub force: f32 = 0.0
+    pub since: u64 = 0
+    pub down: bool = false
+    pub began: bool = false
+    pub ended: bool = false
+    pub cancelled: bool = false
+}
+
+priv const TAP_TIME: u64 = 300_000_000
+priv const TAP_GAP: u64 = 350_000_000
+priv const TAP_FAR: f32 = 16.0
+priv const TAP_APART: f32 = 48.0
+
+priv fn input_touch(mut s: Input, id: u64, phase: TouchPhase, at: Vec2, by: Vec2, force: f32, time: u64) {
+    let slot = TOUCHES
+    for i in 0..TOUCHES { if s.touches[i].is_live() && s.touches[i].id == id { slot = i } }
+    if phase == .Down {
+        if slot == TOUCHES { for i in 0..TOUCHES { if slot == TOUCHES && !s.touches[i].is_live() { slot = i } } }
+        if slot < TOUCHES && !s.touches[slot].down {
+            s.touches[slot] = Touch { id, start: at, at, force, since: time, down: true, began: true }
+        }
+        touch_center(mut s)
+        return
+    }
+    if slot == TOUCHES || !s.touches[slot].down { return }
+    touch_gesture(mut s, slot, at)
+    s.touches[slot].at = at
+    s.touches[slot].by = s.touches[slot].by.add(by)
+    if phase == .Moved {
+        s.touches[slot].force = force
+        touch_center(mut s)
+        return
+    }
+    s.touches[slot].down = false
+    s.touches[slot].ended = true
+    s.touches[slot].cancelled = phase == .Cancelled
+    if phase == .Up && s.fingers == 1 { touch_tap(mut s, slot, time) }
+    touch_center(mut s)
+}
+
+priv fn touch_center(mut s: Input) {
+    let n: u32 = 0
+    let sum = Vec2 {}
+    for t in s.touches {
+        if !t.down { continue }
+        n += 1
+        sum = sum.add(t.at)
+    }
+    s.fingers = n
+    if n > 0 { s.touch_center = sum.scaled(1.0 / n.to_f32()) }
+}
+
+priv fn touch_gesture(mut s: Input, slot: u64, to: Vec2) {
+    let from = s.touches[slot].at
+    let others: f32 = 0.0
+    let far = Vec2 {}
+    for i in 0..TOUCHES {
+        if i == slot || !s.touches[i].down { continue }
+        others += 1.0
+        far = far.add(s.touches[i].at)
+    }
+    if others == 0.0 { return }
+    s.fresh.gesture.pan = s.fresh.gesture.pan.add(to.sub(from).scaled(1.0 / (others + 1.0)))
+    let anchor = far.scaled(1.0 / others)
+    let (a, b) = (from.sub(anchor), to.sub(anchor))
+    let (before, after) = (a.length(), b.length())
+    if before < 1.0 || after < 1.0 { return }
+    let part = 2.0 / (others + 1.0)
+    s.fresh.gesture.pinch *= 1.0 + (after / before - 1.0) * part
+    s.fresh.gesture.turn += a.angle_to(b) * part
+}
+
+priv fn touch_tap(mut s: Input, slot: u64, time: u64) {
+    let t = s.touches[slot]
+    if t.moved().length_squared() > TAP_FAR * TAP_FAR || time > t.since + TAP_TIME { return }
+    s.fresh.gesture.taps += 1
+    s.fresh.gesture.tapped = t.at
+    if s.tap_time > 0 && t.since <= s.tap_time + TAP_GAP && t.at.distance_squared(s.tap) < TAP_APART * TAP_APART {
+        s.fresh.gesture.double_taps += 1
+        s.tap_time = 0
+        return
+    }
+    s.tap = t.at
+    s.tap_time = std.num.max(time, 1)
+}
+
+pub fn Touch.is_live(t: Touch) -> bool { t.down || t.began || t.ended }
+pub fn Touch.moved(t: Touch) -> Vec2 { t.at.sub(t.start) }
+pub fn Input.touch(s: Input, id: u64) -> Option<Touch> {
+    for t in s.touches { if t.is_live() && t.id == id { return .Some(t) } }
+    .None
+}
+pub fn Input.touch_count(s: Input) -> u32 { s.fingers }

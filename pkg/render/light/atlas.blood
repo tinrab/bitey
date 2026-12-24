@@ -1,0 +1,87 @@
+namespace bitey.render
+
+const SHADOW_TILE: u32 = 64
+
+@derive(Copy, Default) pub struct ShadowWish { pub light: u32 = 0, pub entity: u32 = 0, pub faces: u32 = 1, pub size: u32 = 0 }
+@derive(Copy, Default) pub struct ShadowTile { pub light: u32 = 0, pub face: u32 = 0, pub x: u32 = 0, pub y: u32 = 0, pub size: u32 = 0 }
+
+pub fn tile_size(wanted: f32, before: u32, most: u32) -> u32 {
+    let size: u32 = SHADOW_TILE
+    while size < most && size.to_f32() < wanted { size *= 2 }
+    if before > size && before <= most && wanted > before.to_f32() * 0.4 { return before }
+    size
+}
+
+priv fn even_bits(value: u32) -> u32 {
+    let out: u32 = 0
+    for i in 0..16u32 { out |= ((value >> (i * 2)) & 1) << i }
+    out
+}
+
+fn pack_tiles(wishes: Vec<ShadowWish>, side: u32) -> Vec<ShadowTile> {
+    let sorted = wishes.clone()
+    sorted.sort_by { a, b => b.size.cmp(a.size) }
+    let capacity = (side / SHADOW_TILE).to_u64() * (side / SHADOW_TILE).to_u64()
+    loop {
+        let area: u64 = 0
+        let largest: u32 = 0
+        for w in sorted {
+            let cells = (w.size / SHADOW_TILE).to_u64()
+            area += cells * cells * w.faces.to_u64()
+            largest = std.num.max(largest, w.size)
+        }
+        if area <= capacity || largest <= SHADOW_TILE { break }
+        for i in 0..sorted.len() {
+            if sorted[i].size == largest { sorted[i].size = largest / 2 }
+        }
+    }
+    let out: Vec<ShadowTile> = []
+    let cursor: u64 = 0
+    for w in sorted {
+        let cells = (w.size / SHADOW_TILE).to_u64()
+        let each = cells * cells
+        if cursor + each * w.faces.to_u64() > capacity { break }
+        for face in 0..w.faces {
+            let at = cursor.to_u32()
+            out.push(ShadowTile { light: w.light, face, x: even_bits(at) * SHADOW_TILE, y: even_bits(at >> 1) * SHADOW_TILE, size: w.size })
+            cursor += each
+        }
+    }
+    out
+}
+
+fn point_face(face: u32) -> LightAxes {
+    let forward = if face == 0 {
+        bitey.Vec3 { x: 1.0 }
+    } else if face == 1 {
+        bitey.Vec3 { x: -1.0 }
+    } else if face == 2 {
+        bitey.Vec3 { y: 1.0 }
+    } else if face == 3 {
+        bitey.Vec3 { y: -1.0 }
+    } else if face == 4 {
+        bitey.Vec3 { z: 1.0 }
+    } else {
+        bitey.Vec3 { z: -1.0 }
+    }
+    LightAxes.of(forward)
+}
+
+fn local_shadow_matrix(at: bitey.Vec3, axes: LightAxes, slope: f32, near: f32) -> bitey.Mat4 {
+    let inv = 1.0 / slope
+    let r = axes.right.scaled(inv)
+    let u = axes.up.scaled(inv)
+    let b = axes.back
+    bitey.Mat4 {
+        x: bitey.Vec4 { x: r.x, y: u.x, z: 0.0, w: -b.x }
+        y: bitey.Vec4 { x: r.y, y: u.y, z: 0.0, w: -b.y }
+        z: bitey.Vec4 { x: r.z, y: u.z, z: 0.0, w: -b.z }
+        w: bitey.Vec4 { x: -r.dot(at), y: -u.dot(at), z: near, w: b.dot(at) }
+    }
+}
+
+fn tile_slope(row: LightRow, size: u32) -> f32 {
+    let tangent: f32 = if row.light.kind is .Spot { std.num.clamp(row.light.outer, 0.01, 1.4).tan() } else { 1.0 }
+    let s = size.to_f32()
+    tangent * s / (s - 2.0 * SHADOW_BORDER)
+}

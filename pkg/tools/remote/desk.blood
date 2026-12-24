@@ -1,0 +1,374 @@
+namespace bitey.tools
+
+pub struct Asked { pub peer: u64, pub id: str, pub request: bitey.remote.Request }
+pub struct Reply { pub peer: u64, pub text: str }
+pub enum Hold {
+    Nothing
+    Playing { peer: u64, id: str, script: Script, frame: u64 }
+    Ticking { peer: u64, id: str, left: u64, waits: u64, frames: u64 }
+    Picture { peer: u64, id: str, file: str, frames: u64 }
+}
+@derive(Copy, std.Eq) priv enum Place { Engine, World, Inspector, Numbers, Ui, Calls }
+pub struct Watched {
+    pub peer: u64
+    pub id: str
+    pub number: u64
+    pub request: bitey.remote.Request
+    pub every: u64
+    pub due: u64
+    pub said: str = ""
+}
+@derive(Default) pub struct Desk {
+    pub asked: Vec<Asked> = []
+    at: u64 = 0
+    pub hold: Hold = .Nothing
+    pub replies: Vec<Reply> = []
+    pub watched: Vec<Watched> = []
+    pub systems: Vec<bitey.Entry> = []
+    watches: u64 = 0
+    turn: u64 = 0
+    idle_turns: u64 = 0
+    missing: str = ""
+    shows: Option<u64> = .None
+    shown: u64 = 0
+    pub name: str = ""
+}
+priv const STEPS_A_FRAME: u64 = 600
+priv const PATIENCE: u64 = 600
+priv const NOBODY: u64 = 4
+priv const MOST_WATCHES: u64 = 256
+
+pub fn Desk.waiting(d: Desk) -> u64 { d.asked.len() - d.at }
+pub fn Desk.idle(d: Desk) -> bool { d.waiting() == 0 && d.hold is .Nothing }
+
+pub fn Desk.done(mut d: Desk, peer: u64, id: str, result: str) {
+    d.replies.push(Reply { peer, text: "{\"id\":$id,\"ok\":true,\"result\":$result}\n" })
+}
+pub fn Desk.refuse(mut d: Desk, peer: u64, id: str, reason: str) {
+    d.replies.push(Reply { peer, text: "{\"id\":$id,\"ok\":false,\"error\":${std.json.encode<str>(reason)}}\n" })
+}
+pub fn Desk.answer(mut d: Desk, peer: u64, id: str, result: Result<str, str>) {
+    match result {
+        .Ok(text) => d.done(peer, id, text)
+        .Err(reason) => d.refuse(peer, id, reason)
+    }
+}
+
+pub fn Desk.ask(mut d: Desk, peer: u64, line: [u8]) {
+    let heard = bitey.remote.Request.parse(line)
+    match heard.request {
+        .Ok(request) => d.asked.push(Asked { peer, id: heard.id.clone(), request: request.clone() })
+        .Err(reason) => d.refuse(peer, heard.id, reason)
+    }
+}
+fn desk_next(mut d: Desk) -> Option<Asked> {
+    if d.at >= d.asked.len() { return .None }
+    let one = std.mem.replace(mut d.asked[d.at], Asked { peer: 0, id: "", request: .Help })
+    d.at += 1
+    d.idle_turns = 0
+    if d.at == d.asked.len() {
+        d.asked.clear()
+        d.at = 0
+    } else if d.at >= 256 {
+        d.asked.drop_front(d.at)
+        d.at = 0
+    }
+    .Some(move one)
+}
+pub fn Desk.owes(d: Desk, peer: u64) -> bool {
+    if d.holder() == Option<u64>.Some(peer) { return true }
+    for i in d.at..d.asked.len() { if d.asked[i].peer == peer { return true } }
+    for r in d.replies { if r.peer == peer { return true } }
+    false
+}
+
+priv fn place_of(r: bitey.remote.Request) -> Place {
+    match r {
+        .List { .. } | .Entities { .. } | .Read { .. } | .Write { .. } | .Spawn { .. } | .Despawn { .. } | .Schema { .. } | .Send { .. } | .Observe { .. } => .World
+        .Inspect { .. } => .Inspector
+        .Numbers => .Numbers
+        .Calls | .Call { .. } => .Calls
+        .Widgets { .. } | .Click { .. } => .Ui
+        _ => .Engine
+    }
+}
+fn desk_at(d: Desk, place: Place) -> bool { d.hold is .Nothing && d.at < d.asked.len() && place_of(d.asked[d.at].request) == place }
+priv fn desk_nobody(place: Place) -> str {
+    match place {
+        .World => "this game doesn't open its world to the port"
+        .Inspector => "this game doesn't let an inspector in"
+        .Numbers => "this game doesn't give its numbers to the port"
+        .Ui => "this game doesn't give its widgets to the port"
+        .Calls => "this game gives no functions to the port"
+        .Engine => "the game doesn't answer"
+    }
+}
+priv fn desk_due(d: Desk, i: u64, place: Place) -> bool { d.watched[i].due <= d.turn && place_of(d.watched[i].request) == place }
+priv fn desk_tell(mut d: Desk, i: u64, answer: Result<str, str>) {
+    d.watched[i].due = d.turn + d.watched[i].every
+    let text = match answer {
+        .Ok(result) => "\"ok\":true,\"watch\":${d.watched[i].number},\"result\":$result"
+        .Err(reason) => "\"ok\":false,\"watch\":${d.watched[i].number},\"error\":${std.json.encode<str>(reason)}"
+    }
+    if text == d.watched[i].said { return }
+    d.replies.push(Reply { peer: d.watched[i].peer, text: "{\"id\":${d.watched[i].id},$text}\n" })
+    d.watched[i].said = move text
+}
+pub fn Desk.watches(d: Desk, peer: u64) -> bool {
+    for x in d.watched { if x.peer == peer { return true } }
+    false
+}
+pub fn Desk.forget(mut d: Desk, peer: u64) {
+    d.watched.retain { x => x.peer != peer }
+}
+pub fn Desk.finish(mut d: Desk) {
+    let hold = std.mem.replace(mut d.hold, .Nothing)
+    match move hold {
+        .Playing { peer, id, .. } => d.done(peer, id, "{\"ended\":true}")
+        .Ticking { peer, id, .. } => d.refuse(peer, id, "the game has ended")
+        .Picture { peer, id, .. } => d.refuse(peer, id, "the game has ended")
+        .Nothing => {}
+    }
+    while desk_next(mut d) is .Some(one) { d.refuse(one.peer, one.id, "the game has ended") }
+}
+
+pub fn Desk.holder(d: Desk) -> Option<u64> {
+    match d.hold {
+        .Nothing => .None
+        .Playing { peer, .. } => .Some(peer)
+        .Ticking { peer, .. } => .Some(peer)
+        .Picture { peer, .. } => .Some(peer)
+    }
+}
+pub fn Desk.abandon(mut d: Desk, mut e: bitey.engine.World, mut events: Vec<bitey.Event>) {
+    let hold = std.mem.replace(mut d.hold, .Nothing)
+    match move hold {
+        .Ticking { .. } => e.ticker.extra = 0
+        .Playing { script, .. } => {
+            for i in script.next..script.steps.len() { if lets_go(script.steps[i].event) { events.push(script.steps[i].event.clone()) } }
+            e.ticker.hear()
+        }
+        _ => {}
+    }
+}
+priv fn lets_go(e: bitey.Event) -> bool {
+    match e {
+        .Key { down, .. } => !down
+        .PointerButton { down, .. } => !down
+        .PadButton { down, .. } => !down
+        .PadAxis { value, .. } => value == 0.0
+        .PadRemoved { .. } => true
+        _ => false
+    }
+}
+
+pub fn Desk.steer(mut d: Desk, mut e: bitey.engine.World, mut events: Vec<bitey.Event>) {
+    d.turn += 1
+    if d.shows is .Some(id) {
+        if d.shown != id { events.push(.Asked { id, act: .Reveal }) }
+        d.shown = id
+    }
+    desk_continue(mut d, mut e, mut events)
+    if d.hold is .Nothing && d.at < d.asked.len() && !desk_at(d, .Engine) {
+        d.idle_turns += 1
+        let patience = if d.asked[d.at].request is .Click { wait, .. } { wait + NOBODY } else { NOBODY }
+        if d.idle_turns > patience {
+            let place = place_of(d.asked[d.at].request)
+            let reason = if place == .Ui && d.missing.len() > 0 { d.missing.clone() } else { desk_nobody(place) }
+            d.missing = ""
+            if desk_next(mut d) is .Some(one) { d.refuse(one.peer, one.id, reason) }
+        }
+    }
+    for i in 0..d.watched.len() {
+        if !desk_due(d, i, .Engine) { continue }
+        let answer: Result<str, str> = match d.watched[i].request {
+            .Log { from, most, level } => .Ok(desk_log(e, from, most, level))
+            _ => .Ok(desk_state(e))
+        }
+        if d.watched[i].request is .Log { from, most, level } {
+            let next = e.logs.dropped + e.logs.lines.len()
+            if next <= from {
+                d.watched[i].due = d.turn + d.watched[i].every
+                continue
+            }
+            d.watched[i].request = .Log { from: std.num.min(next, from + most), most, level }
+        }
+        desk_tell(mut d, i, answer)
+    }
+    while desk_at(d, .Engine) {
+        let .Some(one) = desk_next(mut d) else { return }
+        match one.request {
+            .Help => d.done(one.peer, one.id, bitey.remote.HELP.replace("\n", ""))
+            .Hello { .. } => {
+                let greeting = bitey.remote.Greeting { name: d.name.clone(), engine: "bitey", version: bitey.VERSION }
+                d.done(one.peer, one.id, std.json.encode<bitey.remote.Greeting>(greeting))
+            }
+            .State => d.done(one.peer, one.id, desk_state(e))
+            .Pause { on } => {
+                e.time.paused = on
+                d.done(one.peer, one.id, desk_state(e))
+            }
+            .Speed { scale } => {
+                e.time.set_scale(scale)
+                d.done(one.peer, one.id, desk_state(e))
+            }
+            .Step { ticks } => {
+                let now = std.num.min(ticks, STEPS_A_FRAME)
+                e.ticker.advance(now)
+                d.hold = .Ticking { peer: one.peer, id: one.id.clone(), left: ticks - now, waits: e.ticker.extra, frames: 0 }
+            }
+            .Input { .. } | .Key { .. } | .Text { .. } => {
+                let read = desk_script(one.request)
+                match move read {
+                    .Ok(script) => {
+                        d.hold = .Playing { peer: one.peer, id: one.id.clone(), script: move script, frame: 0 }
+                        desk_continue(mut d, mut e, mut events)
+                    }
+                    .Err(reason) => d.refuse(one.peer, one.id, reason)
+                }
+            }
+            .Log { from, most, level } => d.done(one.peer, one.id, desk_log(e, from, most, level))
+            .Systems => d.done(one.peer, one.id, desk_systems(d.systems))
+            .Watch { asks, every } => desk_watch(mut d, one.peer, one.id, asks[0].clone(), every)
+            .Unwatch { watch } => {
+                let before = d.watched.len()
+                d.watched.retain { x => x.peer != one.peer || (watch.is_some() && watch != Option<u64>.Some(x.number)) }
+                let gone = before - d.watched.len()
+                if gone == 0 && watch.is_some() {
+                    d.refuse(one.peer, one.id, "nothing is watched as ${watch ?? 0}")
+                } else {
+                    d.done(one.peer, one.id, "$gone")
+                }
+            }
+            .Screenshot { file } => {
+                if file.len() > 0 && screen_kind(file).is_none() {
+                    d.refuse(one.peer, one.id, bitey.remote.NOT_A_PICTURE)
+                } else {
+                    d.hold = .Picture { peer: one.peer, id: one.id.clone(), file: file.clone(), frames: 0 }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+priv fn desk_script(request: bitey.remote.Request) -> Result<Script, str> {
+    let script = Script {}
+    match request {
+        .Input { script: text } => {
+            let read = try Script.parse(text)
+            match move read {
+                .Ok(found) => script = move found
+                .Err(e) => return .Err("line ${e.line} of the script: ${e.reason}")
+            }
+            if script.last_frame() > bitey.remote.MOST_INPUT_FRAMES {
+                return .Err("a script lasts at most ${bitey.remote.MOST_INPUT_FRAMES} frames")
+            }
+        }
+        .Key { key, turn, held } => {
+            if turn != .Up { script.push(0, bitey.Event.key_down(key)) }
+            if turn != .Down { script.push(if turn == .Tap { held } else { 0 }, bitey.Event.key_up(key)) }
+        }
+        .Text { text } => script.push(0, .Text { text: text.clone() })
+        _ => {}
+    }
+    .Ok(move script)
+}
+priv fn desk_watch(mut d: Desk, peer: u64, id: str, move request: bitey.remote.Request, every: u64) {
+    if d.watched.len() >= MOST_WATCHES {
+        d.refuse(peer, id, "at most $MOST_WATCHES things are watched at once")
+        return
+    }
+    d.watches += 1
+    let number = d.watches
+    d.watched.push(Watched { peer, id: id.clone(), number, request: move request, every, due: 0 })
+    d.done(peer, id, std.json.encode<bitey.remote.Ticket>(bitey.remote.Ticket { watch: number }))
+}
+priv fn desk_continue(mut d: Desk, mut e: bitey.engine.World, mut events: Vec<bitey.Event>) {
+    let hold = std.mem.replace(mut d.hold, .Nothing)
+    match move hold {
+        .Ticking { peer, id, left, waits, frames } => {
+            if e.ticker.extra > 0 {
+                let still = if e.ticker.extra < waits { 0 } else { frames + 1 }
+                if still > PATIENCE {
+                    e.ticker.extra = 0
+                    d.refuse(peer, id, "the game ran no tick for $PATIENCE frames")
+                } else {
+                    d.hold = .Ticking { peer, id: id.clone(), left, waits: e.ticker.extra, frames: still }
+                }
+            } else if left > 0 {
+                let now = std.num.min(left, STEPS_A_FRAME)
+                e.ticker.advance(now)
+                d.hold = .Ticking { peer, id: id.clone(), left: left - now, waits: e.ticker.extra, frames: 0 }
+            } else {
+                d.done(peer, id, desk_state(e))
+            }
+        }
+        .Playing { peer, id, script, frame } => {
+            if script.finished() && frame > 0 {
+                d.done(peer, id, desk_state(e))
+            } else {
+                let rest = move script
+                let from = events.len()
+                rest.feed(frame, mut events)
+                e.ticker.hear()
+                for i in from..events.len() {
+                    if !(events[i] is .Quit) { continue }
+                    d.done(peer, id, desk_state(e))
+                    return
+                }
+                d.hold = .Playing { peer, id: id.clone(), script: move rest, frame: frame + 1 }
+            }
+        }
+        .Picture { peer, id, file, frames } => {
+            if frames > PATIENCE {
+                d.refuse(peer, id, "the game took no picture")
+            } else {
+                d.hold = .Picture { peer, id: move id, file: move file, frames: frames + 1 }
+            }
+        }
+        .Nothing => {}
+    }
+}
+priv fn desk_log(e: bitey.engine.World, from: u64, most: u64, level: bitey.Level) -> str {
+    let first = e.logs.dropped
+    let page = bitey.remote.LogPage { next: std.num.max(from, first) }
+    for i in 0..e.logs.lines.len() {
+        let at = first + i
+        if at < from { continue }
+        if page.lines.len() == most { break }
+        page.next = at + 1
+        let line = e.logs.lines[i].clone()
+        if line.level.rank() < level.rank() { continue }
+        page.lines.push(bitey.remote.LogRow {
+            at
+            level: line.level.name()
+            target: line.target.clone()
+            text: line.text.clone()
+            count: line.count.to_u64()
+        })
+    }
+    std.json.encode<bitey.remote.LogPage>(page)
+}
+priv fn desk_systems(entries: [bitey.Entry]) -> str {
+    let out: Vec<bitey.remote.SystemLine> = []
+    for k in 0..entries.len() {
+        let line = bitey.remote.SystemLine { name: entries[k].name.clone(), after: entries[k].after.clone() }
+        for a in entries[k].access { if a.write { line.writes += 1 } else { line.reads += 1 } }
+        out.push(move line)
+    }
+    std.json.encode<Vec<bitey.remote.SystemLine>>(out)
+}
+priv fn desk_state(e: bitey.engine.World) -> str {
+    std.json.encode<bitey.remote.State>(bitey.remote.State {
+        tick: e.time.tick
+        frame: e.time.frame
+        elapsed: e.time.elapsed
+        paused: e.time.paused
+        scale: e.time.scale
+        rate: e.ticker.rate()
+        entities: e.entities.count()
+        window: [e.window.size.x, e.window.size.y]
+    })
+}
+
+pub fn Desk.wants_picture(d: Desk) -> bool { d.hold is .Picture { .. } }

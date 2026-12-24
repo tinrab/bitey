@@ -1,0 +1,212 @@
+namespace bitey
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Quat {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 1.0
+}
+
+pub const Quat.IDENTITY: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+@inline
+pub fn Quat.new(x: f32, y: f32, z: f32, w: f32) -> Quat { Quat { x, y, z, w } }
+
+@inline
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let n = axis.normalized()
+    if n == Vec3.ZERO { return Quat.IDENTITY }
+    let (s, c) = std.f32.sin_cos(angle * 0.5)
+    Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
+}
+
+@inline
+pub fn Quat.from_rotation_x(angle: f32) -> Quat {
+    let (s, c) = std.f32.sin_cos(angle * 0.5)
+    Quat { x: s, y: 0.0, z: 0.0, w: c }
+}
+
+@inline
+pub fn Quat.from_rotation_y(angle: f32) -> Quat {
+    let (s, c) = std.f32.sin_cos(angle * 0.5)
+    Quat { x: 0.0, y: s, z: 0.0, w: c }
+}
+
+@inline
+pub fn Quat.from_rotation_z(angle: f32) -> Quat {
+    let (s, c) = std.f32.sin_cos(angle * 0.5)
+    Quat { x: 0.0, y: 0.0, z: s, w: c }
+}
+
+pub fn Quat.from_euler_yxz(yaw: f32, pitch: f32, roll: f32) -> Quat {
+    let (sy, cy) = std.f32.sin_cos(yaw * 0.5)
+    let (sx, cx) = std.f32.sin_cos(pitch * 0.5)
+    let (sz, cz) = std.f32.sin_cos(roll * 0.5)
+    Quat {
+        x: cy * sx * cz + sy * cx * sz
+        y: sy * cx * cz - cy * sx * sz
+        z: cy * cx * sz - sy * sx * cz
+        w: cy * cx * cz + sy * sx * sz
+    }
+}
+
+pub fn Quat.to_euler_yxz(q: Quat) -> (f32, f32, f32) {
+    let (a, b) = (q.w + q.x, q.y - q.z)
+    let (c, d) = (q.w - q.x, q.y + q.z)
+    let (up, down) = (std.f32.hypot(a, b), std.f32.hypot(c, d))
+    let pitch = 2.0 * std.f32.atan2(up, down) - std.f32.HALF_PI
+    let first = std.f32.atan2(b, a)
+    let second = std.f32.atan2(d, c)
+    if down < 0.00001f32 * up { return (wrap_angle(2.0 * first), pitch, 0.0) }
+    if up < 0.00001f32 * down { return (wrap_angle(2.0 * second), pitch, 0.0) }
+    (wrap_angle(second + first), pitch, wrap_angle(second - first))
+}
+
+pub fn Quat.from_axes(x: Vec3, y: Vec3, z: Vec3) -> Quat {
+    let trace = x.x + y.y + z.z
+    if trace > 0.0 {
+        let s = std.f32.sqrt(trace + 1.0) * 2.0
+        return Quat { x: (y.z - z.y) / s, y: (z.x - x.z) / s, z: (x.y - y.x) / s, w: s * 0.25 }
+    }
+    if x.x >= y.y && x.x >= z.z {
+        let s = std.f32.sqrt(math_max(1.0 + x.x - y.y - z.z, 0.0000001f32)) * 2.0
+        return Quat { x: s * 0.25, y: (y.x + x.y) / s, z: (z.x + x.z) / s, w: (y.z - z.y) / s }
+    }
+    if y.y >= z.z {
+        let s = std.f32.sqrt(math_max(1.0 + y.y - x.x - z.z, 0.0000001f32)) * 2.0
+        return Quat { x: (y.x + x.y) / s, y: s * 0.25, z: (z.y + y.z) / s, w: (z.x - x.z) / s }
+    }
+    let s = std.f32.sqrt(math_max(1.0 + z.z - x.x - y.y, 0.0000001f32)) * 2.0
+    Quat { x: (z.x + x.z) / s, y: (z.y + y.z) / s, z: s * 0.25, w: (x.y - y.x) / s }
+}
+
+priv fn math_look_axes(direction: Vec3, up: Vec3) -> (Vec3, Vec3, Vec3) {
+    let back = direction.neg().normalized_or(Vec3.Z)
+    let side = up.normalized_or(Vec3.Y).cross(back)
+    let right = if side.length_squared() < 0.00000001f32 {
+        if back.y.abs() > 0.9 { Vec3.X.sub(back.scaled(back.x)).normalized() } else { back.any_perpendicular() }
+    } else {
+        side.normalized()
+    }
+    (right, back.cross(right), back)
+}
+
+pub fn Quat.look(direction: Vec3, up: Vec3) -> Quat {
+    let (right, above, back) = math_look_axes(direction, up)
+    Quat.from_axes(right, above, back).normalized()
+}
+
+pub fn Quat.from_rotation_arc(a: Vec3, b: Vec3) -> Quat {
+    let from = a.normalized()
+    let to = b.normalized()
+    if from == Vec3.ZERO || to == Vec3.ZERO { return Quat.IDENTITY }
+    let d = from.dot(to)
+    if d < -0.999999 {
+        let axis = from.any_perpendicular()
+        return Quat { x: axis.x, y: axis.y, z: axis.z, w: 0.0 }
+    }
+    let c = from.cross(to)
+    Quat { x: c.x, y: c.y, z: c.z, w: 1.0 + d }.normalized()
+}
+
+@inline
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+@inline
+pub fn Quat.rotate(q: Quat, v: Vec3) -> Vec3 {
+    let tx = 2.0 * (q.y * v.z - q.z * v.y)
+    let ty = 2.0 * (q.z * v.x - q.x * v.z)
+    let tz = 2.0 * (q.x * v.y - q.y * v.x)
+    Vec3 {
+        x: v.x + q.w * tx + q.y * tz - q.z * ty
+        y: v.y + q.w * ty + q.z * tx - q.x * tz
+        z: v.z + q.w * tz + q.x * ty - q.y * tx
+    }
+}
+
+@inline
+pub fn Quat.inverse(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+@inline
+pub fn Quat.neg(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w } }
+
+@inline
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+@inline
+pub fn Quat.normalized(q: Quat) -> Quat {
+    let v = q.to_vec().normalized_or(Vec4.W)
+    Quat { x: v.x, y: v.y, z: v.z, w: v.w }
+}
+
+@inline
+pub fn Quat.to_vec(q: Quat) -> Vec4 { Vec4 { x: q.x, y: q.y, z: q.z, w: q.w } }
+
+@inline
+pub fn Quat.from_vec(v: Vec4) -> Quat { Quat { x: v.x, y: v.y, z: v.z, w: v.w } }
+
+@inline
+pub fn Quat.is_finite(q: Quat) -> bool { q.to_vec().is_finite() }
+
+@inline
+pub fn Quat.nlerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let k = if a.dot(b) < 0.0 { -t } else { t }
+    let j = 1.0 - t
+    Quat { x: a.x * j + b.x * k, y: a.y * j + b.y * k, z: a.z * j + b.z * k, w: a.w * j + b.w * k }.normalized()
+}
+
+pub fn Quat.slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let d = a.dot(b)
+    let near = if d < 0.0 { b.neg() } else { b }
+    let c = d.abs()
+    if c > 0.9995 { return a.nlerp(near, t) }
+    let angle = std.f32.acos(c)
+    let s = angle.sin()
+    let j = ((1.0 - t) * angle).sin() / s
+    let k = (t * angle).sin() / s
+    Quat { x: a.x * j + near.x * k, y: a.y * j + near.y * k, z: a.z * j + near.z * k, w: a.w * j + near.w * k }
+}
+
+pub fn Quat.angle_between(a: Quat, b: Quat) -> f32 {
+    let d = a.inverse().mul(b)
+    2.0 * std.f32.atan2(Vec3 { x: d.x, y: d.y, z: d.z }.length(), d.w.abs())
+}
+
+pub fn Quat.rotate_towards(a: Quat, b: Quat, step: f32) -> Quat {
+    let angle = a.angle_between(b)
+    if angle <= step || angle < 0.000001f32 { b } else { a.slerp(b, step / angle) }
+}
+
+pub fn Quat.to_axis_angle(q: Quat) -> (Vec3, f32) {
+    let v = Vec3 { x: q.x, y: q.y, z: q.z }
+    let s = v.length()
+    if s < 0.0000001f32 { return (Vec3.X, 0.0) }
+    let turn = if q.w < 0.0 { -1.0f32 } else { 1.0f32 }
+    (v.scaled(turn / s), 2.0 * std.f32.atan2(s, q.w.abs()))
+}
+
+@inline
+pub fn Quat.forward(q: Quat) -> Vec3 { q.rotate(Vec3.FORWARD) }
+
+@inline
+pub fn Quat.right(q: Quat) -> Vec3 { q.rotate(Vec3.X) }
+
+@inline
+pub fn Quat.up(q: Quat) -> Vec3 { q.rotate(Vec3.Y) }
+
+priv fn quat_frame(a: Vec3, b: Vec3) -> Quat {
+    let x = a.normalized_or(Vec3.X)
+    let y = b.reject_from(x).normalized_or(x.any_perpendicular())
+    Quat.from_axes(x, y, x.cross(y)).normalized()
+}
+
+pub fn Quat.align(axis: Vec3, direction: Vec3, second: Vec3, toward: Vec3) -> Quat {
+    quat_frame(direction, toward).mul(quat_frame(axis, second).inverse()).normalized()
+}

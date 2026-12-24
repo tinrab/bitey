@@ -1,0 +1,89 @@
+namespace animation.shared_clips
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub fitted: bool = true
+    pub bodies: Vec<u64> = []
+    pub own: Vec<bitey.Handle<bitey.content.Clip>> = []
+    pub made: Vec<bitey.Handle<bitey.content.Clip>> = []
+}
+
+const HIP: f32 = 0.95
+
+fn stretched(v: bitey.Vec3, legs: f32) -> bitey.Vec3 {
+    bitey.Vec3 { x: v.x, y: if v.y < HIP { v.y * legs } else { v.y + HIP * (legs - 1.0) }, z: v.z }
+}
+
+fn body(legs: f32, color: u32, prefix: str) -> bitey.content.Loaded {
+    let from = models.strider()
+    let bones = from.model.bones()
+    let places: Vec<bitey.Vec3> = [stretched(space.at, legs) for space in bitey.content.rest_spaces(bones)]
+    for i in 0..from.model.nodes.len() {
+        let node = from.model.nodes[i].clone()
+        let above = if node.parent is .Some(p) { places[p.to_u64()] } else { bitey.Vec3 {} }
+        node.transform.translation = places[i].sub(above)
+        if node.skin is .None && i > 0 { node.name = "$prefix:${node.name.replace(".", "_")}" }
+        from.model.nodes[i] = move node
+    }
+    for j in 0..from.model.skins[0].joints.len() {
+        from.model.skins[0].inverse[j] = bitey.Affine3.from_translation(places[from.model.skins[0].joints[j].to_u64()].neg())
+    }
+    for mesh in mut from.meshes {
+        for v in 0..mesh.vertex_count() { mesh.set_position(v, stretched(mesh.position(v), legs)) }
+        mesh.finish()
+    }
+    from.materials[0].color = bitey.Color.hex(color)
+    from.clips.clear()
+    from.model.clips.clear()
+    from
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        animation.kit.meadow(mut w.engine, mut w.scene, mut s.assets)
+        let first = s.assets.add_model("strider", models.strider())
+        let walk = s.assets.clip_named(first, "walk") ?? bitey.Handle {}
+        let short = s.assets.add_model("short", body(0.5, 0xFFC2A0, "low"))
+        let tall = s.assets.add_model("tall", body(1.75, 0xD9C2FF, "High"))
+        let all: [bitey.Handle<bitey.content.Model>; 3] = [short, first, tall]
+        for k in 0..3 {
+            let .Some(i) = bitey.render.spawn_model(
+                mut w.engine,
+                mut w.scene,
+                s.assets,
+                all[k],
+                bitey.Transform.new((k.to_f32() - 1.0) * 1.7, 0.0, 0.0),
+            ) else {
+                continue
+            }
+            w.bodies.push(i)
+            w.own.push(walk)
+            w.made.push(if k == 1 { walk } else { s.assets.fit_clip(walk, all[k]) })
+            w.scene.players.insert(i, bitey.render.Player.of(w.made[k]))
+        }
+        for line in s.assets.troubles { s.note(line) }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        for k in 0..w.bodies.len() {
+            let clip = if w.fitted { w.made[k] } else { w.own[k] }
+            w.scene.players.edit(w.bodies[k]) { mut player => player.fade_to(clip, 0.3) }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        show.corner(mut s.ui, "fit", 380.0) { u =>
+            u.heading("One walk, three bodies")
+            u.checkbox("Fit the clip to each body", mut w.fitted)
+            u.label("The nodes of the others have other names and legs.")
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { x: 3.6, y: 2.4, z: 5.6 }, target: bitey.Vec3 { y: 1.0 } }
+            ..animation.kit.outdoors("One clip for many bodies")
+        },
+    )
+}

@@ -1,0 +1,366 @@
+namespace bitey.ui
+
+pub struct FieldOptions {
+    pub hint: str = ""
+    pub w: Len = .Fill(1.0)
+    pub most: u64 = 0
+    pub most_letters: u64 = 0
+    pub digits: u32 = 0
+    pub take_all: bool = false
+    pub hint_rests: bool = false
+    pub secret: bool = false
+    pub sign: str = "•"
+    pub read_only: bool = false
+    pub align: bitey.text.Align = .Start
+    pub keep_focus: bool = false
+    pub bad: bool = false
+    pub allow: Option<fn(u32) -> bool> = .None
+}
+
+pub fn allow_digits(c: u32) -> bool { c >= 48 && c <= 57 }
+pub fn allow_hex_digits(c: u32) -> bool { allow_digits(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+pub fn allow_letters(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 192 }
+pub fn allow_name_letters(c: u32) -> bool { allow_letters(c) || allow_digits(c) || c == 95 || c == 45 }
+
+priv fn field_allowed(field: FieldOptions, text: str) -> str {
+    let .Some(allow) = field.allow else { return text.clone() }
+    let out = ""
+    for c in text.chars() { if allow(c) { out.push(std.text.from_scalar(c)) } }
+    out
+}
+
+@derive(Copy) pub struct Entered {
+    pub id: Id = Id {}
+    pub changed: bool = false
+    pub submitted: bool = false
+    pub cancelled: bool = false
+    pub focused: bool = false
+    pub rect: bitey.Rect = bitey.Rect {}
+}
+
+pub fn Ui.text_field(mut u: Ui, key: u64, mut text: str, o: FieldOptions = FieldOptions {}) {
+    let out = field_edit(mut u, key, mut text, o)
+    u.keep.entered = out
+    u.keep.changed = out.changed
+}
+
+pub fn Ui.entered(u: Ui) -> Entered { u.keep.entered }
+
+priv fn field_edit(mut u: Ui, key: u64, mut text: str, field: FieldOptions) -> Entered {
+    let mirrored = u.straight()
+    let align = if !mirrored {
+        field.align
+    } else {
+        match field.align { .Start => bitey.text.Align.End, .End => bitey.text.Align.Start, .Center => bitey.text.Align.Center }
+    }
+    let out = field_straight(mut u, key, mut text, FieldOptions { align, ..field.clone() })
+    u.mirrored = mirrored
+    out
+}
+
+priv fn field_straight(mut u: Ui, key: u64, mut text: str, field: FieldOptions) -> Entered {
+    let theme = u.theme
+    let id = u.id(key)
+    let focused = u.is_focused(id) && !u.is_off()
+    let wide: Len = if field.digits > 0 {
+        .Fixed((u.fonts.measure("0", theme.body(), .None).x * field.digits.to_f32() + theme.field_pad() * 2.0 + theme.caret).ceil())
+    } else {
+        field.w
+    }
+    let look = if field.bad { theme.skin.field_bad } else if focused { theme.skin.field_on } else { theme.skin.field }
+    let t = press_open(mut u, key, .Stack, Box { w: wide, h: .Fixed(theme.control), min_w: theme.control, look }, Flags.TYPING)
+    if t.hot || t.held { u.shape = .Text }
+    u.claim(id, Claims.DRAG_X)
+    let out = Entered { id, focused, rect: t.rect }
+    let style = theme.body()
+    let line = u.fonts.line_height(style)
+    let pad = theme.field_pad()
+    let tall = std.f32.max((theme.control - line) * 0.5, 0.0)
+    let written = u.wished_text(id)
+    if written is .Some(next) && !field.read_only && next != text {
+        text = next.clone()
+        out.changed = true
+    }
+    if ui_left_ready(mut u, id) is .Some(l) && !field.read_only {
+        let words = field_allowed(field, l.text)
+        if focused && u.keep.edit_id == id {
+            u.keep.edit.cancel_composing()
+            let _ = u.keep.edit.commit(words)
+            if u.keep.edit.text != text {
+                text = u.keep.edit.text.clone()
+                out.changed = true
+            }
+        } else if words.len() > 0
+            && (field.most == 0 || text.len() + words.len() <= field.most)
+            && (field.most_letters == 0 || std.text.grapheme_count(text) + std.text.grapheme_count(words) <= field.most_letters) {
+            text = left_into(text, Left { text: move words, ..l })
+            out.changed = true
+        }
+    }
+    if focused {
+        if u.keep.edit_id != id {
+            u.keep.edit_id = id
+            u.keep.edit = TextEdit.single(text)
+            u.keep.edit_scroll = 0.0
+            u.keep.edit_blink = u.now
+            u.keep.edit_taken = t.pressed && field.take_all
+            if !t.pressed { u.keep.edit.select_all() }
+        } else if u.keep.edit.text != text {
+            u.keep.edit.set(text)
+        }
+        u.keep.edit.read_only = field.read_only
+        u.keep.edit.most = field.most
+        u.keep.edit.most_letters = field.most_letters
+        let before = u.keep.edit.version
+        let caret_before = u.keep.edit.caret
+        field_pointer(mut u, t, pad, style, field)
+        if u.wished_range(id) is .Some(r) {
+            u.keep.edit.move_to(r.0.to_u64(), false)
+            if r.1 != r.0 { u.keep.edit.move_to(r.1.to_u64(), true) }
+        }
+        if u.composing.len() == 0 && u.keep.edit.is_composing() { u.keep.edit.cancel_composing() }
+        field_keys(mut u, field, mut out)
+        if u.composing.len() > 0 {
+            let (start, length) = (u.composing_start, u.composing_length)
+            let composing = u.composing.clone()
+            u.keep.edit.compose(composing, start, length)
+        }
+        if u.keep.edit.version != before && u.keep.edit.text != text {
+            text = u.keep.edit.text.clone()
+            out.changed = true
+        }
+        if u.keep.edit.version != before || u.keep.edit.caret != caret_before { u.keep.edit_blink = u.now }
+    }
+    if u.reading { field_describe(mut u, id, text, focused, field) }
+    let _ = ui_open(mut u, 1, .Stack, Box { left: pad, right: pad, ..Box.full() }, CLIP)
+    let _ = ui_open(mut u, 1, .Stack, Box.full(), 0)
+    if focused { field_paint(mut u, t.rect, pad, tall, line, style, field) } else { field_rest(mut u, text, tall, style, field) }
+    u.end()
+    u.end()
+    u.end()
+    if (out.submitted || out.cancelled) && !field.keep_focus { u.blur() }
+    out
+}
+
+priv fn field_describe(mut u: Ui, id: Id, text: str, focused: bool, field: FieldOptions) {
+    let node = bitey.AccessNode {
+        id: id.bits
+        role: .Field
+        state: bitey.AccessState { read_only: field.read_only, secret: field.secret }
+    }
+    if field.secret { node.value = secret_of(field.sign, text) } else { node.value.push(text) }
+    node.about.push(field.hint)
+    if focused {
+        let (caret, from, to) = (u.keep.edit.caret, u.keep.edit.from(), u.keep.edit.to())
+        if field.secret {
+            caret = secret_to(field.sign, text, caret)
+            from = secret_to(field.sign, text, from)
+            to = secret_to(field.sign, text, to)
+        }
+        node.caret = .Some(bitey.AccessCaret { at: caret.to_u32(), from: from.to_u32(), to: to.to_u32() })
+    }
+    u.describe_as(move node)
+}
+
+priv fn secret_of(sign: str, text: str) -> str { std.text.repeat(sign, std.text.grapheme_count(text)) }
+
+priv fn secret_to(sign: str, text: str, at: u64) -> u64 {
+    std.text.grapheme_count(text[0..std.text.floor_char_boundary(text, at)]) * sign.len()
+}
+
+priv fn secret_from(sign: str, text: str, shown: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..shown / std.num.max(sign.len(), 1) {
+        if at >= text.len() { break }
+        at = std.text.next_grapheme(text, at)
+    }
+    at
+}
+
+priv fn field_pointer(mut u: Ui, t: Touch, pad: f32, style: bitey.text.Style, field: FieldOptions) {
+    if u.keep.edit_taken {
+        if t.pressed || !t.held { u.keep.edit.select_all() }
+        if !t.held && !t.pressed { u.keep.edit_taken = false }
+        if !t.dragging { return }
+    }
+    if !(t.pressed || t.held) { return }
+    let text = if field.secret { secret_of(field.sign, u.keep.edit.text) } else { u.keep.edit.text.clone() }
+    let kept = u.fonts.keep(text, style, .None)
+    let width = u.fonts.kept(kept).width
+    let view = t.rect.width() - pad * 2.0
+    let start = align_by(field.align, std.f32.max(view - width, 0.0)) - u.keep.edit_scroll
+    let hit = u.fonts.kept(kept).hit(t.at.x - pad - start, 0.0).to_u64()
+    let at = if field.secret { secret_from(field.sign, u.keep.edit.text, hit) } else { hit }
+    if t.pressed {
+        if t.count >= 3 {
+            u.keep.edit.select_all()
+        } else if t.count == 2 && !field.secret {
+            u.keep.edit.select_word(at)
+        } else {
+            let extend = tool_press(u, t.id) is .Some(p) && p.mods.shift
+            u.keep.edit.move_to(at, extend)
+        }
+        u.keep.edit_blink = u.now
+    } else if t.dragging && t.count <= 1 {
+        u.keep.edit.move_to(at, true)
+        u.moving = true
+    }
+}
+
+priv fn field_keys(mut u: Ui, field: FieldOptions, mut out: Entered) {
+    for i in 0..u.keys.len() {
+        let k = u.keys[i]
+        if k.used || board_takes(u, k) { continue }
+        if k.is_text() {
+            let typed = field_allowed(field, u.text_of(k))
+            if typed.len() > 0 { let _ = u.keep.edit.commit(typed) } else if u.keep.edit.is_composing() { u.keep.edit.cancel_composing() }
+            u.keys[i].used = true
+            continue
+        }
+        let used = true
+        match edit_key(mut u.keep.edit, k) {
+            .Done => {}
+            .Copy => field_copy(mut u, field, false)
+            .Cut => field_copy(mut u, field, true)
+            .Paste => field_paste(mut u, field)
+            .Nothing => used = field_key(mut u, k, mut out)
+        }
+        if used { u.keys[i].used = true }
+        if out.submitted || out.cancelled {
+            u.later_keys(i + 1)
+            return
+        }
+    }
+}
+
+priv fn field_key(mut u: Ui, k: KeyPress, mut out: Entered) -> bool {
+    if k.key == bitey.Key.HOME || k.key == bitey.Key.UP {
+        u.keep.edit.move_to(0, k.mods.shift)
+    } else if k.key == bitey.Key.END || k.key == bitey.Key.DOWN {
+        let last = u.keep.edit.text.len()
+        u.keep.edit.move_to(last, k.mods.shift)
+    } else if k.key == bitey.Key.ENTER || k.key == bitey.Key.NUMPAD_ENTER {
+        if k.composing { return false }
+        out.submitted = true
+    } else if k.key == bitey.Key.ESCAPE {
+        out.cancelled = true
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn field_copy(mut u: Ui, field: FieldOptions, cut: bool) {
+    if field.secret || !u.keep.edit.has_selection() { return }
+    let text = if cut { u.keep.edit.cut() } else { u.keep.edit.selected() }
+    if text.len() > 0 { u.keep.clip_out = .Some(text) }
+}
+
+priv fn field_paste(mut u: Ui, field: FieldOptions) {
+    if u.keep.clip_in is .Some(text) {
+        let words = field_allowed(field, text)
+        if words.len() > 0 { let _ = u.keep.edit.paste(words) }
+    }
+}
+
+priv fn field_paint(mut u: Ui, at: bitey.Rect, pad: f32, top: f32, line: f32, style: bitey.text.Style, field: FieldOptions) {
+    let skin = u.theme.skin
+    let view = std.f32.max(at.width() - pad * 2.0, 1.0)
+    let last = u.keep.edit.text.len()
+    let shown = u.keep.edit.shown(0, last)
+    let (from, to) = if u.keep.edit.is_composing() { (0u64, 0u64) } else { (u.keep.edit.from(), u.keep.edit.to()) }
+    if field.secret {
+        from = secret_to(field.sign, shown.text, from)
+        to = secret_to(field.sign, shown.text, to)
+        shown.caret = secret_to(field.sign, shown.text, shown.caret)
+        shown.from = secret_to(field.sign, shown.text, shown.from)
+        shown.to = secret_to(field.sign, shown.text, shown.to)
+        let stars = secret_of(field.sign, shown.text)
+        shown.text = stars
+    }
+    let kept = u.fonts.keep(shown.text, style, .None)
+    let width = u.fonts.kept(kept).width
+    let caret = u.fonts.kept(kept).caret(shown.caret.to_u32()).x
+    let scroll = u.keep.edit_scroll
+    if caret - scroll > view - 2.0 { scroll = caret - view + 2.0 }
+    if caret - scroll < 0.0 { scroll = caret }
+    scroll = std.f32.max(std.f32.min(scroll, width + 2.0 - view), 0.0)
+    u.keep.edit_scroll = scroll
+    let x = align_by(field.align, std.f32.max(view - width, 0.0)) - scroll
+    if from != to {
+        let marks = u.fonts.kept(kept).selection(from.to_u32(), to.to_u32())
+        for m in marks {
+            u.rect_at(
+                bitey.Rect { min: bitey.Vec2 { x: x + m.min.x, y: top }, max: bitey.Vec2 { x: x + m.max.x, y: top + line } },
+                skin.selection,
+            )
+        }
+    }
+    if shown.text.len() == 0 && field.hint.len() > 0 && !field.hint_rests {
+        let hint = bitey.text.Style { size: style.size, color: u.theme.palette.faint }
+        let wide = u.fonts.measure(field.hint, hint, .None).x
+        u.text_at(bitey.Vec2 { x: align_by(field.align, std.f32.max(view - wide, 0.0)), y: top }, field.hint, hint)
+    } else {
+        u.text_at(bitey.Vec2 { x, y: top }, shown.text, style)
+        if from != to && u.theme.palette.on_selection is .Some(ink) {
+            for m in u.fonts.kept(kept).selection(from.to_u32(), to.to_u32()) {
+                text_picked(
+                    mut u,
+                    bitey.Rect.sized(bitey.Vec2.new(x + m.min.x, top), bitey.Vec2.new(m.width(), line)),
+                    bitey.Vec2 { x, y: top },
+                    shown.text,
+                    bitey.text.Style { color: ink, ..style },
+                )
+            }
+        }
+    }
+    if shown.to > shown.from {
+        let marks = u.fonts.kept(kept).selection(shown.from.to_u32(), shown.to.to_u32())
+        for m in marks {
+            u.rect_at(
+                bitey.Rect {
+                    min: bitey.Vec2 { x: x + m.min.x, y: top + line - 2.0 }
+                    max: bitey.Vec2 { x: x + m.max.x, y: top + line - 1.0 }
+                },
+                skin.caret,
+            )
+        }
+    }
+    let spot = bitey.Vec2 { x: at.min.x + pad + x + caret, y: at.min.y + top }
+    u.caret = .Some(bitey.Rect { min: spot, max: bitey.Vec2 { x: spot.x + 1.0, y: spot.y + line } })
+    u.moving = true
+    let since = u.now - u.keep.edit_blink
+    if !u.motion || since / u.theme.blink.to_f64() - std.f64.floor(since / u.theme.blink.to_f64()) < 0.5 {
+        u.rect_at(
+            bitey.Rect {
+                min: bitey.Vec2 { x: x + caret - 0.5, y: top + 1.0 }
+                max: bitey.Vec2 { x: x + caret - 0.5 + u.theme.caret, y: top + line - 1.0 }
+            },
+            skin.caret,
+        )
+    }
+}
+
+priv fn text_picked(mut u: Ui, at: bitey.Rect, spot: bitey.Vec2, text: str, style: bitey.text.Style) {
+    let _ = u.open_at(u.tree.nodes.len(), at, .Stack, Box {}, Flags.CLIP)
+    u.text_at(bitey.Vec2 { x: spot.x - at.min.x, y: spot.y - at.min.y }, text, style)
+    u.end()
+}
+
+priv fn field_rest(mut u: Ui, text: str, top: f32, style: bitey.text.Style, field: FieldOptions) {
+    let (shown, tint) = if text.len() == 0 {
+        (field.hint.clone(), u.theme.palette.faint)
+    } else if field.secret {
+        (secret_of(field.sign, text), style.color)
+    } else {
+        (text.clone(), style.color)
+    }
+    let paint = bitey.text.Style {
+        color: tint
+        block: bitey.text.Block { ellipsis: !field.secret, align: field.align, sided: true, ..style.block }
+        ..style
+    }
+    let _ = ui_open(mut u, 2, .Col, Box { w: FILL, top }, 0)
+    u.text(shown, paint, FILL)
+    u.end()
+}

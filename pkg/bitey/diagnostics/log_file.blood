@@ -1,0 +1,56 @@
+namespace bitey
+
+pub struct LogFile { pub largest: u64 = 4194304, priv path: str = "", priv size: u64 = 0, priv written: u64 = 0 }
+
+priv fn log_kept(path: str, which: str) -> str {
+    let end = path.len()
+    let dot = end
+    while dot > 0 && path.byte(dot - 1) != '.' && path.byte(dot - 1) != '/' { dot -= 1 }
+    if dot < 2 || path.byte(dot - 1) == '/' { return "$path.$which" }
+    let (stem, tail) = (path[0..dot].clone(), path[dot..end].clone())
+    "$stem$which.$tail"
+}
+
+pub fn LogFile.open(path: str, mut logs: Logs) -> LogFile needs { std.sys.Fs, std.sys.Clock } {
+    logs.epoch = std.sys.Clock.wall().ns - (logs.now * 1.0e9).to_i64()
+    let file = LogFile {}
+    try {
+        let folder = (try std.path.parent(path)).ok() ?? ""
+        if folder.len() > 0 { std.sys.Fs.make_dir_all(folder)? }
+        if std.sys.Fs.exists(path)? { std.sys.Fs.rename(path, log_kept(path, "previous"))? }
+        let head = "started ${std.time.format_rfc3339(std.time.Timestamp { ns: logs.epoch })}\n"
+        std.sys.write_text(path, head)?
+        file.path = path.clone()
+        file.size = head.len()
+    } catch {
+        std.sys.IoError { kind, .. } => logs.error("bitey.log", "can't write the log file '$path': ${std.text.show(kind)}")
+    }
+    file
+}
+pub fn LogFile.is_open(f: LogFile) -> bool { f.path.len() > 0 }
+
+pub fn LogFile.write(mut f: LogFile, mut logs: Logs) needs { std.sys.Fs } {
+    if !f.is_open() || f.written == logs.count() { return }
+    let text = std.bytes.Bytes.new()
+    for i in logs.line_after(f.written)..logs.lines.len() {
+        text.push_str(logs.shown(logs.lines[i]))
+        text.push_byte('\n')
+    }
+    f.written = logs.count()
+    try {
+        if f.size > 0 && f.size + text.len() > f.largest {
+            std.sys.Fs.rename(f.path, log_kept(f.path, "older"))?
+            f.size = 0
+        }
+        let file = std.sys.Fs.open(f.path, .ReadWriteCreate)?
+        let wrote = try std.sys.Fs.write_at(file, f.size, text.view_of())
+        std.sys.Fs.close(move file)?
+        let _ = wrote?
+        f.size += text.len()
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            logs.error("bitey.log", "can't write the log file '${f.path}' any more: ${std.text.show(kind)}")
+            f.path = ""
+        }
+    }
+}

@@ -1,0 +1,108 @@
+namespace animation.blend_graph
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub stones: bitey.Column<f32>
+    pub strider: u64 = 0
+    pub graph: bitey.Handle<bitey.content.Graph>
+    pub names: Vec<str> = []
+    pub speed: f32 = 2.3
+    pub look: f32 = 0.7
+}
+
+const SPEED: bitey.content.Parameter.Id = bitey.content.Parameter.Id { index: 0 }
+const LOOK: bitey.content.Parameter.Id = bitey.content.Parameter.Id { index: 1 }
+
+fn motion(clips: [bitey.Handle<bitey.content.Clip>], glance: bitey.Handle<bitey.content.Clip>) -> bitey.content.Graph {
+    let blend = bitey.content.Blend.line(SPEED, [
+        bitey.content.BlendPoint { clip: clips[0], at: 0.0 }
+        bitey.content.BlendPoint { clip: clips[1], at: models.WALK_SPEED }
+        bitey.content.BlendPoint { clip: clips[2], at: models.RUN_SPEED }
+    ])
+    let legs = blend.root
+    let extra = blend.push(bitey.content.BlendNode { clip: glance })
+    let _ = blend.add(legs, extra, .Some(LOOK), 1.0, [])
+    bitey.content.Graph {
+        parameters: [bitey.content.Parameter { name: "speed" }, bitey.content.Parameter { name: "look" }]
+        layers: [bitey.content.GraphLayer { states: [bitey.content.GraphState { name: "move", blend: move blend }] }]
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        animation.kit.meadow(mut w.engine, mut w.scene, mut s.assets)
+        let stone = s.assets.meshes.add(bitey.content.Mesh.ico_sphere(0.22, 1))
+        let gray = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x9A9C94), roughness: 0.6 })
+        for _ in 0..40 {
+            let side: f32 = if w.engine.random.chance(0.5) { 1.0 } else { -1.0 }
+            let at = bitey.Transform.new(side * w.engine.random.range(1.3, 9.0), 0.02, w.engine.random.range(-14.0, 14.0))
+            let i = bitey.render.spawn_mesh(
+                mut w.engine,
+                mut w.scene,
+                stone,
+                gray,
+                at.with_scale(bitey.Vec3.splat(w.engine.random.range(0.5, 1.6))),
+            )
+            w.stones.insert(i, 1.0)
+        }
+        let model = s.assets.add_model("strider", models.strider())
+        let clips: Vec<bitey.Handle<bitey.content.Clip>> = []
+        for name in ["idle", "walk", "run"] {
+            clips.push(s.assets.clip_named(model, name) ?? bitey.Handle {})
+            w.names.push(name.clone())
+        }
+        let look = s.assets.clip_named(model, "look") ?? bitey.Handle {}
+        let change = bitey.content.Clip {}
+        if s.assets.clips.get(look) is .Some(clip) { change = clip.additive(0.0) }
+        let glance = s.assets.clips.add(move change)
+        w.graph = s.assets.graphs.add(motion(clips, glance))
+        let .Some(strider) = bitey.render.spawn_model(mut w.engine, mut w.scene, s.assets, model, bitey.Transform {}) else { return }
+        w.strider = strider
+        w.scene.players.insert(w.strider, bitey.render.Player.with_graph(w.graph))
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let by = w.speed * w.engine.time.delta
+        for i in w.stones.rows() {
+            let at = bitey.Transform {}
+            if w.engine.transforms.get(i) is .Some(t) { at = t.to_owned() }
+            at.translation.z -= by
+            if at.translation.z < -14.0 {
+                at.translation.z += 28.0
+                w.engine.teleport(i, at)
+            } else { w.engine.transforms.insert(i, at) }
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let (speed, look) = (w.speed, w.look)
+        w.scene.players.edit(w.strider) { mut player =>
+            player.set(SPEED, speed)
+            player.set(LOOK, look)
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let leaves: Vec<bitey.content.Leaf> = []
+        if s.assets.graphs.get(w.graph) is .Some(graph) { graph.layers[0].states[0].blend.leaves([w.speed, w.look], 0, 1.0, mut leaves) }
+        let shares: Vec<f32> = []
+        for name in w.names {
+            let share: f32 = 0.0
+            for leaf in leaves {
+                if !leaf.additive { if s.assets.clips.get(leaf.clip) is .Some(clip) { if clip.name == name { share = leaf.weight } } }
+            }
+            shares.push(share)
+        }
+        let names = w.names.clone()
+        show.corner(mut s.ui, "graph", 330.0) { u =>
+            u.heading("Blend by speed")
+            u.slider(1, mut w.speed, bitey.ui.Range.new(0.0, models.RUN_SPEED.to_f64()), readout: true)
+            for k in 0..names.len() { u.progress(shares[k], text: names[k].clone()) }
+            u.divider()
+            u.heading("Add a glance")
+            u.slider(2, mut w.look, bitey.ui.Range.new(0.0, 1.0), readout: true)
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { help: "Drag the sliders", ..animation.kit.outdoors("A blend tree") })
+}

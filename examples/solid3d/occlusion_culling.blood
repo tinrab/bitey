@@ -1,0 +1,83 @@
+namespace solid3d.occlusion_culling
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub wall: u64 = 0
+    pub swarm: bitey.Column<bitey.Vec3>
+    pub drawn: u64 = 0
+    pub seen: u64 = 0
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.scene.settings.gpu_culling = true
+        w.wall = solid3d.kit.place(mut w.engine, mut w.scene, mut s.assets, bitey.content.Mesh.cube(4.4), 0x3D5A80, bitey.Transform {})
+        let small = s.assets.meshes.add(bitey.content.Mesh.cube(0.12))
+        let paints: Vec<bitey.Handle<bitey.content.Material>> = []
+        for color in [0xEE6C4Du32, 0xF4D35E, 0x98C1D9, 0xE0FBFC] {
+            paints.push(s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(color), roughness: 0.6 }))
+        }
+        for k in 0..6000 {
+            let at = w.engine.random.on_sphere().scaled(w.engine.random.range(4.2, 6.0))
+            let i = w.spawn_mesh(small, paints[k % 4], bitey.Transform.from_translation(at))
+            w.swarm.insert(i, at)
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let time = w.engine.time.elapsed.to_f32()
+        solid3d.kit.turn(mut w.engine, w.wall, bitey.Quat.from_euler_yxz(time * 0.4 + 0.5, time * 0.2, 0.0))
+        let turn = bitey.Quat.from_rotation_y(time * -0.25)
+        for i in w.swarm.rows() {
+            let .Some(home) = w.swarm.get(i) else { continue }
+            let to = turn.rotate(home)
+            solid3d.kit.move_to(mut w.engine, i, to)
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.SPACE) { w.scene.settings.gpu_culling = !w.scene.settings.gpu_culling }
+        s.note(
+            if w.scene.settings.gpu_culling {
+                "The GPU drops what is outside the view or hidden"
+            } else {
+                "The CPU drops only what is outside the view"
+            },
+        )
+        s.note("${w.drawn} of ${w.scene.meshes.count()} cubes drawn, ${w.seen} inside the view")
+    }
+}
+
+fn drawn(r: bitey.render.Renderer) -> u64 needs { bitey.gpu.Gpu } {
+    let total: u64 = 0
+    let step = bitey.render.DRAW_WORDS
+    for v in 0..r.core.views.len() {
+        let camera = r.core.kinds[v] is .Camera
+        let draws = r.core.batches.view_draws[v]
+        if !camera || draws.count == 0 { continue }
+        let bytes = bitey.gpu.Gpu.read_buffer(r.core.batches.draws.id, draws.at.to_u64() * step * 4, draws.count.to_u64() * step * 4)
+        let words = bitey.gpu.words_from(bytes)
+        for k in 0..draws.count.to_u64() { total += words[k * step + 1].to_u64() }
+    }
+    total
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let g = show.open(World.default(), show.Options {
+        view: .Solid { eye: bitey.Vec3 { y: 3.0, z: 12.0 }, target: bitey.Vec3 {} }
+        fly: true
+        help: "Space switches between the two; the picture stays the same, and the count doesn't"
+        ..show.solid("Culling hidden cubes")
+    })
+    bitey.app.beside() {
+        while g.next() {
+            g.draw()
+            if g.l.draws() {
+                g.l.w.drawn = drawn(g.r)
+                if g.r.frame.views.len() > 0 {
+                    if g.r.frame.views[0].entity is .Some(eye) { g.l.w.seen = g.r.frame.meshes_seen(eye).len() }
+                }
+            }
+        }
+    }
+    g.close()
+}

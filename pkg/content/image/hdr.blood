@@ -1,0 +1,177 @@
+namespace bitey.content
+
+priv const HDR_MAX_LINE: u64 = 4096
+
+priv fn image_is_hdr(bytes: [u8]) -> bool {
+    bytes.starts_with("#?RADIANCE") || bytes.starts_with("#?RGBE")
+}
+
+priv fn hdr_line(bytes: [u8], mut at: u64) -> str fails { std.Malformed } {
+    let from = at
+    while at < bytes.len() && bytes[at] != '\n' && at - from <= HDR_MAX_LINE { at += 1 }
+    if at >= bytes.len() || bytes[at] != '\n' { fail std.Malformed { at } }
+    let to = at
+    at += 1
+    if to > from && bytes[to - 1] == '\r' { to -= 1 }
+    std.bytes.to_str(bytes[from..to])?
+}
+
+priv fn hdr_scanline(bytes: [u8], mut at: u64, width: u64, mut row: [u8]) fails { std.Malformed } {
+    let end = bytes.len()
+    if end - at < 4 { fail std.Malformed { at } }
+    let planar = width >= 8 && width < 32768 && bytes[at] == 2 && bytes[at + 1] == 2 && bytes[at + 2] < 128
+    if planar {
+        if bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64() != width { fail std.Malformed { at } }
+        at += 4
+        for part in 0..4u64 {
+            let x: u64 = 0
+            while x < width {
+                if at >= end { fail std.Malformed { at } }
+                let code = bytes[at].to_u64()
+                at += 1
+                if code > 128 {
+                    let run = code - 128
+                    if run > width - x || at >= end { fail std.Malformed { at } }
+                    let value = bytes[at]
+                    at += 1
+                    for n in 0..run { row[(x + n) * 4 + part] = value }
+                    x += run
+                } else {
+                    if code == 0 || code > width - x || code > end - at { fail std.Malformed { at } }
+                    for n in 0..code { row[(x + n) * 4 + part] = bytes[at + n] }
+                    at += code
+                    x += code
+                }
+            }
+        }
+        return
+    }
+    let x: u64 = 0
+    let shift: u64 = 0
+    while x < width {
+        if end - at < 4 { fail std.Malformed { at } }
+        let repeats = bytes[at] == 1 && bytes[at + 1] == 1 && bytes[at + 2] == 1
+        if repeats {
+            if x == 0 || shift > 16 { fail std.Malformed { at } }
+            let run = bytes[at + 3].to_u64() << shift
+            if run > width - x { fail std.Malformed { at } }
+            for n in 0..run {
+                for c in 0..4u64 { row[(x + n) * 4 + c] = row[(x - 1) * 4 + c] }
+            }
+            x += run
+            shift += 8
+        } else {
+            for c in 0..4u64 { row[x * 4 + c] = bytes[at + c] }
+            x += 1
+            shift = 0
+        }
+        at += 4
+    }
+}
+
+@derive(Copy) priv struct HdrHeader { data: u64, major: u64, minor: u64, column_major: bool, flip_major: bool, flip_minor: bool }
+
+priv fn hdr_header(bytes: [u8], path: str) -> HdrHeader fails { Image.Error, std.Malformed, std.Overflow } {
+    let at: u64 = 0
+    let _ = hdr_line(bytes, mut at)?
+    loop {
+        let line = hdr_line(bytes, mut at)?
+        if line.is_empty() { break }
+        if line.starts_with("FORMAT=") && line.trim() != "FORMAT=32-bit_rle_rgbe" {
+            fail image_unsupported(path, "an hdr image must hold rgb colors, not xyz")
+        }
+    }
+    let size = hdr_line(bytes, mut at)?
+    let words = size.trim().split(" ")
+    if words.len() != 4 { fail std.Malformed { at } }
+    let column_major = words[0].ends_with("X")
+    let first = if column_major { "X" } else { "Y" }
+    let second = if column_major { "Y" } else { "X" }
+    if words[0] != "-$first" && words[0] != "+$first" { fail std.Malformed { at } }
+    if words[2] != "-$second" && words[2] != "+$second" { fail std.Malformed { at } }
+    let major = std.num.parse_u64(words[1])?
+    let minor = std.num.parse_u64(words[3])?
+    let major_down = words[0].starts_with("-")
+    let minor_down = words[2].starts_with("-")
+    HdrHeader {
+        data: at
+        major
+        minor
+        column_major
+        flip_major: if column_major { major_down } else { !major_down }
+        flip_minor: if column_major { !minor_down } else { minor_down }
+    }
+}
+
+priv fn image_decode_hdr(bytes: [u8], path: str) -> Image fails { Image.Error } {
+    let header = try { hdr_header(bytes, path)? } catch {
+        std.Malformed { .. } => fail image_malformed(path, "the header of the hdr image is damaged"),
+        std.Overflow { .. } => fail image_malformed(path, "the header of the hdr image is damaged"),
+        _ => ?,
+    }
+    let limit = IMAGE_MAX_SIDE.to_u64()
+    if header.major > limit || header.minor > limit { fail image_too_large(path, header.minor, header.major) }
+    if header.major * 4 > bytes.len() - header.data { fail image_malformed(path, "the hdr image ends too early") }
+    let width = if header.column_major { header.major } else { header.minor }
+    let height = if header.column_major { header.minor } else { header.major }
+    image_check_size(path, .Rgba16Float, width.to_u32(), height.to_u32(), 1, 1)?
+    let scales: Vec<f32> = Vec.from_fn(256) { e => if e == 0 { 0.0f32 } else { std.f32.exp2(e.to_f32() - 136.0f32) } }
+    let out = std.Vec.zeroed_u8(width * height * 8)
+    let row = std.Vec.zeroed_u8(header.minor * 4)
+    let at = header.data
+    for line in 0..header.major {
+        try { hdr_scanline(bytes, mut at, header.minor, mut row.view_of_mut())? } catch {
+            std.Malformed { .. } => fail image_malformed(path, "the hdr image is damaged at line $line"),
+        }
+        let major = if header.flip_major { header.major - 1 - line } else { line }
+        for x in 0..header.minor {
+            let minor = if header.flip_minor { header.minor - 1 - x } else { x }
+            let pixel = if header.column_major { minor * width + major } else { major * width + minor }
+            let scale = scales[row[x * 4 + 3].to_u64()]
+            let r = image_to_half(row[x * 4].to_f32() * scale).to_u64()
+            let g = image_to_half(row[x * 4 + 1].to_f32() * scale).to_u64()
+            let b = image_to_half(row[x * 4 + 2].to_f32() * scale).to_u64()
+            out.put_u64_le(pixel * 8, r | (g << 16) | (b << 32) | (0x3c00u64 << 48))
+        }
+    }
+    Image { width: width.to_u32(), height: height.to_u32(), format: .Rgba16Float, bytes: move out }
+}
+
+pub fn Image.to_hdr(i: Image) -> Vec<u8> fails { Image.Error } {
+    if i.layers != 1 || i.depth != 1 { fail image_unsupported("", "an hdr image holds one layer") }
+    let source = i.converted(.Rgba32Float)?
+    let out = std.bytes.Bytes.with_capacity(source.width.to_u64() * source.height.to_u64() * 4 + 80)
+    out.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${source.height} +X ${source.width}\n")
+    let width = source.width.to_u64()
+    let planar = width >= 8 && width < 32768
+    let row = std.Vec.zeroed_u8(width * 4)
+    for y in 0..source.height.to_u64() {
+        for x in 0..width {
+            let at = (y * width + x) * 16
+            let parts: [f32; 3] = [hdr_part(source.bytes, at), hdr_part(source.bytes, at + 4), hdr_part(source.bytes, at + 8)]
+            let most = std.f32.max(parts[0], std.f32.max(parts[1], parts[2]))
+            let power: i32 = -128
+            if most > 1.0e-32 {
+                power = std.num.clamp(std.f32.log2(most).floor().to_i32() + 1, -127, 127)
+                if power < 127 && most >= std.f32.exp2(power.to_f32()) { power += 1 }
+            }
+            let scale = if power == -128 { 0.0 } else { 256.0 / std.f32.exp2(power.to_f32()) }
+            for k in 0u64..3 { row[x * 4 + k] = std.f32.min(parts[k] * scale, 255.0).to_u8() }
+            row[x * 4 + 3] = (power + 128).to_u8()
+        }
+        if !planar {
+            out.push_bytes(row)
+            continue
+        }
+        for v in [2u8, 2, (width / 256).to_u8(), (width % 256).to_u8()] { out.push_byte(v) }
+        for part in 0u64..4 { for x in 0..width {
+            if x % 128 == 0 { out.push_byte(std.num.min<u64>(width - x, 128).to_u8()) }
+            out.push_byte(row[x * 4 + part])
+        } }
+    }
+    out.into_vec()
+}
+priv fn hdr_part(bytes: [u8], at: u64) -> f32 {
+    let v = std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+    if v > 0.0 { std.f32.min(v, 1.0e38) } else { 0.0 }
+}

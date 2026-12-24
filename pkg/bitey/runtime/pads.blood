@@ -1,0 +1,272 @@
+namespace bitey
+
+pub fn Input.pad_seat(s: Input, pad: PadId) -> Option<u64> {
+    for i in 0..PAD_SEATS { if s.pads[i].connected && s.pads[i].id == pad { return .Some(i) } }
+    .None
+}
+pub fn Input.stick_seat(s: Input, stick: StickId) -> Option<u64> {
+    for i in 0..STICK_SEATS { if s.sticks[i].connected && s.sticks[i].id == stick { return .Some(i) } }
+    .None
+}
+pub fn Input.pad_total(s: Input) -> u64 {
+    let n: u64 = 0
+    for i in 0..PAD_SEATS { if s.pads[i].connected { n += 1 } }
+    n
+}
+pub fn Input.pad_kind(s: Input) -> PadKind {
+    if s.hand == .Pad && s.pads[s.hand_seat].connected { return s.pads[s.hand_seat].kind }
+    for i in 0..PAD_SEATS { if s.pads[i].connected { return s.pads[i].kind } }
+    .Other
+}
+
+priv fn pad_mark_seat(s: Input, mark: u64) -> u64 {
+    for i in 0..PAD_SEATS { if !s.pads[i].connected && s.pads[i].make.mark == mark { return i } }
+    for i in 0..PAD_SEATS { if !s.pads[i].connected { return i } }
+    PAD_SEATS
+}
+priv fn input_seat_pad(mut s: Input, made: Waiting) {
+    if s.pad_seat(made.id) is .Some(_) { return }
+    for i in 0..s.queued.to_u64() { if s.queue[i].id == made.id { return } }
+    let seat = pad_mark_seat(s, made.make.mark)
+    if seat < PAD_SEATS {
+        pad_sit(mut s, seat, made)
+        return
+    }
+    if s.queued < 16 {
+        s.queue[s.queued.to_u64()] = made
+        s.queued += 1
+    }
+}
+priv fn pad_sit(mut s: Input, seat: u64, made: Waiting) {
+    let old = s.pads[seat]
+    s.pads[seat] = Pad {
+        id: made.id
+        connected: true
+        kind: made.kind
+        make: made.make
+        fresh: PadFrame { pressed: old.fresh.pressed, released: old.fresh.released }
+        zones: if old.make.mark == made.make.mark || old.make.mark == 0 { old.zones } else { [Zone {}; 6] }
+    }
+}
+priv fn input_leave_pad(mut s: Input, pad: PadId, time: u64) {
+    let kept: u64 = 0
+    for i in 0..s.queued.to_u64() {
+        if s.queue[i].id == pad { continue }
+        s.queue[kept] = s.queue[i]
+        kept += 1
+    }
+    s.queued = kept.to_u8()
+    let .Some(seat) = s.pad_seat(pad) else { return }
+    pad_rest(mut s, seat, time)
+    s.pads[seat].connected = false
+    if s.queued == 0 { return }
+    let next = s.queue[0]
+    for i in 1..s.queued.to_u64() { s.queue[i - 1] = s.queue[i] }
+    s.queued -= 1
+    pad_sit(mut s, seat, next)
+}
+
+priv fn pad_turn(mut s: Input, seat: u64, button: PadButton, down: bool, time: u64) {
+    if button.code >= 32 { return }
+    let bit = 1u32 << button.code.to_u32()
+    let was = s.pads[seat].down & bit != 0
+    if down == was { return }
+    input_step(
+        mut s,
+        Step { time: input_when(s, time), mark: MARK_PAD + button.code.to_u16(), mods: s.mods().bits().to_u8(), seat: seat.to_u8(), down },
+    )
+    if down {
+        s.pads[seat].fresh.pressed |= bit
+        s.pads[seat].down |= bit
+    } else {
+        s.pads[seat].fresh.released |= bit
+        s.pads[seat].down &= ~bit
+    }
+}
+priv fn pad_side(mut s: Input, seat: u64, button: PadButton, value: f32, zone: Zone, time: u64) {
+    if s.pads[seat].held(button) {
+        if value < std.num.min(zone.release, zone.press) { pad_turn(mut s, seat, button, false, time) }
+    } else if value >= zone.press && value > 0.0 {
+        pad_turn(mut s, seat, button, true, time)
+    }
+}
+priv fn pad_axis(mut s: Input, seat: u64, axis: PadAxis, value: f32, time: u64) {
+    if axis.code >= 6 || !value.is_finite() { return }
+    let v = std.num.clamp(value, -1.0, 1.0)
+    let zone = s.pads[seat].zones[axis.code.to_u64()]
+    s.pads[seat].axes[axis.code.to_u64()] = v
+    match axis.code {
+        0 => {
+            pad_side(mut s, seat, PadButton.LEFT_STICK_LEFT, -v, zone, time)
+            pad_side(mut s, seat, PadButton.LEFT_STICK_RIGHT, v, zone, time)
+        }
+        1 => {
+            pad_side(mut s, seat, PadButton.LEFT_STICK_UP, -v, zone, time)
+            pad_side(mut s, seat, PadButton.LEFT_STICK_DOWN, v, zone, time)
+        }
+        2 => {
+            pad_side(mut s, seat, PadButton.RIGHT_STICK_LEFT, -v, zone, time)
+            pad_side(mut s, seat, PadButton.RIGHT_STICK_RIGHT, v, zone, time)
+        }
+        3 => {
+            pad_side(mut s, seat, PadButton.RIGHT_STICK_UP, -v, zone, time)
+            pad_side(mut s, seat, PadButton.RIGHT_STICK_DOWN, v, zone, time)
+        }
+        4 => pad_side(mut s, seat, PadButton.LEFT_TRIGGER, v, zone, time)
+        _ => pad_side(mut s, seat, PadButton.RIGHT_TRIGGER, v, zone, time)
+    }
+}
+priv fn pad_rest(mut s: Input, seat: u64, time: u64) {
+    let bits = s.pads[seat].down
+    while bits != 0 {
+        let code = bits.trailing_zeros()
+        bits &= bits - 1
+        pad_turn(mut s, seat, PadButton { code: code.to_u8() }, false, time)
+    }
+    s.pads[seat].axes = [0.0; 6]
+    s.pads[seat].turn = Vec3 {}
+    s.pads[seat].turned_at = 0
+    s.pads[seat].touches[0].down = false
+    s.pads[seat].touches[1].down = false
+}
+priv fn pad_sense(mut s: Input, seat: u64, sensor: Sensor, value: Vec3, time: u64) {
+    if !value.is_finite() { return }
+    match sensor {
+        .Turn => {
+            let last = s.pads[seat].turned_at
+            let passed = if last > 0 && time > last { std.num.min(time - last, 50_000_000).to_f32() / 1.0e9 } else { 0.0 }
+            s.pads[seat].fresh.turned = s.pads[seat].fresh.turned.add(value.scaled(passed))
+            s.pads[seat].turned_at = time
+            s.pads[seat].turn = value
+        }
+        .Push => s.pads[seat].push = value
+        _ => {}
+    }
+}
+
+priv fn marked(make: Make, id: u32) -> Make { if make.mark != 0 { make } else { Make { mark: id.to_u64(), ..make } } }
+priv fn stick_mark_seat(s: Input, mark: u64) -> u64 {
+    for i in 0..STICK_SEATS { if !s.sticks[i].connected && s.sticks[i].make.mark == mark { return i } }
+    for i in 0..STICK_SEATS { if !s.sticks[i].connected { return i } }
+    STICK_SEATS
+}
+priv fn input_seat_stick(mut s: Input, stick: StickId, info: StickInfo) {
+    if s.stick_seat(stick) is .Some(_) { return }
+    let make = marked(info.make, stick.id)
+    let seat = stick_mark_seat(s, make.mark)
+    if seat >= STICK_SEATS { return }
+    let old = s.sticks[seat]
+    s.sticks[seat] = Stick {
+        id: stick
+        connected: true
+        kind: info.kind
+        make
+        fresh: StickFrame { pressed: old.fresh.pressed, released: old.fresh.released }
+        inner: if old.make.mark == make.mark || old.make.mark == 0 { old.inner } else { [0.0; 16] }
+    }
+}
+priv fn stick_turn(mut s: Input, seat: u64, code: u64, down: bool, time: u64) {
+    if code >= 192 { return }
+    let (word, bit) = (code / 64, 1u64 << (code % 64))
+    let was = s.sticks[seat].down[word] & bit != 0
+    if down == was { return }
+    input_step(
+        mut s,
+        Step { time: input_when(s, time), mark: MARK_STICK + code.to_u16(), mods: s.mods().bits().to_u8(), seat: seat.to_u8(), down },
+    )
+    if down {
+        s.sticks[seat].fresh.pressed[word] |= bit
+        s.sticks[seat].down[word] |= bit
+    } else {
+        s.sticks[seat].fresh.released[word] |= bit
+        s.sticks[seat].down[word] &= ~bit
+    }
+}
+priv fn stick_side(mut s: Input, seat: u64, code: u64, value: f32, time: u64) {
+    let held = s.sticks[seat].held(StickButton { code: code.to_u8() })
+    if held {
+        if value < 0.4 { stick_turn(mut s, seat, code, false, time) }
+    } else if value >= 0.6 {
+        stick_turn(mut s, seat, code, true, time)
+    }
+}
+fn stick_axis(mut s: Input, seat: u64, axis: StickAxis, value: f32, time: u64) {
+    if axis.code >= 16 || !value.is_finite() { return }
+    let v = std.num.clamp(value, -1.0, 1.0)
+    let at = axis.code.to_u64()
+    s.sticks[seat].axes[at] = v
+    stick_side(mut s, seat, STICK_SIDES + at * 2, -v, time)
+    stick_side(mut s, seat, STICK_SIDES + at * 2 + 1, v, time)
+}
+priv fn stick_rest(mut s: Input, seat: u64, time: u64) {
+    for w in 0u64..3 {
+        let bits = s.sticks[seat].down[w]
+        while bits != 0 {
+            let at = bits.trailing_zeros()
+            bits &= bits - 1
+            stick_turn(mut s, seat, w * 64 + at, false, time)
+        }
+    }
+}
+
+pub fn Pad.held(p: Pad, button: PadButton) -> bool { input_bit(p.down, button.code) }
+pub fn Pad.pressed(p: Pad, button: PadButton) -> bool { input_bit(p.fresh.pressed, button.code) }
+pub fn Pad.released(p: Pad, button: PadButton) -> bool { input_bit(p.fresh.released, button.code) }
+pub fn Pad.axis(p: Pad, axis: PadAxis) -> f32 { if axis.code < 6 { p.axes[axis.code.to_u64()] } else { 0.0 } }
+pub fn Pad.left(p: Pad) -> Vec2 { shaped_stick(Vec2 { x: p.axes[0], y: -p.axes[1] }, p.zones[0], p.zones[1]) }
+pub fn Pad.right(p: Pad) -> Vec2 { shaped_stick(Vec2 { x: p.axes[2], y: -p.axes[3] }, p.zones[2], p.zones[3]) }
+pub fn Pad.left_trigger(p: Pad) -> f32 { p.zones[4].shape(p.axes[4]) }
+pub fn Pad.right_trigger(p: Pad) -> f32 { p.zones[5].shape(p.axes[5]) }
+pub fn Pad.shaped(p: Pad, axis: PadAxis) -> f32 {
+    match axis.code {
+        0 => p.left().x
+        1 => -p.left().y
+        2 => p.right().x
+        3 => -p.right().y
+        4 => p.left_trigger()
+        5 => p.right_trigger()
+        _ => 0.0
+    }
+}
+pub fn Pad.set_zone(mut p: Pad, axis: PadAxis, zone: Zone) { if axis.code < 6 { p.zones[axis.code.to_u64()] = zone } }
+
+pub fn Stick.held(p: Stick, button: StickButton) -> bool { stick_bit(p.down, button) }
+pub fn Stick.pressed(p: Stick, button: StickButton) -> bool { stick_bit(p.fresh.pressed, button) }
+pub fn Stick.released(p: Stick, button: StickButton) -> bool { stick_bit(p.fresh.released, button) }
+pub fn Stick.axis(p: Stick, axis: StickAxis) -> f32 {
+    if axis.code >= 16 { return 0.0 }
+    dead_zone_line(p.axes[axis.code.to_u64()], p.inner[axis.code.to_u64()], 1.0)
+}
+pub fn Stick.pedal(p: Stick, axis: StickAxis) -> f32 {
+    if axis.code < 16 { std.num.clamp((1.0 - p.axes[axis.code.to_u64()]) * 0.5, 0.0, 1.0) } else { 0.0 }
+}
+priv fn stick_bit(words: [u64; 3], button: StickButton) -> bool {
+    button.code < 192 && (words[(button.code / 64).to_u64()] >> (button.code % 64).to_u64()) & 1 == 1
+}
+
+pub fn Zone.shape(z: Zone, v: f32) -> f32 {
+    let r = dead_zone_line(v, z.inner, z.outer)
+    if z.curve == 1.0 || !(z.curve > 0.0) || r == 0.0 { return r }
+    if r < 0.0 { -std.f32.pow(-r, z.curve) } else { std.f32.pow(r, z.curve) }
+}
+priv fn shaped_stick(v: Vec2, x: Zone, y: Zone) -> Vec2 {
+    let length = v.length_squared()
+    if length == 0.0 { return Vec2 {} }
+    let part = v.x * v.x / length
+    let out = dead_zone(v, lerp(y.inner, x.inner, part), lerp(y.outer, x.outer, part))
+    let curve = lerp(y.curve, x.curve, part)
+    let far = out.length()
+    if curve == 1.0 || !(curve > 0.0) || far == 0.0 { return out }
+    out.scaled(std.f32.pow(far, curve) / far)
+}
+pub fn dead_zone(v: Vec2, inner: f32, outer: f32) -> Vec2 {
+    let length = v.length()
+    if !(length > inner) || length == 0.0 { return Vec2 {} }
+    v.div(Vec2.splat(length)).scaled(dead_zone_line(length, inner, outer))
+}
+pub fn dead_zone_line(v: f32, inner: f32, outer: f32) -> f32 {
+    let length = v.abs()
+    if !(length > inner) { return 0.0 }
+    let reach = if outer > inner { std.num.min((length - inner) / (outer - inner), 1.0) } else { 1.0 }
+    if v < 0.0 { -reach } else { reach }
+}

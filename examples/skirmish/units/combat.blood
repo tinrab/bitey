@@ -1,0 +1,160 @@
+namespace skirmish.units
+
+const SHOT_SPEED: f32 = 22.0
+
+@derive(bitey.Each)
+pub fn cool(mut weapon: Weapon, @bitey.Each(is: .Shared) time: bitey.Time) { weapon.wait = std.num.max(weapon.wait - time.delta, 0.0) }
+
+priv fn chest(unit: Unit, t: bitey.Transform) -> bitey.Vec3 {
+    let up: f32 = if unit.kind is .Base | .Camp { 1.6 } else { 0.7 }
+    t.translation.add(bitey.Vec3 { x: 0.0, y: up, z: 0.0 })
+}
+
+@derive(bitey.System)
+pub fn aim(
+    mut weapons: bitey.Column<Weapon>,
+    units: bitey.Column<Unit>,
+    orders: bitey.Column<Order>,
+    transforms: bitey.Column<bitey.Transform>,
+    entities: bitey.Entities,
+    crowd: Crowd,
+) {
+    for i in weapons.rows().with(units).with(transforms) {
+        let .Some(unit) = units.get(i) else { continue }
+        let .Some(t) = transforms.get(i) else { continue }
+        let at = t.translation.xz()
+        let range = weapons.on(i)[0].range
+        let chosen: Option<bitey.Entity> = .None
+        if orders.get(i) is .Some(order) && order is .Attack { who } && entities.row(who) is .Some(row) {
+            if transforms.get(row) is .Some(there)
+                && units.get(row) is .Some(other)
+                && at.distance(there.translation.xz()) - other.radius <= range {
+                chosen = .Some(who)
+            }
+        }
+        if chosen.is_none() && crowd.nearest(at, range, unit.side.other()) is .Some(row) { chosen = .Some(entities.at(row)) }
+        weapons.edit(i) { mut weapon => weapon.target = chosen }
+    }
+}
+
+@derive(bitey.System)
+pub fn fire(
+    mut weapons: bitey.Column<Weapon>,
+    units: bitey.Column<Unit>,
+    mut transforms: bitey.Column<bitey.Transform>,
+    mut entities: bitey.Entities,
+    mut shots: bitey.Column<Shot>,
+    mut looks: bitey.Column<Look>,
+    mut cues: bitey.Events<Cue>,
+) {
+    for i in weapons.rows().with(units).with(transforms) {
+        let weapon = weapons.on(i)
+        let .Some(to) = weapon[0].target else { continue }
+        if weapon[0].wait > 0.0 { continue }
+        let .Some(row) = entities.row(to) else { continue }
+        let .Some(own) = units.get(i) else { continue }
+        let .Some(other) = units.get(row) else { continue }
+        let .Some(here) = transforms.get(i) else { continue }
+        let .Some(there) = transforms.get(row) else { continue }
+        let from = chest(own, here)
+        let way = chest(other, there).sub(from).normalized()
+        weapon[0].wait = weapon[0].every
+        let s = entities.spawn_in(GROUP_SHOT)
+        transforms.insert(s, bitey.Transform.from_translation(from.add_scaled(way, own.radius)).looking_to(way, bitey.Vec3.UP))
+        shots.insert(s, Shot { velocity: way.scaled(SHOT_SPEED), damage: weapon[0].damage, to })
+        looks.insert(s, .Shot)
+        cues.send(Cue { noise: .Shot, at: .Some(from) })
+    }
+}
+
+@derive(bitey.System)
+pub fn guide(
+    mut shots: bitey.Column<Shot>,
+    units: bitey.Column<Unit>,
+    transforms: bitey.Column<bitey.Transform>,
+    mut entities: bitey.Entities,
+    mut hurts: bitey.Events<Hurt>,
+    time: bitey.Time,
+) {
+    for i in shots.rows().with(transforms) {
+        if !entities.is_alive(i) { continue }
+        let shot = shots.on(i)
+        let .Some(t) = transforms.get(i) else { continue }
+        let .Some(row) = entities.row(shot[0].to) else {
+            entities.despawn(i)
+            continue
+        }
+        let .Some(unit) = units.get(row) else { continue }
+        let .Some(there) = transforms.get(row) else { continue }
+        let way = chest(unit, there).sub(t.translation)
+        let left = way.length() - unit.radius * 0.7
+        if left <= SHOT_SPEED * time.delta {
+            hurts.send(Hurt { who: shot[0].to, damage: shot[0].damage, at: t.translation })
+            entities.despawn(i)
+            continue
+        }
+        shot[0].velocity = way.normalized().scaled(SHOT_SPEED)
+    }
+}
+
+@derive(bitey.Each)
+pub fn fly(mut transform: bitey.Transform, shot: Shot, @bitey.Each(is: .Shared) time: bitey.Time) {
+    transform.translation = transform.translation.add_scaled(shot.velocity, time.delta)
+}
+
+@derive(bitey.System)
+pub fn wound(
+    hurts: bitey.Events<Hurt>,
+    mut healths: bitey.Column<Health>,
+    units: bitey.Column<Unit>,
+    transforms: bitey.Column<bitey.Transform>,
+    mut entities: bitey.Entities,
+    mut died: bitey.Events<Died>,
+    mut cues: bitey.Events<Cue>,
+) {
+    for hurt in hurts.now {
+        cues.send(Cue { noise: .Hit, at: .Some(hurt.at) })
+        let .Some(i) = entities.row(hurt.who) else { continue }
+        let health = healths.on(i)
+        if health.len() == 0 { continue }
+        health[0].now -= hurt.damage
+        if health[0].now > 0.0 { continue }
+        let .Some(unit) = units.get(i) else { continue }
+        let .Some(t) = transforms.get(i) else { continue }
+        died.send(Died { row: i, unit: unit.to_owned(), at: chest(unit, t) })
+        entities.despawn(i)
+    }
+}
+
+@derive(bitey.System)
+pub fn bury(
+    died: bitey.Events<Died>,
+    mut score: Score,
+    mut phase: Phase,
+    mut entities: bitey.Entities,
+    mut transforms: bitey.Column<bitey.Transform>,
+    mut looks: bitey.Column<Look>,
+    mut lives: bitey.Column<Life>,
+    mut cues: bitey.Events<Cue>,
+    ground: skirmish.land.Ground,
+) {
+    for d in died.now {
+        if d.unit.side is .Red { score.killed += 1 } else { score.lost += 1 }
+        spawn_effect(mut entities, mut transforms, mut looks, mut lives, .Blast, bitey.Transform.from_translation(d.at), 1.2)
+        let wide: f32 = if d.unit.radius > 1.0 { 7.0 } else { 1.9 }
+        let mark = bitey.Transform.from_translation(ground.on(d.at.xz())).looking_to(
+            bitey.Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+            bitey.Vec3.Z,
+        ).with_scale(bitey.Vec3 { x: wide, y: wide, z: 1.6 })
+        spawn_effect(mut entities, mut transforms, mut looks, mut lives, .Scorch, mark, 26.0)
+        cues.send(Cue { noise: .Blast, at: .Some(d.at) })
+        if d.unit.kind is .Base {
+            phase = .Lost
+            cues.send(Cue { noise: .Lost })
+        }
+        if d.unit.kind is .Camp {
+            phase = .Won
+            cues.send(Cue { noise: .Won })
+        }
+    }
+}

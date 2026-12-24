@@ -1,0 +1,76 @@
+namespace bitey.render
+
+priv fn border_code(s: BorderStyle) -> u32 {
+    match s { .Solid => 0, .Dashed => 1, .Dotted => 2, .Double => 3, .Groove => 4, .Ridge => 5, .Inset => 6, .Outset => 7 }
+}
+
+priv fn push_shadow(s: Shadow, mut out: Vec<u32>) {
+    out.push(s.color)
+    out.push(s.size.to_bits())
+    out.push(s.offset.x.to_bits())
+    out.push(s.offset.y.to_bits())
+    out.push(s.spread.to_bits())
+    out.push(if s.inner { 1 } else { 0 })
+}
+
+fn overlay_shadow_words(looks: [QuadLook], lists: [Vec<Shadow>], mut out: Vec<u32>) -> Vec<u32> {
+    let places: Vec<u32> = []
+    let made: Map<u64, u32> = Map.new()
+    for l in looks {
+        let own = l.shadow >> 24 != 0
+        let more = l.shadows != 0 && l.shadows.to_u64() <= lists.len() && lists[l.shadows - 1].len() > 0
+        if !own && !more {
+            places.push(0)
+            continue
+        }
+        let single = Shadow { color: l.shadow, size: l.shadow_size, spread: l.shadow_spread, offset: l.shadow_offset }
+        let key = std.hash.FNV_BASIS
+        for v in [
+            single.color,
+            single.size.to_bits(),
+            single.spread.to_bits(),
+            single.offset.x.to_bits(),
+            single.offset.y.to_bits(),
+            if more { l.shadows } else { 0 },
+            if own { 1 } else { 0 },
+        ] {
+            key = bitey.hash_mix(key, v.to_u64())
+        }
+        if made.lookup(key) is .Some(at) {
+            places.push(at)
+            continue
+        }
+        let at = out.len().to_u32()
+        let count: u32 = if own { 1 } else { 0 }
+        if more { count += lists[l.shadows - 1].len().to_u32() }
+        out.push(count)
+        if own { push_shadow(single, mut out) }
+        if more { for s in lists[l.shadows - 1] { push_shadow(s, mut out) } }
+        made.insert(key, at)
+        places.push(at)
+    }
+    places
+}
+
+const LOOK_WORDS: u64 = 20
+const OVERLAY_CLIP_WORDS: u64 = 16
+
+fn overlay_look_words(looks: [QuadLook], gradients: [u32], shadows: [u32], blurs: bool, mut out: Vec<u32>) {
+    for i in 0..looks.len() {
+        let l = looks[i]
+        let c = l.round()
+        let e = l.edges()
+        bitey.gpu.push_four(mut out, c.top_left, c.top_right, c.bottom_right, c.bottom_left)
+        bitey.gpu.push_four(mut out, e.left, e.top, e.right, e.bottom)
+        out.push(l.fill)
+        out.push(l.border)
+        out.push(border_code(l.style))
+        out.push(if i < shadows.len() { shadows[i] } else { 0 })
+        out.push(overlay_link(gradients, l.gradient))
+        out.push(overlay_link(gradients, l.border_gradient))
+        out.push((if blurs { l.blur } else { 0.0 }).to_bits())
+        out.push(match l.blurs { .Soft => 0, .Boxes => 1, .Discs => 2 })
+        let d = l.down ?? c
+        bitey.gpu.push_four(mut out, d.top_left, d.top_right, d.bottom_right, d.bottom_left)
+    }
+}

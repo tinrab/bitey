@@ -1,0 +1,285 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show, std.Json) pub enum PlotKind { Line, Area, Bars, Points }
+
+pub struct PlotSeries {
+    pub name: str = ""
+    pub color: u32 = 0xFFFF_A040
+    pub kind: PlotKind = .Line
+    pub values: Vec<f32> = []
+    pub places: Vec<f32> = []
+    pub first: f32 = 0.0
+    pub step: f32 = 1.0
+    pub thickness: f32 = 1.5
+    pub hidden: bool = false
+}
+
+pub fn PlotSeries.new(name: str, color: u32, kind: PlotKind) -> PlotSeries { PlotSeries { name: name.clone(), color, kind } }
+
+pub fn PlotSeries.push(mut s: PlotSeries, value: f32, most: u64) {
+    s.values.push(value)
+    if s.values.len() > most {
+        let extra = s.values.len() - most
+        s.values.drop_front(extra)
+        if s.places.len() == 0 { s.first += extra.to_f32() * s.step } else { s.places.drop_front(std.num.min(extra, s.places.len())) }
+    }
+}
+
+pub fn PlotSeries.push_at(mut s: PlotSeries, place: f32, value: f32, most: u64) {
+    s.places.push(place)
+    s.push(value, most)
+}
+
+pub fn PlotSeries.count(s: PlotSeries) -> u64 {
+    if s.places.len() == 0 { s.values.len() } else { std.num.min(s.values.len(), s.places.len()) }
+}
+
+pub fn PlotSeries.place(s: PlotSeries, i: u64) -> f32 { if s.places.len() == 0 { s.first + i.to_f32() * s.step } else { s.places[i] } }
+
+pub fn PlotSeries.after(s: PlotSeries, x: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = s.count()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.place(mid) <= x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn PlotSeries.nearest(s: PlotSeries, x: f32) -> Option<u64> {
+    let n = s.count()
+    if n == 0 { return .None }
+    let i = s.after(x)
+    if i == 0 { return .Some(0) }
+    if i == n { return .Some(n - 1) }
+    if x - s.place(i - 1) <= s.place(i) - x { .Some(i - 1) } else { .Some(i) }
+}
+
+pub fn PlotSeries.sample(s: PlotSeries, x: f32) -> Option<f32> {
+    let n = s.count()
+    let i = s.after(x)
+    if n == 0 || i == 0 { return .None }
+    let a = s.place(i - 1)
+    if i == n { return if x == a { .Some(s.values[n - 1]) } else { .None } }
+    let b = s.place(i)
+    let t = if b > a { (x - a) / (b - a) } else { 0.0 }
+    .Some(s.values[i - 1] + (s.values[i] - s.values[i - 1]) * t)
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json) pub struct PlotSpan { pub lo: f32 = 0.0, pub hi: f32 = 1.0 }
+
+pub fn PlotSpan.size(s: PlotSpan) -> f32 { s.hi - s.lo }
+
+pub fn PlotSpan.at(s: PlotSpan, x: f32) -> f32 { if s.hi > s.lo { (x - s.lo) / (s.hi - s.lo) } else { 0.0 } }
+
+pub fn PlotSpan.zoomed(s: PlotSpan, around: f32, by: f32) -> PlotSpan {
+    let next = PlotSpan { lo: around + (s.lo - around) * by, hi: around + (s.hi - around) * by }
+    let size = next.hi - next.lo
+    let least = std.num.max(around.abs() * 0.00001, 0.000001f32)
+    if size.is_finite() && size > least { next } else { s }
+}
+
+pub fn PlotSpan.moved(s: PlotSpan, by: f32) -> PlotSpan { PlotSpan { lo: s.lo + by, hi: s.hi + by } }
+
+pub fn plot_reach(series: [PlotSeries]) -> PlotSpan {
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for s in series {
+        let n = s.count()
+        if s.hidden || n == 0 { continue }
+        let edge = if s.kind is .Bars { s.step * 0.5 } else { 0.0 }
+        lo = std.num.min(lo, s.place(0) - edge)
+        hi = std.num.max(hi, s.place(n - 1) + edge)
+    }
+    plot_whole(lo, hi)
+}
+
+priv fn plot_whole(lo: f32, hi: f32) -> PlotSpan {
+    if !lo.is_finite() || !hi.is_finite() || lo > hi { return PlotSpan {} }
+    if hi > lo { PlotSpan { lo, hi } } else { PlotSpan { lo: lo - 0.5, hi: hi + 0.5 } }
+}
+
+pub fn plot_rise(series: [PlotSeries], across: PlotSpan, from_zero: bool) -> PlotSpan {
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for s in series {
+        if s.hidden { continue }
+        if from_zero || s.kind is .Bars | .Area {
+            lo = std.num.min(lo, 0.0)
+            hi = std.num.max(hi, 0.0)
+        }
+        let i = s.after(across.lo).saturating_sub(1)
+        while i < s.count() {
+            let v = s.values[i]
+            if v.is_finite() {
+                lo = std.num.min(lo, v)
+                hi = std.num.max(hi, v)
+            }
+            if s.place(i) > across.hi { break }
+            i += 1
+        }
+    }
+    let whole = plot_whole(lo, hi)
+    let edge = whole.size() * 0.05
+    PlotSpan { lo: if whole.lo == 0.0 { 0.0 } else { whole.lo - edge }, hi: whole.hi + edge }
+}
+
+pub fn tick_step(size: f32, most: f32) -> f32 {
+    if !(size > 0.0) || !size.is_finite() || most < 1.0 { return 1.0 }
+    let raw = size / most
+    let unit: f32 = 1.0
+    while unit * 10.0 <= raw { unit *= 10.0 }
+    while unit > raw { unit /= 10.0 }
+    if unit <= 0.0 { return size }
+    if raw <= unit * 1.0001 { return unit }
+    if raw <= unit * 2.0 { return unit * 2.0 }
+    if raw <= unit * 5.0 { unit * 5.0 } else { unit * 10.0 }
+}
+
+pub fn PlotSpan.ticks(span: PlotSpan, most: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let step = tick_step(span.size(), most)
+    let first = (span.lo / step).ceil()
+    for i in 0..200u64 {
+        let v = (first + i.to_f32()) * step
+        if !(v <= span.hi + step * 0.001) { break }
+        out.push(v)
+    }
+    out
+}
+
+pub fn tick_text(value: f32, step: f32) -> str {
+    let size = value.abs()
+    if size >= 1000000.0 { return "${plot_digits(value / 1000000.0, step / 1000000.0)}M" }
+    if size >= 10000.0 { return "${plot_digits(value / 1000.0, step / 1000.0)}k" }
+    plot_digits(value, step)
+}
+
+priv fn plot_digits(value: f32, step: f32) -> str {
+    let digits: u64 = 0
+    let unit = step
+    while digits < 6 && unit < 0.999 {
+        unit *= 10.0
+        digits += 1
+    }
+    std.text.fmt_f32_fixed(if value == 0.0 { 0.0 } else { value }, digits)
+}
+
+priv fn plot_put(mut out: Vec<bitey.Rect>, x: f32, wide: f32, top: f32, bottom: f32, join: bool) {
+    let n = out.len()
+    if join && n > 0 {
+        let last = out[n - 1]
+        if last.min.y == top && last.max.y == bottom && (last.max.x - x).abs() < 0.01 {
+            out[n - 1].max.x = x + wide
+            return
+        }
+    }
+    out.push(bitey.Rect { min: bitey.Vec2 { x, y: top }, max: bitey.Vec2 { x: x + wide, y: bottom } })
+}
+
+pub fn PlotSeries.bars(s: PlotSeries, across: PlotSpan, rise: PlotSpan, width: f32, height: f32, pixel: f32) -> Vec<bitey.Rect> {
+    let out: Vec<bitey.Rect> = []
+    let n = s.count()
+    if n == 0 || width <= 0.0 || height <= 0.0 || pixel <= 0.0 { return out }
+    let zero = std.num.clamp(height - rise.at(0.0) * height, 0.0, height)
+    match s.kind {
+        .Points => {
+            let half = std.num.max(s.thickness, 1.0) * 1.5
+            for i in s.after(across.lo).saturating_sub(1)..n {
+                let x = across.at(s.place(i)) * width
+                if x > width + half { break }
+                let y = height - rise.at(s.values[i]) * height
+                if x < -half || !y.is_finite() || y < -half || y > height + half { continue }
+                plot_put(mut out, x - half, half * 2.0, y - half, y + half, false)
+            }
+        }
+        .Bars => {
+            let from = s.after(across.lo).saturating_sub(1)
+            let edge: f32 = 0.0
+            for i in from..n {
+                let here = s.place(i)
+                let next = if i + 1 < n { s.place(i + 1) } else if i > 0 { here + here - s.place(i - 1) } else { here + s.step }
+                let half = (next - here) * 0.5
+                let a = std.num.max(across.at(here - half) * width, edge)
+                let b = std.num.min(across.at(here + half) * width, width)
+                if a >= width { break }
+                let y = std.num.clamp(height - rise.at(s.values[i]) * height, 0.0, height)
+                if b <= a || !y.is_finite() { continue }
+                let gap = if b - a > 3.0 { 1.0 } else { 0.0 }
+                if b - a < pixel && out.len() > 0 && out[out.len() - 1].max.x > a - pixel {
+                    let last = out.len() - 1
+                    out[last].min.y = std.num.min(out[last].min.y, std.num.min(y, zero))
+                    out[last].max.y = std.num.max(out[last].max.y, std.num.max(y, zero))
+                    continue
+                }
+                plot_put(mut out, a, std.num.max(b - a - gap, pixel), std.num.min(y, zero), std.num.max(y, zero), false)
+                edge = b
+            }
+        }
+        .Line | .Area => {}
+    }
+    out
+}
+
+pub fn PlotSeries.path(s: PlotSeries, across: PlotSpan, rise: PlotSpan, width: f32, height: f32, pixel: f32) -> Vec<bitey.Vec2> {
+    let out: Vec<bitey.Vec2> = []
+    let n = s.count()
+    if n == 0 || width <= 0.0 || height <= 0.0 || pixel <= 0.0 { return out }
+    let first = s.after(across.lo).saturating_sub(1)
+    let last = std.num.min(s.after(across.hi) + 1, n)
+    let dense = (last - first).to_f32() > width / pixel * 2.0
+    let i = first
+    while i < last {
+        let here = s.path_point(i, across, rise, width, height)
+        if !dense || !here.y.is_finite() {
+            out.push(here)
+            i += 1
+            continue
+        }
+        let column = (here.x / pixel).floor()
+        let low = here
+        let high = here
+        let end = here
+        i += 1
+        while i < last {
+            let next = s.path_point(i, across, rise, width, height)
+            if !next.y.is_finite() || (next.x / pixel).floor() != column { break }
+            if next.y < low.y { low = next }
+            if next.y > high.y { high = next }
+            end = next
+            i += 1
+        }
+        out.push(here)
+        if low.x <= high.x {
+            out.push(low)
+            out.push(high)
+        } else {
+            out.push(high)
+            out.push(low)
+        }
+        out.push(end)
+    }
+    out
+}
+
+priv fn PlotSeries.path_point(s: PlotSeries, i: u64, across: PlotSpan, rise: PlotSpan, width: f32, height: f32) -> bitey.Vec2 {
+    let v = s.values[i]
+    let y = height - rise.at(v) * height
+    bitey.Vec2 {
+        x: across.at(s.place(i)) * width
+        y: if v.is_finite() { std.f32.clamp(y, -height * 4.0, height * 5.0) } else { std.f32.NAN }
+    }
+}
+
+pub fn histogram(values: [f32], span: PlotSpan, bins: u64) -> PlotSeries {
+    let out = PlotSeries { kind: .Bars, values: Vec.filled(bins, 0.0), step: span.size() / std.num.max(bins, 1).to_f32() }
+    out.first = span.lo + out.step * 0.5
+    if bins == 0 { return out }
+    for v in values {
+        let t = span.at(v)
+        if !(t >= 0.0 && t <= 1.0) { continue }
+        let i = std.num.min((t * bins.to_f32()).to_u64(), bins - 1)
+        out.values[i] += 1.0
+    }
+    out
+}

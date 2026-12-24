@@ -1,0 +1,72 @@
+namespace bitey.tools
+
+@derive(Copy) priv struct OutlineEdge { a: bitey.Vec3, b: bitey.Vec3, one: bitey.Vec3, two: bitey.Vec3, lone: bool }
+@derive(Default) priv struct OutlineMesh { edges: Vec<OutlineEdge> = [], generation: u32 = 0, version: u32 = 0 }
+@derive(Default) pub struct Outlines { priv meshes: Map<u64, OutlineMesh> = Map.new() }
+priv const MOST_OUTLINED: u64 = 60000
+
+priv fn spot_key(p: bitey.Vec3) -> (i64, i64, i64) {
+    ((p.x.to_f64() * 65536.0).round().to_i64(), (p.y.to_f64() * 65536.0).round().to_i64(), (p.z.to_f64() * 65536.0).round().to_i64())
+}
+priv fn outline_edges(m: bitey.content.Mesh) -> Vec<OutlineEdge> {
+    let out: Vec<OutlineEdge> = []
+    if m.triangle_count() > MOST_OUTLINED { return out }
+    let spots: Map<(i64, i64, i64), u32> = Map.new()
+    let welded: Vec<u32> = []
+    for i in 0..m.vertex_count() {
+        let key = spot_key(m.position(i))
+        let next = spots.len().to_u32()
+        let at = spots.lookup(key) ?? next
+        if at == next { spots.insert(key, next) }
+        welded.push(at)
+    }
+    let known: Map<u64, u64> = Map.new()
+    for t in 0..m.triangle_count() {
+        let corner = [m.indices[t * 3].to_u64(), m.indices[t * 3 + 1].to_u64(), m.indices[t * 3 + 2].to_u64()]
+        let p = [m.position(corner[0]), m.position(corner[1]), m.position(corner[2])]
+        let normal = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        if normal.length() == 0.0 { continue }
+        normal = normal.normalized()
+        for k in 0..3u64 {
+            let (i, j) = (welded[corner[k]], welded[corner[(k + 1) % 3]])
+            if i == j { continue }
+            let key = (std.num.min(i, j).to_u64() << 32) | std.num.max(i, j).to_u64()
+            if known.lookup(key) is .Some(at) {
+                out[at].two = normal
+                out[at].lone = false
+            } else {
+                known.insert(key, out.len())
+                out.push(OutlineEdge { a: p[k], b: p[(k + 1) % 3], one: normal, two: normal, lone: true })
+            }
+        }
+    }
+    out
+}
+pub fn Outlines.draw(
+    mut o: Outlines,
+    assets: bitey.content.World,
+    h: bitey.Handle<bitey.content.Mesh>,
+    at: bitey.Affine3,
+    view: bitey.render.View,
+    color: bitey.Color,
+    mut lines: bitey.render.Lines,
+) {
+    let .Some(mesh) = assets.meshes.get(h) else { return }
+    let version = assets.meshes.version(h)
+    let fresh = match o.meshes.get_view(h.id()) { .Some(kept) => kept.version != version, .None => true }
+    if fresh { o.meshes.insert(h.id(), OutlineMesh { edges: outline_edges(mesh), version }) }
+    let .Some(kept) = o.meshes.get_view(h.id()) else { return }
+    if kept.edges.len() == 0 {
+        lines.box_at(at, mesh.bounds, color)
+        return
+    }
+    let flat = view.is_orthographic()
+    let forward = bitey.Vec3 { x: -view.world_to_view.x.z, y: -view.world_to_view.y.z, z: -view.world_to_view.z.z }
+    let back = at.inverse()
+    let eye = back.point(view.eye)
+    let look = back.vector(forward)
+    for e in kept.edges {
+        let toward = if flat { look } else { e.a.sub(eye) }
+        if e.lone || (e.one.dot(toward) < 0.0) != (e.two.dot(toward) < 0.0) { lines.line(at.point(e.a), at.point(e.b), color) }
+    }
+}

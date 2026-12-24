@@ -1,0 +1,86 @@
+namespace rover
+
+priv fn press(mut host: Host, mut w: World) {
+    if w.keys.map.pressed(w.engine.input, .Inspect) { host.tools.inspector.on = !host.tools.inspector.on }
+    if host.tools.inspector.hears() { return }
+    if w.keys.map.pressed(w.engine.input, .Menu) { host.menu = !w.round.over }
+    if w.keys.map.pressed(w.engine.input, .Save) { host.saver.ask_save() }
+    if w.keys.map.pressed(w.engine.input, .Load) { host.saver.ask_load() }
+    if w.keys.map.pressed(w.engine.input, .Picture) { host.tools.takes_picture = true }
+}
+
+priv fn hear(mut mixer: bitey.audio.Mixer, w: World) {
+    for cue in w.cues.now {
+        let _ = match cue {
+            .Gem => mixer.play(bitey.audio.Play { sound: w.kit.pick, speed: 1.0 + std.num.min(w.round.score, 12).to_f32() * 0.04 })
+            .End => mixer.play(bitey.audio.Play { sound: w.kit.end })
+        }
+    }
+}
+
+priv fn hud(mut u: bitey.ui.Ui, w: World, mut menu: bool) {
+    let theme = u.theme
+    u.pin(bitey.ui.key("hud"), bitey.Vec2 {}, bitey.Vec2 { x: 16.0, y: 16.0 }, .Col, theme.panel()) { u =>
+        u.heading("${w.round.score} gems")
+        u.label("${std.f32.ceil(w.round.left).to_u64()} seconds left")
+        if u.button("Menu") { menu = true }
+    }
+}
+
+priv fn show_menu(mut host: Host, mut w: World) {
+    let (menu, volume) = (host.menu, host.options.volume)
+    let (saves, loads) = (false, false)
+    host.app.ui.modal(bitey.ui.key("menu"), "Paused", mut menu, w: 320.0) { u =>
+        u.caption("Volume")
+        u.slider(bitey.ui.key("volume"), mut volume, bitey.ui.Range.new(0.0, 1.0))
+        u.toggle("Full screen", mut w.engine.window.fullscreen)
+        if u.button("Resume", tone: .Accent) { u.close() }
+        if u.button("Save") { saves = true }
+        if u.button("Load") { loads = true }
+        if u.button("Quit") { w.engine.window.open = false }
+    }
+    host.menu = menu
+    if volume != host.options.volume {
+        host.options.volume = volume
+        host.app.mixer.set_bus_volume(bitey.audio.Bus.MASTER, volume, 0.1)
+    }
+    if saves { host.saver.ask_save() }
+    if loads { host.saver.ask_load() }
+}
+
+priv fn show_end(mut u: bitey.ui.Ui, mut w: World) {
+    let over = w.round.over
+    u.modal(bitey.ui.key("end"), "Time is up", mut over, w: 320.0) { u =>
+        u.label("${w.round.score} gems, ${w.round.best} at best")
+        if u.button("Play again", tone: .Accent) { u.close() }
+    }
+    if w.round.over && !over { again(mut w) }
+}
+
+pub fn frame(mut host: Host, mut w: World) {
+    host.tools.desk.systems = Tick.entries()
+    host.tools.serve(mut w, mut host.app.assets)
+
+    let menu = host.menu
+    press(mut host, mut w)
+    if w.engine.time.paused { bitey.bury(mut w) }
+    dress(mut w, host.app.assets)
+    hear(mut host.app.mixer, w)
+    w.scene.lines.clear()
+    host.tools.inspector.edit(mut w.engine, mut w.scene, mut host.app.assets, host.app.ui)
+    bitey.render.animate(mut w.engine, mut w.scene, host.app.assets)
+    bitey.transform.FrameSystems.step(mut w.engine)
+
+    host.app.ui.nav = host.menu || w.round.over
+    host.app.ui.begin_frame(w.engine)
+    if !host.tools.inspector.hears() {
+        hud(mut host.app.ui, w, mut host.menu)
+        show_menu(mut host, mut w)
+        show_end(mut host.app.ui, mut w)
+    }
+    if menu != host.menu { w.engine.time.paused = host.menu }
+    host.tools.inspector.show(mut host.app.ui, mut w, mut host.app.assets)
+    host.app.ui.end_frame(mut w.engine, mut w.scene, mut host.app.overlay)
+    host.tools.desk.widgets(host.app.ui)
+    bitey.World.turn_frame(mut w)
+}

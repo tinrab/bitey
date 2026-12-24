@@ -1,0 +1,73 @@
+namespace shaders.custom_post_processing
+
+const LENS: str = """
+#import bitey::screen
+
+struct Lens {
+    split: f32,
+    bend: f32,
+    dark: f32,
+}
+
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var smooth_sampler: sampler;
+@group(0) @binding(2) var<uniform> lens: Lens;
+
+fn bent(from_center: vec2f, amount: f32) -> vec2f {
+    let size = vec2f(textureDimensions(picture));
+    let away = from_center * vec2f(size.x / size.y, 1.0);
+    return 0.5 + from_center * (1.0 + amount * (dot(away, away) - 0.5));
+}
+
+@fragment
+fn fs(in: ScreenOut) -> @location(0) vec4f {
+    let from_center = in.uv - 0.5;
+    let red = textureSampleLevel(picture, smooth_sampler, bent(from_center, lens.bend - lens.split), 0.0).r;
+    let green = textureSampleLevel(picture, smooth_sampler, bent(from_center, lens.bend), 0.0).g;
+    let blue = textureSampleLevel(picture, smooth_sampler, bent(from_center, lens.bend + lens.split), 0.0).b;
+    let shade = 1.0 - lens.dark * smoothstep(0.2, 0.85, length(from_center));
+    return vec4f(vec3f(red, green, blue) * shade, 1.0);
+}
+"""
+
+@derive(Copy, bitey.gpu.Row) pub struct Lens { pub split: f32, pub bend: f32, pub dark: f32 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub lens_pass: bitey.render.PassOf<Lens>
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let cube = s.assets.meshes.add(bitey.content.Mesh.cube(0.9))
+        for k in 0..49u64 {
+            let (x, z) = ((k % 7).to_f32() - 3.0, (k / 7).to_f32() - 3.0)
+            let paint = s.assets.materials.add(
+                bitey.content.Material { color: bitey.Color.hex(if k % 2 == 0 { 0xF1FAEE } else { 0x457B9D }), roughness: 0.6 },
+            )
+            let _ = w.spawn_mesh(cube, paint, bitey.Transform.new(x * 1.1, (x * x + z * z) * -0.12, z * 1.1))
+        }
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        w.lens_pass = r.add_pass_of<Lens>(
+            bitey.render.GamePass { shader: LENS, binds: [.Picture, .Smooth, .Row], ..bitey.render.GamePass.new("lens", .Hdr, .Screen) },
+        )
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let beat = (w.engine.time.elapsed.to_f32() * 1.5).sin().abs()
+        r.set_pass_row(w.lens_pass, Lens { split: 0.04 * beat, bend: 0.22, dark: 0.9 })
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note("A pass of the game's own bends the picture and splits its colors before the tone mapping")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { x: 4.0, y: 5.0, z: 7.0 }, target: bitey.Vec3 { y: -0.8 } }
+            ..show.solid("A pass over the whole screen")
+        },
+    )
+}

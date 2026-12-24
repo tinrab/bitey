@@ -1,0 +1,68 @@
+namespace bitey
+
+pub fn leaf_around(leaves: [Leaf], path: str) -> Option<(u64, str)> {
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    for i in 0..leaves.len() {
+        let n = leaves[i].path.len()
+        if !path.starts_with(leaves[i].path) || n < longest { continue }
+        if path.len() == n || path.byte(n) == '.' || path.byte(n) == '[' {
+            best = .Some(i)
+            longest = n
+        }
+    }
+    let .Some(i) = best else { return .None }
+    let start = if longest < path.len() && path.byte(longest) == '.' { longest + 1 } else { longest }
+    .Some((i, path[start..path.len()].clone()))
+}
+
+priv const NO_ROW: u64 = std.u64.MAX
+
+priv fn path_ends(path: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 1..path.len() { if path.byte(k) == '.' || path.byte(k) == '[' { out.push(k) } }
+    out.reverse()
+    out
+}
+priv fn path_inside(path: str, end: u64) -> str { path[(if path.byte(end) == '.' { end + 1 } else { end })..path.len()].clone() }
+
+pub fn read<W: bitey.Saved>(w: W, path: str, row: Option<u64>) -> Option<str> {
+    let i = row ?? NO_ROW
+    if bitey.Saved.read(w, path, i) is .Some(text) { return .Some(text.clone()) }
+    for end in path_ends(path) {
+        let leaf = path[0..end].clone()
+        let .Some(text) = bitey.Saved.read(w, leaf, i) else { continue }
+        let .Ok(whole) = (try std.json.Value.parse(text)) else { return .None }
+        let .Some(found) = bitey.json_at(whole, path_inside(path, end)) else { return .None }
+        return .Some(found.encode())
+    }
+    .None
+}
+
+pub fn write<W: bitey.Saved>(mut w: W, path: str, row: Option<u64>, text: str) -> bool {
+    let i = row ?? NO_ROW
+    if bitey.Saved.write(mut w, path, i, text) { return true }
+    for end in path_ends(path) {
+        let leaf = path[0..end].clone()
+        let .Some(old) = bitey.Saved.read(w, leaf, i) else { continue }
+        let (.Ok(whole), .Ok(new)) = (try std.json.Value.parse(old), try std.json.Value.parse(text)) else { return false }
+        let rest = path_inside(path, end)
+        let .Some(bare) = bitey.json_placed(whole, rest, .Null) else { return false }
+        let .Some(changed) = bitey.json_placed(bare, rest, new) else { return false }
+        if !bitey.Saved.write(mut w, leaf, i, changed.encode()) { return false }
+        if new.is_null() || bitey.read(w, path, row).is_some() { return true }
+        let _ = bitey.Saved.write(mut w, leaf, i, old)
+        return false
+    }
+    false
+}
+
+pub fn patch<W: bitey.Saved>(mut w: W, path: str, row: Option<u64>, text: str) -> bool {
+    let .Ok(change) = (try std.json.Value.parse(text)) else { return false }
+    let old = std.json.Value.parse(bitey.read(w, path, row) ?? "null") ?? std.json.Value.Null
+    bitey.write(mut w, path, row, bitey.json_merged(old, change).encode())
+}
+
+pub fn remove<W: bitey.Saved>(mut w: W, path: str, row: Option<u64>) -> bool { bitey.Saved.remove(mut w, path, row ?? NO_ROW) }
+
+pub fn send<W: bitey.Saved>(mut w: W, path: str, text: str) -> bool { bitey.Saved.send(mut w, path, text) }

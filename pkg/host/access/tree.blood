@@ -1,0 +1,195 @@
+namespace bitey.host
+
+priv const IS_FOCUSABLE: u64 = 1
+priv const IS_OFF: u64 = 4
+priv const IS_UNSEEN: u64 = 8
+priv const IS_CHOSEN: u64 = 16
+priv const CAN_CHECK: u64 = 32
+priv const IS_CHECKED: u64 = 64
+priv const CAN_OPEN: u64 = 128
+priv const IS_OPEN: u64 = 256
+priv const IS_FIXED: u64 = 512
+priv const IS_SECRET: u64 = 1024
+priv const IS_MODAL: u64 = 2048
+priv const IS_UPRIGHT: u64 = 8192
+priv const HAS_RANGE: u64 = 16384
+priv const CAN_PRESS: u64 = 32768
+
+priv const TREE_HEAD: u64 = 4
+priv const TREE_ROW: u64 = 26
+
+priv const NODE_ID: u64 = 0
+priv const NODE_ROLE: u64 = 1
+priv const NODE_STATE: u64 = 2
+priv const NODE_PARENT: u64 = 3
+priv const NODE_NEXT: u64 = 4
+priv const NODE_LAST: u64 = 5
+priv const NODE_X: u64 = 6
+priv const NODE_Y: u64 = 7
+priv const NODE_WIDE: u64 = 8
+priv const NODE_HIGH: u64 = 9
+priv const NODE_LEAST: u64 = 10
+priv const NODE_MOST: u64 = 11
+priv const NODE_NOW: u64 = 12
+priv const NODE_STEP: u64 = 13
+priv const NODE_PICKED_FROM: u64 = 14
+priv const NODE_PICKED_TO: u64 = 15
+priv const NODE_LEVEL: u64 = 16
+priv const NODE_NTH: u64 = 17
+priv const NODE_COUNT: u64 = 18
+priv const NODE_NAME: u64 = 19
+priv const NODE_VALUE: u64 = 21
+priv const NODE_ABOUT: u64 = 23
+priv const NODE_OBJECT: u64 = 25
+
+priv const NATIVE_ROLES: [bitey.Role; 36] = [
+    .Group, .Text, .Heading, .Button, .Link, .Checkbox, .Toggle, .Radio, .Field, .Area, .Number, .Slider,
+    .Progress, .Dropdown, .Picture, .Tab, .Tabs, .Menu, .MenuItem, .MenuCheck, .List, .ListItem, .Tree, .TreeItem,
+    .Table, .Row, .Cell, .Header, .Dialog, .Popup, .Notice, .Tooltip, .Splitter, .Scroll, .Chart, .Window,
+]
+
+@derive(Copy) pub struct NodeRow { tree: u64, place: u64, w: [u64; 26] }
+
+priv fn native_role(r: bitey.Role) -> u64 {
+    for i in 0..NATIVE_ROLES.len() { if NATIVE_ROLES[i] == r { return i } }
+    0
+}
+
+priv fn native_state(n: bitey.AccessNode) -> u64 {
+    let s = n.state
+    let out: u64 = 0
+    if s.focusable { out |= IS_FOCUSABLE }
+    if s.off { out |= IS_OFF }
+    if s.unseen { out |= IS_UNSEEN }
+    if s.chosen { out |= IS_CHOSEN }
+    if s.checked is .Some(on) { out |= if on { CAN_CHECK | IS_CHECKED } else { CAN_CHECK } }
+    if s.open is .Some(open) { out |= if open { CAN_OPEN | IS_OPEN } else { CAN_OPEN } }
+    if s.read_only { out |= IS_FIXED }
+    if s.secret { out |= IS_SECRET }
+    if s.modal { out |= IS_MODAL }
+    if s.upright { out |= IS_UPRIGHT }
+    if n.range is .Some(_) { out |= HAS_RANGE }
+    if access_actions(n).len() > 1 { out |= CAN_PRESS }
+    out
+}
+
+priv fn units_to(text: str, bytes: u32) -> u64 {
+    let end = text.floor_char_boundary(std.num.min(bytes.to_u64(), text.len()))
+    std.utf16.utf8_to_utf16(text[0..end]).len()
+}
+
+priv fn put_row_text(mut row: [u64; 26], slot: u64, mut texts: Vec<u16>, head: u64, text: str) {
+    let from = texts.len()
+    std.utf16.utf8_to_utf16_into(text, mut texts)
+    row[slot] = head + from * 2
+    row[slot + 1] = texts.len() - from
+    texts.push(0)
+}
+
+priv fn native_tree(w: AccessWindow, objects: [u64]) -> u64 needs { bitey.host.c.C } {
+    let count = w.nodes.len()
+    let next: Vec<u64> = Vec.filled(count, 0)
+    let last: Vec<u64> = Vec.filled(count, 0)
+    for i in 0..count {
+        let up = w.nodes[i].parent.to_u64()
+        if up >= i { continue }
+        let before = last[up]
+        if before > 0 { next[before - 1] = i + 1 }
+        last[up] = i + 1
+    }
+    let head = (TREE_HEAD + count * TREE_ROW) * 8
+    let texts: Vec<u16> = []
+    let words: Vec<u64> = Vec.with_capacity(TREE_HEAD + count * TREE_ROW)
+    words.push(count)
+    words.push(w.focus)
+    words.push(w.units.to_f64().to_bits())
+    words.push(0)
+    for i in 0..count {
+        let n: view bitey.AccessNode = w.nodes[i]
+        let up = n.parent.to_u64()
+        let r = n.range ?? bitey.AccessRange {}
+        let c = n.caret ?? bitey.AccessCaret {}
+        let row: [u64; 26] = [0; 26]
+        row[NODE_ID] = n.id
+        row[NODE_ROLE] = native_role(n.role)
+        row[NODE_STATE] = native_state(n)
+        row[NODE_PARENT] = if up < i { up + 1 } else { 0 }
+        row[NODE_NEXT] = next[i]
+        row[NODE_LAST] = last[i]
+        row[NODE_X] = n.at.min.x.to_f64().to_bits()
+        row[NODE_Y] = n.at.min.y.to_f64().to_bits()
+        row[NODE_WIDE] = (n.at.max.x - n.at.min.x).to_f64().to_bits()
+        row[NODE_HIGH] = (n.at.max.y - n.at.min.y).to_f64().to_bits()
+        row[NODE_LEAST] = r.from.to_bits()
+        row[NODE_MOST] = r.to.to_bits()
+        row[NODE_NOW] = r.now.to_bits()
+        row[NODE_STEP] = r.step.to_bits()
+        row[NODE_PICKED_FROM] = units_to(n.value, c.from)
+        row[NODE_PICKED_TO] = units_to(n.value, c.to)
+        row[NODE_LEVEL] = n.level.to_u64()
+        row[NODE_NTH] = n.place.to_u64()
+        row[NODE_COUNT] = n.count.to_u64()
+        put_row_text(mut row, NODE_NAME, mut texts, head, n.name)
+        put_row_text(mut row, NODE_VALUE, mut texts, head, n.value)
+        put_row_text(mut row, NODE_ABOUT, mut texts, head, n.about)
+        row[NODE_OBJECT] = if i < objects.len() { objects[i] } else { 0 }
+        for word in row { words.push(word) }
+    }
+    let at = bitey.host.c.reserve(head + texts.len() * 2)
+    if at == 0 { return 0 }
+    bitey.host.c.put_words(at, words)
+    bitey.host.c.put_units(at + head, texts)
+    at
+}
+
+priv fn tree_count(tree: u64) -> u64 needs { bitey.host.c.C } { if tree == 0 { 0 } else { bitey.host.c.word(tree) } }
+priv fn tree_focus(tree: u64) -> u64 needs { bitey.host.c.C } { if tree == 0 { 0 } else { bitey.host.c.word(tree + 8) } }
+priv fn tree_units(tree: u64) -> f64 needs { bitey.host.c.C } {
+    let units = if tree == 0 { 0.0 } else { f64.from_bits(bitey.host.c.word(tree + 16)) }
+    if units > 0.0 { units } else { 1.0 }
+}
+priv fn tree_id(tree: u64, place: u64) -> u64 needs { bitey.host.c.C } { bitey.host.c.word(tree + (TREE_HEAD + place * TREE_ROW) * 8) }
+
+priv fn tree_row(tree: u64, place: u64) -> Option<NodeRow> needs { bitey.host.c.C } {
+    if place >= tree_count(tree) { return .None }
+    let w: [u64; 26] = [0; 26]
+    bitey.host.c.read_words(mut w, tree + (TREE_HEAD + place * TREE_ROW) * 8)
+    .Some(NodeRow { tree, place, w })
+}
+
+priv fn tree_find(tree: u64, id: u64) -> Option<NodeRow> needs { bitey.host.c.C } {
+    for i in 0..tree_count(tree) { if tree_id(tree, i) == id { return tree_row(tree, i) } }
+    .None
+}
+
+fn NodeRow.id(n: NodeRow) -> u64 { n.w[NODE_ID] }
+fn NodeRow.role(n: NodeRow) -> bitey.Role { NATIVE_ROLES[n.w[NODE_ROLE]] }
+fn NodeRow.has(n: NodeRow, bits: u64) -> bool { n.w[NODE_STATE] & bits != 0 }
+fn NodeRow.parent(n: NodeRow) -> u64 { n.w[NODE_PARENT] }
+fn NodeRow.next(n: NodeRow) -> u64 { n.w[NODE_NEXT] }
+fn NodeRow.last(n: NodeRow) -> u64 { n.w[NODE_LAST] }
+fn NodeRow.real(n: NodeRow, k: u64) -> f64 { f64.from_bits(n.w[k]) }
+fn NodeRow.x(n: NodeRow) -> f64 { n.real(NODE_X) }
+fn NodeRow.y(n: NodeRow) -> f64 { n.real(NODE_Y) }
+fn NodeRow.wide(n: NodeRow) -> f64 { n.real(NODE_WIDE) }
+fn NodeRow.high(n: NodeRow) -> f64 { n.real(NODE_HIGH) }
+fn NodeRow.least(n: NodeRow) -> f64 { n.real(NODE_LEAST) }
+fn NodeRow.most(n: NodeRow) -> f64 { n.real(NODE_MOST) }
+fn NodeRow.now(n: NodeRow) -> f64 { n.real(NODE_NOW) }
+fn NodeRow.step(n: NodeRow) -> f64 { n.real(NODE_STEP) }
+fn NodeRow.picked_from(n: NodeRow) -> u64 { n.w[NODE_PICKED_FROM] }
+fn NodeRow.picked_to(n: NodeRow) -> u64 { n.w[NODE_PICKED_TO] }
+fn NodeRow.level(n: NodeRow) -> u64 { n.w[NODE_LEVEL] }
+fn NodeRow.nth(n: NodeRow) -> u64 { n.w[NODE_NTH] }
+fn NodeRow.count(n: NodeRow) -> u64 { n.w[NODE_COUNT] }
+fn NodeRow.name_at(n: NodeRow) -> u64 { n.tree + n.w[NODE_NAME] }
+fn NodeRow.name_size(n: NodeRow) -> u64 { n.w[NODE_NAME + 1] }
+fn NodeRow.value_at(n: NodeRow) -> u64 { n.tree + n.w[NODE_VALUE] }
+fn NodeRow.value_size(n: NodeRow) -> u64 { n.w[NODE_VALUE + 1] }
+fn NodeRow.about_at(n: NodeRow) -> u64 { n.tree + n.w[NODE_ABOUT] }
+fn NodeRow.about_size(n: NodeRow) -> u64 { n.w[NODE_ABOUT + 1] }
+fn NodeRow.object(n: NodeRow) -> u64 { n.w[NODE_OBJECT] }
+fn NodeRow.edits(n: NodeRow) -> bool { n.role() is .Field | .Area }
+fn NodeRow.holds(n: NodeRow, x: f64, y: f64) -> bool {
+    !n.has(IS_UNSEEN) && x >= n.x() && x < n.x() + n.wide() && y >= n.y() && y < n.y() + n.high()
+}

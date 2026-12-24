@@ -1,0 +1,204 @@
+namespace bitey
+
+pub fn json_merged(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = over else { return over.clone() }
+    if !json_blends(base, over) { return over.clone() }
+    let .Object { keys: old_keys, values: old_values } = base else { return over.clone() }
+    let at = Map.new<str, u64>()
+    for i in 0..keys.len() { at.insert(keys[i].clone(), i) }
+    let out = std.json.object()
+    for i in 0..old_keys.len() {
+        if at.remove(old_keys[i]) is .Some(k) {
+            out.push(old_keys[i], bitey.json_merged(old_values[i], values[k]))
+        } else {
+            out.push(old_keys[i], old_values[i])
+        }
+    }
+    for i in 0..keys.len() { if at.contains(keys[i]) { out.push(keys[i], values[i]) } }
+    (move out).finish()
+}
+
+priv fn json_without_removed(kept: std.json.Value, before: std.json.Value, now: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = kept else { return kept.clone() }
+    if !before.is_object() || !now.is_object() { return kept.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let .Some(was) = before.get_view(keys[i]) else {
+            out.push(keys[i], values[i])
+            continue
+        }
+        if now.get_view(keys[i]) is .Some(is_now) { out.push(keys[i], json_without_removed(values[i], was, is_now)) }
+    }
+    (move out).finish()
+}
+
+priv const GONE: str = "(removed)"
+priv fn json_missing(plain: std.json.Value, now: std.json.Value, path: Vec<str>, mut out: Vec<Vec<str>>) {
+    let .Object { keys, values } = plain else { return }
+    if !json_blends(plain, now) { return }
+    for i in 0..keys.len() {
+        let deeper = path.clone()
+        deeper.push(keys[i].clone())
+        if now.get_view(keys[i]) is .Some(there) { json_missing(values[i], there, deeper, mut out) } else { out.push(move deeper) }
+    }
+}
+priv fn json_dropped(root: std.json.Value, path: Vec<str>, depth: u64) -> std.json.Value {
+    let .Object { keys, values } = root else { return root.clone() }
+    if depth >= path.len() { return root.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys[i] != path[depth] {
+            out.push(keys[i], values[i])
+            continue
+        }
+        if depth + 1 < path.len() { out.push(keys[i], json_dropped(values[i], path, depth + 1)) }
+    }
+    (move out).finish()
+}
+priv fn json_gone(root: std.json.Value) -> (std.json.Value, Vec<Vec<str>>) {
+    let .Some(told) = root.get_view(GONE) else { return (root.clone(), []) }
+    let read: Option<Vec<Vec<str>>> = try std.json.decode<Vec<Vec<str>>>(told.encode())
+    (json_dropped(root, [GONE.clone()], 0), read ?? [])
+}
+priv fn json_with_gone(root: std.json.Value, gone: Vec<Vec<str>>) -> std.json.Value {
+    let .Object { keys, values } = root else { return root.clone() }
+    if gone.len() == 0 { return root.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys[i], values[i]) }
+    out.push(GONE, std.json.Value.parse(std.json.encode<Vec<Vec<str>>>(gone)) ?? std.json.Value.Null)
+    (move out).finish()
+}
+
+priv fn json_blends(base: std.json.Value, over: std.json.Value) -> bool {
+    let .Object { keys, .. } = over else { return false }
+    let .Object { keys: old_keys, .. } = base else { return false }
+    if keys.len() != 1 || old_keys.len() != 1 { return true }
+    keys[0] == old_keys[0] || !json_is_variant(keys[0]) || !json_is_variant(old_keys[0])
+}
+priv fn json_is_variant(key: str) -> bool { key.len() > 0 && key.byte(0) >= 'A' && key.byte(0) <= 'Z' }
+
+pub fn json_at(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.len() == 0 { return .Some(root.clone()) }
+    let (head, rest) = json_split(path)
+    match root {
+        .Object { .. } => {
+            let .Some(inner) = root.get_view(head) else { return .None }
+            bitey.json_at(inner, rest)
+        }
+        .List { .. } => {
+            let .Some(i) = json_index(head) else { return .None }
+            let .Some(inner) = root.at_view(i) else { return .None }
+            bitey.json_at(inner, rest)
+        }
+        _ => .None
+    }
+}
+
+pub fn json_placed(root: std.json.Value, path: str, value: std.json.Value) -> Option<std.json.Value> {
+    if path.len() == 0 { return .Some(bitey.json_merged(root, value)) }
+    let (head, rest) = json_split(path)
+    if root is .List { items } {
+        let .Some(k) = json_index(head) else { return .None }
+        if k > items.len() { return .None }
+        let next: Vec<std.json.Value> = [items.get(i).clone() for i in 0..items.len()]
+        let old = if k < next.len() { next[k].clone() } else { std.json.Value.Null }
+        let .Some(inner) = bitey.json_placed(old, rest, value) else { return .None }
+        if k < next.len() { next[k] = move inner } else { next.push(move inner) }
+        return .Some(json_list(next))
+    }
+    if !(root is .Object { .. }) && !root.is_null() { return .None }
+    let old = json_member(root, head)
+    let .Some(inner) = bitey.json_placed(old, rest, value) else { return .None }
+    let out = std.json.object()
+    let found = false
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == head {
+                out.push(head, inner)
+                found = true
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !found { out.push(head, inner) }
+    .Some((move out).finish())
+}
+
+pub fn json_list(items: [std.json.Value]) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for x in items { w.value<std.json.Value>(x) }
+    w.end_array()
+    std.json.Value.parse((move w).finish()) ?? std.json.Value.Null
+}
+
+pub fn json_pretty(value: std.json.Value) -> str { std.json.encode_pretty<std.json.Value>(value).concat("\n") }
+
+pub fn json_split(path: str) -> (str, str) {
+    let bytes: [u8] = path
+    let end = path.len()
+    if end > 0 && bytes[0] == '[' {
+        let close: u64 = 1
+        if end > 1 && bytes[1] == '"' {
+            if (try std.json.skip_value(bytes, mut close)) is .Err(_) { return (path.clone(), "") }
+        } else { while close < end && bytes[close] != ']' { close += 1 } }
+        if close >= end || bytes[close] != ']' { return (path.clone(), "") }
+        let inner = path[1..close].clone()
+        let head = if bytes[1] == '"' { std.json.decode<str>(inner) ?? inner } else { inner }
+        let from = if close + 1 < end && bytes[close + 1] == '.' { close + 2 } else { close + 1 }
+        return (head, path[from..end].clone())
+    }
+    for i in 0..end {
+        if bytes[i] == '.' { return (path[0..i].clone(), path[i + 1..end].clone()) }
+        if i > 0 && bytes[i] == '[' { return (path[0..i].clone(), path[i..end].clone()) }
+    }
+    (path.clone(), "")
+}
+
+pub fn json_leaves(base: std.json.Value, over: std.json.Value, prefix: str, mut out: Vec<(str, std.json.Value)>) {
+    if json_blends(base, over) && over is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let plain_key = keys[i].len() > 0 && !keys[i].contains(".") && !keys[i].contains("[")
+            let path = if !plain_key {
+                "$prefix[${std.json.encode<str>(keys[i])}]"
+            } else if prefix.len() == 0 {
+                keys[i].clone()
+            } else {
+                "$prefix.${keys[i]}"
+            }
+            let old = json_member(base, keys[i])
+            bitey.json_leaves(old, values[i], path, mut out)
+        }
+        return
+    }
+    out.push((prefix.clone(), over.clone()))
+}
+
+priv fn json_index(text: str) -> Option<u64> {
+    let i: Option<u64> = try std.num.parse_u64(text)
+    i
+}
+priv fn json_member(of: std.json.Value, key: str) -> std.json.Value {
+    let .Some(found) = of.get_view(key) else { return std.json.Value.Null }
+    found.to_owned()
+}
+
+priv fn json_without_missing(plain: std.json.Value, now: std.json.Value) -> std.json.Value {
+    let gone: Vec<Vec<str>> = []
+    json_missing(plain, now, [], mut gone)
+    let base = plain.clone()
+    for path in gone { base = json_dropped(base, path, 0) }
+    base
+}
+
+priv fn json_parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let left = path.clone()
+    while left.len() > 0 {
+        let (head, rest) = json_split(left)
+        out.push(move head)
+        left = move rest
+    }
+    out
+}

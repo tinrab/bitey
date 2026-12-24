@@ -1,0 +1,137 @@
+namespace bitey.tools
+
+@derive(Copy, std.Eq) priv enum PeerWay { Lines, Page, Stream }
+priv struct WebAsk { method: str = "", host: str = "", origin: str = "", token: str = "", length: u64 = 0, whole: bool = true }
+priv const LONGEST_HEAD: u64 = 16_384
+
+priv fn web_starts(line: [u8]) -> bool {
+    for method in ["GET ", "POST ", "OPTIONS "] {
+        if line.len() < method.len() { continue }
+        let same = for i in 0..method.len() { if line[i] != method.byte(i) { break false } } else { true }
+        if same { return true }
+    }
+    false
+}
+priv fn web_head(heard: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < heard.len() {
+        if heard[i] == '\r' && heard[i + 1] == '\n' && heard[i + 2] == '\r' && heard[i + 3] == '\n' { return .Some(i + 4) }
+        i += 1
+    }
+    .None
+}
+priv fn web_read(head: str) -> WebAsk {
+    let out = WebAsk {}
+    let first = true
+    for raw in head.lines() {
+        let line = raw.trim()
+        if first {
+            first = false
+            let words = line.split(" ")
+            out.method = words[0].clone()
+            continue
+        }
+        let colon = line.find(":") catch { NotFound { .. } => continue }
+        let name = std.text.lower(line[0..colon])
+        let value = line[colon + 1..].trim()
+        match name {
+            "host" => out.host = value.clone()
+            "origin" => out.origin = value.clone()
+            "authorization" => if value.starts_with("Bearer ") { out.token = value[7..].trim() }
+            "content-length" => {
+                out.length = std.num.parse_u64(value) ?? std.u64.MAX
+            }
+            "transfer-encoding" => out.whole = false
+            _ => {}
+        }
+    }
+    out
+}
+priv fn web_local(host: str) -> bool {
+    let end = host.find(":") catch { NotFound { .. } => host.len() }
+    let name: str = host[0..end].clone()
+    name == "127.0.0.1" || name == "localhost"
+}
+priv fn web_page(status: str, origin: str, body: str) -> str {
+    let allowed = if origin.len() > 0 {
+        "Access-Control-Allow-Origin: $origin\r\nAccess-Control-Allow-Headers: authorization, content-type\r\nVary: Origin\r\n"
+    } else {
+        ""
+    }
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\n${allowed}Cache-Control: no-store\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+priv fn web_stream(origin: str) -> str {
+    let allowed = if origin.len() > 0 { "Access-Control-Allow-Origin: $origin\r\nVary: Origin\r\n" } else { "" }
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n${allowed}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+}
+
+priv fn peer_web(mut p: Peer, mut d: Desk, options: RemoteOptions) {
+    let .Some(from) = web_head(p.heard.bytes) else {
+        if p.heard.bytes.len() > LONGEST_HEAD || p.ended {
+            peer_page(mut p, "431 Request Header Fields Too Large", "", "the head of the request never ends")
+        }
+        return
+    }
+    let head = std.text.from_utf8_slice(p.heard.bytes.view_range(0, from)) catch { std.Malformed { .. } => {
+        peer_page(mut p, "400 Bad Request", "", "the head of the request isn't text")
+        return
+    } }
+    let ask = web_read(head)
+    if !web_local(ask.host) {
+        peer_page(mut p, "403 Forbidden", "", "the port answers only as 127.0.0.1 or localhost")
+        return
+    }
+    if ask.origin.len() > 0 && !options.origins.contains(ask.origin) {
+        peer_page(mut p, "403 Forbidden", "", "pages from `${ask.origin}` may not ask; add it to `RemoteOptions.origins`")
+        return
+    }
+    if ask.method == "OPTIONS" {
+        peer_page(mut p, "204 No Content", ask.origin, "")
+        return
+    }
+    if ask.method != "POST" {
+        peer_page(mut p, "405 Method Not Allowed", ask.origin, "send a request as the body of a POST, such as {\"do\":\"help\"}")
+        return
+    }
+    if !ask.whole || ask.length > LONGEST_LINE {
+        peer_page(mut p, "413 Content Too Large", ask.origin, "the body needs a `Content-Length` of at most $LONGEST_LINE")
+        return
+    }
+    if p.heard.bytes.len() < from + ask.length {
+        if p.ended { p.gone = true }
+        return
+    }
+    if options.token.len() > 0 && !peer_same(ask.token, options.token) {
+        peer_page(mut p, "401 Unauthorized", ask.origin, "send the token as `Authorization: Bearer TOKEN`")
+        return
+    }
+    let body = p.heard.bytes.view_range(from, from + ask.length)
+    let heard = bitey.remote.Request.parse(body)
+    p.origin = ask.origin.clone()
+    p.way = if heard.request is .Ok(.Watch { .. }) || heard.request is .Ok(.Observe { .. }) { .Stream } else { .Page }
+    if p.way is .Stream { p.said.push_str(web_stream(ask.origin)) }
+    match heard.request {
+        .Ok(request) => d.asked.push(Asked { peer: p.id, id: heard.id.clone(), request: request.clone() })
+        .Err(reason) => d.refuse(p.id, heard.id, reason)
+    }
+    p.heard.clear()
+    p.known = true
+    p.served = true
+}
+priv fn peer_page(mut p: Peer, status: str, origin: str, problem: str) {
+    let body: str = if problem.len() > 0 { "{\"id\":null,\"ok\":false,\"error\":${std.json.encode<str>(problem)}}\n" } else { "" }
+    p.said.push_str(web_page(status, origin, body))
+    p.heard.clear()
+    p.closing = true
+}
+priv fn peer_reply(mut p: Peer, text: str) {
+    match p.way {
+        .Lines => p.said.push_str(text)
+        .Stream => p.said.push_str("data: $text\n")
+        .Page => {
+            if p.closing { return }
+            p.said.push_str(web_page("200 OK", p.origin, text))
+            p.closing = true
+        }
+    }
+}

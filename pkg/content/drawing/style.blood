@@ -1,0 +1,465 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq) priv enum SvgInk { None, Color, Current, Link, AroundFill, AroundStroke }
+@derive(Default) priv struct SvgPaint { priv ink: SvgInk = .None, priv color: bitey.Color = bitey.Color.BLACK, priv link: str = "" }
+
+priv struct SvgStyle {
+    priv fill: SvgPaint = SvgPaint { ink: .Color }
+    priv stroke: SvgPaint = SvgPaint {}
+    priv color: bitey.Color = bitey.Color.BLACK
+    priv fill_opacity: f32 = 1.0
+    priv stroke_opacity: f32 = 1.0
+    priv rule: bitey.FillRule = .Winding
+    priv clip_rule: bitey.FillRule = .Winding
+    priv line: bitey.Stroke = bitey.Stroke {}
+    priv font: f32 = 16.0
+    priv hidden: bool = false
+    priv opacity: f32 = 1.0
+    priv gone: bool = false
+    priv clip: str = ""
+    priv stop: bitey.Color = bitey.Color.BLACK
+    priv stop_opacity: f32 = 1.0
+    priv place: str = ""
+    priv mask: str = ""
+    priv filter: str = ""
+    priv mixing: Mixing = .Normal
+    priv isolated: bool = false
+    priv stroke_first: bool = false
+    priv plain_filter: bool = false
+    priv flood: bitey.Color = bitey.Color.BLACK
+    priv flood_opacity: f32 = 1.0
+    priv lamp: bitey.Color = bitey.Color.WHITE
+    priv shown: bool = false
+    priv marks: [str; 3] = ["", "", ""]
+    priv around_fill: SvgPaint = SvgPaint {}
+    priv around_stroke: SvgPaint = SvgPaint {}
+}
+
+@derive(Copy, std.Eq) priv enum SvgTie { Same, Under, Child, After, Later }
+@derive(Default) priv struct SvgTest {
+    priv tag: str = ""
+    priv id: str = ""
+    priv classes: Vec<str> = []
+    priv names: Vec<str> = []
+    priv values: Vec<str> = []
+    priv first: bool = false
+    priv last: bool = false
+    priv tie: SvgTie = .Same
+}
+priv struct SvgRule { priv tests: Vec<SvgTest> = [], priv weight: u32 = 0, priv names: Vec<str> = [], priv values: Vec<str> = [] }
+
+priv fn svg_link(value: str) -> str {
+    let text = value.trim()
+    if !text.starts_with("url(") { return "" }
+    let end = text.find(")") ?? text.len()
+    let inner = text[4..end].trim()
+    let out = inner.replace("\"", "").replace("'", "")
+    if out.starts_with("#") { out[1..out.len()].clone() } else { "" }
+}
+
+priv fn svg_number(text: str) -> Option<f32> {
+    let at: u64 = 0
+    let own = text.trim()
+    let .Some(v) = bitey.scan_number(own, mut at) else { return .None }
+    if at < own.len() && own.byte(at) == '%' { v /= 100.0 }
+    .Some(v.to_f32())
+}
+
+priv fn svg_length(text: str, whole: f32, font: f32) -> Option<f32> {
+    let at: u64 = 0
+    let own = text.trim()
+    let .Some(v) = bitey.scan_number(own, mut at) else { return .None }
+    let unit = own[at..own.len()].trim()
+    let k: f32 = match unit {
+        "%" => whole * 0.01
+        "pt" => 4.0 / 3.0
+        "pc" => 16.0
+        "mm" => 96.0 / 25.4
+        "cm" => 96.0 / 2.54
+        "in" => 96.0
+        "em" | "rem" => font
+        "ex" => font * 0.5
+        _ => 1.0
+    }
+    .Some(v.to_f32() * k)
+}
+
+priv fn svg_numbers(text: str, font: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for part in text.replace(",", " ").replace("\n", " ").replace("\t", " ").split(" ") {
+        if svg_length(part, 0.0, font) is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+pub fn parse_css_color(text: str) -> Option<bitey.Color> {
+    let own = text.trim()
+    if own.is_empty() { return .None }
+    if own.starts_with("#") { return try { .Some(bitey.Color.parse(own)?) } catch { std.Malformed { .. } => .None } }
+    if own == "transparent" { return .Some(bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }
+    let bytes = std.bytes.of_str(own)
+    if color.lookup_named(bytes) is .Some(x) { return .Some(bitey.Color.hex_alpha(x)) }
+    if color.parse_rgb(bytes) is .Some(x) { return .Some(bitey.Color.hex_alpha(x)) }
+    if color.parse_oklch(bytes) is .Some(x) { return .Some(bitey.Color.hex_alpha(x)) }
+    if own.starts_with("hsl") {
+        let open = (own.find("(") ?? own.len() - 1) + 1
+        let v = svg_hsl(own[open..own.len()])
+        if v.len() >= 3 { return .Some(bitey.Color.hsl(v[0], v[1], v[2]).with_alpha(if v.len() > 3 { v[3] } else { 1.0 })) }
+    }
+    .None
+}
+
+priv fn svg_hsl(text: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for part in text.replace(")", " ").replace(",", " ").replace("/", " ").split(" ") { if svg_number(part) is .Some(v) { out.push(v) } }
+    out
+}
+
+priv fn svg_paint(text: str, old: SvgPaint) -> SvgPaint {
+    let own = text.trim()
+    if own.starts_with("var(") { return svg_paint(svg_fallback(own), old) }
+    if own == "none" { return SvgPaint {} }
+    if own == "currentColor" || own == "currentcolor" { return SvgPaint { ink: .Current } }
+    if own == "context-fill" { return SvgPaint { ink: .AroundFill } }
+    if own == "context-stroke" { return SvgPaint { ink: .AroundStroke } }
+    if own.starts_with("url(") {
+        let end = own.find(")") ?? own.len() - 1
+        let rest = parse_css_color(own[end + 1..own.len()])
+        return SvgPaint { ink: .Link, link: svg_link(own), color: rest ?? bitey.Color.CLEAR }
+    }
+    if parse_css_color(own) is .Some(c) { return SvgPaint { ink: .Color, color: c } }
+    old.clone()
+}
+
+priv fn svg_fallback(text: str) -> str {
+    let end = if text.ends_with(")") { text.len() - 1 } else { text.len() }
+    let comma = text.find(",") ?? end
+    if comma >= end { "currentColor" } else { text[comma + 1..end].trim().clone() }
+}
+
+priv fn svg_color(text: str, current: bitey.Color, other: bitey.Color) -> bitey.Color {
+    if text.starts_with("var(") { return svg_color(svg_fallback(text), current, other) }
+    if text == "currentColor" || text == "currentcolor" { current } else { parse_css_color(text) ?? other }
+}
+
+priv fn svg_set(mut s: SvgStyle, name: str, given: str, up: SvgStyle, span: f32) {
+    let value = given.replace("!important", "").trim()
+    if value.is_empty() { return }
+    let same = value == "inherit"
+    match name {
+        "fill" => s.fill = if same { up.fill.clone() } else { svg_paint(value, s.fill) }
+        "stroke" => s.stroke = if same { up.stroke.clone() } else { svg_paint(value, s.stroke) }
+        "color" => s.color = svg_color(value, up.color, up.color)
+        "fill-opacity" => s.fill_opacity = bitey.saturate(svg_number(value) ?? up.fill_opacity)
+        "stroke-opacity" => s.stroke_opacity = bitey.saturate(svg_number(value) ?? up.stroke_opacity)
+        "fill-rule" => s.rule = if value == "evenodd" { .EvenOdd } else { .Winding }
+        "clip-rule" => s.clip_rule = if value == "evenodd" { .EvenOdd } else { .Winding }
+        "stroke-width" => s.line.width = svg_length(value, span, s.font) ?? up.line.width
+        "stroke-linejoin" => s.line.join = if value == "round" { .Round } else if value == "bevel" { .Bevel } else { .Miter }
+        "stroke-linecap" => s.line.cap = if value == "round" { .Round } else if value == "square" { .Square } else { .Butt }
+        "stroke-miterlimit" => s.line.miter_limit = svg_number(value) ?? up.line.miter_limit
+        "stroke-dasharray" => s.line.dashes = if value == "none" { [] } else { svg_numbers(value, s.font) }
+        "stroke-dashoffset" => s.line.phase = svg_length(value, span, s.font) ?? 0.0
+        "font-size" => s.font = svg_length(value, up.font, up.font) ?? up.font
+        "visibility" => s.hidden = value == "hidden" || value == "collapse"
+        "display" => s.gone = value == "none"
+        "opacity" => s.opacity = bitey.saturate(svg_number(value) ?? 1.0)
+        "clip-path" => s.clip = svg_link(value)
+        "stop-color" => s.stop = svg_color(value, s.color, bitey.Color.BLACK)
+        "stop-opacity" => s.stop_opacity = bitey.saturate(svg_number(value) ?? 1.0)
+        "transform" => s.place = value.clone()
+        "mask" => s.mask = svg_link(value)
+        "filter" => s.filter = value.clone()
+        "mix-blend-mode" => s.mixing = svg_mixing(value)
+        "isolation" => s.isolated = value == "isolate"
+        "paint-order" => s.stroke_first = svg_stroke_first(value)
+        "color-interpolation-filters" => s.plain_filter = if same { up.plain_filter } else { value == "sRGB" }
+        "flood-color" => s.flood = svg_color(value, s.color, bitey.Color.BLACK)
+        "flood-opacity" => s.flood_opacity = bitey.saturate(svg_number(value) ?? 1.0)
+        "lighting-color" => s.lamp = svg_color(value, s.color, bitey.Color.WHITE)
+        "overflow" => s.shown = value == "visible" || value == "auto"
+        "marker" => for k in 0u64..3 { s.marks[k] = svg_link(value) }
+        "marker-start" => s.marks[0] = svg_link(value)
+        "marker-mid" => s.marks[1] = svg_link(value)
+        "marker-end" => s.marks[2] = svg_link(value)
+        _ => {}
+    }
+}
+
+priv fn svg_declarations(text: str, mut names: Vec<str>, mut values: Vec<str>) {
+    for part in text.split(";") {
+        let at = part.find(":") ?? 0
+        if at == 0 { continue }
+        names.push(part[0..at].trim())
+        values.push(part[at + 1..part.len()].trim())
+    }
+}
+
+priv fn svg_mixing(name: str) -> Mixing {
+    match name {
+        "multiply" => .Multiply
+        "screen" => .Screen
+        "overlay" => .Overlay
+        "darken" => .Darken
+        "lighten" => .Lighten
+        "color-dodge" => .Dodge
+        "color-burn" => .Burn
+        "hard-light" => .HardLight
+        "soft-light" => .SoftLight
+        "difference" => .Difference
+        "exclusion" => .Exclusion
+        "hue" => .Hue
+        "saturation" => .Saturation
+        "color" => .Color
+        "luminosity" => .Luminosity
+        _ => .Normal
+    }
+}
+
+priv fn svg_stroke_first(value: str) -> bool {
+    let fill = value.find("fill") ?? value.len()
+    let stroke = value.find("stroke") ?? value.len()
+    stroke < fill
+}
+
+priv fn svg_word(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c >= 0x80
+}
+
+priv fn svg_name(text: str, mut at: u64) -> str {
+    let from = at
+    while at < text.len() && svg_word(text.byte(at)) { at += 1 }
+    text[from..at].clone()
+}
+
+priv fn svg_selector(text: str) -> Option<SvgRule> {
+    let own = text.trim().clone()
+    if own.is_empty() { return .None }
+    let rule = SvgRule {}
+    let need = SvgTest {}
+    let at: u64 = 0
+    while at < own.len() {
+        let c = own.byte(at)
+        match c {
+            '.' | '#' => {
+                at += 1
+                let name = svg_name(own, mut at)
+                if name.is_empty() { return .None }
+                if c == '.' { need.classes.push(name) } else { need.id = name }
+                rule.weight += if c == '.' { 1000 } else { 1_000_000 }
+            }
+            '*' => at += 1
+            '[' => {
+                let end = own.find_from("]", at) ?? own.len()
+                if end >= own.len() { return .None }
+                let inner = own[at + 1..end].clone()
+                let equal = inner.find("=") ?? inner.len()
+                let name = inner[0..equal].trim().clone()
+                if name.is_empty() || !svg_word(name.byte(name.len() - 1)) { return .None }
+                need.names.push(name)
+                let value = ""
+                if equal < inner.len() {
+                    let raw = inner[equal + 1..inner.len()].clone()
+                    value = raw.replace("\"", "").replace("'", "")
+                }
+                need.values.push(value.trim().clone())
+                rule.weight += 1000
+                at = end + 1
+            }
+            ':' => {
+                at += 1
+                match svg_name(own, mut at) {
+                    "first-child" => need.first = true
+                    "last-child" => need.last = true
+                    _ => return .None
+                }
+                rule.weight += 1000
+            }
+            ' ' | '\n' | '\t' | '\r' | '>' | '+' | '~' => {
+                let tie: SvgTie = .Under
+                while at < own.len() && (own.byte(at) <= ' ' || own.byte(at) == '>' || own.byte(at) == '+' || own.byte(at) == '~') {
+                    match own.byte(at) {
+                        '>' => tie = .Child
+                        '+' => tie = .After
+                        '~' => tie = .Later
+                        _ => {}
+                    }
+                    at += 1
+                }
+                rule.tests.push(std.mem.take(mut need))
+                need.tie = tie
+            }
+            _ => {
+                let name = svg_name(own, mut at)
+                if name.is_empty() { return .None }
+                need.tag = name
+                rule.weight += 1
+            }
+        }
+    }
+    rule.tests.push(need)
+    .Some(rule)
+}
+
+priv fn svg_uncommented(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("/*", at) ?? text.len()
+        out.push(text[at..open])
+        if open >= text.len() { break }
+        at = (text.find_from("*/", open + 2) ?? text.len() - 2) + 2
+    }
+    out
+}
+
+priv fn svg_sheet(text: str, mut rules: Vec<SvgRule>, mut problems: Vec<str>) {
+    let plain = svg_uncommented(text)
+    for block in plain.split("}") {
+        let at = block.find("{") ?? block.len()
+        if at == block.len() { continue }
+        let names: Vec<str> = []
+        let values: Vec<str> = []
+        svg_declarations(block[at + 1..block.len()], mut names, mut values)
+        let heads = block[0..at].clone()
+        for one in heads.split(",") {
+            if svg_selector(one) is .Some(rule) {
+                let made = rule.clone()
+                made.names = names.clone()
+                made.values = values.clone()
+                rules.push(move made)
+            } else {
+                svg_problem(mut problems, "the css selector ${one.trim()} isn't supported")
+            }
+        }
+    }
+    rules.sort_by { a, b => a.weight.cmp(b.weight) }
+}
+
+priv fn svg_problem(mut problems: Vec<str>, text: str) {
+    if !problems.contains(text) && problems.len() < 64 { problems.push(text.clone()) }
+}
+
+priv fn svg_fits(need: SvgTest, nodes: [XmlNode], i: u64) -> bool {
+    if i == 0 { return false }
+    if !need.tag.is_empty() && need.tag != nodes[i].tag { return false }
+    if !need.id.is_empty() && need.id != svg_value(nodes[i], "id") { return false }
+    for k in 0..need.names.len() {
+        if !svg_has(nodes[i], need.names[k]) { return false }
+        if !need.values[k].is_empty() && svg_value(nodes[i], need.names[k]) != need.values[k] { return false }
+    }
+    let up = nodes[i].up
+    if need.first && nodes[up].kids[0] != i { return false }
+    if need.last && nodes[up].kids[nodes[up].kids.len() - 1] != i { return false }
+    if need.classes.is_empty() { return true }
+    let own = svg_value(nodes[i], "class")
+    let all = own.split(" ")
+    for c in need.classes { if !all.contains(c) { return false } }
+    true
+}
+
+priv fn svg_older(nodes: [XmlNode], i: u64) -> u64 {
+    let last: u64 = 0
+    for k in nodes[nodes[i].up].kids {
+        if k == i { return last }
+        last = k
+    }
+    0
+}
+
+priv fn svg_matches(rule: SvgRule, nodes: [XmlNode], i: u64) -> bool {
+    let k = rule.tests.len() - 1
+    if !svg_fits(rule.tests[k], nodes, i) { return false }
+    let here = i
+    while k > 0 {
+        let tie = rule.tests[k].tie
+        k -= 1
+        loop {
+            here = if tie == .Child || tie == .Under { nodes[here].up } else { svg_older(nodes, here) }
+            if here == 0 { return false }
+            if svg_fits(rule.tests[k], nodes, here) { break }
+            if tie == .Child || tie == .After { return false }
+        }
+    }
+    true
+}
+
+priv fn svg_styled(nodes: [XmlNode], i: u64, rules: [SvgRule], up: SvgStyle, span: f32) -> SvgStyle {
+    let n: view XmlNode = nodes[i]
+    let s = up.clone()
+    s.opacity = 1.0
+    s.gone = false
+    s.clip = ""
+    s.place = ""
+    s.stop = bitey.Color.BLACK
+    s.stop_opacity = 1.0
+    s.mask = ""
+    s.filter = ""
+    s.mixing = .Normal
+    s.isolated = false
+    s.shown = false
+    s.flood = bitey.Color.BLACK
+    s.flood_opacity = 1.0
+    s.lamp = bitey.Color.WHITE
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    for k in 0..n.names.len() {
+        names.push(n.names[k].clone())
+        values.push(n.values[k].clone())
+    }
+    for r in rules {
+        if !svg_matches(r, nodes, i) { continue }
+        for k in 0..r.names.len() {
+            names.push(r.names[k].clone())
+            values.push(r.values[k].clone())
+        }
+    }
+    if svg_has(n, "style") { svg_declarations(svg_value(n, "style"), mut names, mut values) }
+    for early in [true, false] {
+        for k in 0..names.len() {
+            let first = names[k] == "color" || names[k] == "font-size"
+            if first == early { svg_set(mut s, names[k], values[k], up, span) }
+        }
+    }
+    s
+}
+
+priv fn parse_svg_transform(text: str) -> bitey.Affine2 {
+    let out = bitey.Affine2 {}
+    let at: u64 = 0
+    while at < text.len() {
+        let open = text.find_from("(", at) ?? text.len()
+        if open >= text.len() { break }
+        let close = text.find_from(")", open) ?? text.len()
+        let head = text[at..open].clone()
+        let inner = text[open + 1..close].clone()
+        let name = head.replace(",", " ").trim().clone()
+        let v = svg_numbers(inner.replace("-", " -").replace("e -", "e-"), 16.0)
+        at = close + 1
+        if v.is_empty() { continue }
+        let x = v[0]
+        let y = if v.len() > 1 { v[1] } else { 0.0 }
+        let next: bitey.Affine2 = match name {
+            "translate" => bitey.Affine2 { at: bitey.Vec2 { x, y } }
+            "scale" => bitey.Affine2 { x: bitey.Vec2 { x }, y: bitey.Vec2 { y: if v.len() > 1 { y } else { x } } }
+            "rotate" => bitey.Affine2.around(
+                if v.len() > 2 { bitey.Vec2 { x: v[1], y: v[2] } } else { bitey.Vec2 {} },
+                bitey.Vec2 {},
+                bitey.radians(x),
+                bitey.Vec2 { x: 1.0, y: 1.0 },
+            )
+            "skewX" => bitey.Affine2 { y: bitey.Vec2 { x: bitey.radians(x).tan(), y: 1.0 } }
+            "skewY" => bitey.Affine2 { x: bitey.Vec2 { x: 1.0, y: bitey.radians(x).tan() } }
+            "matrix" => if v.len() < 6 { bitey.Affine2 {} } else {
+                bitey.Affine2 {
+                    x: bitey.Vec2 { x: v[0], y: v[1] }
+                    y: bitey.Vec2 { x: v[2], y: v[3] }
+                    at: bitey.Vec2 { x: v[4], y: v[5] }
+                }
+            }
+            _ => bitey.Affine2 {}
+        }
+        out = out.mul(next)
+    }
+    out
+}

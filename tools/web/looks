@@ -1,0 +1,293 @@
+#!/usr/bin/env -S uv run --no-project python
+import argparse
+import base64
+import functools
+import html
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+import pages
+
+root = Path(__file__).resolve().parents[2]
+build = Path(os.environ.get("BITEY_BUILD", root / "build")) / "web"
+blood = os.environ.get("BLOOD", "blood")
+FLAGS = [
+    "--headless=new", "--ozone-platform=headless", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+    "--disable-component-update", "--disable-sync", "--disable-extensions", "--mute-audio", "--password-store=basic", "--use-mock-keychain",
+    "--hide-scrollbars", "--enable-unsafe-webgpu", "--enable-unsafe-swiftshader", "--use-webgpu-adapter=swiftshader",
+    "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-angle=vulkan", "--ignore-gpu-blocklist", "--remote-debugging-pipe",
+]
+STATE = """(() => {
+  const p = window.bitey;
+  if (!p) return null;
+  const shown = [...document.querySelectorAll("#lines span")].map((s) => s.textContent).join("");
+  return { over: !!p.over, failed: p.failed ? String(p.failed.message ?? p.failed) : "", frames: p.frames, code: p.code ?? 0, notes: [...(p.gpu?.notes ?? [])], lines: shown };
+})()"""
+PICTURE = """(() => {
+  const held = window.bitey?.files?.held;
+  const [name] = [...(held ?? [])].find(([k, f]) => k.startsWith("/kept/pictures/") && k.endsWith(".png") && f.modified >= performance.timeOrigin) ?? [];
+  if (!name) return "";
+  const parts = [];
+  const { bytes } = held.get(name);
+  for (let k = 0; k < bytes.length; k += 32768) parts.push(String.fromCharCode(...bytes.subarray(k, k + 32768)));
+  return btoa(parts.join(""));
+})()"""
+DIFFERENCE = """async (one, two) => {
+  const pixels = async (text) => {
+    const picture = await createImageBitmap(await (await fetch("data:image/png;base64," + text)).blob());
+    const context = new OffscreenCanvas(picture.width, picture.height).getContext("2d");
+    context.drawImage(picture, 0, 0);
+    return context.getImageData(0, 0, picture.width, picture.height);
+  };
+  const [a, b] = [await pixels(one), await pixels(two)];
+  if (a.width !== b.width || a.height !== b.height) return { sizes: `${a.width}x${a.height} and ${b.width}x${b.height}` };
+  let [sum, far] = [0, 0];
+  for (let k = 0; k < a.data.length; k += 4) {
+    const most = Math.max(...[0, 1, 2].map((c) => Math.abs(a.data[k + c] - b.data[k + c])));
+    sum += most;
+    if (most > 24) far += 1;
+  }
+  const count = a.data.length / 4;
+  return { mean: sum / count, far: (100 * far) / count };
+}"""
+
+
+class Browser:
+    def __init__(self, program, home):
+        near_in, self.out = os.pipe()
+        self.into, near_out = os.pipe()
+        environment = {"PATH": os.environ.get("PATH", ""), "HOME": home, "XDG_RUNTIME_DIR": home, "DBUS_SESSION_BUS_ADDRESS": "disabled:"}
+        environment["VK_DRIVER_FILES"] = os.environ.get("BITEY_SOFTWARE_VULKAN", "")
+
+        def doors():
+            one, two = os.dup(near_in), os.dup(near_out)
+            os.dup2(one, 3)
+            os.dup2(two, 4)
+
+        self.process = subprocess.Popen(
+            [program, *FLAGS, f"--window-size={asked.size}", f"--user-data-dir={home}/profile", "about:blank"],
+            env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=doors, close_fds=False,
+        )
+        os.close(near_in)
+        os.close(near_out)
+        self.last = 0
+        self.answers = {}
+        self.heard = []
+        self.news = threading.Condition()
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        rest = b""
+        while chunk := os.read(self.into, 1 << 20):
+            *whole, rest = (rest + chunk).split(b"\0")
+            with self.news:
+                for one in map(json.loads, whole):
+                    if "id" in one:
+                        self.answers[one["id"]] = one
+                    else:
+                        self.heard.append(one)
+                self.news.notify_all()
+
+    def ask(self, method, session=None, limit=60, **params):
+        self.last += 1
+        mine = self.last
+        message = {"id": mine, "method": method, "params": params}
+        if session:
+            message["sessionId"] = session
+        data = json.dumps(message).encode() + b"\0"
+        while data:
+            data = data[os.write(self.out, data):]
+        with self.news:
+            if not self.news.wait_for(lambda: mine in self.answers, limit):
+                raise TimeoutError(f"the browser doesn't answer {method}")
+            answer = self.answers.pop(mine)
+        if "error" in answer:
+            raise RuntimeError(answer["error"]["message"])
+        return answer["result"]
+
+    def value(self, session, expression, limit=60):
+        answer = self.ask("Runtime.evaluate", session, limit, expression=expression, awaitPromise=True, returnByValue=True)
+        return answer["result"].get("value")
+
+    def page(self, address):
+        target = self.ask("Target.createTarget", url="about:blank")["targetId"]
+        session = self.ask("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        for domain in ("Runtime.enable", "Log.enable", "Page.enable"):
+            self.ask(domain, session)
+        self.ask("Page.navigate", session, url=address)
+        return target, session
+
+    def said(self, session):
+        lines = []
+        with self.news:
+            mine, self.heard = [h for h in self.heard if h.get("sessionId") == session], [h for h in self.heard if h.get("sessionId") != session]
+        for one in mine:
+            params = one["params"]
+            if one["method"] == "Runtime.exceptionThrown":
+                detail = params["exceptionDetails"]
+                lines.append(detail.get("exception", {}).get("description", detail["text"]))
+            if one["method"] == "Runtime.consoleAPICalled" and params["type"] == "error":
+                lines.append(" ".join(str(a.get("value", a.get("description", ""))) for a in params["args"]))
+            if one["method"] == "Log.entryAdded" and params["entry"]["level"] == "error" and "favicon" not in params["entry"].get("url", ""):
+                lines.append(params["entry"]["text"])
+        return lines
+
+    def close(self):
+        try:
+            self.ask("Browser.close", limit=10)
+            self.process.wait(10)
+        except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
+            self.process.kill()
+            self.process.wait()
+
+
+def chromium():
+    if given := os.environ.get("CHROMIUM"):
+        return given
+    found = subprocess.run(["nix", "build", "--no-link", "--print-out-paths", "--inputs-from", str(root), "nixpkgs#chromium"], check=True, capture_output=True, text=True)
+    for folder in found.stdout.split():
+        if (Path(folder) / "bin/chromium").exists():
+            return f"{folder}/bin/chromium"
+    sys.exit("set CHROMIUM to the path of a chromium")
+
+
+def in_page(browser, address, wanted, frames, limit, live):
+    query = [("program", wanted[0]), ("name", wanted[1])]
+    if not live:
+        query += [("arg", "picture"), ("arg", str(frames)), ("arg", "/kept/pictures/picture.png")]
+    target, session = browser.page(f"{address}/example.html?{urllib.parse.urlencode(query)}")
+    until = time.monotonic() + limit
+    state, picture = None, ""
+    while time.monotonic() < until:
+        time.sleep(0.2)
+        state = browser.value(session, STATE, limit)
+        if state and (state["over"] or (live and state["frames"] >= frames)):
+            break
+    if live:
+        picture = browser.ask("Page.captureScreenshot", session, max(limit, 60), format="png")["data"]
+    elif state and state["over"]:
+        picture = browser.value(session, PICTURE)
+    trouble = browser.said(session)
+    if not state:
+        trouble.append("the page never started")
+    elif state["failed"]:
+        trouble.append(state["failed"])
+    elif state["over"] and state["code"]:
+        trouble.append(f"the page ended with {state['code']}")
+    elif not state["over"] and not live:
+        trouble.append(f"not done after {limit:.0f} seconds and {state['frames']} frames")
+    trouble += state["notes"] if state else []
+    browser.ask("Target.closeTarget", targetId=target)
+    return base64.b64decode(picture or ""), state["lines"] if state else "", list(dict.fromkeys(trouble))
+
+
+def on_desktop(program, wanted, about, frames, file, limit):
+    rest = [str(file.parent / "desktop")] if "[folder]" in about else ["picture", str(frames), str(file)]
+    environment = {**os.environ, "VK_DRIVER_FILES": os.environ.get("BITEY_SOFTWARE_VULKAN", ""), "SDL_VIDEO_DRIVER": "offscreen", "SDL_AUDIO_DRIVER": "dummy"}
+    try:
+        ran = subprocess.run([program, *([wanted[1]] if wanted[1] else []), *rest], cwd=root, env=environment, capture_output=True, text=True, timeout=limit, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return "", [f"the desktop is not done after {limit:.0f} seconds"]
+    return ran.stdout + ran.stderr, [] if ran.returncode == 0 else [f"the desktop ended with {ran.returncode}"]
+
+
+def report(out, rows):
+    def cell(row, side):
+        picture = f'<img src="{row["key"]}.{side}.png" loading="lazy" alt="{side}" />' if row[side] else ""
+        lines = f"<pre>{html.escape(row[side + '_lines'][:6000])}</pre>" if row[side + "_lines"].strip() else ""
+        return f"<td>{picture}{lines}</td>"
+
+    body = "".join(
+        f'<tr id="{r["key"]}"><th>{html.escape(r["name"])}<small>{html.escape(r["difference"])}</small><pre class="bad">{html.escape(chr(10).join(r["trouble"])[:3000])}</pre></th>{cell(r, "web")}{cell(r, "desktop")}</tr>'
+        for r in rows
+    )
+    style = "body{background:#14171c;color:#e6e8ec;font:14px/1.5 system-ui}table{width:100%;border-collapse:collapse;table-layout:fixed}th{width:18%;text-align:left}th,td{vertical-align:top;padding:8px;border-top:1px solid #2b313b}small{display:block;font-weight:400}img{width:100%}pre{white-space:pre-wrap;font-size:12px}.bad{color:#f0a79f;font-weight:400}"
+    (out / "index.html").write_text(f'<!doctype html><html lang="en"><meta charset="utf-8" /><title>Looks</title><style>{style}</style><table><tr><th>example</th><td>browser</td><td>desktop</td></tr>{body}</table></html>')
+
+
+options = argparse.ArgumentParser(description="draw the examples of build/web/examples in a headless browser and on the desktop, both on software drivers")
+options.add_argument("names", nargs="*", help="PROGRAM or PROGRAM/EXAMPLE")
+options.add_argument("--frames", type=int, default=60)
+options.add_argument("--limit", type=float, default=120, help="seconds for one example")
+options.add_argument("--live", action="store_true", help="let the page draw to its canvas and take a picture of the page")
+options.add_argument("--no-desktop", action="store_true")
+options.add_argument("--size", default="1280,720", help="WIDTH,HEIGHT of the window, which is the size of a live picture")
+asked = options.parse_args()
+
+site = build / "examples"
+if not (site / "examples.json").exists():
+    sys.exit("run `just web-examples` first")
+groups = json.loads((site / "examples.json").read_text())
+jobs = [(g["program"], e["name"], e["about"]) for g in groups for e in g["examples"]]
+if asked.names:
+    jobs = [j for j in jobs if j[0] in asked.names or f"{j[0]}/{j[1]}" in asked.names]
+if not jobs:
+    sys.exit("no example has that name, or its program is not built")
+out = build / "looks"
+out.mkdir(parents=True, exist_ok=True)
+
+
+def earlier():
+    return json.loads((out / "looks.json").read_text()) if (out / "looks.json").exists() else {}
+
+
+known = earlier()
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(pages.Handler, directory=str(site)))
+threading.Thread(target=server.serve_forever, daemon=True).start()
+home = tempfile.mkdtemp(prefix="bitey-looks-")
+browser = Browser(chromium(), home)
+desktops = {}
+bad = 0
+try:
+    for program, name, about in jobs:
+        key = f"{program}-{name}" if name else program
+        row = {"key": key, "name": f"{program} {name}", "difference": ""}
+        try:
+            drawn, row["web_lines"], row["trouble"] = in_page(browser, f"http://localhost:{server.server_port}", (program, name), asked.frames, asked.limit, asked.live)
+        except (RuntimeError, TimeoutError) as error:
+            drawn, row["web_lines"], row["trouble"] = b"", "", [str(error)]
+            if browser.process.poll() is not None:
+                browser = Browser(chromium(), home)
+        web, desktop = out / f"{key}.web.png", out / f"{key}.desktop.png"
+        web.unlink(missing_ok=True)
+        if drawn:
+            web.write_bytes(drawn)
+        row["desktop_lines"] = known.get(key, {}).get("desktop_lines", "")
+        if not asked.no_desktop:
+            if program not in desktops:
+                desktops[program] = out / "programs" / program
+                desktops[program].parent.mkdir(exist_ok=True)
+                subprocess.run([blood, "build", f"{program}.main", "-o", str(desktops[program])], cwd=root, check=True, stdout=subprocess.DEVNULL)
+            desktop.unlink(missing_ok=True)
+            row["desktop_lines"], wrong = on_desktop(desktops[program], (program, name), about, asked.frames, desktop, asked.limit)
+            row["trouble"] += wrong
+        row["web"], row["desktop"] = web.exists(), desktop.exists()
+        if row["web"] and row["desktop"] and not asked.live:
+            target, session = browser.page("about:blank")
+            both = ",".join(json.dumps(base64.b64encode(f.read_bytes()).decode()) for f in (web, desktop))
+            apart = browser.value(session, f"({DIFFERENCE})({both})") or {}
+            browser.ask("Target.closeTarget", targetId=target)
+            row["difference"] = apart.get("sizes") or f"{apart.get('far', 0):.2f}% of the pixels differ, {apart.get('mean', 0):.2f} on average"
+        elif row["desktop"] and not row["web"]:
+            row["trouble"].append("no picture in the browser")
+        bad += bool(row["trouble"])
+        known = {**earlier(), key: row}
+        print(f"{'!!' if row['trouble'] else 'ok'} {row['name']}: {row['difference'] or 'lines' if not row['trouble'] else row['trouble'][0][:300]}", flush=True)
+        (out / "looks.json").write_text(json.dumps(known, indent=1))
+        report(out, [known[k] for k in sorted(known)])
+finally:
+    browser.close()
+    server.shutdown()
+    shutil.rmtree(home, ignore_errors=True)
+print(f"{out}/index.html")
+sys.exit(1 if bad else 0)

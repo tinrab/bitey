@@ -1,0 +1,195 @@
+namespace bitey.render
+
+pub struct Line {
+    pub from: bitey.Vec3
+    pub to: bitey.Vec3
+    pub color: bitey.Color = bitey.Color {}
+    pub layers: u32 = 1
+    pub on_top: bool = false
+    pub bias: f32 = 0.0
+    pub width: f32 = 1.5
+    pub end_color: Option<bitey.Color> = .None
+    pub end_width: Option<f32> = .None
+    pub dash: f32 = 0.0
+    pub gap: f32 = 0.0
+    pub phase: f32 = 0.0
+    pub pivot: bitey.Vec3 = bitey.Vec3 {}
+    pub flags: u32 = 0
+    pub before: i32 = 0
+    pub after: i32 = 0
+    pub speed: f32 = 0.0
+    pub order: f32 = 0.0
+    pub group: u32 = 0
+    pub arc_from: f32 = 0.0
+    pub arc_to: f32 = 0.0
+    pub steps: u32 = 0
+}
+
+@derive(Default) pub struct Lines {
+    pub all: Vec<Line> = []
+    pub pen: Pen = Pen {}
+    pub groups: Vec<LineGroup> = []
+    pub open: Vec<OpenLines> = []
+    pub now: u32 = 0
+}
+
+pub fn Lines.line(mut l: Lines, from: bitey.Vec3, to: bitey.Vec3, color: bitey.Color) { l.push(l.pen.draw(from, to, color)) }
+
+pub fn Lines.ray(mut l: Lines, ray: bitey.Ray, length: f32, color: bitey.Color) {
+    l.line(ray.origin, ray.origin.add_scaled(ray.direction, length), color)
+}
+
+pub fn Lines.path(mut l: Lines, points: [bitey.Vec3], color: bitey.Color) { line_path(mut l, points, [color], false) }
+
+pub fn Lines.ring(mut l: Lines, points: [bitey.Vec3], color: bitey.Color) { line_path(mut l, points, [color], true) }
+
+priv fn line_corners(mut l: Lines, c: [bitey.Vec3; 8], color: bitey.Color) {
+    for i in 0u64..8 {
+        for bit in 0u64..3 {
+            let j = i | (1u64 << bit)
+            if j != i { l.line(c[i], c[j], color) }
+        }
+    }
+}
+
+pub fn Lines.box(mut l: Lines, b: bitey.Aabb, color: bitey.Color) {
+    let c = [bitey.Vec3 {}; 8]
+    for i in 0u64..8 { c[i] = line_corner(b, i) }
+    line_corners(mut l, c, color)
+}
+
+priv fn line_corner(b: bitey.Aabb, i: u64) -> bitey.Vec3 {
+    bitey.Vec3 {
+        x: if i & 1 != 0 { b.max.x } else { b.min.x }
+        y: if i & 2 != 0 { b.max.y } else { b.min.y }
+        z: if i & 4 != 0 { b.max.z } else { b.min.z }
+    }
+}
+
+pub fn Lines.box_at(mut l: Lines, at: bitey.Affine3, b: bitey.Aabb, color: bitey.Color) {
+    let c = [bitey.Vec3 {}; 8]
+    for i in 0u64..8 { c[i] = at.point(line_corner(b, i)) }
+    line_corners(mut l, c, color)
+}
+
+pub fn Lines.arc(mut l: Lines, center: bitey.Vec3, x: bitey.Vec3, y: bitey.Vec3, from: f32, to: f32, color: bitey.Color) {
+    if from == to { return }
+    let line = l.pen.draw(center, x, color)
+    line.pivot = y
+    line.flags = line.flags | LINE_ARC
+    line.arc_from = from
+    line.arc_to = to
+    line.steps = l.pen.segments
+    l.push(move line)
+}
+
+priv fn line_basis(normal: bitey.Vec3) -> (bitey.Vec3, bitey.Vec3) {
+    let n = normal.normalized()
+    let helper = if n.y.abs() < 0.9 { bitey.Vec3 { y: 1.0 } } else { bitey.Vec3 { x: 1.0 } }
+    let x = helper.cross(n).normalized()
+    (x, n.cross(x))
+}
+
+pub fn Lines.circle(mut l: Lines, center: bitey.Vec3, normal: bitey.Vec3, radius: f32, color: bitey.Color) {
+    let (x, y) = line_basis(normal)
+    l.arc(center, x.scaled(radius), y.scaled(radius), 0.0, std.f32.TAU, color)
+}
+
+pub fn Lines.sphere(mut l: Lines, s: bitey.Sphere, color: bitey.Color) {
+    l.circle(s.center, bitey.Vec3 { x: 1.0 }, s.radius, color)
+    l.circle(s.center, bitey.Vec3 { y: 1.0 }, s.radius, color)
+    l.circle(s.center, bitey.Vec3 { z: 1.0 }, s.radius, color)
+}
+
+pub fn Lines.capsule(mut l: Lines, a: bitey.Vec3, b: bitey.Vec3, radius: f32, color: bitey.Color) {
+    let axis = b.sub(a)
+    if axis.length() < 0.000001f32 {
+        l.sphere(bitey.Sphere { center: a, radius }, color)
+        return
+    }
+    let up = axis.normalized().scaled(radius)
+    let (nx, ny) = line_basis(axis)
+    let x = nx.scaled(radius)
+    let y = ny.scaled(radius)
+    l.circle(a, axis, radius, color)
+    l.circle(b, axis, radius, color)
+    for side in [x, y, x.neg(), y.neg()] { l.line(a.add(side), b.add(side), color) }
+    for side in [x, y] {
+        l.arc(b, side, up, 0.0, std.f32.PI, color)
+        l.arc(a, side, up.neg(), 0.0, std.f32.PI, color)
+    }
+}
+
+pub fn Lines.cone(mut l: Lines, tip: bitey.Vec3, axis: bitey.Vec3, angle: f32, color: bitey.Color) {
+    let (x, y) = line_basis(axis)
+    let base = tip.add(axis)
+    let radius = axis.length() * std.num.clamp(angle, 0.0, 1.55).tan()
+    l.circle(base, axis, radius, color)
+    for side in [x, y, x.neg(), y.neg()] { l.line(tip, base.add(side.scaled(radius)), color) }
+}
+
+pub fn Lines.axes(mut l: Lines, at: bitey.Affine3, size: f32) {
+    l.line(at.at, at.point(bitey.Vec3 { x: size }), bitey.Color.linear(0.9, 0.1, 0.1))
+    l.line(at.at, at.point(bitey.Vec3 { y: size }), bitey.Color.linear(0.1, 0.8, 0.1))
+    l.line(at.at, at.point(bitey.Vec3 { z: size }), bitey.Color.linear(0.1, 0.25, 0.95))
+}
+
+pub fn Lines.grid(mut l: Lines, center: bitey.Vec3, columns: u32, rows: u32, cell: bitey.Vec2, color: bitey.Color) {
+    let at = bitey.Affine3 { x: bitey.Vec3 { x: 1.0 }, y: bitey.Vec3 { z: 1.0 }, z: bitey.Vec3 { y: -1.0 }, at: center }
+    l.grid_at(at, columns, rows, cell, .Shown, color)
+}
+
+pub fn Lines.arrow(mut l: Lines, from: bitey.Vec3, to: bitey.Vec3, color: bitey.Color) {
+    l.line(from, to, color)
+    let length = from.distance(to)
+    if length < 0.000001f32 { return }
+    l.arrow_head(from, to, l.pen.tip_of(length), color)
+}
+
+pub fn Pen.tip_of(pen: Pen, length: f32) -> f32 { if pen.tip > 0.0 { pen.tip } else { length * 0.2 } }
+
+pub fn Lines.arrow_head(mut l: Lines, from: bitey.Vec3, to: bitey.Vec3, tip: f32, color: bitey.Color) {
+    let by = to.sub(from).normalized()
+    let (x, y) = line_basis(by)
+    let neck = to.add_scaled(by, -tip)
+    for side in [x, y, x.neg(), y.neg()] { l.line(to, neck.add_scaled(side, tip * 0.5), color) }
+}
+
+pub fn Lines.frustum(mut l: Lines, clip_to_world: bitey.Mat4, far: f32, color: bitey.Color) {
+    let c = [bitey.Vec3 {}; 8]
+    for i in 0u64..4 {
+        let x: f32 = if i & 1 != 0 { 1.0 } else { -1.0 }
+        let y: f32 = if i & 2 != 0 { 1.0 } else { -1.0 }
+        let near = clip_to_world.project(bitey.Vec3 { x, y, z: 1.0 })
+        let on = clip_to_world.project(bitey.Vec3 { x, y, z: 0.5 })
+        c[i] = near
+        c[i + 4] = near.add(on.sub(near).normalized().scaled(far))
+    }
+    line_corners(mut l, c, color)
+}
+
+pub fn Lines.cross(mut l: Lines, at: bitey.Vec3, size: f32, color: bitey.Color) {
+    let h = size * 0.5
+    l.line(at.add(bitey.Vec3 { x: -h }), at.add(bitey.Vec3 { x: h }), color)
+    l.line(at.add(bitey.Vec3 { y: -h }), at.add(bitey.Vec3 { y: h }), color)
+    l.line(at.add(bitey.Vec3 { z: -h }), at.add(bitey.Vec3 { z: h }), color)
+}
+
+pub fn Lines.rect(mut l: Lines, r: bitey.Rect, z: f32, color: bitey.Color) {
+    let points = [
+        bitey.Vec3 { x: r.min.x, y: r.min.y, z }
+        bitey.Vec3 { x: r.max.x, y: r.min.y, z }
+        bitey.Vec3 { x: r.max.x, y: r.max.y, z }
+        bitey.Vec3 { x: r.min.x, y: r.max.y, z }
+    ]
+    l.ring(points, color)
+}
+
+pub fn Lines.on_top_from(mut l: Lines, first: u64) { for i in first..l.all.len() { l.all[i].on_top = true } }
+
+pub fn Lines.clear(mut l: Lines) {
+    l.all.clear()
+    l.open.clear()
+    l.now = 0
+    l.pen = Pen {}
+}

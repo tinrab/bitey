@@ -1,0 +1,84 @@
+namespace ecs.immutable_components.plates
+
+pub struct Plate { priv text: str = "" }
+
+@derive(bitey.World, Default) pub struct World {
+    pub plates: bitey.Sparse<Plate>
+    priv index: Index
+}
+@derive(Default) pub struct Index { priv owners: Map<str, bitey.Entity> = Map.new() }
+
+pub fn start() -> World { World.default() }
+pub fn Plate.text(plate: Plate) -> view str { plate.text }
+pub fn World.find(w: World, text: str) -> Option<bitey.Entity> { w.index.owners.lookup_str(text) }
+
+pub fn World.set(mut w: World, car: bitey.Entity, text: str) -> bool {
+    if w.index.owners.contains_str(text) { return false }
+    let i = car.index.to_u64()
+    if w.plates.get(i) is .Some(old) { let _ = w.index.owners.remove(old.text) }
+    w.index.owners.insert(text.clone(), car)
+    w.plates.insert(i, Plate { text: text.clone() })
+    true
+}
+
+@derive(bitey.System)
+pub fn unlist(entities: bitey.Entities, plates: bitey.Sparse<Plate>, mut index: Index) {
+    for i in entities.doomed { if plates.get(i) is .Some(plate) { let _ = index.owners.remove(plate.text) } }
+}
+
+@derive(bitey.Systems)
+pub service Systems {
+    fn world(mut plates: World, entities: bitey.Entities)
+    @bitey.add(call: unlist) fn unlist(p: unlist.Inputs)
+}
+
+namespace ecs.immutable_components
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub plates: ecs.immutable_components.plates.World = ecs.immutable_components.plates.start()
+}
+
+@derive(bitey.System) pub fn doom(mut w: World) { bitey.doom(mut w) }
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: doom) fn doom(p: doom.Inputs)
+    @bitey.include(
+        run: ecs.immutable_components.plates.Systems.run,
+        plan: ecs.immutable_components.plates.Systems.plan,
+        lent: ecs.immutable_components.plates.Systems.lent,
+    )
+    fn plates(mut plates: ecs.immutable_components.plates.World, entities: bitey.Entities)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn World.report(w: World, text: str) needs { std.sys.Stdio } {
+    let shown = if w.plates.find(text) is .Some(car) { "car ${car.index}" } else { "nobody" }
+    show.print("  $text belongs to $shown")
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    let cars: Vec<bitey.Entity> = []
+    for _ in 0..3 {
+        let i = w.entities.spawn()
+        cars.push(w.entities.at(i))
+    }
+    let first = w.plates.set(cars[0], "OAK 1")
+    let taken = w.plates.set(cars[1], "OAK 1")
+    let second = w.plates.set(cars[1], "ELM 7")
+    show.print("OAK 1 given: $first, OAK 1 given again: $taken, ELM 7 given: $second")
+    w.report("OAK 1")
+
+    let _ = w.plates.set(cars[0], "ASH 3")
+    show.print("car 0 changes its plate")
+    w.report("OAK 1")
+    w.report("ASH 3")
+
+    w.entities.despawn(1)
+    Tick.step(mut w)
+    show.print("car 1 is scrapped")
+    w.report("ELM 7")
+    for i in w.plates.plates.rows() { if w.plates.plates.get(i) is .Some(plate) { show.print("car $i still shows ${plate.text()}") } }
+}

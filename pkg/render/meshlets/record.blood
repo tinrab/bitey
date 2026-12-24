@@ -1,0 +1,211 @@
+namespace bitey.render
+
+priv const ARGUMENT_NODES: u64 = 0
+priv const ARGUMENT_MESHLETS: u64 = 12
+priv const ARGUMENT_RASTER: u64 = 24
+priv const ARGUMENT_SINGLE: u64 = 36
+priv const ARGUMENT_BOTH: u64 = 56
+priv const ARGUMENT_SINGLE_TASKS: u64 = 76
+priv const ARGUMENT_BOTH_TASKS: u64 = 88
+
+fn MeshletDraws.shows(f: MeshletDraws, view: u64) -> bool { f.active && view < f.work.len() && f.work[view].on }
+
+priv fn MeshletDraws.fill(f: MeshletDraws, view: u64, step: bitey.gpu.PipelineId, mut out: Vec<bitey.gpu.Command>) {
+    out.push(.SetPipeline { id: step })
+    out.push(.SetGroup { index: 0, id: f.work[view].fill })
+    out.push(.Dispatch { x: 1, y: 1, z: 1 })
+}
+
+priv fn MeshletDraws.follow(f: MeshletDraws, view: u64, step: bitey.gpu.PipelineId, offset: u64, mut out: Vec<bitey.gpu.Command>) {
+    out.push(.SetPipeline { id: step })
+    out.push(.SetGroup { index: 0, id: f.work[view].cull })
+    out.push(.DispatchIndirect { id: f.arguments.id, offset })
+}
+
+fn MeshletDraws.record_cull(f: MeshletDraws, view: u64, late: bool, mut out: Vec<bitey.gpu.Command>) {
+    let p = f.pipelines
+    out.push(.BeginCompute { label: if late { "cull meshlets again" } else { "cull meshlets" } })
+    if late {
+        f.fill(view, p.again, mut out)
+    } else {
+        f.fill(view, p.begin, mut out)
+        out.push(.SetPipeline { id: p.start })
+        out.push(.SetGroup { index: 0, id: f.work[view].cull })
+        out.push(.Dispatch { x: (f.items + 63) / 64, y: 1, z: 1 })
+    }
+    for step in 0..f.depth {
+        if !late || step > 0 { f.fill(view, p.deeper, mut out) }
+        f.follow(view, p.nodes, ARGUMENT_NODES, mut out)
+    }
+    f.fill(view, p.gather, mut out)
+    f.follow(view, p.meshlets, ARGUMENT_MESHLETS, mut out)
+    f.fill(view, p.finish, mut out)
+    out.push(.EndCompute)
+}
+
+priv fn MeshletDraws.draw(
+    f: MeshletDraws,
+    core: Core,
+    view: u64,
+    single: bitey.gpu.PipelineId,
+    both: bitey.gpu.PipelineId,
+    mut out: Vec<bitey.gpu.Command>,
+) {
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 1, id: f.draw_group })
+    if f.pipelines.meshes {
+        out.push(.SetPipeline { id: single })
+        out.push(.DrawMeshTasksIndirect { id: f.arguments.id, offset: ARGUMENT_SINGLE_TASKS, count: 1 })
+        out.push(.SetPipeline { id: both })
+        out.push(.DrawMeshTasksIndirect { id: f.arguments.id, offset: ARGUMENT_BOTH_TASKS, count: 1 })
+        return
+    }
+    out.push(.SetIndex { id: f.corners.id })
+    out.push(.SetPipeline { id: single })
+    out.push(.DrawIndexedIndirect { id: f.arguments.id, offset: ARGUMENT_SINGLE, count: 1 })
+    out.push(.SetPipeline { id: both })
+    out.push(.DrawIndexedIndirect { id: f.arguments.id, offset: ARGUMENT_BOTH, count: 1 })
+}
+
+priv fn MeshletDraws.record_visible(f: MeshletDraws, core: Core, view: u64, first: bool, mut out: Vec<bitey.gpu.Command>) {
+    let h: view MeshletHistory = f.histories[f.work[view].history]
+    let clear: Option<bitey.Color> = if first { .Some(bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) } else { .None }
+    let t = core.targets[view]
+    out.push(
+        .BeginRender {
+            label: "meshlets"
+            colors: [bitey.gpu.Target { texture: h.ids, clear }]
+            depth: .Some(bitey.gpu.DepthTarget { texture: t.depth })
+        },
+    )
+    core.whole(view, mut out)
+    f.draw(core, view, f.pipelines.draw, f.pipelines.draw_both, mut out)
+    out.push(.EndRender)
+    if !f.small { return }
+    out.push(.BeginCompute { label: "small meshlets" })
+    out.push(.SetPipeline { id: f.pipelines.raster })
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 1, id: f.raster_group })
+    out.push(.DispatchIndirect { id: f.arguments.id, offset: ARGUMENT_RASTER })
+    out.push(.EndCompute)
+    out.push(
+        .BeginRender {
+            label: "small meshlets"
+            colors: [bitey.gpu.Target { texture: h.ids }]
+            depth: .Some(bitey.gpu.DepthTarget { texture: t.depth })
+        },
+    )
+    core.whole(view, mut out)
+    out.push(.SetPipeline { id: f.pipelines.resolve })
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 1, id: f.resolve_group })
+    out.push(.Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 })
+    out.push(.EndRender)
+}
+
+fn MeshletDraws.record_depth(f: MeshletDraws, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if !f.shows(view) { return }
+    let h: view MeshletHistory = f.histories[f.work[view].history]
+    if f.small { out.push(.ClearBuffer { id: f.pixels.id, offset: 0, size: h.width.to_u64() * h.height.to_u64() * 8 }) }
+    f.record_cull(view, false, mut out)
+    f.record_visible(core, view, true, mut out)
+    h.pyramid.record(f.pipelines.pyramid, mut out)
+    f.record_cull(view, true, mut out)
+    f.record_visible(core, view, false, mut out)
+    h.pyramid.record(f.pipelines.pyramid, mut out)
+}
+
+fn MeshletDraws.record_shadow(f: MeshletDraws, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if f.shows(view) { f.draw(core, view, f.pipelines.shadow, f.pipelines.shadow_both, mut out) }
+}
+
+fn MeshletShade.slot(s: MeshletShade) -> u32 { s.key.kind * 4 + (if s.key.forward { 2 } else { 0 }) + (if s.key.fogless { 1 } else { 0 }) }
+
+priv fn MeshletShade.pipeline(s: MeshletShade, pass: MeshletPass) -> bitey.gpu.PipelineId {
+    match pass { .Scene => s.scene, .Surfaces => s.surfaces, .Normals => s.normals, .Motion => s.motion, .Looks => s.looks }
+}
+
+priv fn MeshletDraws.shade(
+    f: MeshletDraws,
+    core: Core,
+    groups: SceneGroups,
+    pass: MeshletPass,
+    shades: Vec<MeshletShade>,
+    move colors: Vec<bitey.gpu.Target>,
+    mut out: Vec<bitey.gpu.Command>,
+) {
+    let view = groups.view
+    if shades.is_empty() || !groups.are_lit() { return }
+    let h: view MeshletHistory = f.histories[f.work[view].history]
+    out.push(
+        .BeginRender {
+            label: "meshlet shading"
+            colors: move colors
+            depth: .Some(bitey.gpu.DepthTarget { texture: h.kinds, read_only: true })
+        },
+    )
+    core.whole(view, mut out)
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 1, id: groups.lights })
+    out.push(.SetGroup { index: 2, id: groups.around })
+    out.push(.SetGroup { index: 3, id: f.work[view].shade })
+    for s in shades {
+        let next = s.pipeline(pass)
+        if next.is_none() { continue }
+        out.push(.SetPipeline { id: next })
+        out.push(.Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: s.slot() })
+    }
+    out.push(.EndRender)
+}
+
+fn MeshletDraws.record_looks(f: MeshletDraws, core: Core, groups: SceneGroups, mut out: Vec<bitey.gpu.Command>) {
+    let view = groups.view
+    if !f.shows(view) { return }
+    let h: view MeshletHistory = f.histories[f.work[view].history]
+    out.push(
+        .BeginRender { label: "meshlet kinds", colors: [], depth: .Some(bitey.gpu.DepthTarget { texture: h.kinds, clear: .Some(0.0) }) },
+    )
+    core.whole(view, mut out)
+    out.push(.SetPipeline { id: f.pipelines.kind })
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 1, id: f.work[view].kind })
+    out.push(.Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 })
+    out.push(.EndRender)
+    let t = core.targets[view]
+    if !t.wants.normals && !t.wants.motion { return }
+    let colors: Vec<bitey.gpu.Target> = []
+    if t.wants.normals { colors.push(bitey.gpu.Target { texture: t.normals }) }
+    if t.wants.motion { colors.push(bitey.gpu.Target { texture: t.motion }) }
+    let pass: MeshletPass = if t.wants.normals && t.wants.motion { .Looks } else if t.wants.normals { .Normals } else { .Motion }
+    f.shade(core, groups, pass, f.shades, move colors, mut out)
+}
+
+fn MeshletDraws.record_surfaces(f: MeshletDraws, core: Core, groups: SceneGroups, mut out: Vec<bitey.gpu.Command>) {
+    let view = groups.view
+    if !f.shows(view) { return }
+    let shades: Vec<MeshletShade> = [s for s in f.shades if s.key.is_held()]
+    let t = core.targets[view]
+    f.shade(core, groups, .Surfaces, shades, t.surfaces.targets(t.color, false), mut out)
+}
+
+fn MeshletDraws.record_scene(f: MeshletDraws, core: Core, groups: SceneGroups, part: ScenePart, mut out: Vec<bitey.gpu.Command>) {
+    let view = groups.view
+    if !f.shows(view) { return }
+    let deferred = is_deferred(core.views[view])
+    let shades: Vec<MeshletShade> = [s for s in f.shades if s.key.fogless == (part == .Fogless) && !(deferred && s.key.is_held())]
+    f.shade(core, groups, .Scene, shades, [bitey.gpu.Target { texture: core.targets[view].color }], mut out)
+}
+
+fn MeshletDraws.record_end(f: MeshletDraws, core: Core, mut out: Vec<bitey.gpu.Command>) {
+    if f.active {
+        out.push(
+            .CopyBuffer {
+                from: core.instances.pool.id
+                from_offset: 0
+                to: f.last_places.id
+                to_offset: 0
+                size: core.instances.pool.capacity * 4
+            },
+        )
+    }
+}

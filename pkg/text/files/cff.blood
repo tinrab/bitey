@@ -1,0 +1,533 @@
+namespace bitey.text
+
+@derive(Copy) pub struct CffIndex { pub count: u64 = 0, pub size: u64 = 0, pub offsets: u64 = 0, pub data: u64 = 0, pub end: u64 = 0 }
+pub struct CffFont {
+    pub two: bool = false
+    pub letters: CffIndex = CffIndex {}
+    pub shared: CffIndex = CffIndex {}
+    pub locals: Vec<CffIndex> = []
+    pub groups: Vec<u64> = []
+    pub select: u64 = 0
+    pub store: u64 = 0
+    pub charset: u64 = 0
+    pub limit: u64 = 0
+}
+
+priv fn cff_index(d: [u8], at: u64, two: bool) -> CffIndex {
+    let count = if two { font_u32(d, at) } else { font_u16(d, at) }
+    let head: u64 = if two { 4 } else { 2 }
+    if count == 0 || at + head > d.len() { return CffIndex { end: at + head } }
+    let size = font_u8(d, at + head)
+    if size == 0 || size > 4 || at + count * size > d.len() { return CffIndex { end: at + head } }
+    let index = CffIndex { count, size, offsets: at + head + 1, data: at + head + (count + 1) * size }
+    index.end = index.data + cff_offset(d, index, count)
+    index
+}
+
+priv fn cff_offset(d: [u8], index: CffIndex, i: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..index.size { v = v * 256 + font_u8(d, index.offsets + i * index.size + k) }
+    v
+}
+
+fn CffIndex.item(index: CffIndex, d: [u8], i: u64) -> Option<FontTable> {
+    if i >= index.count { return .None }
+    let from = index.data + cff_offset(d, index, i)
+    let to = index.data + cff_offset(d, index, i + 1)
+    if from >= to || to > d.len() { .None } else { .Some(FontTable { at: from, size: to - from }) }
+}
+
+priv fn cff_real(d: [u8], mut at: u64) -> f64 {
+    let text = ""
+    let done = false
+    while !done && at < d.len() {
+        let b = d[at].to_u64()
+        at += 1
+        for part in [b >> 4, b & 15] {
+            match part {
+                10 => text.push(".")
+                11 => text.push("e")
+                12 => text.push("e-")
+                14 => text.push("-")
+                15 => {
+                    done = true
+                    break
+                }
+                _ => if part < 10 { text.push_u64(part) }
+            }
+        }
+    }
+    std.num.parse_f64(text) ?? 0.0
+}
+
+priv fn cff_dict(d: [u8], from: u64, to: u64, wanted: u64) -> Vec<f64> {
+    let stack: Vec<f64> = []
+    let at = from
+    while at < std.num.min(to, d.len()) {
+        let b = d[at].to_u64()
+        at += 1
+        if b <= 27 {
+            let op = b
+            if b == 12 {
+                op = 1200 + font_u8(d, at)
+                at += 1
+            }
+            if op == wanted { return stack }
+            stack.clear()
+            continue
+        }
+        let v: f64 = 0.0
+        if b == 28 {
+            v = font_i16(d, at).to_f64()
+            at += 2
+        } else if b == 29 {
+            v = font_i32(d, at)
+            at += 4
+        } else if b == 30 { v = cff_real(d, mut at) } else if b >= 32 && b <= 246 { v = b.to_f64() - 139.0 } else if b >= 247 && b <= 250 {
+            v = ((b - 247) * 256 + font_u8(d, at) + 108).to_f64()
+            at += 1
+        } else if b >= 251 && b <= 254 {
+            v = -((b - 251) * 256 + font_u8(d, at) + 108).to_f64()
+            at += 1
+        }
+        stack.push(v)
+    }
+    []
+}
+
+priv fn cff_place(d: [u8], from: u64, to: u64, op: u64) -> u64 {
+    let v = cff_dict(d, from, to, op)
+    if v.is_empty() { 0 } else { v[v.len() - 1].to_u64() }
+}
+
+fn CffFont.open(d: [u8], table: FontTable, two: bool) -> CffFont fails { Error } {
+    let font = CffFont { two, limit: table.at + table.size }
+    let base = table.at
+    let top_from: u64 = 0
+    let top_to: u64 = 0
+    if two {
+        top_from = base + font_u8(d, base + 2)
+        top_to = top_from + font_u16(d, base + 3)
+        font.shared = cff_index(d, top_to, true)
+    } else {
+        let names = cff_index(d, base + font_u8(d, base + 2), false)
+        let tops = cff_index(d, names.end, false)
+        let top = tops.item(d, 0) ?? FontTable {}
+        top_from = top.at
+        top_to = top.at + top.size
+        let texts = cff_index(d, tops.end, false)
+        font.shared = cff_index(d, texts.end, false)
+    }
+    let letters = cff_place(d, top_from, top_to, 17)
+    if letters == 0 { fail .Broken { text: "the cff table has no outlines" } }
+    font.letters = cff_index(d, base + letters, two)
+    let store = cff_place(d, top_from, top_to, 24)
+    if two && store != 0 { font.store = base + store + 2 }
+    font.charset = cff_place(d, top_from, top_to, 15)
+    if font.charset > 2 { font.charset += base }
+    let parts = cff_place(d, top_from, top_to, 1236)
+    let select = cff_place(d, top_from, top_to, 1237)
+    if select != 0 { font.select = base + select }
+    if parts == 0 {
+        font.locals.push(cff_locals(d, base, top_from, top_to))
+        font.groups.push(cff_first_group(d, base, top_from, top_to))
+    } else {
+        let list = cff_index(d, base + parts, two)
+        for i in 0..std.num.min(list.count, 65536) {
+            let own = list.item(d, i) ?? FontTable {}
+            font.locals.push(cff_locals(d, base, own.at, own.at + own.size))
+            font.groups.push(cff_first_group(d, base, own.at, own.at + own.size))
+        }
+    }
+    font
+}
+
+priv fn cff_locals(d: [u8], base: u64, from: u64, to: u64) -> CffIndex {
+    let v = cff_dict(d, from, to, 18)
+    if v.len() < 2 { return CffIndex {} }
+    let at = base + v[1].to_u64()
+    let subs = cff_place(d, at, at + v[0].to_u64(), 19)
+    if subs == 0 { return CffIndex {} }
+    cff_index(d, at + subs, font_u8(d, base) == 2)
+}
+
+priv fn cff_first_group(d: [u8], base: u64, from: u64, to: u64) -> u64 {
+    let v = cff_dict(d, from, to, 18)
+    if v.len() < 2 { return 0 }
+    let at = base + v[1].to_u64()
+    cff_place(d, at, at + v[0].to_u64(), 22)
+}
+
+fn CffFont.part(font: CffFont, d: [u8], glyph: u64) -> u64 {
+    if font.select == 0 { return 0 }
+    let form = font_u8(d, font.select)
+    if form == 0 { return font_u8(d, font.select + 1 + glyph) }
+    let wide = form == 4
+    let count = if wide { font_u32(d, font.select + 1) } else { font_u16(d, font.select + 1) }
+    let first = font.select + (if wide { 5 } else { 3 })
+    let step: u64 = if wide { 6 } else { 3 }
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let start = if wide { font_u32(d, first + mid * step) } else { font_u16(d, first + mid * step) }
+        if start <= glyph { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    let at = first + (lo - 1) * step
+    if wide { font_u16(d, at + 4) } else { font_u8(d, at + 2) }
+}
+
+priv struct CffPen {
+    stack: Vec<f32> = []
+    at: bitey.Vec2 = bitey.Vec2 {}
+    start: bitey.Vec2 = bitey.Vec2 {}
+    open: bool = false
+    hints: u64 = 0
+    sized: bool = false
+    done: bool = false
+    budget: u64 = 400_000
+    group: u64 = 0
+    scales: Vec<f32> = []
+    ready: bool = false
+    m: bitey.Affine2 = bitey.Affine2 {}
+    out: Vec<Edge> = []
+}
+
+fn CffPen.close(mut p: CffPen) {
+    if p.open {
+        let from = p.m.point(p.at)
+        let to = p.m.point(p.start)
+        text_line(from, to, mut p.out)
+    }
+    p.open = false
+}
+
+fn CffPen.move_by(mut p: CffPen, dx: f32, dy: f32) {
+    p.close()
+    p.at = p.at.add(bitey.Vec2 { x: dx, y: dy })
+    p.start = p.at
+    p.open = true
+}
+
+fn CffPen.line_by(mut p: CffPen, dx: f32, dy: f32) {
+    let from = p.m.point(p.at)
+    p.at = p.at.add(bitey.Vec2 { x: dx, y: dy })
+    let to = p.m.point(p.at)
+    text_line(from, to, mut p.out)
+}
+
+fn CffPen.curve_by(mut p: CffPen, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) {
+    let a = p.at.add(bitey.Vec2 { x: ax, y: ay })
+    let b = a.add(bitey.Vec2 { x: bx, y: by })
+    let to = b.add(bitey.Vec2 { x: cx, y: cy })
+    let from = p.m.point(p.at)
+    p.at = to
+    let via = p.m.point(a)
+    let near = p.m.point(b)
+    let end = p.m.point(to)
+    text_cubic(from, via, near, end, mut p.out)
+}
+
+fn CffFont.outline(font: CffFont, d: [u8], glyph: u32, coords: Vec<f32>, m: bitey.Affine2, mut out: Vec<Edge>) -> bool {
+    let pen = CffPen { m }
+    let okay = cff_letter(font, d, glyph.to_u64(), coords, mut pen, 0)
+    pen.close()
+    if okay { out.append_move(std.mem.take(mut pen.out)) }
+    okay
+}
+
+priv fn cff_letter(font: CffFont, d: [u8], glyph: u64, coords: Vec<f32>, mut pen: CffPen, depth: u32) -> bool {
+    let .Some(code) = font.letters.item(d, glyph) else { return glyph < font.letters.count }
+    let part = font.part(d, glyph)
+    let locals = if part < font.locals.len() { font.locals[part] } else { CffIndex {} }
+    pen.group = if part < font.groups.len() { font.groups[part] } else { 0 }
+    pen.ready = false
+    cff_run(font, d, code.at, code.at + code.size, locals, coords, mut pen, depth)
+}
+
+priv fn cff_bias(count: u64) -> f32 { if count < 1240 { 107.0 } else if count < 33900 { 1131.0 } else { 32768.0 } }
+
+priv fn cff_call(font: CffFont, d: [u8], list: CffIndex, locals: CffIndex, coords: Vec<f32>, mut pen: CffPen, depth: u32) -> bool {
+    let n = pen.stack.pop() ?? 0.0
+    let i = n + cff_bias(list.count)
+    if i < 0.0 { return false }
+    let .Some(code) = list.item(d, i.to_u64()) else { return i.to_u64() < list.count }
+    cff_run(font, d, code.at, code.at + code.size, locals, coords, mut pen, depth + 1)
+}
+
+priv fn cff_group(font: CffFont, d: [u8], coords: Vec<f32>, mut pen: CffPen) {
+    pen.scales.clear()
+    pen.ready = true
+    if font.store == 0 || pen.group >= font_u16(d, font.store + 6) { return }
+    let data = font.store + font_u32(d, font.store + 8 + pen.group * 4)
+    for k in 0..font_u16(d, data + 4) {
+        pen.scales.push(if coords.is_empty() { 0.0 } else { vary_region(d, font.store, font_u16(d, data + 6 + k * 2), coords) })
+    }
+}
+
+priv fn cff_width(mut pen: CffPen, extra: bool) {
+    if !pen.sized && extra && pen.stack.len() > 0 { pen.stack.drop_front(1) }
+    pen.sized = true
+}
+
+priv fn cff_run(font: CffFont, d: [u8], from: u64, to: u64, locals: CffIndex, coords: Vec<f32>, mut pen: CffPen, depth: u32) -> bool {
+    if depth > 12 { return false }
+    if font.two { pen.sized = true }
+    let at = from
+    while at < to && !pen.done {
+        if pen.budget == 0 { return false }
+        pen.budget -= 1
+        let b = d[at].to_u64()
+        at += 1
+        if b >= 32 || b == 28 {
+            if pen.stack.len() > 513 { return false }
+            if b == 28 {
+                pen.stack.push(font_i16(d, at))
+                at += 2
+            } else if b <= 246 { pen.stack.push(b.to_f32() - 139.0) } else if b <= 250 {
+                pen.stack.push(((b - 247) * 256 + font_u8(d, at) + 108).to_f32())
+                at += 1
+            } else if b <= 254 {
+                pen.stack.push(-((b - 251) * 256 + font_u8(d, at) + 108).to_f32())
+                at += 1
+            } else {
+                pen.stack.push(font_fixed(d, at))
+                at += 4
+            }
+            continue
+        }
+        let n = pen.stack.len()
+        match b {
+            1 | 3 | 18 | 23 => {
+                cff_width(mut pen, n % 2 == 1)
+                pen.hints += pen.stack.len() / 2
+                pen.stack.clear()
+            }
+            19 | 20 => {
+                cff_width(mut pen, n % 2 == 1)
+                pen.hints += pen.stack.len() / 2
+                pen.stack.clear()
+                at += (pen.hints + 7) / 8
+            }
+            21 => {
+                cff_width(mut pen, n > 2)
+                if pen.stack.len() < 2 { return false }
+                let dx = pen.stack[0]
+                let dy = pen.stack[1]
+                pen.move_by(dx, dy)
+                pen.stack.clear()
+            }
+            22 | 4 => {
+                cff_width(mut pen, n > 1)
+                if pen.stack.is_empty() { return false }
+                let v = pen.stack[0]
+                if b == 22 { pen.move_by(v, 0.0) } else { pen.move_by(0.0, v) }
+                pen.stack.clear()
+            }
+            10 => { if !cff_call(font, d, locals, locals, coords, mut pen, depth) { return false } }
+            29 => { if !cff_call(font, d, font.shared, locals, coords, mut pen, depth) { return false } }
+            11 => { return true }
+            14 => {
+                cff_width(mut pen, n == 1 || n == 5)
+                if pen.stack.len() >= 4 && !font.two { if !cff_accent(font, d, coords, mut pen, depth) { return false } }
+                pen.close()
+                pen.done = true
+            }
+            15 => {
+                pen.group = if n > 0 { pen.stack[n - 1].to_u64() } else { 0 }
+                pen.ready = false
+                pen.stack.clear()
+            }
+            16 => {
+                if !pen.ready { cff_group(font, d, coords, mut pen) }
+                let count = (pen.stack.pop() ?? 0.0).to_u64()
+                let k = pen.scales.len()
+                if pen.stack.len() < count * (k + 1) { return false }
+                let base = pen.stack.len() - count * (k + 1)
+                for i in 0..count {
+                    let v = pen.stack[base + i]
+                    for j in 0..k { v += pen.stack[base + count + i * k + j] * pen.scales[j] }
+                    pen.stack[base + i] = v
+                }
+                pen.stack.truncate(base + count)
+            }
+            12 => {
+                let op = font_u8(d, at)
+                at += 1
+                cff_flex(op, mut pen)
+                pen.stack.clear()
+            }
+            _ => {
+                cff_draw(b, mut pen)
+                pen.stack.clear()
+            }
+        }
+    }
+    true
+}
+
+priv fn cff_draw(op: u64, mut pen: CffPen) {
+    let s = std.mem.take(mut pen.stack)
+    let n = s.len()
+    let i: u64 = 0
+    match op {
+        5 => {
+            while i + 1 < n {
+                pen.line_by(s[i], s[i + 1])
+                i += 2
+            }
+        }
+        6 | 7 => {
+            let across = op == 6
+            while i < n {
+                if across { pen.line_by(s[i], 0.0) } else { pen.line_by(0.0, s[i]) }
+                across = !across
+                i += 1
+            }
+        }
+        8 | 24 => {
+            while i + 5 < n {
+                pen.curve_by(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5])
+                i += 6
+            }
+            if op == 24 && i + 1 < n { pen.line_by(s[i], s[i + 1]) }
+        }
+        25 => {
+            while i + 7 < n {
+                pen.line_by(s[i], s[i + 1])
+                i += 2
+            }
+            if i + 5 < n { pen.curve_by(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]) }
+        }
+        26 | 27 => {
+            let extra: f32 = 0.0
+            if n % 4 == 1 {
+                extra = s[0]
+                i = 1
+            }
+            while i + 3 < n {
+                if op == 26 {
+                    pen.curve_by(extra, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3])
+                } else {
+                    pen.curve_by(s[i], extra, s[i + 1], s[i + 2], s[i + 3], 0.0)
+                }
+                extra = 0.0
+                i += 4
+            }
+        }
+        30 | 31 => {
+            let across = op == 31
+            while i + 3 < n {
+                let last = if n - i == 5 { s[i + 4] } else { 0.0 }
+                if across {
+                    pen.curve_by(s[i], 0.0, s[i + 1], s[i + 2], last, s[i + 3])
+                } else {
+                    pen.curve_by(0.0, s[i], s[i + 1], s[i + 2], s[i + 3], last)
+                }
+                across = !across
+                i += 4
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn cff_flex(op: u64, mut pen: CffPen) {
+    let s = std.mem.take(mut pen.stack)
+    let n = s.len()
+    if op == 35 && n >= 12 {
+        pen.curve_by(s[0], s[1], s[2], s[3], s[4], s[5])
+        pen.curve_by(s[6], s[7], s[8], s[9], s[10], s[11])
+    } else if op == 34 && n >= 7 {
+        pen.curve_by(s[0], 0.0, s[1], s[2], s[3], 0.0)
+        pen.curve_by(s[4], 0.0, s[5], -s[2], s[6], 0.0)
+    } else if op == 36 && n >= 9 {
+        pen.curve_by(s[0], s[1], s[2], s[3], s[4], 0.0)
+        pen.curve_by(s[5], 0.0, s[6], s[7], s[8], -(s[1] + s[3] + s[7]))
+    } else if op == 37 && n >= 11 {
+        let dx = s[0] + s[2] + s[4] + s[6] + s[8]
+        let dy = s[1] + s[3] + s[5] + s[7] + s[9]
+        pen.curve_by(s[0], s[1], s[2], s[3], s[4], s[5])
+        if dx.abs() > dy.abs() {
+            pen.curve_by(s[6], s[7], s[8], s[9], s[10], -dy)
+        } else {
+            pen.curve_by(s[6], s[7], s[8], s[9], -dx, s[10])
+        }
+    }
+}
+
+priv fn cff_named(font: CffFont, d: [u8], name: u64) -> Option<u64> {
+    if font.charset == 0 { return if name <= 228 { .Some(name) } else { .None } }
+    if font.charset <= 2 { return .None }
+    let form = font_u8(d, font.charset)
+    let at = font.charset + 1
+    let glyph: u64 = 1
+    while glyph < font.letters.count && at < font.limit {
+        let first = font_u16(d, at)
+        let more: u64 = if form == 0 { 0 } else if form == 1 { font_u8(d, at + 2) } else { font_u16(d, at + 2) }
+        if name >= first && name <= first + more { return .Some(glyph + name - first) }
+        glyph += more + 1
+        at += if form == 0 { 2 } else if form == 1 { 3 } else { 4 }
+    }
+    .None
+}
+
+priv fn cff_standard(code: u64) -> u64 {
+    if code >= 32 && code <= 126 { return code - 31 }
+    if code >= 161 && code <= 175 { return code - 65 }
+    if code >= 177 && code <= 180 { return code - 66 }
+    if code >= 182 && code <= 189 { return code - 67 }
+    match code {
+        191 => 123
+        193 => 124
+        194 => 125
+        195 => 126
+        196 => 127
+        197 => 128
+        198 => 129
+        199 => 130
+        200 => 131
+        202 => 132
+        203 => 133
+        205 => 134
+        206 => 135
+        207 => 136
+        208 => 137
+        225 => 138
+        227 => 139
+        232 => 140
+        233 => 141
+        234 => 142
+        235 => 143
+        241 => 144
+        245 => 145
+        248 => 146
+        249 => 147
+        250 => 148
+        251 => 149
+        _ => 0
+    }
+}
+
+priv fn cff_accent(font: CffFont, d: [u8], coords: Vec<f32>, mut pen: CffPen, depth: u32) -> bool {
+    if depth > 8 { return false }
+    let n = pen.stack.len()
+    let dx = pen.stack[n - 4]
+    let dy = pen.stack[n - 3]
+    let base = cff_named(font, d, cff_standard(pen.stack[n - 2].to_u64()))
+    let mark = cff_named(font, d, cff_standard(pen.stack[n - 1].to_u64()))
+    pen.close()
+    for (letter, x, y) in [(base, 0.0f32, 0.0f32), (mark, dx, dy)] {
+        let .Some(g) = letter else { continue }
+        pen.stack.clear()
+        pen.at = bitey.Vec2 { x, y }
+        pen.hints = 0
+        pen.sized = false
+        pen.done = false
+        if !cff_letter(font, d, g, coords, mut pen, depth + 1) { return false }
+        pen.close()
+    }
+    pen.done = true
+    true
+}

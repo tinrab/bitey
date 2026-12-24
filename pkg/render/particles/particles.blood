@@ -1,0 +1,104 @@
+namespace bitey.render
+
+@derive(Copy, Default, std.Eq) pub struct ParticleBinding {
+    pub depth: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub particles: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub emitters: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+
+pub struct Particles {
+    pub sim: ParticleSim = ParticleSim {}
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub over: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub bindings: Vec<ParticleBinding> = []
+}
+
+priv fn particle_draw_slots(bound: bool) -> Vec<bitey.gpu.Slot> {
+    let slots: Vec<bitey.gpu.Slot> = [.Storage { writable: false }, .Storage { writable: false }]
+    if !bound { slots.push(.Texture { shape: .D2, depth: true, filterable: false }) }
+    slots
+}
+
+fn Particles.new(mut core: Core) -> Particles {
+    Particles {}
+}
+
+priv fn Particles.fetch_pipeline(mut f: Particles, mut core: Core) needs { bitey.gpu.Gpu } {
+    let flags: Vec<str> = []
+    push_lacking(
+        core.pipelines.features,
+        if core.pipelines.features & LIT_PARTICLES == 0 { LIT_PARTICLES } else { EVERY_FEATURE },
+        mut flags,
+    )
+    let old = f.pipeline
+    core.pipelines.later = core.builds_later(old)
+    let groups: Vec<Vec<bitey.gpu.Slot>> = [core.slots(), light_slots(), Environment.slots(core), particle_draw_slots(core.binds_pictures)]
+    let made = core.pipeline("bitey::particle_draw", flags, bitey.gpu.RenderDesc {
+        label: "particles"
+        vertex: "particle_draw_vertex"
+        fragment: .Some("particle_draw_fragment")
+        groups
+        colors: [bitey.gpu.ColorDesc { format: HDR, blend: .Premultiplied }]
+        depth: .Some(bitey.gpu.DepthDesc { format: DEPTH, write: false })
+        cull: .None
+        topology: .TriangleStrip
+    })
+    f.pipeline = core.swapped(old, made)
+    if !core.counts_overdraw { return }
+    f.over = core.pipeline("bitey::particle_draw", [], bitey.gpu.RenderDesc {
+        label: "particle overdraw"
+        vertex: "particle_draw_vertex"
+        fragment: .Some("overdraw_fragment")
+        groups: [core.slots(), light_slots(), Environment.slots(core), particle_draw_slots(core.binds_pictures)]
+        colors: over_colors()
+        depth: .Some(bitey.gpu.DepthDesc { format: DEPTH, write: false, compare: .Always })
+        cull: .None
+        topology: .TriangleStrip
+    })
+}
+
+fn Particles.prepare(mut f: Particles, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    let delta = if frame.time.paused { 0.0 } else { frame.time.delta }
+    f.sim.prepare(mut core, delta, frame.shift, frame.emitters, assets)
+    if f.sim.commands.is_empty() { return }
+    f.fetch_pipeline(mut core)
+    if f.pipeline.is_none() { return }
+    while f.bindings.len() > core.cameras {
+        let last = f.bindings.len() - 1
+        f.bindings[last].group.release()
+        f.bindings.truncate(last)
+    }
+    for v in 0..core.cameras {
+        if v == f.bindings.len() { f.bindings.push(ParticleBinding {}) }
+        f.bind(v, core.targets[v].depth, core.binds_pictures)
+        f.sim.plan.push_runs(mut core, v)
+    }
+}
+
+priv fn Particles.bind(mut f: Particles, v: u64, depth: bitey.gpu.TextureId, bound: bool) needs { bitey.gpu.Gpu } {
+    let wanted = ParticleBinding { depth, particles: f.sim.particles.id, emitters: f.sim.emitters.id, group: f.bindings[v].group }
+    if wanted == f.bindings[v] { return }
+    wanted.group.release()
+    let bindings: Vec<bitey.gpu.Binding> = [f.sim.particles.binding(), f.sim.emitters.binding()]
+    if !bound { bindings.push(bitey.gpu.Binding.texture(depth)) }
+    wanted.group = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+        label: "particles"
+        slots: particle_draw_slots(bound)
+        bindings: move bindings
+    })
+    f.bindings[v] = wanted
+}
+
+fn Particles.record(f: Particles, mut out: Vec<bitey.gpu.Command>) { out.append_cloned(f.sim.commands) }
+
+fn Particles.record_run(f: Particles, core: Core, lights: Lights, run: Run, view: u64, over: bool, mut out: Vec<bitey.gpu.Command>) {
+    let id = if over { f.over } else { f.pipeline }
+    if id.is_none() { return }
+    out.push(.SetPipeline { id })
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 1, id: lights.group(view) })
+    out.push(.SetGroup { index: 2, id: core.surroundings(view) })
+    out.push(.SetGroup { index: 3, id: f.bindings[view].group })
+    out.push(.Draw { vertices: 4, instances: run.count, first_vertex: 0, first_instance: run.first })
+}

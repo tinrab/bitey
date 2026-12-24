@@ -1,0 +1,173 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, std.Show) pub enum State { Loading, Ready, Failed }
+pub struct Stamp { pub file: str = "", pub modified: i64 = 0, pub len: u64 = 0 }
+pub struct Item<T> {
+    pub path: str = ""
+    pub state: State = .Loading
+    pub used: bool = false
+    pub marked: bool = false
+    pub groups: Vec<Group> = []
+    pub generation: u32 = 1
+    pub version: u32 = 0
+    pub asked: u64 = 0
+    pub error: str = ""
+    pub files: Vec<Stamp> = []
+    pub unsettled: bool = false
+    pub idle: u32 = 0
+    pub keep: bool = true
+    pub stripped: bool = false
+    pub restoring: bool = false
+    pub value: Option<T> = .None
+}
+pub struct Assets<T> {
+    pub items: Vec<Item<T>> = []
+    pub changed: Vec<u32> = []
+    pub index: Index = Index {}
+}
+pub struct Index { priv free: Vec<u32> = [], priv paths: Map<str, u32> = Map.new(), priv group: Group = .Always }
+
+pub fn Assets.new<T>() -> Assets<T> { Assets<T> {} }
+
+priv fn asset_slot<T>(a: Assets<T>, h: bitey.Handle<T>) -> Option<u64> {
+    let i = h.index.to_u64()
+    if h.generation != 0 && i < a.items.len() && a.items[i].generation == h.generation && a.items[i].used { .Some(i) } else { .None }
+}
+priv fn asset_mark<T>(mut a: Assets<T>, i: u64) {
+    a.items[i].version = a.items[i].version.wrapping_add(1)
+    if a.items[i].marked { return }
+    a.items[i].marked = true
+    a.changed.push(i.to_u32())
+}
+priv fn asset_reserve<T>(mut a: Assets<T>, path: str, groups: Vec<Group>) -> bitey.Handle<T> {
+    let i = a.items.len()
+    let generation: u32 = 1
+    if a.index.free.len() > 0 {
+        let last = a.index.free.len() - 1
+        i = a.index.free[last].to_u64()
+        a.index.free.truncate(last)
+        generation = a.items[i].generation
+        let version = a.items[i].version
+        let marked = a.items[i].marked
+        a.items[i] = Item<T> { path: path.clone(), generation, version, marked, used: true, groups: groups.clone() }
+    } else {
+        a.items.push(Item<T> { path: path.clone(), used: true, groups: groups.clone() })
+    }
+    if path.len() > 0 { a.index.paths.insert(path.clone(), i.to_u32()) }
+    bitey.Handle<T> { index: i.to_u32(), generation }
+}
+pub fn Assets.add<T>(mut a: Assets<T>, move value: T) -> bitey.Handle<T> {
+    let groups: Vec<Group> = [a.index.group]
+    let h = asset_reserve(mut a, "", groups)
+    a.set(h, move value)
+    h
+}
+pub fn Assets.add_named<T>(mut a: Assets<T>, path: str, move value: T) -> bitey.Handle<T> {
+    let groups: Vec<Group> = [a.index.group]
+    a.put(path, move value, groups)
+}
+pub fn Assets.put<T>(mut a: Assets<T>, path: str, move value: T, groups: Vec<Group>) -> bitey.Handle<T> {
+    let h = a.find(path) ?? asset_reserve(mut a, path, groups)
+    for g in groups { let _ = group_join(mut a.items[h.index].groups, g) }
+    a.set(h, move value)
+    h
+}
+pub fn Assets.set<T>(mut a: Assets<T>, h: bitey.Handle<T>, move value: T) -> bool {
+    let .Some(i) = asset_slot(a, h) else { return false }
+    a.items[i].value = .Some(move value)
+    a.items[i].state = .Ready
+    a.items[i].stripped = false
+    a.items[i].restoring = false
+    a.items[i].error = ""
+    asset_mark(mut a, i)
+    true
+}
+pub fn Assets.edit<T: std.Storable>(mut a: Assets<T>, h: bitey.Handle<T>, change: |mut T| -> () from { change }) -> bool {
+    let .Some(i) = asset_slot(a, h) else { return false }
+    let taken = std.mem.take(mut a.items[i].value)
+    match move taken {
+        .Some(value) => {
+            let edited = move value
+            change(mut edited)
+            a.items[i].value = .Some(move edited)
+        }
+        .None => { return false }
+    }
+    asset_mark(mut a, i)
+    true
+}
+pub fn Assets.get<T>(a: Assets<T>, h: bitey.Handle<T>) -> Option<view T> {
+    let .Some(i) = asset_slot(a, h) else { return .None }
+    a.at(i)
+}
+pub fn Assets.at<T>(a: Assets<T>, slot: u64) -> Option<view T> {
+    if slot >= a.items.len() { return .None }
+    match a.items[slot].value { .Some(value) => .Some(value), .None => .None }
+}
+pub fn Assets.handle_at<T>(a: Assets<T>, slot: u64) -> bitey.Handle<T> {
+    if slot >= a.items.len() || !a.items[slot].used { return bitey.Handle<T> {} }
+    bitey.Handle<T> { index: slot.to_u32(), generation: a.items[slot].generation }
+}
+pub fn Assets.len<T>(a: Assets<T>) -> u64 { a.items.len() - a.index.free.len() }
+pub fn Assets.has<T>(a: Assets<T>, h: bitey.Handle<T>) -> bool { asset_slot(a, h) is .Some(_) }
+pub fn Assets.state<T>(a: Assets<T>, h: bitey.Handle<T>) -> State {
+    let .Some(i) = asset_slot(a, h) else { return .Failed }
+    a.items[i].state
+}
+pub fn Assets.ready<T>(a: Assets<T>, h: bitey.Handle<T>) -> bool { a.state(h) == State.Ready }
+pub fn Assets.error<T>(a: Assets<T>, h: bitey.Handle<T>) -> str {
+    let .Some(i) = asset_slot(a, h) else { return "no such asset" }
+    a.items[i].error.clone()
+}
+pub fn Assets.version<T>(a: Assets<T>, h: bitey.Handle<T>) -> u32 {
+    let .Some(i) = asset_slot(a, h) else { return 0 }
+    a.items[i].version
+}
+pub fn Assets.path<T>(a: Assets<T>, h: bitey.Handle<T>) -> str {
+    let .Some(i) = asset_slot(a, h) else { return "" }
+    a.items[i].path.clone()
+}
+pub fn Assets.find<T>(a: Assets<T>, path: str) -> Option<bitey.Handle<T>> {
+    let .Some(i) = a.index.paths.get_cloned(path) else { return .None }
+    .Some(a.handle_at(i.to_u64()))
+}
+pub fn Assets.known<T>(mut a: Assets<T>, path: str) -> Option<bitey.Handle<T>> {
+    let .Some(h) = a.find(path) else { return .None }
+    let group = a.index.group
+    let _ = group_join(mut a.items[h.index].groups, group)
+    .Some(h)
+}
+pub fn Assets.remove<T>(mut a: Assets<T>, h: bitey.Handle<T>) -> bool {
+    let .Some(i) = asset_slot(a, h) else { return false }
+    let path = std.mem.take(mut a.items[i].path)
+    if path.len() > 0 { let _ = a.index.paths.remove(path) }
+    asset_mark(mut a, i)
+    let generation = if h.generation == std.u32.MAX { 1u32 } else { h.generation + 1 }
+    let version = a.items[i].version
+    a.items[i] = Item<T> { generation, version, marked: true, state: .Failed }
+    a.index.free.push(h.index)
+    true
+}
+pub fn Assets.release<T>(mut a: Assets<T>, group: Group) -> u64 {
+    let gone: u64 = 0
+    for i in 0..a.items.len() {
+        if !a.items[i].used || !a.items[i].groups.contains(group) { continue }
+        group_leave(mut a.items[i].groups, group)
+        if a.items[i].groups.len() > 0 { continue }
+        let h = a.handle_at(i)
+        if a.remove(h) { gone += 1 }
+    }
+    gone
+}
+pub fn Assets.turn<T>(mut a: Assets<T>) {
+    for i in a.changed { a.items[i].marked = false }
+    a.changed.clear()
+}
+pub fn Assets.rename<T>(mut a: Assets<T>, h: bitey.Handle<T>, name: str) -> bool {
+    let .Some(i) = asset_slot(a, h) else { return false }
+    if a.index.paths.lookup(name) is .Some(k) { return k.to_u64() == i }
+    let old = std.mem.replace(mut a.items[i].path, name.clone())
+    if old.len() > 0 { let _ = a.index.paths.remove(old) }
+    if name.len() > 0 { a.index.paths.insert(name.clone(), i.to_u32()) }
+    true
+}

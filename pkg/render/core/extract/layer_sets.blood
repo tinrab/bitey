@@ -1,0 +1,147 @@
+namespace bitey.render
+
+priv const LAYER_VIEWERS: u64 = 31
+priv const LAYERED: u32 = 0x8000_0000
+
+@derive(Default, std.Eq, std.Json, std.Show) pub struct LayerSet { pub on: Option<Vec<u32>> = .None, pub sees: Option<Vec<u32>> = .None }
+
+@derive(Default, std.Eq) pub struct LayerMask { pub all: bool = false, pub plain: u32 = 0, pub beyond: Vec<u32> = [] }
+
+pub fn LayerMask.from_word(word: u32) -> LayerMask { LayerMask { all: word == std.u32.MAX, plain: word } }
+
+pub fn LayerMask.from_list(layers: [u32]) -> LayerMask {
+    let out = LayerMask {}
+    for l in layers { if l < 32 { out.plain |= 1u32 << l } else if !out.beyond.contains(l) { out.beyond.push(l) } }
+    out.beyond.sort()
+    out
+}
+
+pub fn LayerMask.is_empty(m: LayerMask) -> bool { !m.all && m.plain == 0 && m.beyond.len() == 0 }
+
+pub fn LayerMask.sees(m: LayerMask, layer: u32) -> bool {
+    if m.all { return true }
+    if layer < 32 { (m.plain >> layer) & 1 != 0 } else { m.beyond.contains(layer) }
+}
+
+pub fn LayerMask.meets(m: LayerMask, scene: World, i: u64, word: u32) -> bool {
+    if scene.layer_sets.get(i) is .Some(set) {
+        if set.on is .Some(layers) {
+            for l in layers { if m.sees(l) { return true } }
+            return false
+        }
+    }
+    if word == std.u32.MAX { !m.is_empty() } else { word & m.plain != 0 }
+}
+
+pub fn World.view_mask(scene: World, view: View, word: u32) -> LayerMask {
+    if view.entity is .Some(i) { scene.mask_of(i, word) } else { LayerMask.from_word(word) }
+}
+
+pub fn World.mask_of(scene: World, i: u64, word: u32) -> LayerMask {
+    if scene.layer_sets.get(i) is .Some(set) { if set.sees is .Some(layers) { return LayerMask.from_list(layers) } }
+    LayerMask.from_word(word)
+}
+
+@derive(Default) pub struct LayerBook {
+    pub wide: bool = false
+    pub crowded: bool = false
+    pub masks: Vec<LayerMask> = []
+    priv stale: bool = false
+    priv changed: Vec<u32> = []
+    priv low: Vec<u32> = []
+    priv high: Map<u32, u32> = Map.new()
+    priv seen: bitey.Seen<LayerSet> = bitey.Seen {}
+}
+
+fn LayerBook.update(mut b: LayerBook, engine: bitey.engine.World, scene: World) {
+    b.changed = scene.layer_sets.news_words(mut b.seen)
+    let wide = !scene.layer_sets.is_empty()
+    b.stale = wide != b.wide
+    b.wide = wide
+    b.crowded = false
+    if !wide {
+        b.masks.clear()
+        return
+    }
+    let old = std.mem.take(mut b.masks)
+    b.add(LayerMask.from_word(1))
+    for i in scene.cameras.rows().without(engine.asleep) {
+        if scene.cameras.get(i) is .Some(c) { if c.active { b.add(scene.mask_of(i, c.layers)) } }
+    }
+    for i in scene.lights.rows().with(engine.globals).without(engine.asleep) {
+        if scene.lights.get(i) is .Some(l) { b.add(scene.mask_of(i, l.layers)) }
+    }
+    for i in scene.flat_lights.rows().with(engine.globals).without(engine.asleep) {
+        if scene.flat_lights.get(i) is .Some(l) { b.add(scene.mask_of(i, l.layers)) }
+    }
+    for i in scene.decals.rows().with(engine.globals).without(engine.asleep) {
+        if scene.decals.get(i) is .Some(d) { b.add(scene.mask_of(i, d.onto)) }
+    }
+    if !b.stale && old == b.masks { return }
+    b.stale = true
+    b.low = Vec.filled(32, 0)
+    b.high.clear()
+    for k in 0..b.masks.len() {
+        let bit = 1u32 << k.to_u32()
+        for l in 0u32..32 { if (b.masks[k].plain >> l) & 1 != 0 { b.low[l] |= bit } }
+        for l in b.masks[k].beyond {
+            let had = b.high.lookup(l) ?? 0
+            b.high.insert(l, had | bit)
+        }
+    }
+}
+
+priv fn LayerBook.add(mut b: LayerBook, move mask: LayerMask) {
+    if mask.all || mask.is_empty() || b.masks.contains(mask) { return }
+    if b.masks.len() >= LAYER_VIEWERS { b.crowded = true } else { b.masks.push(move mask) }
+}
+
+fn LayerBook.viewer(b: LayerBook, mask: LayerMask) -> u32 {
+    if !b.wide || mask.all || mask.is_empty() { return mask.plain }
+    for k in 0..b.masks.len() { if b.masks[k] == mask { return 1u32 << k.to_u32() } }
+    std.u32.MAX
+}
+
+fn LayerBook.word(b: LayerBook, scene: World, i: u64, word: u32) -> u32 {
+    if !b.wide { return word }
+    if scene.layer_sets.get(i) is .Some(set) { if set.on is .Some(layers) { return b.on_list(layers) } }
+    b.on_word(word)
+}
+
+fn LayerBook.on_word(b: LayerBook, word: u32) -> u32 {
+    if !b.wide || word == 0 || word == std.u32.MAX { return word }
+    let out = LAYERED
+    let left = word
+    while left != 0 {
+        out |= b.low[left.trailing_zeros()]
+        left &= left - 1
+    }
+    out
+}
+
+priv fn LayerBook.on_list(b: LayerBook, layers: [u32]) -> u32 {
+    if layers.len() == 0 { return 0 }
+    let out = LAYERED
+    for l in layers { out |= if l < 32 { b.low[l] } else { b.high.lookup(l) ?? 0 } }
+    out
+}
+
+fn LayerBook.on_mask(b: LayerBook, mask: LayerMask) -> u32 {
+    if !b.wide || mask.all { return mask.plain }
+    let out = b.on_word(mask.plain)
+    if mask.beyond.len() > 0 { out |= b.on_list(mask.beyond) }
+    out
+}
+
+fn LayerBook.mark(b: LayerBook, instances: u64, mut visit: Vec<u64>) {
+    mark_words(mut visit, b.changed)
+    if !b.stale { return }
+    let words: Vec<u32> = [w.to_u32() for w in 0..(instances + 63) / 64]
+    mark_words(mut visit, words)
+}
+
+pub fn Frame.visibility(f: Frame, scene: World, i: u64) -> Visibility {
+    let found = flat_visibility(scene, i)
+    found.layers = f.layers.word(scene, i, found.layers)
+    found
+}

@@ -1,0 +1,165 @@
+namespace bitey
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct DQuat {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub w: f64 = 1.0
+}
+
+pub const DQuat.IDENTITY: DQuat = DQuat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+
+@inline
+pub fn DQuat.new(x: f64, y: f64, z: f64, w: f64) -> DQuat { DQuat { x, y, z, w } }
+
+@inline
+pub fn DQuat.from_quat(q: Quat) -> DQuat { DQuat { x: q.x.to_f64(), y: q.y.to_f64(), z: q.z.to_f64(), w: q.w.to_f64() }.normalized() }
+
+@inline
+pub fn DQuat.to_quat(q: DQuat) -> Quat { Quat { x: q.x.to_f32(), y: q.y.to_f32(), z: q.z.to_f32(), w: q.w.to_f32() } }
+
+@inline
+pub fn Quat.to_double(q: Quat) -> DQuat { DQuat.from_quat(q) }
+
+pub fn DQuat.from_axis_angle(axis: DVec3, angle: f64) -> DQuat {
+    let n = axis.normalized()
+    if n == DVec3.ZERO { return DQuat.IDENTITY }
+    let (s, c) = std.f64.sin_cos(angle * 0.5)
+    DQuat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
+}
+
+@inline
+pub fn DQuat.from_rotation_x(angle: f64) -> DQuat { DQuat.from_axis_angle(DVec3.X, angle) }
+
+@inline
+pub fn DQuat.from_rotation_y(angle: f64) -> DQuat { DQuat.from_axis_angle(DVec3.Y, angle) }
+
+@inline
+pub fn DQuat.from_rotation_z(angle: f64) -> DQuat { DQuat.from_axis_angle(DVec3.Z, angle) }
+
+@inline
+pub fn DQuat.from_euler_yxz(yaw: f64, pitch: f64, roll: f64) -> DQuat {
+    DQuat.from_rotation_y(yaw).mul(DQuat.from_rotation_x(pitch)).mul(DQuat.from_rotation_z(roll))
+}
+
+pub fn DQuat.from_axes(x: DVec3, y: DVec3, z: DVec3) -> DQuat {
+    let trace = x.x + y.y + z.z
+    if trace > 0.0 {
+        let s = std.f64.sqrt(trace + 1.0) * 2.0
+        return DQuat { x: (y.z - z.y) / s, y: (z.x - x.z) / s, z: (x.y - y.x) / s, w: s * 0.25 }
+    }
+    if x.x >= y.y && x.x >= z.z {
+        let s = std.f64.sqrt(std.f64.max(1.0 + x.x - y.y - z.z, 1e-15)) * 2.0
+        return DQuat { x: s * 0.25, y: (y.x + x.y) / s, z: (z.x + x.z) / s, w: (y.z - z.y) / s }
+    }
+    if y.y >= z.z {
+        let s = std.f64.sqrt(std.f64.max(1.0 + y.y - x.x - z.z, 1e-15)) * 2.0
+        return DQuat { x: (y.x + x.y) / s, y: s * 0.25, z: (z.y + y.z) / s, w: (z.x - x.z) / s }
+    }
+    let s = std.f64.sqrt(std.f64.max(1.0 + z.z - x.x - y.y, 1e-15)) * 2.0
+    DQuat { x: (z.x + x.z) / s, y: (z.y + y.z) / s, z: s * 0.25, w: (x.y - y.x) / s }
+}
+
+priv fn math_look_axes_f64(direction: DVec3, up: DVec3) -> (DVec3, DVec3, DVec3) {
+    let back = direction.neg().normalized_or(DVec3.Z)
+    let side = up.normalized_or(DVec3.Y).cross(back)
+    let right = if side.length_squared() < 1e-16 {
+        if std.f64.abs(back.y) > 0.9 { DVec3.X.sub(back.scaled(back.x)).normalized() } else { back.any_perpendicular() }
+    } else {
+        side.normalized()
+    }
+    (right, back.cross(right), back)
+}
+
+pub fn DQuat.look(direction: DVec3, up: DVec3) -> DQuat {
+    let (right, above, back) = math_look_axes_f64(direction, up)
+    DQuat.from_axes(right, above, back).normalized()
+}
+
+pub fn DQuat.from_rotation_arc(a: DVec3, b: DVec3) -> DQuat {
+    let (from, to) = (a.normalized(), b.normalized())
+    if from == DVec3.ZERO || to == DVec3.ZERO { return DQuat.IDENTITY }
+    let d = from.dot(to)
+    if d < -0.999999999999 {
+        let axis = from.any_perpendicular()
+        return DQuat { x: axis.x, y: axis.y, z: axis.z, w: 0.0 }
+    }
+    let c = from.cross(to)
+    DQuat { x: c.x, y: c.y, z: c.z, w: 1.0 + d }.normalized()
+}
+
+@inline
+pub fn DQuat.mul(a: DQuat, b: DQuat) -> DQuat {
+    DQuat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+@inline
+pub fn DQuat.rotate(q: DQuat, v: DVec3) -> DVec3 {
+    let tx = 2.0 * (q.y * v.z - q.z * v.y)
+    let ty = 2.0 * (q.z * v.x - q.x * v.z)
+    let tz = 2.0 * (q.x * v.y - q.y * v.x)
+    DVec3 {
+        x: v.x + q.w * tx + q.y * tz - q.z * ty
+        y: v.y + q.w * ty + q.z * tx - q.x * tz
+        z: v.z + q.w * tz + q.x * ty - q.y * tx
+    }
+}
+
+@inline
+pub fn DQuat.inverse(q: DQuat) -> DQuat { DQuat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+@inline
+pub fn DQuat.neg(q: DQuat) -> DQuat { DQuat { x: -q.x, y: -q.y, z: -q.z, w: -q.w } }
+
+@inline
+pub fn DQuat.dot(a: DQuat, b: DQuat) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+pub fn DQuat.normalized(q: DQuat) -> DQuat {
+    let l = std.f64.sqrt(q.dot(q))
+    if !(l > 0.0) || !std.f64.is_finite(l) { return DQuat.IDENTITY }
+    let s = 1.0 / l
+    DQuat { x: q.x * s, y: q.y * s, z: q.z * s, w: q.w * s }
+}
+
+@inline
+pub fn DQuat.nlerp(a: DQuat, b: DQuat, t: f64) -> DQuat {
+    let k = if a.dot(b) < 0.0 { -t } else { t }
+    let j = 1.0 - t
+    DQuat { x: a.x * j + b.x * k, y: a.y * j + b.y * k, z: a.z * j + b.z * k, w: a.w * j + b.w * k }.normalized()
+}
+
+pub fn DQuat.slerp(a: DQuat, b: DQuat, t: f64) -> DQuat {
+    let d = a.dot(b)
+    let near = if d < 0.0 { b.neg() } else { b }
+    let c = std.f64.abs(d)
+    if c > 0.9999999 { return a.nlerp(near, t) }
+    let angle = std.f64.acos(c)
+    let s = std.f64.sin(angle)
+    let j = std.f64.sin((1.0 - t) * angle) / s
+    let k = std.f64.sin(t * angle) / s
+    DQuat { x: a.x * j + near.x * k, y: a.y * j + near.y * k, z: a.z * j + near.z * k, w: a.w * j + near.w * k }
+}
+
+pub fn DQuat.angle_between(a: DQuat, b: DQuat) -> f64 {
+    let d = a.inverse().mul(b)
+    2.0 * std.f64.atan2(DVec3 { x: d.x, y: d.y, z: d.z }.length(), std.f64.abs(d.w))
+}
+
+@inline
+pub fn DQuat.is_finite(q: DQuat) -> bool {
+    std.f64.is_finite(q.x) && std.f64.is_finite(q.y) && std.f64.is_finite(q.z) && std.f64.is_finite(q.w)
+}
+
+@inline
+pub fn DQuat.forward(q: DQuat) -> DVec3 { q.rotate(DVec3.FORWARD) }
+
+@inline
+pub fn DQuat.right(q: DQuat) -> DVec3 { q.rotate(DVec3.X) }
+
+@inline
+pub fn DQuat.up(q: DQuat) -> DVec3 { q.rotate(DVec3.Y) }

@@ -1,0 +1,60 @@
+namespace app.render_recovery
+
+pub service Trouble {
+    fn pull_out()
+    fn losses() -> u32
+    fn just_lost() -> bool
+}
+
+pub layer Trouble.Real: Trouble {
+    let count: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    let gone: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn pull_out() {
+        gone.store(true, .Relaxed)
+        let _ = count.fetch_add(1, .Relaxed)
+    }
+    fn losses() -> u32 { count.load(.Relaxed) }
+    fn just_lost() -> bool { gone.swap(false, .Relaxed) }
+}
+
+pub layer Shaky: bitey.gpu.Gpu needs { bitey.gpu.Gpu, Trouble } {
+    fn limits() -> bitey.gpu.Limits {
+        let real = bitey.gpu.Gpu.limits()
+        bitey.gpu.Limits { device: real.device + Trouble.losses(), ..real }
+    }
+    fn acquire() -> bitey.gpu.Surface { if Trouble.just_lost() { bitey.gpu.Surface {} } else { bitey.gpu.Gpu.acquire() } }
+    ..
+}
+
+priv fn frame(
+    mut r: bitey.render.Renderer,
+    mut engine: bitey.engine.World,
+    mut stage: app.kit.Stage,
+) -> bitey.tools.Picture needs { bitey.gpu.Gpu } {
+    bitey.step_frame(mut engine, 0.0, [])
+    stage.turn(mut engine)
+    r.draw(engine, stage.scene, stage.assets, bitey.render.Overlay {})
+    stage.assets.turn()
+    let surface = bitey.gpu.Gpu.acquire()
+    bitey.tools.read_picture(surface)
+}
+
+pub fn run(folder: str) needs { std.sys.Fs, std.sys.Stdio, bitey.gpu.Gpu, Trouble } fails { bitey.tools.Picture.Error } {
+    let engine = bitey.engine.World.default()
+    let stage = app.kit.Stage.new(mut engine)
+    let r = bitey.render.Renderer.new(bitey.gpu.Gpu.acquire().format)
+    let first = frame(mut r, mut engine, mut stage)
+    show.print("device ${r.device()} drew the first picture")
+
+    let bad = bitey.gpu.Gpu.create_compute(bitey.gpu.ComputeDesc { label: "broken", source: "this is no shader" })
+    show.print("a broken shader ${if bad is .Ok(_) { "was taken, and a browser tells of its mistake later" } else { "was refused" }}")
+    bitey.gpu.Gpu.write_buffer(bitey.gpu.BufferId { index: 9999, generation: 7 }, 0, [1])
+    show.print("a write to a buffer that never was: ${bitey.gpu.Gpu.errors().len()} error, and the game goes on")
+
+    Trouble.pull_out()
+    let _ = frame(mut r, mut engine, mut stage)
+    let last = frame(mut r, mut engine, mut stage)
+    show.print("device ${r.device()} drew the last picture, which is ${if last.rgba == first.rgba { "the same" } else { "different" }}")
+    show.print("${bitey.gpu.Gpu.errors().len()} errors since")
+    last.save(std.path.join(folder, "render_recovery.png"))?
+}

@@ -1,0 +1,136 @@
+namespace bitey.render
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Sheets {
+    @bitey.Saved(range: "1..32", tip: "how many sheets of glass a pixel can hold, on average over the picture") pub room: u32 = 3
+    @bitey.Saved(range: "0..1", tip: "sheets that cover less than this are left out") pub least: f32 = 0.0
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Sorting { Distance, Independent { sheets: Sheets } }
+
+@derive(Copy, std.Eq) pub struct LayerKey { pub target: EffectView, pub room: u32 }
+@derive(Default) pub struct LayerMade {
+    pub heads: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub nodes: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub head_bytes: u64 = 0
+    pub node_bytes: u64 = 0
+    pub join: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub bases: Vec<bitey.gpu.GroupId> = []
+}
+pub struct Layers {
+    pub views: Vec<ViewKept<LayerKey, LayerMade>> = []
+    pub join: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+fn Layers.new(mut core: Core) -> Layers { Layers {} }
+
+priv fn layer_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.DEPTH,
+        bitey.gpu.Slot.Storage { writable: false },
+        bitey.gpu.Slot.Storage { writable: false },
+    ]
+}
+
+pub fn Core.layered_slots(c: Core, room: u32) -> Vec<bitey.gpu.Slot> {
+    let slots = c.slots_in(room)
+    slots.push(.Storage { writable: true })
+    slots.push(.Storage { writable: true })
+    slots
+}
+
+priv fn LayerMade.head_binding(m: LayerMade) -> bitey.gpu.Binding { bitey.gpu.Binding.buffer(m.heads, m.head_bytes) }
+priv fn LayerMade.node_binding(m: LayerMade) -> bitey.gpu.Binding { bitey.gpu.Binding.buffer(m.nodes, m.node_bytes) }
+
+fn Layers.prepare(mut l: Layers, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.views[v].sorted is .Independent { any = true } }
+    fit_views(mut l.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    l.join = core.screen("bitey::layers_join", "layers_join", layer_slots(), HDR, .Premultiplied)
+    for v in 0..core.cameras {
+        let .Independent { sheets } = core.views[v].sorted else {
+            l.views[v].release()
+            continue
+        }
+        let key = LayerKey { target: core.effects.rows[v].view, room: std.num.clamp(sheets.room, 1, 32) }
+        if l.views[v].renews(key) { l.views[v].made = layer_made(core, key, mut l.views[v].parts) }
+    }
+}
+
+priv fn layer_made(core: Core, key: LayerKey, mut parts: ViewParts) -> LayerMade needs { bitey.gpu.Gpu } {
+    let target = key.target
+    let pixels = target.width.to_u64() * target.height.to_u64()
+    let made = LayerMade {
+        head_bytes: (pixels + 4) / 4 * 16
+        node_bytes: std.num.min(pixels * key.room.to_u64() * 12, core.limits.buffer) / 48 * 48
+    }
+    made.heads = parts.buffer(
+        bitey.gpu.Gpu.create_buffer(
+            bitey.gpu.BufferDesc { label: "layer heads", size: made.head_bytes, usage: bitey.gpu.BufferUsage.STORAGE },
+        ),
+    )
+    made.nodes = parts.buffer(
+        bitey.gpu.Gpu.create_buffer(
+            bitey.gpu.BufferDesc { label: "layer nodes", size: made.node_bytes, usage: bitey.gpu.BufferUsage.STORAGE },
+        ),
+    )
+    made.join = parts.group(bitey.gpu.GroupDesc {
+        label: "join layers"
+        slots: layer_slots()
+        bindings: [core.effects.uniform(target), bitey.gpu.Binding.texture(target.depth), made.head_binding(), made.node_binding()]
+    })
+    made
+}
+
+fn Layers.bind(mut l: Layers, core: Core) needs { bitey.gpu.Gpu } {
+    for v in 0..l.views.len() {
+        if !l.views[v].on() { continue }
+        let bases = core.groups_of(v)
+        if l.views[v].made.bases == bases { continue }
+        l.views[v].parts.keep_groups(1)
+        let more: Vec<bitey.gpu.Binding> = [l.views[v].made.head_binding(), l.views[v].made.node_binding()]
+        for set in 0..bases.len() {
+            let group = core.group_with(v, set.to_u32(), core.layered_slots(core.pictures.sets.room(set)), more)
+            l.views[v].parts.groups.push(group)
+        }
+        l.views[v].made.bases = move bases
+    }
+}
+
+fn Layers.on(l: Layers, view: u64) -> bool { view < l.views.len() && l.views[view].on() }
+fn Layers.group(l: Layers, view: u64, base: bitey.gpu.GroupId) -> Option<bitey.gpu.GroupId> {
+    for k in 0..l.views[view].made.bases.len() {
+        if l.views[view].made.bases[k] == base { return .Some(l.views[view].parts.groups[k + 1]) }
+    }
+    .None
+}
+
+fn Layers.begin(l: Layers, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if l.on(view) { out.push(.ClearBuffer { id: l.views[view].made.heads, offset: 0, size: l.views[view].made.head_bytes }) }
+}
+
+fn Layers.record(l: Layers, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if l.on(view) {
+        effect_pass(mut out, "join layers", bitey.gpu.Target { texture: core.targets[view].color }, l.join, l.views[view].made.join)
+    }
+}
+
+fn Layers.follow(
+    l: Layers,
+    core: Core,
+    view: u64,
+    stored: bool,
+    base: Option<bitey.gpu.GroupId>,
+    mut bound: Option<bitey.gpu.GroupId>,
+    mut out: Vec<bitey.gpu.Command>,
+) {
+    let .Some(plain) = base else {
+        bound = .None
+        return
+    }
+    let id = if stored { l.group(view, plain) ?? plain } else { plain }
+    if bound == .Some(id) { return }
+    out.push(core.set_group(view, id))
+    bound = .Some(id)
+}

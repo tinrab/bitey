@@ -1,0 +1,499 @@
+namespace bitey.audio
+
+@derive(Copy) priv struct AacShape {
+    sequence: u64 = 0
+    round: u64 = 0
+    bands: u64 = 0
+    windows: u64 = 1
+    groups: u64 = 1
+    lengths: [u64; 8] = [1; 8]
+    edges: u64 = 0
+    most: u64 = 0
+}
+
+@derive(Default) priv struct AacReader {
+    index: u64 = 0
+    lines: Vec<f32> = []
+    tail: Vec<f32> = []
+    shapes: Vec<u64> = []
+    books: Vec<u8> = []
+    levels: Vec<i32> = []
+    pairs: Vec<bool> = []
+    shaped: Vec<AacShape> = []
+    filters: Vec<AacFilter> = []
+    wave: Vec<f32> = []
+    work: Vec<f32> = []
+    ready: Vec<f32> = []
+    seed: u32 = 0
+}
+@derive(Copy) priv struct AacFilter { line: u64, window: u64, top: u64, bottom: u64, down: bool, order: u64, weights: [f32; 13] }
+
+priv const AAC_TILT_LONG: [u64; 13] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39, 39]
+priv const AAC_TILT_SHORT: [u64; 13] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+
+priv fn aac_bad() -> Flaw { .Broken("an aac block is malformed") }
+
+priv fn aac_shape(data: [u8], mut at: u64, a: Aac) -> AacShape fails { Flaw } {
+    if bitey.high_flag(data, mut at) { fail aac_bad() }
+    let s = AacShape { sequence: bitey.high_bits(data, mut at, 2), round: bitey.high_bits(data, mut at, 1) }
+    let packed = if s.sequence == 2 { AAC_SHORT[a.slot] } else { AAC_LONG[a.slot] }
+    s.edges = packed >> 8
+    s.most = packed & 255
+    if s.sequence == 2 {
+        s.bands = bitey.high_bits(data, mut at, 4)
+        s.windows = 8
+        for bit in 0..7u64 {
+            if bitey.high_flag(data, mut at) {
+                s.lengths[s.groups - 1] += 1
+            } else {
+                s.groups += 1
+            }
+        }
+    } else {
+        s.bands = bitey.high_bits(data, mut at, 6)
+        if bitey.high_flag(data, mut at) { fail .Unsupported("aac with prediction") }
+    }
+    if s.bands > s.most { fail aac_bad() }
+    s
+}
+
+@inline priv fn aac_edge(s: AacShape, band: u64) -> u64 { AAC_EDGES[s.edges + band].to_u64() }
+
+priv fn aac_sections(data: [u8], mut at: u64, s: AacShape, mut books: [u8]) fails { Flaw } {
+    let width: u64 = if s.sequence == 2 { 3 } else { 5 }
+    let escape = (1u64 << width) - 1
+    for g in 0..s.groups {
+        let band: u64 = 0
+        while band < s.bands {
+            let book = bitey.high_bits(data, mut at, 4)
+            if book == 12 { fail aac_bad() }
+            let run: u64 = 0
+            loop {
+                let more = bitey.high_bits(data, mut at, width)
+                run += more
+                if more != escape { break }
+                if run > 64 { fail aac_bad() }
+            }
+            if run == 0 && at > data.len() * 8 { fail aac_bad() }
+            if band + run > s.bands { fail aac_bad() }
+            for k in band..band + run { books[g * 64 + k] = book.to_u8() }
+            band += run
+        }
+    }
+}
+
+priv fn aac_levels(data: [u8], mut at: u64, a: Aac, s: AacShape, gain: u64, books: [u8], mut levels: [i32]) fails { Flaw } {
+    let level = gain.to_i32()
+    let place: i32 = 0
+    let noise = gain.to_i32() - 90
+    let first = true
+    for g in 0..s.groups {
+        for k in 0..s.bands {
+            let i = g * 64 + k
+            let book = books[i]
+            if book == 0 {
+                levels[i] = 0
+            } else if book == 13 {
+                if first {
+                    noise += bitey.high_bits(data, mut at, 9).to_i32() - 256
+                    first = false
+                } else {
+                    noise += prefix_read(a.books[11], data, mut at).to_i32() - 60
+                }
+                levels[i] = noise
+            } else if book >= 14 {
+                place += prefix_read(a.books[11], data, mut at).to_i32() - 60
+                levels[i] = place
+            } else {
+                level += prefix_read(a.books[11], data, mut at).to_i32() - 60
+                if level < 0 || level > 255 { fail aac_bad() }
+                levels[i] = level
+            }
+        }
+    }
+}
+
+priv fn aac_filters(data: [u8], mut at: u64, a: Aac, s: AacShape, line: u64, mut filters: Vec<AacFilter>) fails { Flaw } {
+    let short = s.sequence == 2
+    let most = std.num.min(if short { AAC_TILT_SHORT[a.slot] } else { AAC_TILT_LONG[a.slot] }, s.bands)
+    for w in 0..s.windows {
+        let count = bitey.high_bits(data, mut at, if short { 1 } else { 2 })
+        if count == 0 { continue }
+        let fine = bitey.high_bits(data, mut at, 1)
+        let top = s.most
+        for _ in 0..count {
+            let length = bitey.high_bits(data, mut at, if short { 4 } else { 6 })
+            let order = bitey.high_bits(data, mut at, if short { 3 } else { 5 })
+            let bottom = top - std.num.min(length, top)
+            if order > 12 { fail aac_bad() }
+            if order > 0 {
+                let down = bitey.high_flag(data, mut at)
+                let less = bitey.high_bits(data, mut at, 1)
+                let f = AacFilter {
+                    line
+                    window: w
+                    top: aac_edge(s, std.num.min(top, most))
+                    bottom: aac_edge(s, std.num.min(bottom, most))
+                    down
+                    order
+                    weights: [0.0; 13]
+                }
+                let half = (1u64 << (2 + fine)).to_f32()
+                f.weights[0] = 1.0
+                for m in 1..=order {
+                    let x = bitey.high_signed(data, mut at, 3 + fine - less).to_f32()
+                    let turn = (x * std.f32.HALF_PI / (if x >= 0.0 { half - 0.5 } else { half + 0.5 })).sin()
+                    let next = f.weights
+                    for i in 1..m { next[i] = f.weights[i] + turn * f.weights[m - i] }
+                    next[m] = turn
+                    f.weights = next
+                }
+                filters.push(f)
+            }
+            top = bottom
+        }
+    }
+}
+
+priv fn aac_filter(f: AacFilter, mut lines: [f32]) {
+    if f.top <= f.bottom { return }
+    let start = f.line * 1024 + f.window * 128
+    let count = f.top - f.bottom
+    for n in 0..count {
+        let i = start + (if f.down { f.top - 1 - n } else { f.bottom + n })
+        let y = lines[i]
+        for k in 1..=std.num.min(f.order, n) { y -= f.weights[k] * lines[if f.down { i + k } else { i - k }] }
+        lines[i] = y
+    }
+}
+
+priv fn aac_escape(data: [u8], mut at: u64) -> u64 fails { Flaw } {
+    let extra: u64 = 4
+    while bitey.high_flag(data, mut at) {
+        extra += 1
+        if extra > 12 { fail aac_bad() }
+    }
+    (1u64 << extra) + bitey.high_bits(data, mut at, extra)
+}
+
+priv fn aac_spectrum(data: [u8], mut at: u64, a: Aac, s: AacShape, books: [u8], mut lines: [f32]) fails { Flaw } {
+    let end = data.len() * 8
+    let window: u64 = 0
+    for g in 0..s.groups {
+        for band in 0..s.bands {
+            let which = books[g * 64 + band].to_u64()
+            if which == 0 || which > 11 { continue }
+            let book = a.books[which - 1]
+            let from = aac_edge(s, band)
+            let to = aac_edge(s, band + 1)
+            for w in window..window + s.lengths[g] {
+                let i = w * 128 + from
+                let stop = w * 128 + to
+                if which < 5 {
+                    while i < stop {
+                        let four = prefix_read(book, data, mut at)
+                        let scale: u64 = 27
+                        for k in 0..4u64 {
+                            let x = four / scale % 3
+                            scale /= 3
+                            lines[i + k] = if which < 3 {
+                                x.to_f32() - 1.0
+                            } else if x == 0 {
+                                0.0
+                            } else if bitey.high_flag(data, mut at) {
+                                -a.powers[x]
+                            } else {
+                                a.powers[x]
+                            }
+                        }
+                        i += 4
+                    }
+                } else if which < 7 {
+                    while i < stop {
+                        let two = prefix_read(book, data, mut at)
+                        let x = two / 9
+                        let y = two % 9
+                        lines[i] = if x < 4 { -a.powers[4 - x] } else { a.powers[x - 4] }
+                        lines[i + 1] = if y < 4 { -a.powers[4 - y] } else { a.powers[y - 4] }
+                        i += 2
+                    }
+                } else {
+                    let width: u64 = if which < 9 { 8 } else if which < 11 { 13 } else { 17 }
+                    while i < stop {
+                        let two = prefix_read(book, data, mut at)
+                        let x = two / width
+                        let y = two % width
+                        let minus_x = x > 0 && bitey.high_flag(data, mut at)
+                        let minus_y = y > 0 && bitey.high_flag(data, mut at)
+                        if x == 16 { x = aac_escape(data, mut at)? }
+                        if y == 16 { y = aac_escape(data, mut at)? }
+                        lines[i] = if minus_x { -a.powers[x] } else { a.powers[x] }
+                        lines[i + 1] = if minus_y { -a.powers[y] } else { a.powers[y] }
+                        i += 2
+                    }
+                }
+                if at > end { fail aac_bad() }
+            }
+        }
+        window += s.lengths[g]
+    }
+}
+
+priv fn aac_scale(a: Aac, s: AacShape, books: [u8], levels: [i32], mut seed: u32, mut lines: [f32]) {
+    let window: u64 = 0
+    for g in 0..s.groups {
+        for band in 0..s.bands {
+            let book = books[g * 64 + band]
+            if book == 0 || book > 13 { continue }
+            let from = aac_edge(s, band)
+            let to = aac_edge(s, band + 1)
+            let level = levels[g * 64 + band].to_f32()
+            let gain = std.f32.exp2((level - 100.0) * 0.25)
+            for w in window..window + s.lengths[g] {
+                if book == 13 {
+                    let sum: f32 = 0.0
+                    for i in w * 128 + from..w * 128 + to {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+                        let x = seed.to_f32() / 2147483648.0 - 1.0
+                        lines[i] = x
+                        sum += x * x
+                    }
+                    let loud = std.f32.exp2(std.num.min(level, 120.0) * 0.25) / std.num.max(sum, 0.000001f32).sqrt()
+                    for i in w * 128 + from..w * 128 + to { lines[i] *= loud }
+                } else {
+                    for i in w * 128 + from..w * 128 + to { lines[i] *= gain }
+                }
+            }
+        }
+        window += s.lengths[g]
+    }
+}
+
+priv fn aac_line(mut r: AacReader, data: [u8], mut at: u64, a: Aac, line: u64, common: bool) fails { Flaw } {
+    let gain = bitey.high_bits(data, mut at, 8)
+    if !common { r.shaped[line] = aac_shape(data, mut at, a)? }
+    let s = r.shaped[line]
+    let from = line * 512
+    aac_sections(data, mut at, s, mut r.books[from..from + 512])?
+    aac_levels(data, mut at, a, s, gain, r.books[from..from + 512], mut r.levels[from..from + 512])?
+    let spikes: [(u64, u64); 4] = [(0u64, 0u64); 4]
+    let spiked: u64 = 0
+    if bitey.high_flag(data, mut at) {
+        if s.sequence == 2 { fail aac_bad() }
+        spiked = bitey.high_bits(data, mut at, 2) + 1
+        let first = bitey.high_bits(data, mut at, 6)
+        if first >= s.most { fail aac_bad() }
+        let i = aac_edge(s, first)
+        for k in 0..spiked {
+            i += bitey.high_bits(data, mut at, 5)
+            if i >= 1024 { fail aac_bad() }
+            spikes[k] = (i, bitey.high_bits(data, mut at, 4))
+        }
+    }
+    if bitey.high_flag(data, mut at) { aac_filters(data, mut at, a, s, line, mut r.filters)? }
+    if bitey.high_flag(data, mut at) { fail .Unsupported("aac with gain control") }
+    let start = line * 1024
+    for i in start..start + 1024 { r.lines[i] = 0.0 }
+    aac_spectrum(data, mut at, a, s, r.books[from..from + 512], mut r.lines[start..start + 1024])?
+    for k in 0..spiked {
+        let (i, more) = spikes[k]
+        let band: u64 = 0
+        while band + 1 < s.most && aac_edge(s, band + 1) <= i { band += 1 }
+        let book = if band < s.bands { r.books[from + band] } else { 0 }
+        if book == 0 || book > 11 { continue }
+        let x = r.lines[start + i]
+        let size = (x.abs().pow(0.75) + more.to_f32()).round()
+        let power = size * size.cbrt()
+        r.lines[start + i] = if x > 0.0 { power } else { -power }
+    }
+    aac_scale(a, s, r.books[from..from + 512], r.levels[from..from + 512], mut r.seed, mut r.lines[start..start + 1024])
+}
+
+priv fn aac_joined(mut r: AacReader, line: u64, masked: u64) {
+    let s = r.shaped[line]
+    let left = line * 1024
+    let right = left + 1024
+    let window: u64 = 0
+    for g in 0..s.groups {
+        for band in 0..s.bands {
+            let one = r.books[line * 512 + g * 64 + band]
+            let two = r.books[(line + 1) * 512 + g * 64 + band]
+            let used = r.pairs[g * 64 + band]
+            let from = aac_edge(s, band)
+            let to = aac_edge(s, band + 1)
+            let flip = two == 14
+            if used && masked == 1 { flip = !flip }
+            let place = r.levels[(line + 1) * 512 + g * 64 + band].to_f32()
+            let gain = std.f32.exp2(-0.25 * place) * (if flip { -1.0f32 } else { 1.0f32 })
+            let alike = std.f32.exp2(0.25 * (place - r.levels[line * 512 + g * 64 + band].to_f32()))
+            for w in window..window + s.lengths[g] {
+                for i in w * 128 + from..w * 128 + to {
+                    if two >= 14 {
+                        r.lines[right + i] = r.lines[left + i] * gain
+                    } else if used && one < 13 && two < 13 {
+                        let x = r.lines[left + i]
+                        let y = r.lines[right + i]
+                        r.lines[left + i] = x + y
+                        r.lines[right + i] = x - y
+                    } else if used && one == 13 && two == 13 {
+                        r.lines[right + i] = r.lines[left + i] * alike
+                    }
+                }
+            }
+        }
+        window += s.lengths[g]
+    }
+}
+
+priv fn aac_wave(mut r: AacReader, a: Aac, line: u64) {
+    let s = r.shaped[line]
+    let start = line * 1024
+    let before = r.shapes[line]
+    let old_short = a.slopes[before].view_of()
+    let old_long = a.slopes[2 + before].view_of()
+    let new_short = a.slopes[s.round].view_of()
+    let new_long = a.slopes[2 + s.round].view_of()
+    let scale: f32 = if s.sequence == 2 { 1.0 / (128.0 * 32768.0) } else { 1.0 / (1024.0 * 32768.0) }
+    if s.sequence == 2 {
+        for i in 0..1024u64 { r.ready[start + i] = r.tail[start + i] }
+        for i in start..start + 1024 { r.tail[i] = 0.0 }
+        for w in 0..8u64 {
+            mdct_wave(a.waves[0], r.lines[start + w * 128..start + (w + 1) * 128], mut r.work, mut r.wave)
+            for i in 0..256u64 {
+                let slope = if i >= 128 { new_short[255 - i] } else if w == 0 { old_short[i] } else { new_short[i] }
+                let x = r.wave[i] * slope * scale
+                let to = 448 + w * 128 + i
+                if to < 1024 { r.ready[start + to] += x } else { r.tail[start + to - 1024] += x }
+            }
+        }
+    } else {
+        mdct_wave(a.waves[1], r.lines[start..start + 1024], mut r.work, mut r.wave)
+        for i in 0..1024u64 {
+            let rise = if s.sequence != 3 { old_long[i] } else if i < 448 { 0.0f32 } else if i < 576 { old_short[i - 448] } else { 1.0f32 }
+            let fall = if s.sequence != 1 {
+                new_long[1023 - i]
+            } else if i < 448 {
+                1.0f32
+            } else if i < 576 {
+                new_short[575 - i]
+            } else {
+                0.0f32
+            }
+            r.ready[start + i] = r.tail[start + i] + r.wave[i] * rise * scale
+            r.tail[start + i] = r.wave[1024 + i] * fall * scale
+        }
+    }
+    r.shapes[line] = s.round
+}
+
+priv fn aac_seat(a: Aac, kind: u64, tag: u64, next: u64) -> u64 {
+    if a.setup > 0 { return next }
+    for s in a.seats { if s.tag == tag && s.pair == (kind == 1) && s.low == (kind == 3) { return s.line } }
+    99
+}
+
+priv fn aac_run(mut r: AacReader, bytes: [u8], a: Aac, index: u64) fails { Flaw } {
+    let mark = a.marks[index]
+    let data = bytes[mark.at..mark.at + mark.size]
+    let end = data.len() * 8
+    let count = a.roles.len()
+    let at: u64 = 0
+    let next: u64 = 0
+    r.seed = (index % 65536).to_u32() * 40503 + 1
+    r.filters.clear()
+    let seen: [bool; 8] = [false; 8]
+    loop {
+        if at + 3 > end { fail .Broken("an aac block ends too soon") }
+        let kind = bitey.high_bits(data, mut at, 3)
+        if kind == 7 { break }
+        if kind == 6 {
+            let size = bitey.high_bits(data, mut at, 4)
+            if size == 15 { size = 14 + bitey.high_bits(data, mut at, 8) }
+            at += size * 8
+            continue
+        }
+        if kind == 5 {
+            let other = Aac {}
+            aac_layout(data, mut at, mut other)?
+            continue
+        }
+        let tag = bitey.high_bits(data, mut at, 4)
+        if kind == 4 {
+            let aligned = bitey.high_flag(data, mut at)
+            let size = bitey.high_bits(data, mut at, 8)
+            if size == 255 { size += bitey.high_bits(data, mut at, 8) }
+            if aligned { at = (at + 7) / 8 * 8 }
+            at += size * 8
+            continue
+        }
+        if kind == 2 { fail .Unsupported("aac with coupled channels") }
+        let line = aac_seat(a, kind, tag, next)
+        let wide: u64 = if kind == 1 { 2 } else { 1 }
+        next += wide
+        if line + wide > count || seen[line] { fail .Broken("an aac block has too many channels") }
+        seen[line] = true
+        if kind != 1 {
+            aac_line(mut r, data, mut at, a, line, false)?
+            continue
+        }
+        seen[line + 1] = true
+        let common = bitey.high_flag(data, mut at)
+        let masked: u64 = 0
+        if common {
+            let s = aac_shape(data, mut at, a)?
+            r.shaped[line] = s
+            r.shaped[line + 1] = s
+            masked = bitey.high_bits(data, mut at, 2)
+            if masked == 3 { fail aac_bad() }
+            for g in 0..s.groups {
+                for k in 0..s.bands { r.pairs[g * 64 + k] = masked == 2 || (masked == 1 && bitey.high_flag(data, mut at)) }
+            }
+        }
+        aac_line(mut r, data, mut at, a, line, common)?
+        aac_line(mut r, data, mut at, a, line + 1, common)?
+        if common { aac_joined(mut r, line, masked) }
+    }
+    if at > end { fail .Broken("an aac block ends too soon") }
+    let filters = std.mem.take(mut r.filters)
+    for f in filters { aac_filter(f, mut r.lines) }
+    r.filters = move filters
+    for c in 0..count {
+        if !seen[c] {
+            for i in c * 1024..(c + 1) * 1024 { r.lines[i] = 0.0 }
+            r.shaped[c] = AacShape { round: r.shapes[c] }
+        }
+        aac_wave(mut r, a, c)
+    }
+}
+
+priv fn aac_seek(mut r: AacReader, bytes: [u8], a: Aac, frame: u64) -> u64 {
+    let count = a.roles.len()
+    r.lines = Vec.filled(count * 1024, 0.0f32)
+    r.tail = Vec.filled(count * 1024, 0.0f32)
+    r.ready = Vec.filled(count * 1024, 0.0f32)
+    r.shapes = Vec.filled(count, 0u64)
+    r.books = Vec.filled(count * 512, 0u8)
+    r.levels = Vec.filled(count * 512, 0i32)
+    r.pairs = Vec.filled(512, false)
+    r.shaped = Vec.filled(count, AacShape {})
+    r.wave = Vec.filled(2048, 0.0f32)
+    r.work = Vec.filled(1024, 0.0f32)
+    r.index = std.num.min((frame + a.skip) / 1024, a.marks.len())
+    for i in r.index - std.num.min(r.index, 2)..r.index {
+        let ran = try aac_run(mut r, bytes, a, i)
+        if ran is .Err(_) { r.tail = Vec.filled(count * 1024, 0.0f32) }
+    }
+    heard_start(r.index, 1024, a.skip)
+}
+
+priv fn aac_next(mut r: AacReader, bytes: [u8], a: Aac, fold: Fold, mut out: Vec<f32>) -> u64 fails { Flaw } {
+    while r.index < a.marks.len() {
+        aac_run(mut r, bytes, a, r.index)?
+        let (from, to) = heard_part(r.index, 1024, a.skip, a.frames)
+        r.index += 1
+        if to <= from { continue }
+        fold_lines(fold, r.ready, 1024, from, to, mut out)
+        return to - from
+    }
+    0
+}

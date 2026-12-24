@@ -1,0 +1,125 @@
+namespace bitey.content
+
+priv const PNG_STEPS: [[u32; 4]; 7] = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+
+priv fn png_paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p = a + b - c
+    let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn image_decode_png16(bytes: [u8], path: str, linear: bool) -> Image fails { Image.Error, ImageBroken } {
+    let width = file_u32(bytes, 16, .Big)?
+    let height = file_u32(bytes, 20, .Big)?
+    let kind = bytes[25]
+    let layered = file_u8(bytes, 28)? == 1
+    let parts: u32 = match kind { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => 0 }
+    if parts == 0 { fail ImageBroken {} }
+    image_check_size(path, .Rgba16, width, height, 1, 1)?
+    let data: Vec<u8> = []
+    let hole: Option<[u32; 3]> = .None
+    let straight = linear
+    let at: u64 = 8
+    loop {
+        let len = file_u32(bytes, at, .Big)?.to_u64()
+        let name = file_part(bytes, at + 4, 4)?
+        let body = file_part(bytes, at + 8, len)?
+        if std.bytes.eq(name, b"IDAT") { data.push_bytes(body) }
+        if std.bytes.eq(name, b"tRNS") {
+            if kind == 0 {
+                let gray = file_u16(body, 0, .Big)?
+                hole = .Some([gray, gray, gray])
+            }
+            if kind == 2 { hole = .Some([file_u16(body, 0, .Big)?, file_u16(body, 2, .Big)?, file_u16(body, 4, .Big)?]) }
+        }
+        if std.bytes.eq(name, b"gAMA") && len == 4 && file_u32(body, 0, .Big)? == 100000 { straight = true }
+        if std.bytes.eq(name, b"sRGB") { straight = linear }
+        if std.bytes.eq(name, b"IEND") { break }
+        at += len + 12
+    }
+    let texel = parts.to_u64() * 2
+    let wanted: u64 = 0
+    let passes: Vec<[u32; 4]> = []
+    if layered { for step in PNG_STEPS { passes.push(step) } } else { passes.push([0, 0, 1, 1]) }
+    for p in passes {
+        let columns = if width > p[0] { ((width - p[0] + p[2] - 1) / p[2]).to_u64() } else { 0 }
+        let rows = if height > p[1] { ((height - p[1] + p[3] - 1) / p[3]).to_u64() } else { 0 }
+        if columns > 0 { wanted += rows * (columns * texel + 1) }
+    }
+    let raw = file_inflate(data, wanted)?
+    if raw.len() != wanted { fail ImageBroken {} }
+    let count = width.to_u64() * height.to_u64()
+    let values: Vec<u16> = Vec.filled(count * parts.to_u64(), 0)
+    let from: u64 = 0
+    for p in passes {
+        let columns = if width > p[0] { ((width - p[0] + p[2] - 1) / p[2]).to_u64() } else { 0 }
+        let rows = if height > p[1] { ((height - p[1] + p[3] - 1) / p[3]).to_u64() } else { 0 }
+        if columns == 0 { continue }
+        let line = columns * texel
+        for y in 0..rows {
+            let filter = raw[from]
+            if filter > 4 { fail ImageBroken {} }
+            from += 1
+            for x in 0..line {
+                let a: i32 = if x >= texel { raw[from + x - texel].to_i32() } else { 0 }
+                let b: i32 = if y > 0 { raw[from + x - line - 1].to_i32() } else { 0 }
+                let c: i32 = if y > 0 && x >= texel { raw[from + x - line - 1 - texel].to_i32() } else { 0 }
+                let guess: i32 = match filter { 0 => 0, 1 => a, 2 => b, 3 => (a + b) / 2, _ => png_paeth(a, b, c) }
+                raw[from + x] = (raw[from + x].to_i32() + guess & 255).to_u8()
+            }
+            let row = (p[1].to_u64() + y * p[3].to_u64()) * width.to_u64()
+            for x in 0..columns {
+                let place = (row + p[0].to_u64() + x * p[2].to_u64()) * parts.to_u64()
+                for c in 0..parts.to_u64() { values[place + c] = std.bytes.load_u16_be(raw.view_of(), from + x * texel + c * 2) }
+            }
+            from += line
+        }
+    }
+    let .Some(clear) = hole else { return image_of_wide(path, width, height, parts, values, straight)? }
+    let full: Vec<u16> = Vec.with_capacity(count * 4)
+    let step = parts.to_u64()
+    for i in 0..count {
+        let same = true
+        for c in 0..3u64 {
+            let value = values[i * step + (if parts == 1 { 0 } else { c })]
+            if value.to_u32() != clear[c] { same = false }
+            full.push(value)
+        }
+        full.push(if same { 0 } else { 65535 })
+    }
+    image_of_wide(path, width, height, 4, full, straight)?
+}
+
+priv fn png_chunk(mut out: std.bytes.Bytes, name: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let from = out.len()
+    out.push_str(name)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(out.view_of()[from..out.len()]))
+}
+
+pub fn Image.to_png16(i: Image) -> Vec<u8> fails { Image.Error } {
+    let gray = i.format is (.R16 | .R16Float | .R32Float)
+    let source = image_shown_wide(i)?
+    let raw: Vec<u8> = []
+    let parts: u64 = if gray { 1 } else { 4 }
+    let shown: Vec<u16> = if gray { [] } else { image_wide_values(source) }
+    for y in 0..source.height.to_u64() {
+        raw.push(0)
+        for k in 0..source.width.to_u64() * parts {
+            let at = y * source.width.to_u64() * parts + k
+            raw.push_u16_be(if gray { std.bytes.load_u16_le(source.bytes.view_of(), at * 8) } else { shown[at] })
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(source.width)
+    head.push_u32_be(source.height)
+    head.push_bytes([16, if gray { 0 } else { 6 }, 0, 0, 0])
+    png_chunk(mut out, "IHDR", head.view_of())
+    if gray { png_chunk(mut out, "gAMA", [0, 1, 0x86, 0xA0]) } else { png_chunk(mut out, "sRGB", [0]) }
+    png_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib_level(raw, 6))
+    png_chunk(mut out, "IEND", [])
+    out.into_vec()
+}

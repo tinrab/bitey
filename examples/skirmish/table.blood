@@ -1,0 +1,167 @@
+namespace skirmish
+
+const GAME: str = "bitey-skirmish"
+const SLOT: str = "quick"
+const VERSION: u64 = 1
+
+@derive(Copy, std.Eq) pub enum Want { Nothing, Load, Restart }
+
+@derive(Default) pub struct Table {
+    pub w: World
+    pub app: bitey.app.App
+    pub folder: str = "saves"
+    pub seed: u64 = 7
+    pub muted: bool = false
+    pub fresh: bool = false
+    pub wants: Want = .Nothing
+    pub battle: Battle
+    pub ears: skirmish.view.Ears
+}
+
+pub fn Table.new(seed: u64) -> Table {
+    let t = Table.default()
+    t.seed = seed
+    t.w.view.kit = skirmish.view.build_kit(mut t.app.assets)
+    t.w.engine.window.title = "Skirmish"
+    skirmish.view.light_up(mut t.w.scene.settings)
+    begin(mut t.w, seed)
+    skirmish.view.spawn_scenery(mut t.w.view, mut t.w.engine, t.w.land.ground)
+    t
+}
+
+pub fn Table.start_battle(mut t: Table) {
+    let kit = std.mem.take(mut t.w.view.kit)
+    t.battle.on = true
+    t.fill(move kit)
+}
+
+priv fn Table.fill(mut t: Table, move kit: skirmish.view.Kit) {
+    let window = t.w.engine.window.clone()
+    t.w = World.default()
+    t.w.view.kit = move kit
+    t.w.engine.window = move window
+    skirmish.view.light_up(mut t.w.scene.settings)
+    if t.battle.on { begin_battle(mut t.w, mut t.battle, t.seed) } else { begin(mut t.w, t.seed) }
+    skirmish.view.spawn_scenery(mut t.w.view, mut t.w.engine, t.w.land.ground)
+}
+
+pub fn Table.open(mut t: Table) -> bitey.render.Renderer needs { bitey.app.Kit } fails { bitey.app.Error } {
+    t.folder = bitey.app.Screen.folders(GAME).saves()
+    let r = t.app.open(mut t.w.engine)?
+    skirmish.view.dress_kit(mut t.w.view.kit, mut t.app.assets, mut r)
+    r
+}
+
+pub fn Table.restart(mut t: Table) {
+    let kit = t.w.view.kit.clone()
+    let input = t.w.engine.input
+    let clock = t.w.engine.time.real_elapsed
+    t.seed += 1
+    t.fill(move kit)
+    t.w.engine.input = input
+    t.w.engine.time.real_elapsed = clock
+    t.fresh = true
+}
+
+priv fn saves(folder: str) -> bitey.content.Saves { bitey.content.Saves { folder: folder.clone(), game: GAME.clone(), version: VERSION } }
+
+pub fn Table.save(t: Table) needs { std.sys.Fs, std.sys.Clock } fails { bitey.content.SaveFile.Error } {
+    let file = bitey.content.SaveFile.new(GAME, VERSION, "Wave ${t.w.units.waves.number}")
+    file.header.tick = t.w.engine.time.tick
+    let _ = file.save_world("world", t.w, t.app.assets)?
+    saves(t.folder).write(SLOT, file)?
+}
+
+pub fn Table.load(mut t: Table) needs { std.sys.Fs } fails { bitey.content.SaveFile.Error } {
+    let file = saves(t.folder).read(SLOT)?
+    let _ = file.load_world("world", mut t.w, mut t.app.assets)?
+    t.w.land.ground.touch_all()
+    t.fresh = true
+}
+
+pub fn Table.frame(mut t: Table) needs { std.sys.Fs, std.sys.Clock } {
+    let want = std.mem.replace(mut t.wants, Want.Nothing)
+    if want is .Load {
+        let done = try t.load()
+        match done {
+            .Ok(_) => t.app.ui.toast("Game loaded", .Good)
+            .Err(e) => t.app.ui.toast(e.message(), .Danger)
+        }
+    }
+    if want is .Restart { t.restart() }
+    while bitey.begin_tick(mut t.w.engine) {
+        if t.battle.on { run_battle(mut t.w, mut t.battle) }
+        run_tick(mut t.w)
+    }
+    if t.battle.on {
+        direct(mut t.w, t.battle)
+        if t.battle.won_for > 8.0 { t.wants = .Restart }
+    }
+    if t.w.engine.time.paused { bitey.bury(mut t.w) }
+    run_frame(mut t.w, mut t.app.assets)
+
+    let keys = t.w.view.keys.map
+    if keys.pressed(t.w.engine.input, .Pause) { t.w.engine.time.toggle() }
+    if keys.pressed(t.w.engine.input, .Mute) {
+        t.muted = !t.muted
+        t.app.mixer.set_bus_volume(bitey.audio.Bus.MASTER, if t.muted { 0.0 } else { 1.0 }, 0.1)
+    }
+    let saving = keys.pressed(t.w.engine.input, .Save)
+    let loading = keys.pressed(t.w.engine.input, .Load)
+
+    t.app.ui.begin_frame(t.w.engine)
+    let clicks = if t.battle.on {
+        skirmish.view.watch(
+            mut t.app.ui,
+            t.w.view,
+            t.w.units,
+            t.w.engine,
+            t.battle.blue.alive,
+            t.battle.red.alive,
+            t.battle.winner,
+        )
+        skirmish.view.Clicks {}
+    } else {
+        skirmish.view.hud(mut t.app.ui, mut t.w.view, mut t.w.units, mut t.w.engine)
+    }
+    t.app.ui.end_frame(mut t.w.engine, mut t.w.scene, mut t.app.overlay)
+
+    let focus = t.w.view.rig.focus.x0y()
+    skirmish.view.play_cues(
+        mut t.app.mixer,
+        mut t.ears,
+        t.w.view.kit,
+        t.w.units.heard,
+        focus,
+        t.w.engine.time.real_delta,
+    )
+    let _ = t.app.mixer.play_music(
+        bitey.audio.Play { sound: t.w.view.kit.music, bus: bitey.audio.Bus.MUSIC, volume: 0.5, looped: true, priority: 9 },
+        2.0,
+    )
+    t.app.mixer.set_listener(
+        bitey.audio.Listener { at: focus, right: bitey.Quat.from_rotation_y(t.w.view.rig.yaw).rotate(bitey.Vec3.X) },
+    )
+    bitey.World.turn_frame(mut t.w)
+
+    if saving || clicks.save {
+        let done = try t.save()
+        match done {
+            .Ok(_) => t.app.ui.toast("Game saved", .Good)
+            .Err(e) => t.app.ui.toast(e.message(), .Danger)
+        }
+    }
+    if loading || clicks.load { t.wants = .Load }
+    if clicks.restart { t.wants = .Restart }
+}
+
+pub fn Table.turn(mut t: Table, mut r: bitey.render.Renderer) -> bool needs { bitey.app.Kit } {
+    if !t.app.receive(mut t.w.engine) { return false }
+    t.frame()
+    if t.fresh {
+        t.fresh = false
+        r.frame = bitey.render.Frame {}
+    }
+    t.app.draw(mut r, mut t.w.engine, t.w.scene)
+    true
+}

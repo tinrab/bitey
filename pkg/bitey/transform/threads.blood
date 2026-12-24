@@ -1,0 +1,186 @@
+namespace bitey
+
+priv const FLOW_WORDS: u64 = 64
+priv const FLOW_BRANCHES: u64 = 256
+
+@derive(Copy) priv struct FlowPut { row: u64, affine: Affine3, jump: bool }
+priv struct FlowBranch { steps: Vec<FlowStep> = [], puts: Vec<FlowPut> = [] }
+priv struct FlowPage {
+    p: u64
+    words: Vec<(u64, u64)> = []
+    puts: Vec<FlowPut> = []
+    globals: bitey.Page<GlobalTransform>
+    before: bitey.Page<PreviousTransform>
+}
+
+@derive(bitey.System)
+pub fn propagate_threads(
+    from: Locals,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    mut marks: TransformMarks,
+) needs { std.tasks.Tasks } {
+    flow_threads(from, mut globals, mut before, mut marks, false)
+}
+@derive(bitey.System)
+pub fn propagate_frame_threads(
+    from: Locals,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    mut marks: TransformMarks,
+) needs { std.tasks.Tasks } {
+    flow_threads(from, mut globals, mut before, mut marks, true)
+}
+
+priv fn flow_threads(
+    from: Locals,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    mut marks: TransformMarks,
+    snap: bool,
+) needs { std.tasks.Tasks } {
+    let (words, turn) = flow_begin(from, globals, mut marks, snap)
+    if words.len() == 0 { return }
+    if turn.moved || words.len() < FLOW_WORDS || std.tasks.Tasks.width() < 2 {
+        flow_rows(from, mut globals, mut before, words, turn)
+        return
+    }
+    let (pages, branches) = flow_split(from, mut globals, mut before, words)
+    std.tasks.par_for_chunks_mut(mut branches.view_of_mut(), 1) { _, mut some =>
+        for one in mut some { flow_branch(from, globals, before, mut one) }
+    }
+    for branch in branches { for put in branch.puts { pages[put.row / bitey.PAGE].puts.push(put) } }
+    for one in mut pages {
+        if one.words.len() == 0 && one.puts.len() == 0 { continue }
+        one.globals = globals.lift(one.p)
+        one.before = before.lift(one.p)
+    }
+    std.tasks.par_for_chunks_mut(mut pages.view_of_mut(), 1) { _, mut some => for one in mut some { flow_page(from, snap, mut one) } }
+    for one in mut pages {
+        if one.words.len() == 0 && one.puts.len() == 0 { continue }
+        globals.swap(one.p, mut one.globals)
+        before.swap(one.p, mut one.before)
+    }
+}
+
+priv fn flow_split(
+    from: Locals,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    words: [u32],
+) -> (Vec<FlowPage>, Vec<FlowBranch>) {
+    let count = std.num.max(from.transforms.pages.len(), words[words.len() - 1].to_u64() / bitey.WORDS + 1)
+    while globals.pages.len() < count { globals.pages.push(bitey.Page<GlobalTransform> {}) }
+    while before.pages.len() < count { before.pages.push(bitey.Page<PreviousTransform> {}) }
+    let pages: Vec<FlowPage> = Vec.with_capacity(count)
+    for p in 0..count { pages.push(FlowPage { p, globals: bitey.Page<GlobalTransform> {}, before: bitey.Page<PreviousTransform> {} }) }
+    let dirty = flow_dirty(words)
+    let first = FlowBranch {}
+    for word in words {
+        let w = word.to_u64()
+        let (p, k) = (w / bitey.WORDS, w % bitey.WORDS)
+        let bits = from.transforms.page(p).marks.bits[k]
+        flow_gone(bits, mut globals, mut before, w)
+        let linked = tree_word(from.children.bits, w) | tree_word(from.children.owns, w)
+        let loose = bits & (linked ^ std.u64.MAX)
+        if loose != 0 { pages[p].words.push((k, loose)) }
+        while linked != 0 {
+            let i = w * 64 + linked.trailing_zeros()
+            linked &= linked - 1
+            if !flow_waits(from.children, dirty, i) {
+                first.steps.push(
+                    FlowStep { row: i, base: flow_base(globals, from.children, from.places, from.origin, i), by: Vec3 {}, jump: false },
+                )
+            }
+        }
+    }
+    let at: u64 = 0
+    while at < first.steps.len() && first.steps.len() - at < FLOW_BRANCHES {
+        let step = first.steps[at]
+        at += 1
+        flow_step(from, globals, before, step, mut first)
+    }
+    let branches: Vec<FlowBranch> = []
+    let each = (first.steps.len() - at) / FLOW_BRANCHES + 1
+    while at < first.steps.len() {
+        let some = FlowBranch {}
+        for _ in 0..std.num.min(each, first.steps.len() - at) {
+            some.steps.push(first.steps[at])
+            at += 1
+        }
+        branches.push(move some)
+    }
+    first.steps.clear()
+    branches.push(move first)
+    (move pages, move branches)
+}
+
+priv fn flow_step(
+    from: Locals,
+    globals: bitey.Column<GlobalTransform>,
+    before: bitey.Column<PreviousTransform>,
+    step: FlowStep,
+    mut out: FlowBranch,
+) {
+    let (base, jump) = (step.base, step.jump)
+    if from.transforms.get(step.row) is .Some(local) {
+        base = step.base.mul(Affine3.from_transform(local))
+        out.puts.push(FlowPut { row: step.row, affine: base, jump })
+        jump = jump || (globals.has(step.row) && !before.has(step.row))
+    }
+    let kid = from.children.first_child(step.row)
+    while kid is .Some(c) {
+        out.steps.push(FlowStep { row: c, base, by: Vec3 {}, jump })
+        kid = from.children.next_sibling(c)
+    }
+}
+
+priv fn flow_branch(from: Locals, globals: bitey.Column<GlobalTransform>, before: bitey.Column<PreviousTransform>, mut one: FlowBranch) {
+    while one.steps.len() > 0 {
+        let step = one.steps[one.steps.len() - 1]
+        one.steps.truncate(one.steps.len() - 1)
+        flow_step(from, globals, before, step, mut one)
+    }
+}
+
+priv fn page_put<T: Default + std.Storable>(mut page: bitey.Page<T>, r: u64, move value: T) {
+    while page.at.len() <= r { for _ in 0..64 { page.at.push(Default.default()) } }
+    let bit = 1u64 << (r % 64)
+    if page.marks.bits[r / 64] & bit == 0 {
+        page.marks.bits[r / 64] |= bit
+        page.marks.live += 1
+    }
+    page.marks.touched |= 1u64 << (r / 64)
+    page.at[r] = move value
+}
+
+priv fn flow_write(mut one: FlowPage, r: u64, now: Affine3, jump: bool, snap: bool) {
+    let fresh = jump || !one.before.has(r)
+    let same = one.globals.has(r) && one.globals.at[r].affine == now
+    if !same { page_put(mut one.globals, r, GlobalTransform { affine: now }) }
+    if fresh || (snap && !same) { page_put(mut one.before, r, PreviousTransform { affine: now }) }
+}
+
+priv fn flow_page(from: Locals, snap: bool, mut one: FlowPage) {
+    let page = from.transforms.page(one.p)
+    let housed = from.places.page(one.p)
+    let zero = from.origin.start(IVec3 {})
+    for n in 0..one.words.len() {
+        let (k, left) = one.words[n]
+        while left != 0 {
+            let r = k * 64 + left.trailing_zeros()
+            left &= left - 1
+            let now = Affine3.from_transform(page.at[r])
+            if housed.has(r) {
+                if !housed.at[r].rides { now.at = now.at.add(from.origin.start(housed.at[r].cell)) }
+            } else {
+                now.at = now.at.add(zero)
+            }
+            flow_write(mut one, r, now, false, snap)
+        }
+    }
+    for n in 0..one.puts.len() {
+        let put = one.puts[n]
+        flow_write(mut one, put.row % bitey.PAGE, put.affine, put.jump, snap)
+    }
+}

@@ -1,0 +1,435 @@
+namespace bitey.audio
+
+@derive(Default) priv struct VorbisReader {
+    ogg: OggReader = OggReader {}
+    before: u64 = 0
+    frame: u64 = 0
+    dropped: u64 = 0
+    lines: Vec<f32> = []
+    mixed: Vec<f32> = []
+    marks: Vec<u8> = []
+    tail: Vec<f32> = []
+    wave: Vec<f32> = []
+    work: Vec<f32> = []
+    ready: Vec<f32> = []
+    bends: Vec<i64> = []
+}
+
+priv fn floor_levels() -> [f32; 256] {
+    let table: [f32; 256] = [0.0; 256]
+    for i in 0..256 { table[i] = ((i.to_f64() - 255.0) * 0.546875 / 20.0 * 3.321928094887362).exp2().to_f32() }
+    table
+}
+
+priv fn floor_point(x0: u64, y0: i64, x1: u64, y1: i64, x: u64) -> i64 {
+    let rise = y1 - y0
+    let part = rise.abs() * (x - x0).to_i64() / (x1 - x0).to_i64()
+    if rise < 0 { y0 - part } else { y0 + part }
+}
+
+priv fn floor_line(levels: [f32], x0: u64, y0: i64, x1: u64, y1: i64, mut line: [f32]) {
+    let run = (x1 - x0).to_i64()
+    let rise = y1 - y0
+    let base = rise / run
+    let rest = rise.abs() - base.abs() * run
+    let step = if rise < 0 { base - 1 } else { base + 1 }
+    let error: i64 = 0
+    let y = y0
+    for x in x0..std.num.min(x1, line.len()) {
+        line[x] *= levels[std.num.clamp(y, 0i64, 255i64).to_u64()]
+        error += rest
+        if error >= run {
+            error -= run
+            y += step
+        } else {
+            y += base
+        }
+    }
+}
+
+priv fn bends_read(f: Floor, books: Vec<Book>, data: [u8], mut at: u64, mut bends: [i64]) -> bool {
+    if !bitey.low_flag(data, mut at) { return false }
+    let range = match f.step { 1 => 256i64, 2 => 128i64, 3 => 86i64, _ => 64i64 }
+    let bits = ilog((range - 1).to_u64())
+    let raw: [i64; 65] = [0; 65]
+    raw[0] = bitey.low_bits(data, mut at, bits).to_i64()
+    raw[1] = bitey.low_bits(data, mut at, bits).to_i64()
+    let k: u64 = 2
+    for c in f.classes {
+        let split = f.splits[c]
+        let pick: u64 = if split > 0 { book_entry(books[f.masters[c]], data, mut at) } else { 0 }
+        for _ in 0..f.dims[c] {
+            let book = f.books[c * 8 + (pick & ((1u64 << split) - 1))]
+            pick = pick >> split
+            raw[k] = if book == std.u64.MAX { 0 } else { book_entry(books[book], data, mut at).to_i64() }
+            k += 1
+        }
+    }
+    if at > data.len() * 8 { return false }
+    let used: [bool; 65] = [false; 65]
+    let done: [i64; 65] = [0; 65]
+    used[0] = true
+    used[1] = true
+    done[0] = std.num.min(raw[0], range - 1)
+    done[1] = std.num.min(raw[1], range - 1)
+    for i in 2..f.xs.len() {
+        let low = f.low[i]
+        let high = f.high[i]
+        let guess = floor_point(f.xs[low], done[low], f.xs[high], done[high], f.xs[i])
+        let above = range - guess
+        let below = guess
+        let room = std.num.min(above, below) * 2
+        let x = raw[i]
+        if x == 0 {
+            done[i] = guess
+            continue
+        }
+        used[low] = true
+        used[high] = true
+        used[i] = true
+        let y = if x >= room {
+            if above > below { x - below + guess } else { guess - x + above - 1 }
+        } else if (x & 1) != 0 {
+            guess - (x + 1) / 2
+        } else {
+            guess + x / 2
+        }
+        done[i] = std.num.clamp(y, 0i64, range - 1)
+    }
+    for i in 0..f.xs.len() { bends[i] = if used[i] { done[i] } else { -1 } }
+    true
+}
+
+priv fn bends_draw(f: Floor, bends: [i64], levels: [f32], mut line: [f32]) {
+    let x: u64 = 0
+    let y = bends[0] * f.step.to_i64()
+    for k in 1..f.order.len() {
+        let i = f.order[k]
+        if bends[i] < 0 { continue }
+        let next = bends[i] * f.step.to_i64()
+        floor_line(levels, x, y, f.xs[i], next, mut line)
+        x = f.xs[i]
+        y = next
+    }
+    let rest = levels[std.num.clamp(y, 0i64, 255i64).to_u64()]
+    for i in std.num.min(x, line.len())..line.len() { line[i] *= rest }
+}
+
+priv fn bark(x: f64) -> f64 { 13.1 * (0.00074 * x).atan() + 2.24 * (0.0000000185 * x * x).atan() + 0.0001 * x }
+
+priv fn curve_read(f: Floor, books: Vec<Book>, data: [u8], mut at: u64, mut line: [f32]) -> bool {
+    let level = bitey.low_bits(data, mut at, f.level_bits)
+    if level == 0 { return false }
+    let pick = bitey.low_bits(data, mut at, ilog(f.books.len()))
+    if pick >= f.books.len() { return false }
+    let book = books[f.books[pick]]
+    let points: Vec<f64> = []
+    let last: f64 = 0.0
+    while points.len() < f.count {
+        let e = book_entry(book, data, mut at)
+        if at > data.len() * 8 { return false }
+        let base = last
+        for d in 0..book.dims {
+            last = base + book.values[e * book.dims + d].to_f64()
+            points.push(last.cos())
+        }
+    }
+    let n = line.len()
+    let size = f.map_size.to_f64()
+    let scale = size / bark(f.rate.to_f64() * 0.5)
+    let before = std.u64.MAX
+    let gain: f32 = 0.0
+    for i in 0..n {
+        let spot = std.num.min((bark(f.rate.to_f64() * i.to_f64() / (2 * n).to_f64()) * scale).floor().to_u64(), f.map_size - 1)
+        if spot != before {
+            before = spot
+            let w = (std.f64.PI * spot.to_f64() / size).cos()
+            let p: f64 = 1.0
+            let q: f64 = 1.0
+            for j in 0..f.count {
+                let part = 4.0 * (points[j] - w) * (points[j] - w)
+                if (j & 1) != 0 { p *= part } else { q *= part }
+            }
+            if (f.count & 1) != 0 {
+                p *= 1.0 - w * w
+                q *= 0.25
+            } else {
+                p *= (1.0 - w) * 0.5
+                q *= (1.0 + w) * 0.5
+            }
+            let top = ((1u64 << f.level_bits) - 1).to_f64()
+            let offset = f.level_offset.to_f64()
+            let loud = level.to_f64() * offset / (top * std.num.max(p + q, 0.000000000001).sqrt()) - offset
+            gain = (std.num.min(loud, 200.0) * 0.11512925464970229).exp().to_f32()
+        }
+        line[i] *= gain
+    }
+    true
+}
+
+priv fn residue_marks(r: Residue, book: Book, data: [u8], mut at: u64, first: u64, run: u64, mut marks: [u8]) {
+    let word = book_entry(book, data, mut at)
+    let left = book.dims
+    while left > 0 {
+        left -= 1
+        if left < run { marks[first + left] = (word % r.classes).to_u8() }
+        word /= r.classes
+    }
+}
+
+priv fn residue_part(r: Residue, book: Book, data: [u8], mut at: u64, start: u64, mut lines: [f32]) -> bool {
+    let end = data.len() * 8
+    let dims = book.dims
+    if r.kind == 0 {
+        let steps = r.part / dims
+        for i in 0..steps {
+            let e = book_entry(book, data, mut at)
+            if at > end { return false }
+            for d in 0..dims { lines[start + i + d * steps] += book.values[e * dims + d] }
+        }
+        return true
+    }
+    let i: u64 = 0
+    while i < r.part {
+        let e = book_entry(book, data, mut at)
+        if at > end { return false }
+        let count = std.num.min(dims, r.part - i)
+        let add = book.values.view_of()[e * dims..e * dims + count]
+        for d in 0..count { lines[start + i + d] += add[d] }
+        i += count
+    }
+    true
+}
+
+priv fn residue_run(
+    r: Residue,
+    books: Vec<Book>,
+    data: [u8],
+    mut at: u64,
+    silent: [bool],
+    mut marks: Vec<u8>,
+    size: u64,
+    mut lines: [f32],
+) {
+    let from = std.num.min(r.begin, size)
+    let to = std.num.min(r.end, size)
+    if to <= from { return }
+    let parts = (to - from) / r.part
+    let channels = silent.len()
+    if marks.len() < parts * channels { marks = Vec.filled(parts * channels, 0u8) }
+    for pass in 0..8u64 {
+        let first: u64 = 0
+        while first < parts {
+            let run = std.num.min(books[r.classbook].dims, parts - first)
+            if pass == 0 {
+                for c in 0..channels {
+                    if !silent[c] { residue_marks(r, books[r.classbook], data, mut at, c * parts + first, run, mut marks) }
+                }
+            }
+            for k in first..first + run {
+                for c in 0..channels {
+                    if silent[c] { continue }
+                    let which = r.books[marks[c * parts + k].to_u64() * 8 + pass]
+                    if which == std.u64.MAX { continue }
+                    if !residue_part(r, books[which], data, mut at, c * size + from + k * r.part, mut lines) { return }
+                }
+            }
+            first += run
+            if at > data.len() * 8 { return }
+        }
+    }
+}
+
+priv fn vorbis_reset(mut r: VorbisReader, v: Vorbis) {
+    let half = v.long / 2
+    if r.lines.len() == 0 {
+        r.lines = Vec.filled(half * v.channels, 0.0f32)
+        r.mixed = Vec.filled(half * v.channels, 0.0f32)
+        r.tail = Vec.filled(half * v.channels, 0.0f32)
+        r.wave = Vec.filled(v.long, 0.0f32)
+        r.work = Vec.filled(half, 0.0f32)
+        r.ready = Vec.filled(half * v.channels, 0.0f32)
+        r.bends = Vec.filled(65 * v.channels, 0i64)
+    }
+    r.before = 0
+}
+
+priv const FLOOR_LEVELS: [f32; 256] = floor_levels()
+
+priv fn vorbis_floors(mut r: VorbisReader, v: Vorbis, m: Mapping, data: [u8], mut at: u64, half: u64, mut curves: Vec<f32>) -> [bool; 8] {
+    let silent: [bool; 8] = [true; 8]
+    for c in 0..v.channels {
+        let f = v.floors[m.floors[m.mux[c]]]
+        if f.bends {
+            silent[c] = !bends_read(f, v.books, data, mut at, mut r.bends[c * 65..(c + 1) * 65])
+        } else {
+            if curves.len() == 0 { curves = Vec.filled(half * v.channels, 1.0f32) }
+            silent[c] = !curve_read(f, v.books, data, mut at, mut curves[c * half..(c + 1) * half])
+        }
+    }
+    silent
+}
+
+priv fn vorbis_residues(mut r: VorbisReader, v: Vorbis, m: Mapping, data: [u8], mut at: u64, half: u64, silent: [bool; 8]) {
+    let quiet = silent
+    for (a, b) in m.pairs {
+        if !quiet[a] || !quiet[b] {
+            quiet[a] = false
+            quiet[b] = false
+        }
+    }
+    for x in mut r.lines { x = 0.0 }
+    for part in 0..m.residues.len() {
+        let which = v.residues[m.residues[part]]
+        let owners: Vec<u64> = []
+        let hush: Vec<bool> = []
+        for c in 0..v.channels {
+            if m.mux[c] != part { continue }
+            owners.push(c)
+            hush.push(quiet[c])
+        }
+        let count = owners.len()
+        if !hush.contains(false) { continue }
+        for i in 0..count * half { r.mixed[i] = 0.0 }
+        if which.kind == 2 {
+            residue_run(which, v.books, data, mut at, [false], mut r.marks, half * count, mut r.mixed)
+            for k in 0..count { for i in 0..half { r.lines[owners[k] * half + i] = r.mixed[i * count + k] } }
+        } else {
+            residue_run(which, v.books, data, mut at, hush, mut r.marks, half, mut r.mixed)
+            for k in 0..count { for i in 0..half { r.lines[owners[k] * half + i] = r.mixed[k * half + i] } }
+        }
+    }
+}
+
+priv fn vorbis_uncouple(mut lines: [f32], pairs: [(u64, u64)], half: u64) {
+    for back in 1..=pairs.len() {
+        let (a, b) = pairs[pairs.len() - back]
+        for i in 0..half {
+            let x = lines[a * half + i]
+            let y = lines[b * half + i]
+            if x > 0.0 {
+                if y > 0.0 {
+                    lines[b * half + i] = x - y
+                } else {
+                    lines[b * half + i] = x
+                    lines[a * half + i] = x + y
+                }
+            } else if y > 0.0 {
+                lines[b * half + i] = x + y
+            } else {
+                lines[b * half + i] = x
+                lines[a * half + i] = x - y
+            }
+        }
+    }
+}
+
+priv fn vorbis_curve(mut r: VorbisReader, f: Floor, c: u64, half: u64, silent: bool, curves: [f32]) {
+    if silent {
+        for i in 0..half { r.lines[c * half + i] = 0.0 }
+    } else if f.bends {
+        bends_draw(f, r.bends[c * 65..(c + 1) * 65], FLOOR_LEVELS, mut r.lines[c * half..(c + 1) * half])
+    } else {
+        for i in 0..half { r.lines[c * half + i] *= curves[c * half + i] }
+    }
+}
+
+priv fn vorbis_overlap(mut r: VorbisReader, v: Vorbis, c: u64, size: u64) -> u64 {
+    let half = size / 2
+    let stride = v.long / 2
+    let ready = if r.before == 0 { 0 } else { (r.before + size) / 4 }
+    if ready > 0 {
+        let overlap = std.num.min(r.before, size) / 2
+        let slope = v.slopes[if overlap * 2 == v.long { 1u64 } else { 0u64 }].view_of()
+        let old = r.before / 4
+        let new = size / 4
+        let rise = old - overlap / 2
+        for i in 0..rise { r.ready[c * stride + i] = r.tail[c * stride + i] }
+        for i in 0..overlap {
+            r.ready[c * stride + rise + i] = r.tail[c * stride + rise + i] * slope[overlap - 1 - i] + r.wave[new - overlap / 2 + i] * slope[i]
+        }
+        for i in rise + overlap..ready { r.ready[c * stride + i] = r.wave[new - old + i] }
+    }
+    for i in 0..half { r.tail[c * stride + i] = r.wave[half + i] }
+    ready
+}
+
+priv fn vorbis_packet(mut r: VorbisReader, v: Vorbis, data: [u8]) -> u64 {
+    let size = vorbis_block(v, data)
+    if size == 0 { return 0 }
+    let at: u64 = 1
+    let mode = v.modes[bitey.low_bits(data, mut at, ilog(v.modes.len() - 1))]
+    if mode.long { at += 2 }
+    let half = size / 2
+    let m = v.mappings[mode.mapping]
+    let curves: Vec<f32> = []
+    let silent = vorbis_floors(mut r, v, m, data, mut at, half, mut curves)
+    vorbis_residues(mut r, v, m, data, mut at, half, silent)
+    vorbis_uncouple(mut r.lines, m.pairs, half)
+    let ready: u64 = 0
+    for c in 0..v.channels {
+        vorbis_curve(mut r, v.floors[m.floors[m.mux[c]]], c, half, silent[c], curves)
+        mdct_wave(v.waves[if mode.long { 1u64 } else { 0u64 }], r.lines[c * half..(c + 1) * half], mut r.work, mut r.wave)
+        ready = vorbis_overlap(mut r, v, c, size)
+    }
+    r.before = size
+    ready
+}
+
+priv fn vorbis_next(mut r: VorbisReader, data: [u8], v: Vorbis, fold: Fold, mut out: Vec<f32>) -> u64 fails { Flaw } {
+    loop {
+        if r.frame >= v.frames || !ogg_packet(mut r.ogg, data, v.pages)? { return 0 }
+        let packet = std.mem.take(mut r.ogg.packet)
+        let got = vorbis_packet(mut r, v, packet)
+        r.ogg.packet = move packet
+        let skip = std.num.min(got, r.dropped)
+        r.dropped -= skip
+        let heard = std.num.min(got - skip, v.frames - r.frame)
+        if heard == 0 { continue }
+        fold_lines(fold, r.ready, v.long / 2, skip, skip + heard, mut out)
+        r.frame += heard
+        return heard
+    }
+}
+
+priv fn vorbis_seek(mut r: VorbisReader, data: [u8], v: Vorbis, frame: u64) -> u64 {
+    vorbis_reset(mut r, v)
+    let goal = frame + v.origin
+    let target: Option<u64> = .None
+    for i in v.first..v.pages.len() {
+        let g = v.pages[i].granule
+        if g == NO_GRANULE || g < v.origin { continue }
+        if g > goal || v.pages[i].closes { break }
+        target = .Some(i)
+    }
+    if target is .Some(last) {
+        let start = last
+        loop {
+            ogg_from(mut r.ogg, start)
+            r.before = 0
+            while r.ogg.page <= last {
+                if r.ogg.whole && r.ogg.part >= v.pages[r.ogg.page].parts {
+                    if r.ogg.page == last { break }
+                    ogg_from(mut r.ogg, r.ogg.page + 1)
+                }
+                if r.ogg.page == last && !ogg_more(r.ogg, data, v.pages[last]) { break }
+                if !((try ogg_packet(mut r.ogg, data, v.pages)).ok() ?? false) { break }
+                let packet = std.mem.take(mut r.ogg.packet)
+                let _ = vorbis_packet(mut r, v, packet)
+                r.ogg.packet = move packet
+            }
+            if r.before > 0 {
+                r.dropped = 0
+                r.frame = v.pages[last].granule - v.origin
+                return r.frame
+            }
+            if start <= v.first { break }
+            start -= 1
+        }
+    }
+    ogg_from(mut r.ogg, v.first)
+    r.before = 0
+    r.frame = 0
+    r.dropped = v.dropped
+    0
+}

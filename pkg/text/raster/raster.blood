@@ -1,0 +1,111 @@
+namespace bitey.text
+
+pub const TEXT_LARGEST: f32 = 1000.0
+
+@derive(Default) pub struct Bitmap {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub bytes: Vec<u8> = []
+    pub colored: bool = false
+}
+
+@derive(Copy) priv struct RasterBox { left: f32, top: f32, width: u64, height: u64 }
+
+priv fn raster_box(r: bitey.Rect) -> Option<RasterBox> {
+    let left = std.f32.floor(r.min.x)
+    let top = std.f32.floor(r.min.y)
+    let wide = std.f32.ceil(r.max.x) - left
+    let tall = std.f32.ceil(r.max.y) - top
+    if !(wide <= TEXT_LARGEST && tall <= TEXT_LARGEST) { return .None }
+    .Some(RasterBox { left, top, width: wide.to_u64(), height: tall.to_u64() })
+}
+
+priv fn raster_bitmap(b: RasterBox, move bytes: Vec<u8>) -> Bitmap {
+    Bitmap { left: b.left.to_i32(), top: b.top.to_i32(), width: b.width.to_u32(), height: b.height.to_u32(), bytes: move bytes }
+}
+
+pub fn Bitmap.join(a: Bitmap, b: Bitmap) -> Bitmap {
+    if a.width == 0 || a.height == 0 { return b.clone() }
+    if b.width == 0 || b.height == 0 { return a.clone() }
+    let left = std.num.min(a.left, b.left)
+    let top = std.num.min(a.top, b.top)
+    let width = (std.num.max(a.left + a.width.to_i32(), b.left + b.width.to_i32()) - left).to_u32()
+    let height = (std.num.max(a.top + a.height.to_i32(), b.top + b.height.to_i32()) - top).to_u32()
+    let bytes = Vec.zeroed_u8(width.to_u64() * height.to_u64())
+    bitmap_join(a, left, top, width, mut bytes)
+    bitmap_join(b, left, top, width, mut bytes)
+    Bitmap { left, top, width, height, bytes: move bytes }
+}
+
+priv fn bitmap_join(b: Bitmap, left: i32, top: i32, width: u32, mut bytes: Vec<u8>) {
+    for y in 0..b.height.to_u64() {
+        let row = (y + (b.top - top).to_u64()) * width.to_u64() + (b.left - left).to_u64()
+        for x in 0..b.width.to_u64() { bytes[row + x] = std.num.max(bytes[row + x], b.bytes[y * b.width.to_u64() + x]) }
+    }
+}
+
+pub fn text_fill(edges: [Edge]) -> Option<Bitmap> {
+    if edges.is_empty() { return .Some(Bitmap {}) }
+    let .Some(box) = raster_box(edge_bounds(edges)) else { return .None }
+    if box.width == 0 || box.height == 0 { return .Some(Bitmap {}) }
+    let width = box.width
+    let height = box.height
+    let stride = width + 2
+    let cover: Vec<f32> = Vec.filled(stride * height, 0.0)
+    for e in edges { text_cover(e, box.left, box.top, stride, width.to_f32(), height.to_f32(), mut cover) }
+    let bytes = Vec.zeroed_u8(width * height)
+    for y in 0..height {
+        let sum: f32 = 0.0
+        for x in 0..width {
+            sum += cover[y * stride + x]
+            bytes[y * width + x] = (std.f32.min(sum.abs(), 1.0) * 255.0 + 0.5).to_u8()
+        }
+    }
+    .Some(raster_bitmap(box, move bytes))
+}
+
+priv fn text_cover(e: Edge, left: f32, top: f32, stride: u64, wide: f32, tall: f32, mut cover: Vec<f32>) {
+    if e.a.y == e.b.y { return }
+    let down = e.a.y < e.b.y
+    let xa = (if down { e.a.x } else { e.b.x }) - left
+    let ya = (if down { e.a.y } else { e.b.y }) - top
+    let xb = (if down { e.b.x } else { e.a.x }) - left
+    let yb = std.f32.min((if down { e.b.y } else { e.a.y }) - top, tall)
+    let slope = (xb - xa) / (yb - ya)
+    let low = std.f32.max(std.f32.min(xa, xb), 0.0)
+    let high = std.f32.max(std.f32.min(std.f32.max(xa, xb), wide), low)
+    let sign: f32 = if down { 1.0 } else { -1.0 }
+    let row = std.f32.floor(ya)
+    while row < yb {
+        let from = std.f32.max(row, ya)
+        let to = std.f32.min(row + 1.0, yb)
+        let p = std.f32.clamp(xa + (from - ya) * slope, low, high)
+        let q = std.f32.clamp(xa + (to - ya) * slope, low, high)
+        let near = std.f32.min(p, q)
+        let far = std.f32.max(p, q)
+        let first = std.f32.floor(near)
+        let base = row.to_u64() * stride + first.to_u64()
+        let part = (to - from) * sign
+        if far <= first + 1.0 {
+            let mean = (near + far) * 0.5 - first
+            cover[base] += part * (1.0 - mean)
+            cover[base + 1] += part * mean
+        } else {
+            let each = part / (far - near)
+            let cell = first
+            let at = base
+            while cell < far {
+                let l = std.f32.max(near, cell)
+                let r = std.f32.min(far, cell + 1.0)
+                let mean = (l + r) * 0.5 - cell
+                cover[at] += (r - l) * each * (1.0 - mean)
+                cover[at + 1] += (r - l) * each * mean
+                cell += 1.0
+                at += 1
+            }
+        }
+        row += 1.0
+    }
+}

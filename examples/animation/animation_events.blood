@@ -1,0 +1,125 @@
+namespace animation.animation_events
+
+priv const SPARKS: u64 = 3
+const STRIKE: f32 = 0.55
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub sparks: bitey.Column<f32>
+    pub flash: u64 = 0
+    pub heat: f32 = 0.0
+    pub strikes: u64 = 0
+    pub iron: bitey.Handle<bitey.content.Material>
+}
+
+fn swing() -> bitey.content.Clip {
+    let track = bitey.content.Track { node: 1, channel: .Rotation }
+    for (time, angle) in [
+        (0.0f32, 0.9f32),
+        (0.35f32, 1.15f32),
+        (STRIKE, 0.0f32),
+        (0.62f32, 0.16f32),
+        (0.72f32, 0.05f32),
+        (1.2f32, 0.9f32),
+    ] {
+        let q = bitey.Quat.from_rotation_z(-angle)
+        track.times.push(time)
+        for v in [q.x, q.y, q.z, q.w] { track.values.push(v) }
+    }
+    bitey.content.Clip {
+        name: "swing"
+        length: 1.2
+        tracks: [move track]
+        events: [bitey.content.ClipEvent { time: STRIKE, name: "strike" }]
+    }
+}
+
+fn place(x: f32, y: f32, z: f32) -> bitey.Transform { bitey.Transform.new(x, y, z) }
+fn block(
+    mut assets: bitey.content.World,
+    size: bitey.Vec3,
+    material: bitey.Handle<bitey.content.Material>,
+) -> bitey.content.ModelPart {
+    bitey.content.ModelPart { mesh: assets.meshes.add(bitey.content.Mesh.cuboid(size)), material }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.scene.settings.look.bloom.strength = 0.25
+        let (steel, wood, dark) = (
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x9AA5B1), metallic: 0.7, roughness: 0.4 }),
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x8A5A35), roughness: 0.6 }),
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x3A4048), roughness: 0.6 }),
+        )
+        w.iron = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x6B4A3A), roughness: 0.6 })
+        let floor = s.assets.meshes.add(bitey.content.Mesh.plane(30.0, 1))
+        let stone = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x59616B), roughness: 0.6 })
+        let _ = w.spawn_mesh(floor, stone, bitey.Transform {})
+        for (size, at) in [
+            (bitey.Vec3 { x: 0.9, y: 0.5, z: 0.8 }, place(0.0, 0.25, 0.0)),
+            (bitey.Vec3 { x: 0.5, y: 0.35, z: 0.5 }, place(0.0, 0.65, 0.0)),
+            (bitey.Vec3 { x: 1.7, y: 0.35, z: 0.7 }, place(0.0, 1.0, 0.0)),
+        ] {
+            let mesh = s.assets.meshes.add(bitey.content.Mesh.cuboid(size))
+            let _ = w.spawn_mesh(mesh, dark, at)
+        }
+        let ingot = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 0.8, y: 0.12, z: 0.24 }))
+        let _ = bitey.render.spawn_mesh(mut w.engine, mut w.scene, ingot, w.iron, place(-0.1, 1.24, 0.0))
+        let handle = block(mut s.assets, bitey.Vec3 { x: 2.0, y: 0.1, z: 0.1 }, wood)
+        let head = block(mut s.assets, bitey.Vec3 { x: 0.34, y: 0.62, z: 0.34 }, steel)
+        let clip = s.assets.clips.add(swing())
+        let model = s.assets.models.add(bitey.content.Model { clips: [clip], nodes: [
+            bitey.content.ModelNode { name: "smith", transform: place(2.0, 1.6, 0.0) }
+            bitey.content.ModelNode { name: "arm", parent: .Some(0) }
+            bitey.content.ModelNode { name: "handle", parent: .Some(1), transform: place(-1.0, 0.0, 0.0), parts: [handle] }
+            bitey.content.ModelNode { name: "head", parent: .Some(1), transform: place(-2.0, 0.0, 0.0), parts: [head] }
+        ] })
+        let .Some(smith) = bitey.render.spawn_model(mut w.engine, mut w.scene, s.assets, model, bitey.Transform {}) else { return }
+        w.scene.players.insert(smith, bitey.render.Player.of(clip))
+        w.flash = w.engine.entities.spawn()
+        w.engine.transforms.insert(w.flash, place(0.0, 1.9, 0.7))
+        w.scene.lights.insert(w.flash, bitey.render.Light { color: bitey.Color.hex(0xFFB05A), intensity: 0.0, range: 9.0 })
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let struck = w.scene.moments.now.any({ m => m.name == "strike" })
+        if struck {
+            let i = w.engine.entities.spawn_in(SPARKS)
+            w.engine.transforms.insert(i, bitey.Transform.new(0.0, 1.34, 0.0))
+            w.scene.emitters.insert(
+                i,
+                bitey.render.Emitter {
+                    burst: 90
+                    rate: 0.0
+                    life: .around(0.7, 0.3)
+                    speed: .around(4.2, 0.2)
+                    cone: 1.3
+                    gravity: 7.0
+                    size: .over(0.045, 0.01)
+                    color: .over(bitey.Color.hex(0xFFD27A), bitey.Color.hex(0xE4572E).with_alpha(0.0))
+                    glow: 4.0
+                },
+            )
+            w.sparks.insert(i, 1.0)
+            w.heat = 1.0
+            w.strikes += 1
+        }
+        let dt = w.engine.time.delta
+        w.heat = bitey.damp(w.heat, 0.0, 2.2, dt)
+        for i in w.sparks.rows() {
+            w.sparks.edit(i) { mut left => left -= dt }
+            if w.sparks.get(i) is .Some(left) { if left <= 0.0 { w.engine.entities.despawn(i) } }
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let heat = w.heat
+        w.scene.lights.edit(w.flash) { mut l => l.intensity = heat * heat * 2600.0 }
+        let _ = s.assets.materials.edit(w.iron) { mut m => m.emissive = bitey.Vec3 { x: 5.0, y: 1.3, z: 0.25 }.scaled(0.12 + heat) }
+        s.note("Strikes: ${w.strikes}")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let view = show.View.Solid { eye: bitey.Vec3 { x: 1.6, y: 2.9, z: 5.4 }, target: bitey.Vec3 { x: 0.4, y: 1.3 } }
+    show.run<World>(show.Options { view, clear: bitey.Color.hex(0x20242C), ..show.solid("A hammer that calls the game") })
+}

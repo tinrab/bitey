@@ -1,0 +1,88 @@
+namespace ecs.message
+
+@derive(Copy) pub struct Hit { pub target: bitey.Entity, pub damage: i32 }
+@derive(Copy) pub struct Fell { pub who: bitey.Entity }
+@derive(Copy, Default) pub struct Health { pub now: i32 = 10 }
+@derive(Copy, Default) pub struct Shield { pub blocks: i32 = 2 }
+@derive(Copy, Default) pub struct Clock { pub tick: u32 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub health: bitey.Column<Health>
+    pub shields: bitey.Column<Shield>
+    pub hits: bitey.Events<Hit>
+    pub fell: bitey.Events<Fell>
+    pub fell_before: bitey.Late<Fell>
+    pub clock: Clock
+}
+
+@derive(bitey.System)
+pub fn mourn(fell: bitey.Late<Fell>) needs { std.sys.Stdio } {
+    for f in fell.now { show.print("  mourn: ${f.who.index} fell in the tick before") }
+}
+
+@derive(bitey.System)
+pub fn strike(health: bitey.Column<Health>, entities: bitey.Entities, clock: Clock, mut hits: bitey.Events<Hit>) {
+    for i in health.rows() {
+        if (i + clock.tick.to_u64()) % 2 == 0 { hits.send(Hit { target: entities.at(i), damage: 6 }) }
+    }
+}
+
+@derive(bitey.System)
+pub fn block(shields: bitey.Column<Shield>, entities: bitey.Entities, mut hits: bitey.Events<Hit>) {
+    for hit in mut hits.now {
+        let .Some(i) = entities.row(hit.target) else { continue }
+        if shields.get(i) is .Some(shield) { hit.damage -= shield.blocks }
+    }
+}
+
+@derive(bitey.System)
+pub fn hurt(
+    hits: bitey.Events<Hit>,
+    mut health: bitey.Column<Health>,
+    mut entities: bitey.Entities,
+    mut fell: bitey.Events<Fell>,
+) needs { std.sys.Stdio } {
+    for hit in hits.now {
+        let .Some(i) = entities.row(hit.target) else { continue }
+        let h = health.on(i)
+        h[0].now -= hit.damage
+        show.print("  hurt: $i takes ${hit.damage}, ${h[0].now} left")
+        if h[0].now <= 0 && entities.try_despawn(i) { fell.send(Fell { who: hit.target }) }
+    }
+}
+
+@derive(bitey.System)
+pub fn cheer(fell: bitey.Events<Fell>) needs { std.sys.Stdio } {
+    for f in fell.now { show.print("  cheer: ${f.who.index} falls right now") }
+}
+
+@derive(bitey.System)
+pub fn reap(mut w: World) {
+    bitey.reap(mut w)
+    w.clock.tick += 1
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: mourn) fn mourn(p: mourn.Inputs)
+    @bitey.add(call: strike) fn strike(p: strike.Inputs)
+    @bitey.add(call: block) fn block(p: block.Inputs)
+    @bitey.add(call: hurt) fn hurt(p: hurt.Inputs)
+    @bitey.add(call: cheer) fn cheer(p: cheer.Inputs)
+    @bitey.add(call: reap) fn reap(p: reap.Inputs)
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    for k in 0..3 {
+        let i = w.entities.spawn()
+        w.health.insert(i, Health {})
+        if k == 2 { w.shields.insert(i, Shield {}) }
+    }
+    for tick in 0..5 {
+        show.print("tick $tick")
+        Tick.step(mut w)
+    }
+}

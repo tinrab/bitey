@@ -1,0 +1,86 @@
+namespace bitey.text
+
+@derive(Copy) pub struct Edge { pub a: bitey.Vec2 = bitey.Vec2 {}, pub b: bitey.Vec2 = bitey.Vec2 {} }
+
+@inline
+pub fn Edge.scaled(e: Edge, k: f32) -> Edge { Edge { a: e.a.scaled(k), b: e.b.scaled(k) } }
+
+priv fn edge_bounds(edges: [Edge]) -> bitey.Rect {
+    let r = bitey.Rect {
+        min: bitey.Vec2 { x: std.f32.INFINITY, y: std.f32.INFINITY }
+        max: bitey.Vec2 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY }
+    }
+    for e in edges {
+        r.min = r.min.min(e.a.min(e.b))
+        r.max = r.max.max(e.a.max(e.b))
+    }
+    r
+}
+
+priv fn edge_near(e: Edge, box: RasterBox, reach: f32, mut near: Vec<f32>) {
+    let x0 = e.a.x - box.left
+    let y0 = e.a.y - box.top
+    let dx = e.b.x - e.a.x
+    let dy = e.b.y - e.a.y
+    let long = dx * dx + dy * dy
+    let from_x = std.f32.max(std.f32.floor(std.f32.min(x0, x0 + dx) - reach), 0.0).to_u64()
+    let to_x = std.num.min(std.f32.max(std.f32.ceil(std.f32.max(x0, x0 + dx) + reach), 0.0).to_u64(), box.width)
+    let from_y = std.f32.max(std.f32.floor(std.f32.min(y0, y0 + dy) - reach), 0.0).to_u64()
+    let to_y = std.num.min(std.f32.max(std.f32.ceil(std.f32.max(y0, y0 + dy) + reach), 0.0).to_u64(), box.height)
+    for y in from_y..to_y {
+        let py = y.to_f32() + 0.5 - y0
+        for x in from_x..to_x {
+            let px = x.to_f32() + 0.5 - x0
+            let t = if long > 0.0 { std.f32.clamp((px * dx + py * dy) / long, 0.0, 1.0) } else { 0.0 }
+            let ax = px - dx * t
+            let ay = py - dy * t
+            let away = ax * ax + ay * ay
+            let i = y * box.width + x
+            if away < near[i] { near[i] = away }
+        }
+    }
+}
+
+fn text_line(from: bitey.Vec2, to: bitey.Vec2, mut out: Vec<Edge>) {
+    if from.x != to.x || from.y != to.y { out.push(Edge { a: from, b: to }) }
+}
+
+pub fn text_curve(from: bitey.Vec2, via: bitey.Vec2, to: bitey.Vec2, mut out: Vec<Edge>) {
+    let bend = std.f32.hypot(from.x - via.x * 2.0 + to.x, from.y - via.y * 2.0 + to.y) * 0.25
+    let n = std.f32.clamp(std.f32.ceil((bend * 16.0).sqrt()), 1.0, 32.0).to_u32()
+    let last = from
+    for i in 1..=n {
+        let t = i.to_f32() / n.to_f32()
+        let s = 1.0 - t
+        let next = to
+        if i < n {
+            next.x = s * s * from.x + 2.0 * s * t * via.x + t * t * to.x
+            next.y = s * s * from.y + 2.0 * s * t * via.y + t * t * to.y
+        }
+        text_line(last, next, mut out)
+        last = next
+    }
+}
+
+@inline
+priv fn cubic_at(from: bitey.Vec2, a: bitey.Vec2, b: bitey.Vec2, to: bitey.Vec2, t: f32) -> bitey.Vec2 {
+    let s = 1.0 - t
+    bitey.Vec2 {
+        x: s * s * s * from.x + 3.0 * s * s * t * a.x + 3.0 * s * t * t * b.x + t * t * t * to.x
+        y: s * s * s * from.y + 3.0 * s * s * t * a.y + 3.0 * s * t * t * b.y + t * t * t * to.y
+    }
+}
+
+fn text_cubic(from: bitey.Vec2, a: bitey.Vec2, b: bitey.Vec2, to: bitey.Vec2, mut out: Vec<Edge>) {
+    let first = std.f32.hypot(from.x - a.x * 2.0 + b.x, from.y - a.y * 2.0 + b.y)
+    let second = std.f32.hypot(a.x - b.x * 2.0 + to.x, a.y - b.y * 2.0 + to.y)
+    let bend = std.f32.max(first, second) * 0.75
+    let n = std.f32.clamp(std.f32.ceil((bend * 8.0).sqrt()), 1.0, 32.0).to_u32()
+    let last = from
+    for i in 1..=n {
+        let next = to
+        if i < n { next = cubic_at(from, a, b, to, i.to_f32() / n.to_f32()) }
+        text_line(last, next, mut out)
+        last = next
+    }
+}

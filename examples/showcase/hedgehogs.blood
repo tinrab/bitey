@@ -1,0 +1,466 @@
+namespace showcase.hedgehogs
+
+pub struct Garden { pub name: str = "Small", pub columns: i32 = 9, pub rows: i32 = 9, pub asleep: u64 = 10 }
+@derive(Copy, Default, std.Eq) pub enum Phase { @std.Default(default) Choosing, Raking, Won, Lost }
+@derive(Copy, Default) pub struct Plot {
+    pub hedgehog: bool = false
+    pub raked: bool = false
+    pub marked: bool = false
+    pub near: u32 = 0
+    pub since: f64 = 0.0
+    pub pile: u64 = 0
+    pub soil: u64 = 0
+    pub post: u64 = 0
+}
+@derive(Default) pub struct Art {
+    pub pile: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub soil: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub post: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub hedgehog: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+}
+@derive(Default) pub struct Noises {
+    pub rake: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub post: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub won: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub squeak: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+}
+@derive(Default) pub struct Bed {
+    pub columns: i32 = 0
+    pub rows: i32 = 0
+    pub asleep: u64 = 0
+    pub size: f32 = 60.0
+    pub plots: Vec<Plot> = []
+    pub sown: bool = false
+    pub cursor: bitey.IVec2 = bitey.IVec2 {}
+    pub seconds: f32 = 0.0
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub bed: Bed
+    pub phase: Phase = .Choosing
+    pub art: Art
+    pub noises: Noises
+    pub careless: bool = false
+}
+
+fn gardens() -> Vec<Garden> {
+    [
+        Garden {},
+        Garden { name: "Middling", columns: 15, rows: 10, asleep: 24 },
+        Garden { name: "Sprawling", columns: 20, rows: 11, asleep: 42 },
+    ]
+}
+
+fn Bed.at(bed: Bed, x: i32, y: i32) -> Option<u64> {
+    if x < 0 || y < 0 || x >= bed.columns || y >= bed.rows { .None } else { .Some((y * bed.columns + x).to_u64()) }
+}
+fn Bed.place(bed: Bed, k: u64) -> bitey.IVec2 { bitey.IVec2 { x: k.to_i32() % bed.columns, y: k.to_i32() / bed.columns } }
+fn Bed.center(bed: Bed, k: u64) -> bitey.Vec2 {
+    let p = bed.place(k)
+    bitey.Vec2 {
+        x: (p.x.to_f32() - (bed.columns - 1).to_f32() * 0.5) * bed.size
+        y: ((bed.rows - 1).to_f32() * 0.5 - p.y.to_f32()) * bed.size + 6.0
+    }
+}
+fn Bed.around(bed: Bed, k: u64) -> Vec<u64> {
+    let p = bed.place(k)
+    let out: Vec<u64> = []
+    for dy in -1i32..2 { for dx in -1i32..2 { if (dx != 0 || dy != 0) && bed.at(p.x + dx, p.y + dy) is .Some(n) { out.push(n) } } }
+    out
+}
+
+fn plant(mut w: World, garden: Garden, keep: u64) {
+    show.clear(mut w.engine, keep)
+    let size = std.num.min(1180.0 / garden.columns.to_f32(), 590.0 / garden.rows.to_f32())
+    w.bed = Bed { columns: garden.columns, rows: garden.rows, asleep: garden.asleep, size: std.num.min(size, 62.0) }
+    let part = bitey.Vec2.splat(w.bed.size)
+    for k in 0..(garden.columns * garden.rows).to_u64() {
+        let at = w.bed.center(k)
+        let tint = bitey.Color.hsv(28.0 + w.engine.random.range(-14.0, 16.0), 0.75, w.engine.random.range(0.72, 0.95))
+        let turn = (w.engine.random.below(4)).to_f32() * std.f32.HALF_PI
+        let soil = bitey.render.spawn_sprite(
+            mut w.engine,
+            mut w.scene,
+            bitey.render.Sprite { image: w.art.soil, size: part },
+            bitey.Transform.from_translation(at.extend(0.0)),
+        )
+        let pile = bitey.render.spawn_sprite(
+            mut w.engine,
+            mut w.scene,
+            bitey.render.Sprite { image: w.art.pile, size: part.scaled(1.12), color: tint, order: 2.0 },
+            bitey.Transform.from_translation(at.extend(0.0)).with_rotation(bitey.Quat.from_rotation_z(turn)),
+        )
+        w.bed.plots.push(Plot { pile, soil })
+    }
+    w.phase = .Raking
+}
+
+fn welcome(mut w: World, keep: u64) {
+    show.clear(mut w.engine, keep)
+    w.phase = .Choosing
+    w.bed = Bed {}
+    for k in 0..34 {
+        let at = bitey.Vec2 { x: k.to_f32() * 40.0 - 660.0, y: -290.0 + w.engine.random.range(-60.0, 40.0) }
+        let sleeper = k % 9 == 4
+        let image = if sleeper { w.art.hedgehog } else { w.art.pile }
+        let color = if sleeper {
+            bitey.Color {}
+        } else {
+            bitey.Color.hsv(28.0 + w.engine.random.range(-14.0, 16.0), 0.75, w.engine.random.range(0.72, 0.95))
+        }
+        let size = if sleeper { 120.0 } else { w.engine.random.range(110.0, 170.0) }
+        let _ = w.spawn_sprite(
+            bitey.render.Sprite { image, size: bitey.Vec2.splat(size), color, order: if sleeper { 3.0 } else { -at.y * 0.01 } },
+            bitey.Transform.from_translation(at.extend(0.0)),
+        )
+    }
+}
+
+fn sow(mut w: World, first: u64) {
+    w.bed.sown = true
+    let clear = w.bed.around(first)
+    let free: Vec<u64> = [k for k in 0..w.bed.plots.len() if k != first && !clear.contains(k)]
+    w.engine.random.shuffle(mut free)
+    for n in 0..std.num.min(w.bed.asleep, free.len()) {
+        w.bed.plots[free[n]].hedgehog = true
+        for k in w.bed.around(free[n]) { w.bed.plots[k].near += 1 }
+    }
+}
+
+fn rake(mut w: World, mut s: show.Stage, first: u64) {
+    if w.bed.plots[first].marked { return }
+    if !w.bed.sown { sow(mut w, first) }
+    let queue: Vec<u64> = [first]
+    if w.bed.plots[first].raked {
+        let around = w.bed.around(first)
+        let marks: u32 = 0
+        for k in around { if w.bed.plots[k].marked { marks += 1 } }
+        if marks != w.bed.plots[first].near { return }
+        queue = move around
+    }
+    let next: u64 = 0
+    let woke = false
+    while next < queue.len() {
+        let k = queue[next]
+        next += 1
+        let plot = w.bed.plots[k]
+        if plot.raked || plot.marked { continue }
+        w.bed.plots[k].raked = true
+        w.bed.plots[k].since = w.engine.time.elapsed + next.to_f64() * 0.012
+        if plot.hedgehog { woke = true } else if plot.near == 0 { for n in w.bed.around(k) { queue.push(n) } }
+    }
+    s.play(w.noises.rake, 0.6, w.engine.random.range(0.9, 1.15))
+    let left: u64 = 0
+    for plot in w.bed.plots { if !plot.raked && !plot.hedgehog { left += 1 } }
+    if woke { finish(mut w, mut s, .Lost) } else if left == 0 { finish(mut w, mut s, .Won) }
+}
+
+fn finish(mut w: World, mut s: show.Stage, phase: Phase) {
+    w.phase = phase
+    s.play(if phase is .Won { w.noises.won } else { w.noises.squeak }, 0.9, 1.0)
+    for k in 0..w.bed.plots.len() {
+        if !w.bed.plots[k].hedgehog { continue }
+        let at = w.bed.center(k)
+        let _ = bitey.render.spawn_sprite(
+            mut w.engine,
+            mut w.scene,
+            bitey.render.Sprite { image: w.art.hedgehog, size: bitey.Vec2.splat(w.bed.size * 0.98), order: 1.0 },
+            bitey.Transform.from_translation(at.extend(0.0)),
+        )
+        if !w.bed.plots[k].raked { w.bed.plots[k].since = w.engine.time.elapsed + 0.3 + at.length().to_f64() * 0.0015 }
+        w.bed.plots[k].raked = true
+        if w.bed.plots[k].marked { w.engine.entities.despawn(w.bed.plots[k].post) }
+    }
+}
+
+fn mark(mut w: World, mut s: show.Stage, k: u64) {
+    if w.bed.plots[k].raked { return }
+    s.play(w.noises.post, 0.6, if w.bed.plots[k].marked { 0.7 } else { 1.0 })
+    if w.bed.plots[k].marked {
+        w.bed.plots[k].marked = false
+        w.engine.entities.despawn(w.bed.plots[k].post)
+        return
+    }
+    w.bed.plots[k].marked = true
+    let at = w.bed.center(k)
+    w.bed.plots[k].post = bitey.render.spawn_sprite(
+        mut w.engine,
+        mut w.scene,
+        bitey.render.Sprite { image: w.art.post, size: bitey.Vec2.splat(w.bed.size * 0.95), order: 3.0 },
+        bitey.Transform.from_translation(at.extend(0.0)),
+    )
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.art = draw_art(mut s.assets)
+        w.noises = Noises {
+            rake: s.assets.sounds.add(
+                bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.22, from: 900.0, to: 300.0, grit: 0.95, volume: 0.5 }),
+            )
+            post: s.assets.sounds.add(
+                bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.08, from: 420.0, to: 240.0, grit: 0.2, volume: 0.6 }),
+            )
+            won: s.assets.sounds.add(
+                bitey.audio.Sound.tune(
+                    [
+                        bitey.audio.Tone { hertz: 440.0 },
+                        bitey.audio.Tone { from: 0.14, hertz: 554.37 },
+                        bitey.audio.Tone { from: 0.28, hertz: 659.25 },
+                        bitey.audio.Tone { from: 0.42, hertz: 880.0, seconds: 1.0 },
+                    ],
+                ),
+            )
+            squeak: s.assets.sounds.add(
+                bitey.audio.Sound.tune(
+                    [
+                        bitey.audio.Tone { hertz: 1318.5, seconds: 0.12 },
+                        bitey.audio.Tone { from: 0.13, hertz: 1568.0, seconds: 0.12 },
+                        bitey.audio.Tone { from: 0.3, hertz: 1174.7, seconds: 0.4 },
+                    ],
+                ),
+            )
+        }
+        welcome(mut w, s.eye)
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        if frame < 12 { return show.tap(bitey.Key.DIGIT_2, frame, 4) }
+        if !(w.phase is .Raking) { return [] }
+        let step = frame / 6 * 6 + 2
+        let seen: u64 = 0
+        for k in 0..w.bed.plots.len() {
+            let plot = w.bed.plots[k]
+            if plot.raked { seen += 1 }
+            let hint = plot.hedgehog && !plot.marked && any_raked(w.bed, k)
+            if hint { return show.click(bitey.Button.RIGHT, frame, step, screen(w.bed.center(k))) }
+        }
+        let start = w.bed.columns.to_u64() * 3 + 5
+        if !w.bed.sown { return show.click(bitey.Button.LEFT, frame, step, screen(w.bed.center(start))) }
+        for k in 0..w.bed.plots.len() {
+            let plot = w.bed.plots[k]
+            let wanted = if w.careless && seen > 70 {
+                plot.hedgehog && !plot.marked
+            } else {
+                !plot.hedgehog && !plot.raked && any_raked(w.bed, k)
+            }
+            if wanted { return show.click(bitey.Button.LEFT, frame, step, screen(w.bed.center(k))) }
+        }
+        []
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let now = w.engine.time.elapsed + (w.engine.time.overstep * w.engine.time.delta).to_f64()
+        for k in 0..w.bed.plots.len() {
+            let plot = w.bed.plots[k]
+            if !plot.raked { continue }
+            let gone = bitey.saturate(((now - plot.since) / 0.45).to_f32())
+            let size = w.bed.size * (1.12 + gone * 0.7)
+            w.scene.sprites.edit(plot.pile) { mut p =>
+                p.color.a = 1.0 - gone
+                p.size = bitey.Vec2.splat(size)
+            }
+        }
+        if !(w.phase is .Raking) { return }
+        let input = w.engine.input
+        w.bed.seconds += if w.bed.sown { w.engine.time.real_delta } else { 0.0 }
+        let by = bitey.IVec2 {
+            x: (if input.pressed(bitey.Key.RIGHT) { 1i32 } else { 0 }) - (if input.pressed(bitey.Key.LEFT) { 1i32 } else { 0 })
+            y: (if input.pressed(bitey.Key.DOWN) { 1i32 } else { 0 }) - (if input.pressed(bitey.Key.UP) { 1i32 } else { 0 })
+        }
+        w.bed.cursor = bitey.IVec2 {
+            x: std.num.clamp<i32>(w.bed.cursor.x + by.x, 0, w.bed.columns - 1)
+            y: std.num.clamp<i32>(w.bed.cursor.y + by.y, 0, w.bed.rows - 1)
+        }
+        let over: Option<u64> = .None
+        let pointer = show.flat_pointer(w.engine, 720.0)
+        for k in 0..w.bed.plots.len() {
+            let off = w.bed.center(k).sub(pointer).abs()
+            if std.num.max(off.x, off.y) < w.bed.size * 0.5 { over = .Some(k) }
+        }
+        if over is .Some(k) && input.fresh.pointer_by.length_squared() > 0.0 { w.bed.cursor = w.bed.place(k) }
+        let .Some(here) = w.bed.at(w.bed.cursor.x, w.bed.cursor.y) else { return }
+        let half = bitey.Vec2.splat(w.bed.size * 0.5)
+        let first = w.scene.lines.all.len()
+        w.scene.lines.rect(
+            bitey.Rect { min: w.bed.center(here).sub(half), max: w.bed.center(here).add(half) },
+            40.0,
+            bitey.Color.hex(0xFFF2C4),
+        )
+        w.scene.lines.on_top_from(first)
+        for l in mut w.scene.lines.all { l.width = 3.0 }
+        if s.ui.wants_pointer() { over = .None }
+        if input.pressed(bitey.Key.SPACE) || input.pressed(bitey.Key.ENTER) {
+            rake(mut w, mut s, here)
+        } else if input.pressed(bitey.Key.F) {
+            mark(mut w, mut s, here)
+        }
+        if over is .Some(k) {
+            if input.button_pressed(bitey.Button.LEFT) { rake(mut w, mut s, k) }
+            if input.button_pressed(bitey.Button.RIGHT) { mark(mut w, mut s, k) }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        if w.phase is .Choosing {
+            menu(mut w, mut s)
+            return
+        }
+        numbers(mut s.ui, w)
+        let marks: u64 = 0
+        for plot in w.bed.plots { if plot.marked { marks += 1 } }
+        if !(w.phase is .Raking) {
+            let title = if w.phase is .Won { "They slept through it all" } else { "You woke them up" }
+            let text = if w.phase is .Won {
+                "Raked in ${w.bed.seconds.to_u64()} seconds"
+            } else {
+                "Mark a pile when a hedgehog must be under it"
+            }
+            if ending(mut s.ui, title, text) { welcome(mut w, s.eye) }
+            return
+        }
+        s.ui.pin(1, bitey.Vec2 { x: 0.5, y: 0.0 }, bitey.Vec2 { x: 0.0, y: 20.0 }, .Row, gap: 40.0, align: .Center) { u =>
+            u.text("$marks of ${w.bed.asleep} marked", bitey.text.Style { size: 20.0, color: bitey.ui.ink(0xF6E2B8), font: .Bold })
+            u.text("${w.bed.seconds.to_u64()} s", bitey.text.Style { size: 20.0, color: bitey.ui.ink(0xC7B083) })
+        }
+    }
+}
+
+fn ending(mut u: bitey.ui.Ui, title: str, text: str) -> bool {
+    u.nav = true
+    let shown = u.appear(u.id(bitey.ui.key(title)), 0.35)
+    let card = u.look(bitey.render.QuadLook { fill: bitey.ui.ink(0xF6E2B8), radius: 12.0 })
+    let again = false
+    u.pin(
+        1,
+        bitey.Vec2 { x: 0.5, y: 0.0 },
+        bitey.Vec2 { x: 0.0, y: 8.0 - 50.0 * (1.0 - shown) },
+        .Row,
+        bitey.ui.Box { look: card, gap: 20.0, align: .Center }.pad(18.0, 7.0),
+    ) { u =>
+        u.text(title, bitey.text.Style { size: 20.0, color: bitey.ui.ink(0x33241A), font: .Bold })
+        u.text(text, bitey.text.Style { size: 16.0, color: bitey.ui.ink(0x5E4630) })
+        again = u.button("Another garden", tone: .Accent)
+    }
+    again
+}
+
+fn any_raked(bed: Bed, k: u64) -> bool {
+    for n in bed.around(k) { if bed.plots[n].raked { return true } }
+    false
+}
+fn screen(p: bitey.Vec2) -> bitey.Vec2 { bitey.Vec2 { x: 640.0 + p.x, y: 360.0 - p.y } }
+
+fn menu(mut w: World, mut s: show.Stage) {
+    s.ui.nav = true
+    let picked: Option<u64> = .None
+    let all = gardens()
+    s.ui.pin(2, bitey.Vec2.splat(0.5), bitey.Vec2 {}, .Col, gap: 12.0, align: .Center) { u =>
+        u.text("Sleeping Hedgehogs", bitey.text.Style { size: 54.0, color: bitey.ui.ink(0xF6E2B8), font: .Bold })
+        u.text(
+            "Rake the leaves, and let them sleep. A number counts the hedgehogs around it.",
+            bitey.text.Style { size: 17.0, color: bitey.ui.ink(0xC7B083) },
+        )
+        u.gap(16.0)
+        let keys: [bitey.Key; 3] = [bitey.Key.DIGIT_1, bitey.Key.DIGIT_2, bitey.Key.DIGIT_3]
+        for k in 0..all.len() {
+            if u.button(
+                "${k + 1}   ${all[k].name}: ${all[k].columns} by ${all[k].rows}, ${all[k].asleep} hedgehogs",
+                tone: if k == 0 { .Accent } else { .Plain },
+                key: .Some(10 + k),
+            ) || w.engine.input.pressed(keys[k]) {
+                picked = .Some(k)
+            }
+        }
+    }
+    if picked is .Some(k) { plant(mut w, all[k], s.eye) }
+}
+
+fn numbers(mut u: bitey.ui.Ui, w: World) {
+    let inks: [u32; 9] = [0, 0x9AD1F5, 0xA8E08C, 0xFFD166, 0xFF9F5A, 0xFF7A6B, 0xE58CE8, 0xFFFFFF, 0xFFFFFF]
+    let scale = u.size.y / 720.0
+    let style = bitey.text.Style { size: w.bed.size * 0.46 * scale, font: .Bold }
+    for k in 0..w.bed.plots.len() {
+        let plot = w.bed.plots[k]
+        if !plot.raked || plot.hedgehog || plot.near == 0 || w.engine.time.elapsed < plot.since + 0.15 { continue }
+        let text = "${plot.near}"
+        let size = u.measure(text, style, .None)
+        let at = w.bed.center(k)
+        u.text_at(
+            bitey.Vec2 { x: u.size.x * 0.5 + at.x * scale - size.x * 0.5, y: u.size.y * 0.5 - at.y * scale - size.y * 0.5 },
+            text,
+            bitey.text.Style { color: bitey.ui.ink(inks[plot.near.to_u64()]), ..style },
+        )
+    }
+}
+
+fn draw_art(mut assets: bitey.content.World) -> Art {
+    let px: f32 = 0.03
+    Art {
+        soil: assets.images.add(show.drawing(96, 96) { x, y =>
+            let d = show.box_distance(x, y, 0.95, 0.95, 0.12)
+            let grain = bitey.fract((std.f32.floor(x * 12.0) * 12.9 + std.f32.floor(y * 12.0) * 78.2).sin() * 437.5) * 0.12
+            bitey.Color.hex(0x3A2A20).lerp(bitey.Color.hex(0x4E3A2C), grain * 4.0 + 0.2 * y).with_alpha(show.cover(d, px))
+        })
+        pile: assets.images.add(show.drawing(128, 128) { x, y =>
+            let c = bitey.Color { a: 0.0 }
+            for k in 0..26 {
+                let t = k.to_f32()
+                let spread = 0.78 * (1.0 - t / 34.0)
+                let at = bitey.Vec2 { x: (t * 2.4).sin() * spread, y: (t * 2.4).cos() * spread }
+                let p = bitey.Vec2 { x: x - at.x, y: y - at.y }.rotated(t * 1.7)
+                let leaf = std.f32.sqrt(p.x * p.x * 9.0 + p.y * p.y * 26.0) - 1.0 + p.x * 0.3
+                let vein = 0.86 + 0.14 * bitey.saturate(p.y.abs() * 40.0)
+                let shade = (0.55 + t * 0.02) * vein * (0.92 + 0.3 * p.y)
+                let tint = bitey.fract(t * 0.37) * 0.35
+                let a = show.cover(leaf, 0.12)
+                c = bitey.Color {
+                    r: bitey.lerp(c.r, shade, a)
+                    g: bitey.lerp(c.g, shade * (1.0 - tint * 0.5), a)
+                    b: bitey.lerp(c.b, shade * (1.0 - tint), a)
+                    a: std.num.max(c.a, a)
+                }
+            }
+            c
+        })
+        post: assets.images.add(show.drawing(96, 96) { x, y =>
+            let stick = show.box_distance(x, y + 0.35, 0.07, 0.5, 0.04)
+            let board = show.box_distance(x, y - 0.25, 0.55, 0.32, 0.1)
+            let moon = std.num.max(
+                bitey.Vec2 { x: x, y: y - 0.25 }.length() - 0.21,
+                0.2 - bitey.Vec2 { x: x - 0.12, y: y - 0.32 }.length(),
+            )
+            let c = bitey.Color.hex(0x8A6238).lerp(bitey.Color.hex(0xF3D9A4), show.cover(board, px)).lerp(
+                bitey.Color.hex(0x3E5C8C),
+                show.cover(moon, px),
+            )
+            c.with_alpha(show.cover(std.num.min(stick, board), px))
+        })
+        hedgehog: assets.images.add(show.drawing(128, 128) { x, y =>
+            let turn = std.f32.atan2(y, x)
+            let quill = 0.05 * (bitey.fract(turn * 3.8) - 0.5).abs()
+            let body = std.f32.sqrt(x * x + y * y * 1.35) - 0.72 - quill * 2.0
+            let face = bitey.Vec2 { x: x - 0.42, y: (y + 0.18) * 1.25 }.length() - 0.34
+            let nose = bitey.Vec2 { x: x - 0.76, y: y + 0.16 }.length() - 0.08
+            let eye = std.num.max((bitey.Vec2 { x: x - 0.44, y: y + 0.02 }.length() - 0.1).abs() - 0.02, y + 0.03)
+            let lines = 0.75 + 0.25 * bitey.saturate(4.0 * (bitey.fract((x + y * 0.6) * 5.0) - 0.5).abs())
+            let c = bitey.Color.hex(0x9C7A58).scaled(lines).lerp(bitey.Color.hex(0xF0D2A8), show.cover(face, px)).lerp(
+                bitey.Color.hex(0x2B1D16),
+                std.num.max(show.cover(nose, px), show.cover(eye, px)),
+            )
+            c.with_alpha(show.cover(std.num.min(std.num.min(body, face), nose), px))
+        })
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let w = World { careless: show.wants("lose"), ..World.default() }
+    w.engine.random = bitey.Random.seeded(if show.takes_picture() { 5 } else { std.time.wall_ns().to_u64() })
+    show.play(
+        move w,
+        show.Options {
+            clear: bitey.Color.hex(0x2A2F1E)
+            help: "Left button or Space rakes, right button or F marks, arrows move"
+            ..show.flat("Sleeping Hedgehogs")
+        },
+    )
+}

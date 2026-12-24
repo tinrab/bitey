@@ -1,0 +1,271 @@
+namespace bitey.host
+
+priv const SPI_OWNER: str = "org.a11y.Bus"
+priv const SPI_OWNER_PATH: str = "/org/a11y/bus"
+priv const SPI_STATUS: str = "org.a11y.Status"
+priv const SPI_REGISTRY: str = "org.a11y.atspi.Registry"
+priv const BUS_PROPERTIES: str = "org.freedesktop.DBus.Properties"
+priv const BUS_NO_START: u8 = 2
+priv const SPI_AGAIN: u64 = 5_000_000_000
+priv const SPI_BUDGET: u64 = 6_000_000
+priv const SPI_QUIET: u64 = 1_000_000
+priv const SPI_NAP: u64 = 100_000
+priv const SPI_SLICE_READING: f32 = 0.03
+priv const SPI_SLICE_WATCHING: f32 = 0.5
+
+pub linear struct Bridge {
+    started: bool
+    session: Option<std.os.Fd>
+    asking: BusLine
+    asked: bool
+    status: Vec<u32>
+    enabled: Vec<bool>
+    address_call: u32
+    address: str
+    access: Option<std.os.Fd>
+    line: BusLine
+    joined: bool
+    join_call: u32
+    again: u64
+    served: u64
+    tree: SpiTree
+    panes: Vec<NativePane>
+    kit: u64
+}
+
+fn Bridge.new() -> Bridge {
+    Bridge {
+        started: false,
+        session: .None,
+        asking: BusLine {},
+        asked: false,
+        status: [0, 0],
+        enabled: [false, false],
+        address_call: 0,
+        address: "",
+        access: .None,
+        line: BusLine {},
+        joined: false,
+        join_call: 0,
+        again: 0,
+        served: 0,
+        tree: SpiTree {},
+        panes: [],
+        kit: 0,
+    }
+}
+
+priv fn bridge_close(move b: Bridge) needs { std.sys.Net } {
+    let Bridge { session, access, .. } = move b
+    close_bus(move session)
+    close_bus(move access)
+}
+
+priv fn close_bus(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move socket {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+priv fn open_bus(address: str) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Unix } {
+    for path in bus_paths(address) {
+        let socket = std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => continue }
+        std.sys.Net.set_nonblocking(socket, true) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move socket)
+                continue
+            }
+        }
+        return .Some(move socket)
+    }
+    .None
+}
+
+fn Bridge.is_reading(b: Bridge) -> bool { b.access is .Some(_) && b.line.step is .Open && b.joined }
+
+fn Bridge.slice(b: Bridge) -> f32 {
+    if has_native_access() { return SPI_SLICE_READING }
+    if b.access is .Some(_) { return SPI_SLICE_READING }
+    if b.session is .Some(_) { return SPI_SLICE_WATCHING }
+    3600.0
+}
+
+fn Bridge.start(mut b: Bridge, shown: bool) needs { std.sys.Net, std.sys.Unix, std.sys.Env } {
+    b.started = true
+    if std.sys.Env.var("BITEY_ACCESS_BUS") is .Some(address) {
+        b.address = address.clone()
+        return
+    }
+    if !shown { return }
+    let address = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    if address.len() == 0 {
+        let .Some(folder) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return }
+        address = "unix:path=$folder/bus"
+    }
+    close_bus(std.mem.replace(mut b.session, open_bus(address)))
+    b.asking = BusLine.start()
+}
+
+fn Bridge.step(mut b: Bridge, shown: bool) needs { std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Clock } {
+    if !b.started { b.start(shown) }
+    b.served = 0
+    b.turn()
+    if b.served == 0 { return }
+    let from = std.sys.Clock.now()
+    let last = from
+    while true {
+        let now = std.sys.Clock.now()
+        if now - from > SPI_BUDGET || now - last > SPI_QUIET { return }
+        std.sys.Clock.sleep(std.time.nanos(SPI_NAP))
+        b.served = 0
+        b.turn()
+        if b.served > 0 { last = std.sys.Clock.now() }
+    }
+}
+
+fn Bridge.turn(mut b: Bridge) needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    b.watch()
+    b.join()
+    b.serve()
+}
+
+fn Bridge.watch(mut b: Bridge) needs { std.sys.Net } {
+    match b.session {
+        .Some(fd) => b.asking.pump(fd)
+        .None => return
+    }
+    if b.asking.step is .Closed {
+        close_bus(std.mem.replace(mut b.session, .None))
+        b.enabled = [false, false]
+        return
+    }
+    if b.asking.step is .Open && !b.asked {
+        b.asked = true
+        b.listen_for("type='signal',interface='$BUS_PROPERTIES',member='PropertiesChanged',path='$SPI_OWNER_PATH'")
+        b.listen_for("type='signal',interface='$BUS_NAME',member='NameOwnerChanged',arg0='$SPI_OWNER'")
+        b.ask_status()
+    }
+    let heard = std.mem.take(mut b.asking.heard)
+    for m in heard { b.learn(m) }
+    match b.session {
+        .Some(fd) => b.asking.flush(fd)
+        .None => {}
+    }
+}
+
+fn Bridge.listen_for(mut b: Bridge, rule: str) {
+    let body = BusWriter {}
+    body.text(rule)
+    let _ = b.asking.call(BUS_NAME, BUS_PATH, BUS_NAME, "AddMatch", "s", body)
+}
+
+fn Bridge.ask_status(mut b: Bridge) {
+    let names: Vec<str> = ["IsEnabled", "ScreenReaderEnabled"]
+    for i in 0..names.len() {
+        let body = BusWriter {}
+        body.text(SPI_STATUS)
+        body.text(names[i])
+        b.status[i] = b.asking.send(
+            BusMessage {
+                what: BUS_CALL
+                flags: BUS_NO_START
+                to: SPI_OWNER.clone()
+                path: SPI_OWNER_PATH.clone()
+                interface: BUS_PROPERTIES.clone()
+                member: "Get"
+                kind: "ss"
+            },
+            body,
+        )
+    }
+}
+
+fn Bridge.learn(mut b: Bridge, m: BusMessage) {
+    if m.what == BUS_SIGNAL {
+        if m.member == "PropertiesChanged" || m.member == "NameOwnerChanged" { b.ask_status() }
+        return
+    }
+    if m.what != BUS_REPLY { return }
+    let body = m.body.clone()
+    for i in 0..b.status.len() {
+        if m.answers != b.status[i] { continue }
+        b.enabled[i] = body.any() is .Flag(true)
+        if b.enabled[i] && b.address.len() == 0 {
+            b.address_call = b.asking.send(
+                BusMessage {
+                    what: BUS_CALL
+                    flags: BUS_NO_START
+                    to: SPI_OWNER.clone()
+                    path: SPI_OWNER_PATH.clone()
+                    interface: SPI_OWNER.clone()
+                    member: "GetAddress"
+                },
+                BusWriter {},
+            )
+        }
+        return
+    }
+    if m.answers == b.address_call { b.address = body.text() }
+}
+
+fn Bridge.join(mut b: Bridge) needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    if b.access is .Some(_) || b.address.len() == 0 { return }
+    if b.session is .Some(_) && !b.enabled[0] && !b.enabled[1] { return }
+    let now = std.sys.Clock.now()
+    if now < b.again { return }
+    b.again = now + SPI_AGAIN
+    close_bus(std.mem.replace(mut b.access, open_bus(b.address)))
+    b.line = BusLine.start()
+    b.joined = false
+    b.join_call = 0
+    b.tree.windows.clear()
+    b.tree.up_name = ""
+    b.tree.up_path = SPI_NONE.clone()
+}
+
+fn Bridge.serve(mut b: Bridge) needs { std.sys.Net } {
+    match b.access {
+        .Some(fd) => b.line.pump(fd)
+        .None => return
+    }
+    if b.line.step is .Closed || (b.session is .Some(_) && !b.enabled[0] && !b.enabled[1]) {
+        close_bus(std.mem.replace(mut b.access, .None))
+        b.joined = false
+        b.tree.windows.clear()
+        if b.session is .Some(_) { b.address = "" }
+        return
+    }
+    if b.line.step is .Open && b.join_call == 0 {
+        let body = BusWriter {}
+        spi_link(mut body, b.line.name, SPI_ROOT)
+        b.join_call = b.line.call(SPI_REGISTRY, SPI_ROOT, "org.a11y.atspi.Socket", "Embed", "(so)", body)
+    }
+    let heard = std.mem.take(mut b.line.heard)
+    for m in heard {
+        if m.what == BUS_CALL {
+            b.served += 1
+            let me = b.line.name.clone()
+            let a = b.tree.answer(me, m)
+            if a.known {
+                b.line.reply(m, a.kind, a.body)
+            } else {
+                b.line.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod", "no such object, interface, or method")
+            }
+        } else if m.answers == b.join_call && b.join_call != 0 && !b.joined {
+            if m.what == BUS_REPLY {
+                let body = m.body.clone()
+                body.align(8)
+                b.tree.up_name = body.text()
+                b.tree.up_path = body.text()
+                b.joined = true
+            } else if m.what == BUS_ERROR {
+                b.line.step = .Closed
+            }
+        }
+    }
+    match b.access {
+        .Some(fd) => b.line.flush(fd)
+        .None => {}
+    }
+}

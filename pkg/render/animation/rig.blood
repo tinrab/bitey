@@ -1,0 +1,144 @@
+namespace bitey.render
+
+@derive(Copy, std.Json) pub struct RigMesh {
+    pub entity: bitey.Entity = bitey.Entity {}
+    pub node: u32 = 0
+    pub skin: Option<u32> = .None
+    pub morphs: u32 = 0
+    pub held: u32 = NO_POSE
+    pub stamp: u64 = 0
+}
+
+@derive(Default, bitey.content.Refers, std.Json) pub struct Rig {
+    pub model: bitey.Handle<bitey.content.Model> = bitey.Handle {}
+    pub nodes: Vec<bitey.Entity> = []
+    pub meshes: Vec<RigMesh> = []
+    pub weights: Vec<f32> = []
+    pub first_weight: Vec<u32> = []
+    pub ready: bool = false
+    pub words: Vec<u32> = []
+}
+
+pub fn attach_rig(mut scene: World, root: u64, model: bitey.Handle<bitey.content.Model>, move nodes: Vec<bitey.Entity>) {
+    scene.rigs.insert(root, Rig { model: model, nodes: move nodes })
+}
+
+priv fn animation_rig(
+    engine: bitey.engine.World,
+    meshes: bitey.Column<MeshInstance>,
+    mut skinned: bitey.Column<Skinned>,
+    mut rig: Rig,
+    row: u64,
+    assets: bitey.content.World,
+) {
+    let .Some(model) = assets.models.get(rig.model) else { return }
+    let found: Vec<RigMesh> = []
+    let morphs: Vec<u32> = Vec.filled(model.nodes.len(), 0)
+    for n in 0..std.num.min(model.nodes.len(), rig.nodes.len()) {
+        let .Some(at) = engine.entities.row(rig.nodes[n]) else { continue }
+        let holders: Vec<u64> = [at]
+        for kid in engine.children.children(at) { if !rig.nodes.contains(engine.entities.at(kid)) { holders.push(kid) } }
+        for e in holders {
+            let .Some(instance) = meshes.get(e) else { continue }
+            let .Some(mesh) = assets.meshes.get(instance.mesh) else { return }
+            let count = mesh.morphs.len().to_u32()
+            let skin = if mesh.skin.len() > 0 { model.nodes[n].skin } else { Option<u32>.None }
+            if skin is .None && count == 0 { continue }
+            morphs[n] = std.num.max(morphs[n], count)
+            found.push(RigMesh { entity: engine.entities.at(e), node: n.to_u32(), skin, morphs: count })
+        }
+    }
+    let pose = bitey.content.Pose.of(model, morphs)
+    for m in found {
+        let .Some(e) = engine.entities.row(m.entity) else { continue }
+        skinned.insert(e, Skinned { skin: m.skin ?? 0, rig: row.to_u32(), node: m.node, weights: m.morphs })
+    }
+    if rig.weights.len() != pose.weights.len() { rig.weights = std.mem.take(mut pose.weights) }
+    rig.first_weight = std.mem.take(mut pose.first_weight)
+    rig.meshes = move found
+    rig.words.clear()
+    for node in rig.nodes {
+        let word = node.index / 64
+        if !rig.words.contains(word) { rig.words.push(word) }
+    }
+    rig.ready = true
+}
+
+pub fn Rig.fits(rig: Rig, model: bitey.content.Model) -> bool { rig.ready && rig.first_weight.len() == model.nodes.len() + 1 }
+
+fn ready_rigs(engine: bitey.engine.World, mut scene: World, assets: bitey.content.World) {
+    for row in scene.rigs.rows() {
+        let rig_on = scene.rigs.on(row)
+        for rig in mut rig_on {
+            if rig.ready && assets.models.get(rig.model) is .Some(model) { if !rig.fits(model) { rig.ready = false } }
+            if !rig.ready { animation_rig(engine, scene.meshes, mut scene.skinned, mut rig, row, assets) }
+        }
+    }
+}
+
+fn rig_spaces(engine: bitey.engine.World, rig: Rig, model: bitey.content.Model) -> Vec<bitey.Affine3> {
+    let n = model.nodes.len()
+    let out: Vec<bitey.Affine3> = []
+    let done: Vec<bool> = []
+    for i in 0..n {
+        let local = model.nodes[i].transform
+        if i < rig.nodes.len() {
+            if engine.entities.row(rig.nodes[i]) is .Some(e) { if engine.transforms.get(e) is .Some(t) { local = t.to_owned() } }
+        }
+        out.push(bitey.Affine3.from_transform(local))
+        done.push(false)
+    }
+    let chain: Vec<u64> = []
+    for i in 0..n {
+        chain.clear()
+        let at = i
+        while !done[at] && chain.len() < n {
+            chain.push(at)
+            let .Some(up) = model.nodes[at].parent else { break }
+            if up.to_u64() >= n { break }
+            at = up.to_u64()
+        }
+        let k = chain.len()
+        while k > 0 {
+            k -= 1
+            let node = chain[k]
+            if done[node] { continue }
+            if model.nodes[node].parent is .Some(up) {
+                if up.to_u64() < n && done[up.to_u64()] {
+                    let above = out[up.to_u64()]
+                    out[node] = above.mul(out[node])
+                }
+            }
+            done[node] = true
+        }
+    }
+    out
+}
+
+pub fn rig_model(
+    mut scene: World,
+    assets: bitey.content.World,
+    engine: bitey.engine.World,
+    root: u64,
+    model: bitey.Handle<bitey.content.Model>,
+    rows: [u64],
+) {
+    let .Some(source) = assets.models.get(model) else { return }
+    let moves = source.skins.len() > 0 || source.clips.len() > 0
+    for node in source.nodes {
+        if moves { break }
+        for part in node.parts { if assets.meshes.get(part.mesh) is .Some(mesh) { if mesh.morphs.len() > 0 { moves = true } } }
+    }
+    if !moves { return }
+    let nodes: Vec<bitey.Entity> = []
+    for i in rows { nodes.push(engine.entities.at(i)) }
+    attach_rig(mut scene, root, model, move nodes)
+}
+
+pub fn Rig.node(rig: Rig, engine: bitey.engine.World, name: str) -> Option<u64> {
+    for entity in rig.nodes {
+        let .Some(i) = engine.entities.row(entity) else { continue }
+        if engine.names.get(i) is .Some(found) { if found.text == name { return .Some(i) } }
+    }
+    .None
+}

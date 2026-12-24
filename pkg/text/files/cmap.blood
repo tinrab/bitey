@@ -1,0 +1,117 @@
+namespace bitey.text
+
+@derive(Copy) pub struct CharMap { pub at: u64 = 0, pub form: u64 = 0, pub symbol: bool = false, pub variants: u64 = 0 }
+
+priv fn cmap_choose(d: [u8], cmap: FontTable) -> CharMap fails { Error } {
+    let map = CharMap {}
+    let best: u64 = 0
+    for i in 0..font_u16(d, cmap.at + 2) {
+        let record = cmap.at + 4 + i * 8
+        if record + 8 > cmap.at + cmap.size { fail .Broken { text: "the cmap table is too short" } }
+        let platform = font_u16(d, record)
+        let encoding = font_u16(d, record + 2)
+        let at = cmap.at + font_u32(d, record + 4)
+        let form = font_u16(d, at)
+        if form == 14 {
+            map.variants = at
+            continue
+        }
+        let symbol = platform == 3 && encoding == 0
+        let unicode = platform == 0 || platform == 3 && (encoding == 1 || encoding == 10)
+        if !unicode && !symbol { continue }
+        let rank: u64 = match form {
+            12 => 5
+            4 => 4
+            10 => 3
+            13 => 2
+            6 | 0 => 1
+            _ => 0
+        }
+        if rank == 0 { continue }
+        rank = rank * 2 + (if symbol { 0 } else { 1 })
+        if rank <= best { continue }
+        best = rank
+        map.at = at
+        map.form = form
+        map.symbol = symbol
+    }
+    if best == 0 { fail .Unsupported { text: "the font has no unicode character map" } }
+    map
+}
+
+fn CharMap.find(map: CharMap, d: [u8], code: u32) -> u64 {
+    let found = map.look(d, code.to_u64())
+    if found == 0 && map.symbol && code < 256 { map.look(d, 0xF000 + code.to_u64()) } else { found }
+}
+
+fn CharMap.look(map: CharMap, d: [u8], c: u64) -> u64 {
+    let t = map.at
+    match map.form {
+        0 => if c < 256 { font_u8(d, t + 6 + c) } else { 0 }
+        6 => {
+            let first = font_u16(d, t + 6)
+            if c >= first && c - first < font_u16(d, t + 8) { font_u16(d, t + 10 + (c - first) * 2) } else { 0 }
+        }
+        10 => {
+            let first = font_u32(d, t + 12)
+            if c >= first && c - first < font_u32(d, t + 16) { font_u16(d, t + 20 + (c - first) * 2) } else { 0 }
+        }
+        12 | 13 => {
+            let count = font_u32(d, t + 12)
+            let lo = font_search_wide(d, t + 20, count, 12, c)
+            let at = t + 16 + lo * 12
+            let start = font_u32(d, at)
+            if lo >= count || start > c { 0 } else if map.form == 13 { font_u32(d, at + 8) } else { font_u32(d, at + 8) + c - start }
+        }
+        4 => cmap_segment(d, t, c)
+        _ => 0
+    }
+}
+
+priv fn cmap_segment(d: [u8], t: u64, c: u64) -> u64 {
+    if c >= 65536 { return 0 }
+    let n = font_u16(d, t + 6) / 2
+    let lo = font_search(d, t + 14, n, 2, c)
+    let start = font_u16(d, t + 16 + n * 2 + lo * 2)
+    if lo >= n || start > c { return 0 }
+    let delta = font_u16(d, t + 16 + n * 4 + lo * 2)
+    let at = t + 16 + n * 6 + lo * 2
+    let offset = font_u16(d, at)
+    if offset == 0 { return (c + delta) % 65536 }
+    let raw = font_u16(d, at + offset + (c - start) * 2)
+    if raw == 0 { 0 } else { (raw + delta) % 65536 }
+}
+
+fn CharMap.variant(map: CharMap, d: [u8], code: u32, selector: u32) -> Option<u64> {
+    if map.variants == 0 { return .None }
+    let c = code.to_u64()
+    for i in 0..font_u32(d, map.variants + 6) {
+        let record = map.variants + 10 + i * 11
+        if font_u24(d, record) != selector.to_u64() { continue }
+        let plain = font_u32(d, record + 3)
+        let other = font_u32(d, record + 7)
+        if other != 0 {
+            let at = map.variants + other
+            let lo: u64 = 0
+            let count = font_u32(d, at)
+            let hi = count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if font_u24(d, at + 4 + mid * 5) < c { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < count && font_u24(d, at + 4 + lo * 5) == c { return .Some(font_u16(d, at + 7 + lo * 5)) }
+        }
+        if plain != 0 {
+            let at = map.variants + plain
+            for k in 0..font_u32(d, at) {
+                let first = font_u24(d, at + 4 + k * 4)
+                if c >= first && c <= first + font_u8(d, at + 7 + k * 4) {
+                    let glyph = map.find(d, code)
+                    return if glyph != 0 { .Some(glyph) } else { .None }
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}

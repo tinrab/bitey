@@ -1,0 +1,71 @@
+namespace ecs.observers
+
+const WIDTH: i32 = 32
+const HEIGHT: i32 = 7
+
+@derive(Copy, Default) pub struct Mine { pub x: i32 = 0, pub y: i32 = 0 }
+@derive(Copy) pub struct Pressed { pub wave: u32 }
+@derive(Copy, std.Eq) pub enum Act { Explode { reach: i32 }, Count }
+@derive(Copy, Default) pub struct Report { pub gone: u32 = 0, pub waves: u32 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub mines: bitey.Column<Mine>
+    pub acts: bitey.Column<bitey.On<Act>>
+    pub always: bitey.On<Act> = bitey.On.new([])
+    pub report: Report
+}
+
+pub fn explode(mut w: World, at: bitey.At, event: Pressed, reach: i32) -> bool {
+    let .Some(row) = at.row else { return true }
+    let .Some(center) = w.mines.get(row) else { return true }
+    let (x, y) = (center.x, center.y)
+    if !w.entities.try_despawn(row) { return true }
+    for i in w.mines.rows() {
+        let .Some(mine) = w.mines.get(i) else { continue }
+        let (dx, dy) = (mine.x - x, mine.y - y)
+        if w.entities.is_alive(i) && dx * dx + dy * dy <= reach * reach { let _ = Acts.tell(mut w, i, Pressed { wave: event.wave + 1 }) }
+    }
+    false
+}
+pub fn count(mut report: Report, event: Pressed) {
+    report.gone += 1
+    report.waves = std.num.max(report.waves, event.wave)
+}
+
+@derive(bitey.Acts)
+pub service Acts {
+    fn world(mut w: World, act: Act, event: Pressed)
+    @bitey.act(call: explode) fn explode(mut w: World, at: bitey.At, event: Pressed, reach: i32) -> bool
+    @bitey.act(call: count) fn count(mut report: Report, event: Pressed)
+}
+
+pub fn World.draw(w: World) needs { std.sys.Stdio } {
+    let field: Vec<u64> = [0 for _ in 0..HEIGHT]
+    for i in w.mines.rows() { if w.mines.get(i) is .Some(m) { field[m.y.to_u64()] |= 1u64 << m.x.to_u64() } }
+    for row in field {
+        let line = "  "
+        for x in 0..WIDTH.to_u64() { line.push(if (row >> x) & 1 == 1 { "o" } else { "." }) }
+        show.print(line)
+    }
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    w.always.add(Act.Count)
+    let random = bitey.Random.seeded(5)
+    for _ in 0..46 {
+        let i = w.entities.spawn()
+        w.mines.insert(i, Mine { x: random.below(WIDTH.to_u64()).to_i32(), y: random.below(HEIGHT.to_u64()).to_i32() })
+        w.acts.insert(i, bitey.On.one(Act.Explode { reach: 2 + random.below(2).to_i32() }))
+    }
+    w.draw()
+    for first in [0u64, 7, 21] {
+        if !w.mines.has(first) { continue }
+        w.report = Report {}
+        let _ = Acts.tell(mut w, first, Pressed { wave: 0 })
+        bitey.reap(mut w)
+        show.print("mine $first sets off ${w.report.gone - 1} more in ${w.report.waves} waves, and ${w.mines.count()} are left")
+    }
+    w.draw()
+}

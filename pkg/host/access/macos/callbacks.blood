@@ -1,0 +1,219 @@
+namespace bitey.host
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_flag")
+fn on_mac_flag(this: u64, called: u64) -> bool needs { NativeAccess, sdl.Api, sdl.Memory, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return false }
+    if ax_named(called, c"isAccessibilityElement") { return ax_stands_alone(n) }
+    if ax_named(called, c"isAccessibilityEnabled") { return !n.has(IS_OFF) }
+    if ax_named(called, c"isAccessibilityHidden") { return n.has(IS_UNSEEN) }
+    if ax_named(called, c"isAccessibilityModal") { return n.has(IS_MODAL) }
+    if ax_named(called, c"isAccessibilitySelected") { return n.has(IS_CHOSEN) }
+    if ax_named(called, c"isAccessibilityExpanded") || ax_named(called, c"isAccessibilityDisclosed") { return n.has(IS_OPEN) }
+    if ax_named(called, c"isAccessibilityFocused") { return tree_focus(n.tree) == n.id() }
+    if ax_named(called, c"accessibilityPerformPress") {
+        if !n.has(CAN_PRESS) || n.has(IS_OFF) { return false }
+        ax_put(this, ACT_PRESS, 0.0, 0, 0, 0, 0)
+        return true
+    }
+    if ax_named(called, c"accessibilityPerformShowMenu") {
+        ax_put(this, ACT_MENU, 0.0, 0, 0, 0, 0)
+        return true
+    }
+    if ax_named(called, c"accessibilityPerformIncrement") { return ax_nudge(this, n, 1.0) }
+    if ax_named(called, c"accessibilityPerformDecrement") { return ax_nudge(this, n, -1.0) }
+    false
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_object")
+fn on_mac_object(this: u64, called: u64) -> u64 needs { NativeAccess, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return 0 }
+    let sight = bitey.host.c.word(ax_pane(this) + PANE_WINDOW)
+    if ax_named(called, c"accessibilityRole") { return ax_words(ax_role(n)) }
+    if ax_named(called, c"accessibilitySubrole") {
+        let name = ax_subrole(n)
+        return if name.is_empty() { 0 } else { ax_words(name) }
+    }
+    if ax_named(called, c"accessibilityLabel") { return ax_units(n.name_at(), n.name_size()) }
+    if ax_named(called, c"accessibilityHelp") { return if n.about_size() == 0 { 0 } else { ax_units(n.about_at(), n.about_size()) } }
+    if ax_named(called, c"accessibilityIdentifier") {
+        let id = n.id()
+        return ax_words("$id")
+    }
+    if ax_named(called, c"accessibilityValue") {
+        if n.has(CAN_CHECK) { return ax_whole(if n.has(IS_CHECKED) { 1 } else { 0 }) }
+        if n.role() is .Tab { return ax_whole(if n.has(IS_CHOSEN) { 1 } else { 0 }) }
+        if n.has(HAS_RANGE) { return ax_real(n.now()) }
+        return if ax_is_words(n) { ax_units(n.name_at(), n.name_size()) } else { ax_units(n.value_at(), n.value_size()) }
+    }
+    if ax_named(called, c"accessibilityValueDescription") {
+        return if n.has(HAS_RANGE) && n.value_size() > 0 { ax_units(n.value_at(), n.value_size()) } else { 0 }
+    }
+    if ax_named(called, c"accessibilityMinValue") { return if n.has(HAS_RANGE) { ax_real(n.least()) } else { 0 } }
+    if ax_named(called, c"accessibilityMaxValue") { return if n.has(HAS_RANGE) { ax_real(n.most()) } else { 0 } }
+    if ax_named(called, c"accessibilityParent") {
+        if n.parent() < 2 { return sight }
+        let .Some(up) = tree_row(n.tree, n.parent() - 1) else { return sight }
+        return if up.object() == 0 { sight } else { up.object() }
+    }
+    if ax_named(called, c"accessibilityChildren") { return ax_children(n.tree, n.place) }
+    if ax_named(called, c"accessibilitySelectedText") {
+        if !n.edits() || n.picked_to() < n.picked_from() { return 0 }
+        return ax_units(n.value_at() + n.picked_from() * 2, n.picked_to() - n.picked_from())
+    }
+    ax_get(sight, c"window")
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_whole")
+fn on_mac_whole(this: u64, called: u64) -> i64 needs { NativeAccess, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return 0 }
+    if ax_named(called, c"accessibilityDisclosureLevel") { return if n.level() > 0 { n.level().to_i64() - 1 } else { 0 } }
+    if ax_named(called, c"accessibilityIndex") { return if n.nth() > 0 { n.nth().to_i64() - 1 } else { 0 } }
+    if ax_named(called, c"accessibilityOrientation") { return if n.has(IS_UPRIGHT) { 1 } else { 2 } }
+    if !n.edits() { return 0 }
+    if ax_named(called, c"accessibilityNumberOfCharacters") { return n.value_size().to_i64() }
+    ax_lines(bitey.host.c.read_units(n.value_at(), n.value_size()), n.picked_from()).to_i64()
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_box")
+fn on_mac_box(this: u64, called: u64) -> AxBox needs { NativeAccess, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return AxBox {} }
+    ax_box(ax_pane(this), n)
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_part_box")
+fn on_mac_part_box(this: u64, called: u64, move range: AxRange) -> AxBox needs { NativeAccess, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return AxBox {} }
+    ax_box(ax_pane(this), n)
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_range")
+fn on_mac_range(this: u64, called: u64) -> AxRange needs { NativeAccess, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return AxRange {} }
+    if !n.edits() { return AxRange {} }
+    if ax_named(called, c"accessibilityVisibleCharacterRange") { return AxRange { from: 0, size: n.value_size() } }
+    if n.picked_to() < n.picked_from() { return AxRange { from: n.picked_from(), size: 0 } }
+    AxRange { from: n.picked_from(), size: n.picked_to() - n.picked_from() }
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_focus")
+fn on_mac_focus(this: u64, called: u64, on: bool) needs { NativeAccess, sdl.Api, sdl.Memory, bitey.host.c.C } {
+    if on { ax_put(this, ACT_FOCUS, 0.0, 0, 0, 0, 0) }
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_write")
+fn on_mac_write(this: u64, called: u64, value: u64) needs { NativeAccess, sdl.Api, sdl.Memory, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return }
+    if value == 0 { return }
+    if ax_can_write(n) && NativeAccess.ask_flag_of(value, NativeAccess.selector(c"isKindOfClass:"), ax_class(c"NSString")) {
+        let size = ax_get(value, c"length")
+        let own: u64 = 0
+        if size > 0 {
+            own = bitey.host.c.reserve(size * 2)
+            if own == 0 { return }
+            NativeAccess.send_letters(value, NativeAccess.selector(c"getCharacters:range:"), own, move AxRange { from: 0, size })
+        }
+        ax_put(this, ACT_WRITE, 0.0, 0, 0, own, size)
+        return
+    }
+    if !ax_can_slide(n) || n.has(IS_OFF) { return }
+    if !NativeAccess.ask_flag_of(value, NativeAccess.selector(c"respondsToSelector:"), NativeAccess.selector(c"doubleValue")) { return }
+    ax_put(this, ACT_SET, NativeAccess.ask_real(value, NativeAccess.selector(c"doubleValue")), 0, 0, 0, 0)
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_select")
+fn on_mac_select(this: u64, called: u64, move range: AxRange) needs { NativeAccess, sdl.Api, sdl.Memory, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return }
+    let all = n.value_size()
+    if !n.edits() || range.from > all || range.size > all - range.from { return }
+    let units = bitey.host.c.read_units(n.value_at(), all)
+    ax_put(this, ACT_SELECT, 0.0, ax_bytes(units, range.from), ax_bytes(units, range.from + range.size), 0, 0)
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_allows")
+fn on_mac_allows(this: u64, called: u64, which: u64) -> bool needs { NativeAccess, bitey.host.c.C } {
+    if ax_row(this) is .Some(n) {
+        if ax_named(which, c"accessibilityPerformPress") { return n.has(CAN_PRESS) }
+        if ax_named(which, c"accessibilityPerformIncrement") || ax_named(which, c"accessibilityPerformDecrement") { return ax_can_slide(n) }
+        if ax_named(which, c"setAccessibilityValue:") { return ax_can_write(n) || ax_can_slide(n) }
+        if ax_named(which, c"isAccessibilityExpanded") { return n.has(CAN_OPEN) }
+    }
+    NativeAccess.ask_above([this, ax_class(c"NSAccessibilityElement")], called, which)
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_part")
+fn on_mac_part(this: u64, called: u64, move range: AxRange) -> u64 needs { NativeAccess, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return 0 }
+    let all = n.value_size()
+    if !n.edits() || range.from > all || range.size > all - range.from { return 0 }
+    ax_units(n.value_at() + range.from * 2, range.size)
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_line")
+fn on_mac_line(this: u64, called: u64, place: i64) -> i64 needs { NativeAccess, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return 0 }
+    if !n.edits() || place <= 0 { return 0 }
+    ax_lines(bitey.host.c.read_units(n.value_at(), n.value_size()), place.to_u64()).to_i64()
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_line_range")
+fn on_mac_line_range(this: u64, called: u64, line: i64) -> AxRange needs { NativeAccess, bitey.host.c.C } {
+    let .Some(n) = ax_row(this) else { return AxRange {} }
+    if !n.edits() || line < 0 { return AxRange {} }
+    let units = bitey.host.c.read_units(n.value_at(), n.value_size())
+    let left = line
+    let first: u64 = 0
+    while left > 0 && first < units.len() {
+        if units[first] == AX_LINE { left -= 1 }
+        first += 1
+    }
+    if left > 0 { return AxRange { from: units.len(), size: 0 } }
+    let last = first
+    while last < units.len() {
+        last += 1
+        if units[last - 1] == AX_LINE { break }
+    }
+    AxRange { from: first, size: last - first }
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_focused")
+fn on_mac_focused(this: u64, called: u64) -> u64 needs { NativeAccess, bitey.host.c.C } {
+    let pane = ax_view_pane(this)
+    if pane == 0 { return 0 }
+    let tree = bitey.host.c.word(pane + PANE_TREE)
+    match tree_find(tree, tree_focus(tree)) {
+        .Some(n) => n.object()
+        .None => 0
+    }
+}
+
+@target(os: "macos")
+@c_fn("bitey_access_mac_hit")
+fn on_mac_hit(this: u64, called: u64, move at: AxPoint) -> u64 needs { NativeAccess, bitey.host.c.C } {
+    let pane = ax_view_pane(this)
+    let window = ax_get(this, c"window")
+    if pane == 0 || window == 0 { return this }
+    let tree = bitey.host.c.word(pane + PANE_TREE)
+    let outer = NativeAccess.ask_point(window, NativeAccess.selector(c"convertPointFromScreen:"), move at)
+    let inner = NativeAccess.ask_point_of(this, NativeAccess.selector(c"convertPoint:fromView:"), move outer, 0)
+    let k = tree_units(tree)
+    let y = if ax_is(this, c"isFlipped") { inner.y } else { ax_high(this) - inner.y }
+    let found = this
+    for i in 0..tree_count(tree) {
+        if tree_row(tree, i) is .Some(n) && n.object() != 0 && ax_stands_alone(n) && n.holds(inner.x / k, y / k) { found = n.object() }
+    }
+    found
+}

@@ -1,0 +1,118 @@
+namespace bitey.content
+
+priv const SVG_MOST_MARKS: u64 = 4096
+
+@derive(Copy) priv struct SvgCorner { at: bitey.Vec2, before: bitey.Vec2, after: bitey.Vec2 }
+
+priv fn svg_corners(p: bitey.Path) -> Vec<SvgCorner> {
+    let out: Vec<SvgCorner> = []
+    let here = bitey.Vec2 {}
+    let start: u64 = 0
+    for step in p.steps {
+        let to = here
+        let leave = bitey.Vec2 {}
+        let arrive = bitey.Vec2 {}
+        match step {
+            .Move { to: next } => {
+                here = next
+                start = out.len()
+                out.push(SvgCorner { at: next, before: bitey.Vec2 {}, after: bitey.Vec2 {} })
+                continue
+            }
+            .Line { to: next } => {
+                to = next
+                leave = next.sub(here)
+                arrive = leave
+            }
+            .Quad { via, to: next } => {
+                to = next
+                leave = via.sub(here).normalized_or(next.sub(here))
+                arrive = next.sub(via).normalized_or(next.sub(here))
+            }
+            .Cubic { a, b, to: next } => {
+                to = next
+                leave = a.sub(here).normalized_or(b.sub(here)).normalized_or(next.sub(here))
+                arrive = next.sub(b).normalized_or(next.sub(a)).normalized_or(next.sub(here))
+            }
+            .Close => {
+                if start >= out.len() { continue }
+                to = out[start].at
+                leave = to.sub(here)
+                if leave.length_squared() == 0.0 {
+                    let last = out.len() - 1
+                    if last > start {
+                        out[last].after = out[start].after
+                        out[start].before = out[last].before
+                    }
+                    continue
+                }
+                arrive = leave
+                out[start].before = leave
+            }
+        }
+        if out.is_empty() { out.push(SvgCorner { at: here, before: bitey.Vec2 {}, after: bitey.Vec2 {} }) }
+        let last = out.len() - 1
+        out[last].after = leave
+        out.push(SvgCorner { at: to, before: arrive, after: if step is .Close { out[start].after } else { bitey.Vec2 {} } })
+        here = to
+    }
+    out
+}
+
+priv fn svg_marks(mut w: SvgWork, path: bitey.Path, index: u32, s: SvgStyle, depth: u32) {
+    if s.marks[0].is_empty() && s.marks[1].is_empty() && s.marks[2].is_empty() { return }
+    let corners = svg_corners(path)
+    if corners.len() < 2 { return }
+    for i in 0..corners.len() {
+        if i > SVG_MOST_MARKS { break }
+        let which: u64 = if i == 0 { 0 } else if i == corners.len() - 1 { 2 } else { 1 }
+        let known = w.ids.lookup(s.marks[which])
+        let .Some(node) = known else { continue }
+        if w.nodes[node].tag != "marker" || w.open.contains(node) { continue }
+        svg_mark(mut w, node, corners[i], which, index, s, depth)
+    }
+}
+
+priv fn svg_mark(mut w: SvgWork, node: u64, corner: SvgCorner, which: u64, index: u32, around: SvgStyle, depth: u32) {
+    let n = w.nodes[node].clone()
+    let own = SvgStyle { around_fill: around.fill.clone(), around_stroke: around.stroke.clone(), color: around.color }
+    let s = svg_styled(w.nodes, node, w.rules, own, svg_span(w.window))
+    let size = bitey.Vec2 {
+        x: svg_given(n, "markerWidth", w.window.x, 3.0 / std.f32.max(w.window.x, 0.000001f32))
+        y: svg_given(n, "markerHeight", w.window.y, 3.0 / std.f32.max(w.window.y, 0.000001f32))
+    }
+    let grow = if svg_value(n, "markerUnits") == "userSpaceOnUse" { 1.0f32 } else { around.line.width }
+    if !(size.x > 0.0) || !(size.y > 0.0) || !(grow > 0.0) { return }
+    let turn: f32 = 0.0
+    let how = svg_value(n, "orient")
+    if how.starts_with("auto") {
+        let way = corner.before.normalized().add(corner.after.normalized())
+        if way.length_squared() < 0.000001f32 { way = if corner.before.length_squared() > 0.0 { corner.before } else { corner.after } }
+        turn = way.angle()
+        if how == "auto-start-reverse" && which == 0 { turn += std.f32.PI }
+    } else { turn = bitey.radians(svg_number(how) ?? 0.0) }
+    let fit = svg_fitted(n, size)
+    let hook = fit.point(bitey.Vec2 { x: svg_given(n, "refX", w.window.x, 0.0), y: svg_given(n, "refY", w.window.y, 0.0) })
+    let c = turn.cos() * grow
+    let d = turn.sin() * grow
+    let place = bitey.Affine2 {
+        x: bitey.Vec2 { x: c, y: d }
+        y: bitey.Vec2 { x: -d, y: c }
+        at: corner.at
+    }.mul(bitey.Affine2 { at: hook.scaled(-1.0) }).mul(fit)
+    let e = Element { tag: "marker", up: .Some(index), place, opacity: s.opacity }
+    let first = w.d.elements.len().to_u32()
+    if !s.shown {
+        let path = bitey.Path {}
+        path.rect(bitey.Rect { max: size })
+        w.d.clips.push(Clip2 { path: path.transformed(fit.inverse()) })
+        e.clip = .Some((w.d.clips.len() - 1).to_u32())
+    }
+    w.d.elements.push(move e)
+    let old = w.window
+    if svg_view_box(n) is .Some(box) { w.window = box.size() }
+    w.open.push(node)
+    for k in n.kids { svg_walk(mut w, k, .Some(first), s, depth + 1) }
+    let _ = w.open.pop() ?? 0
+    w.window = old
+}

@@ -1,0 +1,243 @@
+namespace showcase.orrery
+
+const COUNT: u64 = 6
+
+pub struct System { pub name: str, pub folder: str, pub star: u32, pub inks: Vec<(u32, u32, f32)> }
+fn systems() -> Vec<System> {
+    [
+        System {
+            name: "Copper Reach"
+            folder: "copper"
+            star: 0xFFC46B
+            inks: [
+                (0xB5502F, 0xF2C08A, 2.0),
+                (0x2F6E6A, 0xD9D2A0, 3.0),
+                (0x7A3B2E, 0xE88B4A, 7.0),
+                (0x32507A, 0xEFE6D8, 2.4),
+                (0xC98F4E, 0x5E3A2B, 9.0),
+                (0x8A8F98, 0xD8DDE2, 4.0),
+            ]
+        }
+        System {
+            name: "Glass Hollow"
+            folder: "glass"
+            star: 0x9CC8FF
+            inks: [
+                (0x4B3F8F, 0xD9A8F0, 3.0),
+                (0x1E7F8F, 0xBFF3E6, 8.0),
+                (0xB04A7E, 0xFFD3E0, 2.2),
+                (0x24406E, 0x8FD0FF, 6.0),
+                (0x5C7F3A, 0xE6F0B0, 2.6),
+                (0x3A3F55, 0x9AA3C8, 5.0),
+            ]
+        }
+    ]
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub level: u64 = 0
+    pub group: bitey.content.Group = .Always
+    pub maps: Vec<bitey.Handle<bitey.content.Image>> = []
+    pub planets: Vec<u64> = []
+    pub ball: bitey.Handle<bitey.content.Mesh>
+    pub chime: bitey.Handle<bitey.audio.Sound>
+    pub open: bool = false
+    pub waited: f32 = 0.0
+}
+
+fn lump(p: bitey.Vec3) -> f32 { bitey.fract((p.x * 127.1 + p.y * 311.7 + p.z * 74.7).sin() * 4358.5) }
+fn grain(p: bitey.Vec3) -> f32 {
+    let cell = p.floor()
+    let f = p.sub(cell)
+    let t = bitey.Vec3 { x: f.x * f.x * (3.0 - 2.0 * f.x), y: f.y * f.y * (3.0 - 2.0 * f.y), z: f.z * f.z * (3.0 - 2.0 * f.z) }
+    let sum: f32 = 0.0
+    for k in 0u32..8 {
+        let corner = bitey.Vec3 { x: (k & 1).to_f32(), y: (k >> 1 & 1).to_f32(), z: (k >> 2).to_f32() }
+        let weight = bitey.lerp(1.0 - t.x, t.x, corner.x) * bitey.lerp(1.0 - t.y, t.y, corner.y) * bitey.lerp(1.0 - t.z, t.z, corner.z)
+        sum += lump(cell.add(corner)) * weight
+    }
+    sum
+}
+
+fn planet_map(low: u32, high: u32, bands: f32, seed: f32) -> bitey.content.Image {
+    show.drawing(256, 128) { x, y =>
+        let (turn, tilt) = (x * std.f32.HALF_PI, y * std.f32.HALF_PI)
+        let p = bitey.Vec3 { x: tilt.cos() * turn.cos(), y: tilt.sin(), z: tilt.cos() * turn.sin() }
+        let at = p.scaled(2.2).add(bitey.Vec3.splat(seed))
+        let rough = grain(at) * 0.55 + grain(at.scaled(2.1)) * 0.3 + grain(at.scaled(4.3)) * 0.15
+        let v = if bands > 5.0 { 0.5 + 0.5 * (p.y * bands + rough * 4.0).sin() } else { bitey.smoothstep(0.42, 0.58, rough) }
+        let c = bitey.Color.hex(low).lerp(bitey.Color.hex(high), v)
+        c.lerp(bitey.Color.hex(0xF4F8FF), bitey.smoothstep(0.86, 0.95, p.y.abs() + rough * 0.1) * 0.8)
+    }
+}
+
+pub fn write_maps(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, bitey.content.Image.Error } {
+    for system in systems() {
+        std.sys.Fs.make_dir_all("$folder/${system.folder}")?
+        for k in 0..COUNT {
+            let (low, high, bands) = system.inks[k]
+            std.sys.Fs.write("$folder/${system.folder}/$k.png", planet_map(low, high, bands, k.to_f32() * 7.3 + bands).to_png()?)?
+        }
+    }
+}
+
+fn enter(mut w: World, mut s: show.Stage, level: u64) {
+    show.clear(mut w.engine, s.eye)
+    let _ = s.assets.release_group(w.group)
+    w.group = s.assets.new_group()
+    w.level = level
+    w.maps.clear()
+    w.planets.clear()
+    w.open = false
+    w.waited = 0.0
+}
+
+fn ask(mut w: World, mut s: show.Stage) {
+    let folder = systems()[w.level].folder.clone()
+    let path = "$folder/${w.maps.len()}.png"
+    w.maps.push(s.assets.in_group(w.group) { mut a => a.load_image(path) })
+}
+
+fn unveil(mut w: World, mut s: show.Stage) {
+    w.open = true
+    s.play(w.chime, 0.8, if w.level == 0 { 1.0 } else { 1.2 })
+    let star = bitey.Color.hex(systems()[w.level].star)
+    let glow = bitey.Vec3 { x: star.r * 6.0, y: star.g * 6.0, z: star.b * 6.0 }
+    let fire = s.assets.in_group(w.group) { mut a => a.materials.add(bitey.content.Material { color: star, emissive: glow }) }
+    let _ = bitey.render.spawn_mesh(mut w.engine, mut w.scene, w.ball, fire, bitey.Transform.from_scale(bitey.Vec3.splat(1.1)))
+    let lamp = w.engine.entities.spawn()
+    w.engine.transforms.insert(lamp, bitey.Transform {})
+    w.scene.lights.insert(lamp, bitey.render.Light { color: star, intensity: 3600.0, range: 60.0 })
+    for k in 0..COUNT {
+        let color_image = w.maps[k]
+        let coat = s.assets.in_group(w.group) { mut a => a.materials.add(bitey.content.Material { color_image, roughness: 0.8 }) }
+        w.planets.push(
+            bitey.render.spawn_mesh(mut w.engine, mut w.scene, w.ball, coat, bitey.Transform.from_scale(bitey.Vec3.splat(0.01))),
+        )
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.ball = s.assets.meshes.add(bitey.content.Mesh.sphere(1.0, 32, 48))
+        w.chime = s.assets.sounds.add(
+            bitey.audio.Sound.tune(
+                [
+                    bitey.audio.Tone { hertz: 293.66, seconds: 1.4, volume: 0.2 },
+                    bitey.audio.Tone { from: 0.12, hertz: 440.0, seconds: 1.4, volume: 0.2 },
+                    bitey.audio.Tone { from: 0.24, hertz: 659.25, seconds: 1.6, volume: 0.2 },
+                ],
+            ),
+        )
+        w.scene.settings.look.ambient = bitey.Color.linear(0.05, 0.06, 0.1)
+        w.scene.settings.look.bloom.strength = 0.25
+        enter(mut w, mut s, 0)
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> { show.tap(bitey.Key.DIGIT_2, frame, 400) }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let radii: [f32; 6] = [0.32, 0.46, 0.75, 0.42, 0.95, 0.3]
+        let years = w.engine.time.elapsed.to_f32()
+        for k in 0..w.planets.len() {
+            let reach = 2.1 + k.to_f32() * 1.35
+            let angle = years * 1.1 / reach + k.to_f32() * 2.4 + w.level.to_f32()
+            let grown = bitey.Ease.OutBack.at(bitey.saturate(w.waited * 1.4 - k.to_f32() * 0.16))
+            w.engine.transforms.edit(w.planets[k]) { mut t =>
+                t.translation = bitey.Vec3 { x: angle.cos() * reach, y: 0.0, z: angle.sin() * reach }
+                t.rotation = bitey.Quat.from_rotation_y(years * 0.5)
+                t.scale = bitey.Vec3.splat(std.num.max(radii[k] * grown, 0.01))
+            }
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        w.waited += w.engine.time.real_delta
+        let progress = s.assets.progress(.Some(w.group))
+        if !w.open {
+            if w.maps.len() < COUNT && w.waited > w.maps.len().to_f32() * 0.25 { ask(mut w, mut s) }
+            if w.maps.len() == COUNT && progress.loading == 0 && w.waited > 0.25 * (COUNT + 1).to_f32() {
+                w.waited = 0.0
+                unveil(mut w, mut s)
+            }
+        } else {
+            for k in 0..COUNT {
+                w.scene.lines.circle(bitey.Vec3 {}, bitey.Vec3.Y, 2.1 + k.to_f32() * 1.35, bitey.Color.hex(0x5C6C94).with_alpha(0.5))
+            }
+        }
+        let input = w.engine.input
+        if input.pressed(bitey.Key.DIGIT_1) { enter(mut w, mut s, 0) }
+        if input.pressed(bitey.Key.DIGIT_2) { enter(mut w, mut s, 1) }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let name = systems()[w.level].name.clone()
+        if w.open {
+            let wish: Option<u64> = .None
+            s.ui.pin(1, bitey.Vec2 { x: 0.5, y: 0.0 }, bitey.Vec2 { x: 0.0, y: 24.0 }, .Col, align: .Center, gap: 12.0) { u =>
+                u.text(name, bitey.text.Style { size: 32.0, font: .Bold })
+                u.row(1, gap: 8.0) { u =>
+                    if u.button("1  Copper Reach", tone: if w.level == 0 { .Accent } else { .Plain }) { wish = .Some(0) }
+                    if u.button("2  Glass Hollow", tone: if w.level == 1 { .Accent } else { .Plain }) { wish = .Some(1) }
+                }
+            }
+            if wish is .Some(level) { enter(mut w, mut s, level) }
+        }
+        curtain(mut s.ui, w, s.assets.progress(.Some(w.group)), name)
+    }
+}
+
+fn curtain(mut u: bitey.ui.Ui, w: World, p: bitey.content.Progress, name: str) {
+    let dark = if w.open { 1.0 - bitey.saturate(w.waited * 2.5) } else { bitey.saturate(w.waited * 5.0 + 0.4) }
+    if dark <= 0.0 { return }
+    let size = u.size
+    u.color_at(bitey.Rect { max: size }, bitey.ui.packed_fade(bitey.ui.ink(0x080B16), dark))
+    if w.open { return }
+    let middle = size.scaled(0.5)
+    let star = bitey.Color.hex(systems()[w.level].star).packed()
+    let done = u.tween(u.id(bitey.ui.key("done")), p.ready.to_f32(), 0.2)
+    for k in 0..48 {
+        let share = k.to_f32() / 48.0
+        let at = middle.add(bitey.Vec2.from_angle(share * std.f32.TAU - std.f32.HALF_PI).scaled(120.0))
+        let lit = share * COUNT.to_f32() < done
+        let r: f32 = if lit { 4.0 } else { 2.0 }
+        let look = u.look(bitey.render.QuadLook { fill: if lit { star } else { bitey.ui.ink(0x3A4468) }, radius: r })
+        u.rect_at(bitey.Rect { min: at.sub(bitey.Vec2.splat(r)), max: at.add(bitey.Vec2.splat(r)) }, look)
+    }
+    for k in 0..p.ready {
+        let (low, high, _) = systems()[w.level].inks[k]
+        let angle = (k.to_f32() / COUNT.to_f32()) * std.f32.TAU - std.f32.HALF_PI + w.engine.time.real_elapsed.to_f32()
+        let at = middle.add(bitey.Vec2.from_angle(angle).scaled(62.0))
+        let look = u.look(bitey.render.QuadLook { fill: bitey.ui.ink(low), border: bitey.ui.ink(high), width: 3.0, radius: 11.0 })
+        u.rect_at(bitey.Rect { min: at.sub(bitey.Vec2.splat(11.0)), max: at.add(bitey.Vec2.splat(11.0)) }, look)
+    }
+    u.pin(9, bitey.Vec2.splat(0.5), bitey.Vec2 { x: 0.0, y: 190.0 }, .Col, align: .Center, gap: 6.0) { u =>
+        u.text("Travelling to $name", bitey.text.Style { size: 26.0, font: .Bold })
+        u.text("${p.ready} of $COUNT planets charted", bitey.text.Style { size: 16.0, color: bitey.ui.ink(0x8D9AC4) })
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    try {
+        std.r#test.with_temp_dir("orrery") { folder =>
+            write_maps(folder)?
+            let view = show.View.Solid { eye: bitey.Vec3 { x: 0.0, y: 11.9, z: 17.8 }, target: bitey.Vec3 { x: 0.0, y: 0.1, z: 0.0 } }
+            show.run<World>(
+                show.Options {
+                    view
+                    assets: folder
+                    sun: false
+                    clear: bitey.Color.hex(0x080B16)
+                    help: "1 and 2 travel to another system"
+                    ..show.solid("Orrery")
+                },
+            )
+        }?
+    } catch {
+        std.sys.IoError { kind, .. } => failed(kind.message())
+        e => failed(e.message())
+    }
+}
+
+fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("cannot write the maps of the planets: $why")
+    1
+}

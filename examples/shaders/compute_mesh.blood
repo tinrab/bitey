@@ -1,0 +1,115 @@
+namespace shaders.compute_mesh
+
+const AROUND: u32 = 512
+const ACROSS: u32 = 48
+
+const KNOT: str = """
+struct Place {
+    first_vertex: u32,
+    vertices: u32,
+    first_index: u32,
+    indices: u32,
+}
+
+struct Job {
+    around: u32,
+    across: u32,
+    time: f32,
+}
+
+@group(0) @binding(0) var<storage, read_write> vertices: array<u32>;
+@group(0) @binding(1) var<uniform> place: Place;
+@group(0) @binding(2) var<uniform> job: Job;
+
+const TAU: f32 = 6.2831853;
+
+fn path(turn: f32) -> vec3f {
+    let reach = 1.5 + 0.55 * cos(turn * 3.0);
+    return vec3f(reach * cos(turn * 2.0), 0.7 * sin(turn * 3.0), reach * sin(turn * 2.0));
+}
+
+fn tube(u: f32, v: f32) -> vec3f {
+    let turn = u * TAU;
+    let forward = normalize(path(turn + 0.01) - path(turn - 0.01));
+    let side = normalize(cross(forward, vec3f(0.0, 1.0, 0.0)));
+    let up = cross(side, forward);
+    let angle = v * TAU;
+    let radius = 0.24 + 0.05 * sin(angle * 4.0 + turn * 12.0) + 0.05 * sin(turn * 10.0 - job.time * 4.0);
+    return path(turn) + (side * cos(angle) + up * sin(angle)) * radius;
+}
+
+fn folded(n: vec3f) -> u32 {
+    let flat = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    let turned = (1.0 - abs(flat.yx)) * select(vec2f(-1.0), vec2f(1.0), flat >= vec2f(0.0));
+    return pack2x16snorm(select(turned, flat, n.z >= 0.0));
+}
+
+@compute @workgroup_size(64)
+fn cs(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= place.vertices {
+        return;
+    }
+    let u = f32(id.x / job.across) / f32(job.around - 1u);
+    let v = f32(id.x % job.across) / f32(job.across - 1u);
+    let here = tube(u, v);
+    let normal = normalize(cross(tube(u, v + 0.002) - here, tube(u + 0.0002, v) - here));
+    let hue = 0.55 + 0.45 * cos(TAU * (u * 2.0 + vec3f(0.0, 0.33, 0.67)));
+    let at = (place.first_vertex + id.x) * 8u;
+    vertices[at] = bitcast<u32>(here.x);
+    vertices[at + 1u] = bitcast<u32>(here.y);
+    vertices[at + 2u] = bitcast<u32>(here.z);
+    vertices[at + 3u] = folded(normal);
+    vertices[at + 4u] = bitcast<u32>(u);
+    vertices[at + 5u] = bitcast<u32>(v);
+    vertices[at + 7u] = pack4x8unorm(vec4f(hue, 1.0));
+}
+"""
+
+@derive(Copy, bitey.gpu.Row) pub struct Job { pub around: u32, pub across: u32, pub time: f32 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub knot_pass: bitey.render.PassOf<Job>
+}
+
+fn blank() -> bitey.content.Mesh {
+    let mesh = bitey.content.Mesh { vertices: Vec.filled((AROUND * ACROSS).to_u64() * bitey.content.VERTEX_WORDS, 0) }
+    for i in 0..AROUND - 1 {
+        for k in 0..ACROSS - 1 {
+            let a = i * ACROSS + k
+            mesh.triangle(a, a + 1, a + ACROSS)
+            mesh.triangle(a + 1, a + ACROSS + 1, a + ACROSS)
+        }
+    }
+    mesh.bounds = bitey.Aabb { min: bitey.Vec3.splat(-2.5), max: bitey.Vec3.splat(2.5) }
+    mesh
+}
+
+impl show.Example for World {
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let mesh = s.assets.meshes.add(blank())
+        let paint = s.assets.materials.add(bitey.content.Material { roughness: 0.3 })
+        let _ = w.spawn_mesh(mesh, paint, bitey.Transform {})
+        w.knot_pass = r.add_pass_of<Job>(
+            bitey.render.GamePass {
+                shader: KNOT
+                binds: [.Vertices, .Mesh { mesh }, .Row]
+                ..bitey.render.GamePass.new("knot", .Prepare, .Compute { x: AROUND * ACROSS / 64, y: 1, z: 1 })
+            },
+        )
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        r.set_pass_row(w.knot_pass, Job { around: AROUND, across: ACROSS, time: w.engine.time.elapsed.to_f32() })
+    }
+    fn ui(mut w: World, mut s: show.Stage) { s.note("${AROUND * ACROSS} vertices that only the GPU has seen") }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 4.0, z: 5.0 }, target: bitey.Vec3 {} }
+            ..show.solid("A mesh made on the GPU")
+        },
+    )
+}

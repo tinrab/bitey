@@ -1,0 +1,102 @@
+namespace animation.long_skeleton
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+}
+
+const JOINTS: u32 = 400
+const SIDES: u32 = 20
+const RINGS: u32 = 1200
+const STEP: f32 = 0.05
+const SECONDS: f32 = 6.0
+
+fn thickness(part: f32) -> f32 { 0.34 * std.f32.pow((std.f32.clamp(part, 0.002, 0.998) * std.f32.PI).sin(), 0.45) * (1.0 - 0.45 * part) }
+
+fn serpent() -> bitey.content.Mesh {
+    let mesh = bitey.content.Mesh { influences: 8 }
+    for r in 0..RINGS + 1 {
+        let part = r.to_f32() / RINGS.to_f32()
+        let along = part * (JOINTS - 1).to_f32()
+        let shares: Vec<bitey.content.SkinShare> = []
+        let first = std.num.min(std.num.max(std.f32.floor(along).to_i64() - 3, 0), JOINTS.to_i64() - 8).to_u32()
+        for k in first..first + 8 {
+            let away = (k.to_f32() - along) / 2.0
+            shares.push(bitey.content.SkinShare { joint: k, weight: std.f32.exp(-away * away) })
+        }
+        let band = 0.5 + 0.5 * (part * 150.0).sin()
+        for k in 0..SIDES {
+            let (sin, cos) = std.f32.sin_cos(k.to_f32() / SIDES.to_f32() * std.f32.TAU)
+            let out = bitey.Vec3 { x: cos, y: sin }
+            let back = bitey.Color.hex(0x1B998B).mix(bitey.Color.hex(0xE8F06A), band, .Oklab)
+            let color = if sin < -0.35 { bitey.Color.hex(0xFCE8C8) } else { back }
+            let _ = mesh.push(
+                bitey.content.Vertex { position: out.scaled(thickness(part)).add(bitey.Vec3 { z: -along * STEP }), normal: out, color },
+            )
+            mesh.push_skin(shares)
+        }
+    }
+    for r in 0..RINGS { for k in 0..SIDES {
+        let (a, b) = (r * SIDES + k, r * SIDES + (k + 1) % SIDES)
+        mesh.triangle(a, a + SIDES, b + SIDES)
+        mesh.triangle(a, b + SIDES, b)
+    } }
+    mesh.compute_normals()
+    mesh.finish()
+    mesh
+}
+
+fn swim() -> bitey.content.Clip {
+    let tracks: Vec<bitey.content.Track> = []
+    for j in 1..JOINTS {
+        let part = j.to_f32() / JOINTS.to_f32()
+        tracks.push(bitey.content.Track.turning(j + 1, SECONDS) { time =>
+            let wave = time / SECONDS * std.f32.TAU * 2.0 - part * 26.0
+            bitey.Quat.from_euler_yxz(0.045 * wave.sin() + 0.022, 0.022 * (wave * 0.5 + 1.0).sin(), 0.0)
+        })
+    }
+    bitey.content.Clip.made("swim", move tracks)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.scene.settings.look.ambient = bitey.Color.hex(0x4A6A7A)
+        w.scene.settings.look.fog = bitey.render.Fog { color: bitey.Color.hex(0x0E3A4A), density: 0.03, start: 6.0 }
+        let mesh = s.assets.meshes.add(serpent())
+        let material = s.assets.materials.add(bitey.content.Material { roughness: 0.3 })
+        let clip = s.assets.clips.add(swim())
+        let model = bitey.content.Model {
+            nodes: [bitey.content.ModelNode { name: "serpent", parts: [bitey.content.ModelPart { mesh, material }], skin: .Some(0) }]
+            clips: [clip]
+        }
+        let skin = bitey.content.Skin {}
+        for j in 0..JOINTS {
+            model.nodes.push(
+                bitey.content.ModelNode {
+                    name: "spine $j"
+                    parent: .Some(j)
+                    transform: bitey.Transform.new(0.0, 0.0, if j == 0 { 0.0 } else { -STEP })
+                },
+            )
+            skin.joints.push(j + 1)
+            skin.inverse.push(bitey.Affine3.from_translation(bitey.Vec3 { z: j.to_f32() * STEP }))
+        }
+        model.skins.push(move skin)
+        let handle = s.assets.models.add(move model)
+        let .Some(i) = bitey.render.spawn_model(mut w.engine, mut w.scene, s.assets, handle, bitey.Transform.new(3.2, 0.0, 1.2)) else {
+            return
+        }
+        w.scene.players.insert(i, bitey.render.Player.of(clip))
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        show.corner(mut s.ui, "long", 330.0) { u =>
+            u.heading("$JOINTS joints, eight for each vertex")
+            u.label("Functions of time wrote the clip.")
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let view = show.View.Solid { eye: bitey.Vec3 { x: 1.6, y: 6.0, z: 10.5 }, target: bitey.Vec3 { x: 1.6, z: 0.8 } }
+    show.run<World>(show.Options { view, clear: bitey.Color.hex(0x0E3A4A), ..show.solid("A long skeleton") })
+}

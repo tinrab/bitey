@@ -1,0 +1,94 @@
+namespace bitey.ui
+
+const SHAPE_MOST: f32 = 1000.0
+
+@derive(Copy) priv struct Sketch { slot: bitey.text.Slot, color: u32 = 0xFFFF_FFFF, gradient: u32 = 0, grow: f32 = 1.0 }
+@derive(Copy) priv struct SketchRun { from: u32, count: u32 }
+@derive(Copy) pub struct SketchInk { color: u32 = 0xFFFF_FFFF, gradient: u32 = 0 }
+
+pub fn Ui.icon(mut u: Ui, path: bitey.Path, view_size: bitey.Vec2, size: bitey.Vec2, color: u32) {
+    let first = u.tree.sketches.len().to_u32()
+    let line = bitey.Stroke { width: 0.0 }
+    sketch_add(mut u, path, .Winding, line, [], icon_fit(view_size, size), size, SketchInk { color })
+    sketch_leaf(mut u, first, size)
+}
+
+pub fn Ui.icon_line(mut u: Ui, path: bitey.Path, view_size: bitey.Vec2, size: bitey.Vec2, line: bitey.Stroke, color: u32) {
+    let first = u.tree.sketches.len().to_u32()
+    sketch_add(mut u, path, .Winding, line, [], icon_fit(view_size, size), size, SketchInk { color })
+    sketch_leaf(mut u, first, size)
+}
+
+priv fn icon_fit(view_size: bitey.Vec2, size: bitey.Vec2) -> bitey.Affine2 {
+    let k = std.f32.min(size.x / std.f32.max(view_size.x, 0.001), size.y / std.f32.max(view_size.y, 0.001))
+    bitey.Affine2 {
+        x: bitey.Vec2 { x: k }
+        y: bitey.Vec2 { y: k }
+        at: bitey.Vec2 { x: (size.x - view_size.x * k) * 0.5, y: (size.y - view_size.y * k) * 0.5 }
+    }
+}
+
+priv fn affine_grown(a: bitey.Affine2, k: f32) -> bitey.Affine2 {
+    bitey.Affine2 {
+        x: bitey.Vec2 { x: a.x.x * k, y: a.x.y * k }
+        y: bitey.Vec2 { x: a.y.x * k, y: a.y.y * k }
+        at: bitey.Vec2 { x: a.at.x * k, y: a.at.y * k }
+    }
+}
+
+priv fn sketch_add(
+    mut u: Ui,
+    path: bitey.Path,
+    rule: bitey.FillRule,
+    line: bitey.Stroke,
+    cuts: [bitey.text.PathCut],
+    place: bitey.Affine2,
+    size: bitey.Vec2,
+    ink: SketchInk,
+) {
+    let s = u.scale
+    let most = std.f32.max(size.x, size.y) * s
+    if !(most > 0.0) || most > 1.0e6 { return }
+    let shrink: f32 = if most > SHAPE_MOST { SHAPE_MOST / most } else { 1.0 }
+    let k = s * shrink
+    let wide = std.f32.ceil(size.x * k).to_u32()
+    let tall = std.f32.ceil(size.y * k).to_u32()
+    let slot = u.fonts.path_slot(
+        path,
+        line,
+        cuts,
+        bitey.text.PathPlace { rule, place: affine_grown(place, k), scale: k, size: bitey.UVec2 { x: wide, y: tall } },
+    )
+    if slot.width > 0 { u.tree.sketches.push(Sketch { slot, color: ink.color, gradient: ink.gradient, grow: 1.0 / shrink }) }
+}
+
+priv fn sketch_leaf(mut u: Ui, first: u32, size: bitey.Vec2) {
+    let count = u.tree.sketches.len().to_u32() - first
+    u.tree.sketch_runs.push(SketchRun { from: first, count })
+    let sketch = u.tree.sketch_runs.len().to_u32()
+    ui_leaf(mut u, Node { wl: .Fixed(size.x), hl: .Fixed(size.y), w: size.x, h: size.y, sketch })
+}
+
+priv fn ui_paint_sketch(u: Ui, mut overlay: bitey.render.Overlay, n: Node) {
+    let run = u.tree.sketch_runs[n.sketch - 1]
+    let place = ui_place_of(u, n.clip)
+    let x = std.f32.round(n.x * u.scale)
+    let y = std.f32.round(n.y * u.scale)
+    let atlas = bitey.text.GLYPH_ATLAS.to_f32()
+    for i in run.from..run.from + run.count {
+        let k = u.tree.sketches[i]
+        let t = k.slot
+        let look: u32 = 0
+        if k.gradient != 0 {
+            look = overlay.looks.len().to_u32()
+            overlay.looks.push(bitey.render.QuadLook { gradient: k.gradient })
+        }
+        let low = bitey.Vec2 { x: t.x.to_f32() / atlas, y: t.y.to_f32() / atlas }
+        let high = bitey.Vec2 { x: (t.x + t.width).to_f32() / atlas, y: (t.y + t.height).to_f32() / atlas }
+        let color = packed_fade(k.color, n.alpha)
+        overlay.quads.push(bitey.render.Quad {
+            x: x + t.left.to_f32() * k.grow, y: y + t.top.to_f32() * k.grow, width: t.width.to_f32() * k.grow, height: t.height.to_f32() * k.grow
+            uv: bitey.Rect { min: low, max: high }, color, look, kind: .Glyph, clip: n.clip, place
+        })
+    }
+}

@@ -1,0 +1,685 @@
+namespace bitey.content
+
+@derive(Copy) priv struct AstcRange { levels: u32, trits: bool, quints: bool, bits: u32 }
+
+priv const ASTC_RANGES: [AstcRange; 21] = [
+    AstcRange { levels: 2, trits: false, quints: false, bits: 1 }
+    AstcRange { levels: 3, trits: true, quints: false, bits: 0 }
+    AstcRange { levels: 4, trits: false, quints: false, bits: 2 }
+    AstcRange { levels: 5, trits: false, quints: true, bits: 0 }
+    AstcRange { levels: 6, trits: true, quints: false, bits: 1 }
+    AstcRange { levels: 8, trits: false, quints: false, bits: 3 }
+    AstcRange { levels: 10, trits: false, quints: true, bits: 1 }
+    AstcRange { levels: 12, trits: true, quints: false, bits: 2 }
+    AstcRange { levels: 16, trits: false, quints: false, bits: 4 }
+    AstcRange { levels: 20, trits: false, quints: true, bits: 2 }
+    AstcRange { levels: 24, trits: true, quints: false, bits: 3 }
+    AstcRange { levels: 32, trits: false, quints: false, bits: 5 }
+    AstcRange { levels: 40, trits: false, quints: true, bits: 3 }
+    AstcRange { levels: 48, trits: true, quints: false, bits: 4 }
+    AstcRange { levels: 64, trits: false, quints: false, bits: 6 }
+    AstcRange { levels: 80, trits: false, quints: true, bits: 4 }
+    AstcRange { levels: 96, trits: true, quints: false, bits: 5 }
+    AstcRange { levels: 128, trits: false, quints: false, bits: 7 }
+    AstcRange { levels: 160, trits: false, quints: true, bits: 5 }
+    AstcRange { levels: 192, trits: true, quints: false, bits: 6 }
+    AstcRange { levels: 256, trits: false, quints: false, bits: 8 }
+]
+priv const ASTC_COLORS_FROM: u64 = 4
+
+priv fn astc_length(range: u64, count: u32) -> u32 {
+    let r = ASTC_RANGES[range]
+    let whole = count * r.bits
+    if r.trits { return whole + (count * 8 + 4) / 5 }
+    if r.quints { return whole + (count * 7 + 2) / 3 }
+    whole
+}
+
+priv fn astc_trits(t: u32) -> [u32; 5] {
+    let out: [u32; 5] = [0; 5]
+    let c: u32 = 0
+    if t >> 2 & 7 == 7 {
+        c = (t >> 5 & 7) << 2 | (t & 3)
+        out[4] = 2
+        out[3] = 2
+    } else {
+        c = t & 31
+        if t >> 5 & 3 == 3 {
+            out[4] = 2
+            out[3] = t >> 7 & 1
+        } else {
+            out[4] = t >> 7 & 1
+            out[3] = t >> 5 & 3
+        }
+    }
+    if c & 3 == 3 {
+        let high = c >> 3 & 1
+        out[2] = 2
+        out[1] = c >> 4 & 1
+        out[0] = high << 1 | (c >> 2 & 1 & (high ^ 1))
+    } else if c >> 2 & 3 == 3 {
+        out[2] = 2
+        out[1] = 2
+        out[0] = c & 3
+    } else {
+        let high = c >> 1 & 1
+        out[2] = c >> 4 & 1
+        out[1] = c >> 2 & 3
+        out[0] = high << 1 | (c & 1 & (high ^ 1))
+    }
+    out
+}
+
+priv fn astc_quints(q: u32) -> [u32; 3] {
+    if q >> 1 & 3 == 3 && q >> 5 & 3 == 0 {
+        let low = q & 1
+        return [4, 4, low << 2 | (q >> 4 & 1 & (low ^ 1)) << 1 | (q >> 3 & 1 & (low ^ 1))]
+    }
+    let third: u32 = 4
+    let c: u32 = 0
+    if q >> 1 & 3 == 3 {
+        c = (q >> 3 & 3) << 3 | (q >> 5 & 3 ^ 3) << 1 | (q & 1)
+    } else {
+        third = q >> 5 & 3
+        c = q & 31
+    }
+    if c & 7 == 5 { [c >> 3 & 3, 4, third] } else { [c & 7, c >> 3 & 3, third] }
+}
+
+priv fn astc_read(source: BlockBits, range: u64, count: u32, mut out: [u32]) {
+    let r = ASTC_RANGES[range]
+    let b = source
+    let end = b.at + astc_length(range, count)
+    if !r.trits && !r.quints {
+        for i in 0..count { out[i] = block_take(mut b, r.bits) }
+        return
+    }
+    let bundle: u32 = if r.trits { 5 } else { 3 }
+    let i: u32 = 0
+    while i < count {
+        let low: [u32; 5] = [0; 5]
+        let packed: u32 = 0
+        let shift: u32 = 0
+        for k in 0..bundle {
+            let step: u32 = if r.trits { [2u32, 2, 1, 2, 1][k] } else { [3u32, 2, 2][k] }
+            if i + k < count { low[k] = astc_take_until(mut b, r.bits, end) }
+            packed = packed | astc_take_until(mut b, step, end) << shift
+            shift += step
+        }
+        let high: [u32; 5] = [0; 5]
+        if r.trits {
+            high = astc_trits(packed)
+        } else {
+            let three = astc_quints(packed)
+            for k in 0..3u32 { high[k] = three[k] }
+        }
+        for k in 0..bundle {
+            if i + k < count { out[i + k] = high[k] << r.bits | low[k] }
+        }
+        i += bundle
+    }
+}
+
+priv fn astc_take_until(mut b: BlockBits, count: u32, end: u32) -> u32 {
+    if b.at >= end { return 0 }
+    let fits = std.num.min<u32>(count, end - b.at)
+    block_take(mut b, fits)
+}
+
+priv fn astc_color_value(range: u64, value: u32) -> i32 {
+    let r = ASTC_RANGES[range]
+    if !r.trits && !r.quints { return block_wide(value, r.bits) }
+    let low = value & ((1u32 << r.bits) - 1)
+    let d = value >> r.bits
+    let a: u32 = if low & 1 == 1 { 0x1FF } else { 0 }
+    let x = low >> 1
+    let (b, c): (u32, u32) = if r.trits {
+        match r.bits {
+            1 => (0u32, 204u32)
+            2 => (x * 0b100010110, 93)
+            3 => (x << 7 | x << 2 | x, 44)
+            4 => (x << 6 | x, 22)
+            5 => (x << 5 | x >> 2, 11)
+            _ => (x << 4 | x >> 4, 5)
+        }
+    } else {
+        match r.bits {
+            1 => (0u32, 113u32)
+            2 => (x * 0b100001100, 54)
+            3 => (x << 7 | x << 1 | x >> 1, 26)
+            4 => (x << 6 | x >> 1, 13)
+            _ => (x << 5 | x >> 3, 6)
+        }
+    }
+    let t = (d * c + b) ^ a
+    ((a & 0x80) | (t >> 2)).to_i32()
+}
+
+priv fn astc_weight_value(range: u64, value: u32) -> i32 {
+    let r = ASTC_RANGES[range]
+    let out: u32 = 0
+    if !r.trits && !r.quints {
+        let wide = value << (6 - r.bits)
+        let step = r.bits
+        while step < 6 {
+            wide = wide | wide >> step
+            step = step * 2
+        }
+        out = wide & 63
+    } else if r.bits == 0 {
+        return if r.trits { [0i32, 32, 64][value] } else { [0i32, 16, 32, 48, 64][value] }
+    } else {
+        let low = value & ((1u32 << r.bits) - 1)
+        let d = value >> r.bits
+        let a: u32 = if low & 1 == 1 { 0x7F } else { 0 }
+        let x = low >> 1
+        let (b, c): (u32, u32) = if r.trits {
+            match r.bits {
+                1 => (0u32, 50u32)
+                2 => (x * 0b1000101, 23)
+                _ => (x << 5 | x, 11)
+            }
+        } else {
+            match r.bits {
+                1 => (0u32, 28u32)
+                _ => (x * 0b1000010, 13)
+            }
+        }
+        out = (a & 0x20) | ((d * c + b) ^ a) >> 2
+    }
+    (if out > 32 { out + 1 } else { out }).to_i32()
+}
+
+priv fn astc_hash(seed: u32) -> u32 {
+    let p = seed
+    p = p ^ p >> 15
+    p = p.wrapping_sub(p << 17)
+    p = p.wrapping_add(p << 7)
+    p = p.wrapping_add(p << 4)
+    p = p ^ p >> 5
+    p = p.wrapping_add(p << 16)
+    p = p ^ p >> 7
+    p = p ^ p >> 3
+    p = p ^ p << 6
+    p ^ p >> 17
+}
+
+@derive(Copy) priv struct AstcSplit { shares: [u32; 12] = [0; 12], mixed: u32 = 0, parts: u32 = 1, small: bool = false }
+
+priv fn astc_split(id: u32, parts: u32, small: bool) -> AstcSplit {
+    if parts <= 1 { return AstcSplit { small } }
+    let seed = id + (parts - 1) * 1024
+    let mixed = astc_hash(seed)
+    let out = AstcSplit { mixed, parts, small }
+    let from: [u32; 12] = [0, 4, 8, 12, 16, 20, 24, 28, 18, 22, 26, 30]
+    let one: u32 = if seed & 2 != 0 { 4 } else { 5 }
+    let two: u32 = if parts == 3 { 6 } else { 5 }
+    let first = if seed & 1 != 0 { one } else { two }
+    let second = if seed & 1 != 0 { two } else { one }
+    let third = if seed & 16 != 0 { first } else { second }
+    for k in 0..12u32 {
+        let value = if k == 11 { (mixed >> 30 | mixed << 2) & 15 } else { mixed >> from[k] & 15 }
+        out.shares[k] = value * value >> (if k >= 8 { third } else if k % 2 == 0 { first } else { second })
+    }
+    out
+}
+
+priv fn astc_part(s: AstcSplit, column: u32, row: u32) -> u32 {
+    if s.parts <= 1 { return 0 }
+    let x = if s.small { column * 2 } else { column }
+    let y = if s.small { row * 2 } else { row }
+    let a = s.shares[0] * x + s.shares[1] * y + (s.mixed >> 14) & 63
+    let b = s.shares[2] * x + s.shares[3] * y + (s.mixed >> 10) & 63
+    let c = if s.parts < 3 { 0 } else { s.shares[4] * x + s.shares[5] * y + (s.mixed >> 6) & 63 }
+    let d = if s.parts < 4 { 0 } else { s.shares[6] * x + s.shares[7] * y + (s.mixed >> 2) & 63 }
+    if a >= b && a >= c && a >= d { return 0 }
+    if b >= c && b >= d { return 1 }
+    if c >= d { 2 } else { 3 }
+}
+
+@derive(Copy) priv struct AstcGrid { width: u32 = 0, height: u32 = 0, dual: bool = false, range: u64 = 0 }
+
+priv fn astc_grid(mode: u32) -> Option<AstcGrid> {
+    let a = mode >> 5 & 3
+    let quality = mode >> 4 & 1
+    let width: u32 = 0
+    let height: u32 = 0
+    let dual = mode >> 10 & 1 == 1
+    let high = mode >> 9 & 1
+    if mode & 3 != 0 {
+        quality = quality | (mode & 3) << 1
+        let b = mode >> 7 & 3
+        match mode >> 2 & 3 {
+            0 => {
+                width = b + 4
+                height = a + 2
+            }
+            1 => {
+                width = b + 8
+                height = a + 2
+            }
+            2 => {
+                width = a + 2
+                height = b + 8
+            }
+            _ => {
+                if b & 2 != 0 {
+                    width = (b & 1) + 2
+                    height = a + 2
+                } else {
+                    width = a + 2
+                    height = (b & 1) + 6
+                }
+            }
+        }
+    } else {
+        quality = quality | (mode >> 2 & 3) << 1
+        match mode >> 7 & 3 {
+            0 => {
+                width = 12
+                height = a + 2
+            }
+            1 => {
+                width = a + 2
+                height = 12
+            }
+            2 => {
+                width = a + 6
+                height = (mode >> 9 & 3) + 6
+                dual = false
+                high = 0
+            }
+            _ => {
+                if a > 1 { return .None }
+                width = if a == 0 { 6 } else { 10 }
+                height = if a == 0 { 10 } else { 6 }
+            }
+        }
+    }
+    if quality < 2 { return .None }
+    .Some(AstcGrid { width, height, dual, range: (quality - 2 + high * 6).to_u64() })
+}
+
+priv fn astc_grid_mode(g: AstcGrid) -> Option<u32> {
+    for mode in 0u32..2048 {
+        if astc_grid(mode) is .Some(found)
+            && found.width == g.width
+            && found.height == g.height
+            && found.dual == g.dual
+            && found.range == g.range {
+            return .Some(mode)
+        }
+    }
+    .None
+}
+
+@derive(Copy) priv struct AstcEnds { low: [i32; 4] = [0; 4], high: [i32; 4] = [0; 4], wide: bool = false, wide_alpha: bool = false }
+
+priv fn astc_plain_ends(low: [i32; 4], high: [i32; 4]) -> AstcEnds { AstcEnds { low, high } }
+
+priv fn astc_blue(r: i32, g: i32, b: i32, a: i32) -> [i32; 4] { [(r + b) >> 1, (g + b) >> 1, b, a] }
+
+priv fn astc_offset(mut base: i32, mut step: i32) {
+    base = base | (step & 0x80) << 1
+    base = base >> 1
+    step = step >> 1 & 0x3F
+    if step & 0x20 != 0 { step -= 0x40 }
+    base = base & 255
+}
+
+priv fn astc_clamped(c: [i32; 4], most: i32) -> [i32; 4] {
+    [
+        std.num.clamp<i32>(c[0], 0, most),
+        std.num.clamp<i32>(c[1], 0, most),
+        std.num.clamp<i32>(c[2], 0, most),
+        std.num.clamp<i32>(c[3], 0, most),
+    ]
+}
+
+priv fn astc_ends(mode: u32, source: [i32; 8]) -> AstcEnds {
+    let v = source
+    match mode {
+        0 => astc_plain_ends([v[0], v[0], v[0], 255], [v[1], v[1], v[1], 255])
+        1 => {
+            let low = v[0] >> 2 | (v[1] & 0xC0)
+            let high = std.num.min<i32>(low + (v[1] & 0x3F), 255)
+            astc_plain_ends([low, low, low, 255], [high, high, high, 255])
+        }
+        2 => {
+            let low = if v[1] >= v[0] { v[0] << 4 } else { (v[1] << 4) + 8 }
+            let high = if v[1] >= v[0] { v[1] << 4 } else { (v[0] << 4) - 8 }
+            AstcEnds { low: [low, low, low, 0x780], high: [high, high, high, 0x780], wide: true, wide_alpha: true }
+        }
+        3 => {
+            let coarse = v[0] & 0x80 != 0
+            let low = if coarse { (v[1] & 0xE0) << 4 | (v[0] & 0x7F) << 2 } else { (v[1] & 0xF0) << 4 | (v[0] & 0x7F) << 1 }
+            let high = std.num.min<i32>(low + (if coarse { (v[1] & 0x1F) << 2 } else { (v[1] & 0x0F) << 1 }), 0xFFF)
+            AstcEnds { low: [low, low, low, 0x780], high: [high, high, high, 0x780], wide: true, wide_alpha: true }
+        }
+        4 => astc_plain_ends([v[0], v[0], v[0], v[2]], [v[1], v[1], v[1], v[3]])
+        5 => {
+            let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+            astc_offset(mut a, mut b)
+            astc_offset(mut c, mut d)
+            astc_plain_ends([a, a, a, c], astc_clamped([a + b, a + b, a + b, c + d], 255))
+        }
+        6 => astc_plain_ends([v[0] * v[3] >> 8, v[1] * v[3] >> 8, v[2] * v[3] >> 8, 255], [v[0], v[1], v[2], 255])
+        7 => astc_wide_scaled(v)
+        8 | 12 => {
+            let low_alpha = if mode == 12 { v[6] } else { 255 }
+            let high_alpha = if mode == 12 { v[7] } else { 255 }
+            if v[1] + v[3] + v[5] >= v[0] + v[2] + v[4] {
+                return astc_plain_ends([v[0], v[2], v[4], low_alpha], [v[1], v[3], v[5], high_alpha])
+            }
+            astc_plain_ends(astc_blue(v[1], v[3], v[5], high_alpha), astc_blue(v[0], v[2], v[4], low_alpha))
+        }
+        9 | 13 => {
+            let base: [i32; 4] = [v[0], v[2], v[4], if mode == 13 { v[6] } else { 255 }]
+            let step: [i32; 4] = [v[1], v[3], v[5], if mode == 13 { v[7] } else { 0 }]
+            for c in 0..(if mode == 13 { 4u32 } else { 3u32 }) {
+                let (one, two) = (base[c], step[c])
+                astc_offset(mut one, mut two)
+                base[c] = one
+                step[c] = two
+            }
+            let sum: [i32; 4] = [base[0] + step[0], base[1] + step[1], base[2] + step[2], base[3] + step[3]]
+            if step[0] + step[1] + step[2] >= 0 { return astc_plain_ends(base, astc_clamped(sum, 255)) }
+            astc_plain_ends(
+                astc_clamped(astc_blue(sum[0], sum[1], sum[2], sum[3]), 255),
+                astc_clamped(astc_blue(base[0], base[1], base[2], base[3]), 255),
+            )
+        }
+        10 => astc_plain_ends([v[0] * v[3] >> 8, v[1] * v[3] >> 8, v[2] * v[3] >> 8, v[4]], [v[0], v[1], v[2], v[5]])
+        11 => astc_wide_direct(v)
+        14 => {
+            let e = astc_wide_direct(v)
+            e.low[3] = v[6]
+            e.high[3] = v[7]
+            e.wide_alpha = false
+            e
+        }
+        _ => {
+            let e = astc_wide_direct(v)
+            let shape = (v[6] >> 7 & 1 | v[7] >> 6 & 2).to_u32()
+            let (a, b) = (v[6] & 0x7F, v[7] & 0x7F)
+            if shape == 3 {
+                e.low[3] = a << 5
+                e.high[3] = b << 5
+                return e
+            }
+            a = a | b << (shape + 1).to_i32() & 0x780
+            b = b & 0x3F >> shape.to_i32()
+            b = (b ^ 0x20 >> shape.to_i32()) - (0x20 >> shape.to_i32())
+            a = a << (4 - shape).to_i32()
+            b = b * (1i32 << (4 - shape).to_i32()) + a
+            e.low[3] = a
+            e.high[3] = std.num.clamp<i32>(b, 0, 0xFFF)
+            e
+        }
+    }
+}
+
+priv fn astc_bit(v: i32, at: u32) -> i32 { v >> at.to_i32() & 1 }
+
+priv fn astc_swapped(c: [i32; 4], major: i32) -> [i32; 4] {
+    if major == 1 { return [c[1], c[0], c[2], c[3]] }
+    if major == 2 { return [c[2], c[1], c[0], c[3]] }
+    c
+}
+
+priv fn astc_wide_scaled(v: [i32; 8]) -> AstcEnds {
+    let kind = (v[0] & 0xC0) >> 6 | (v[1] & 0x80) >> 5 | (v[2] & 0x80) >> 4
+    let (major, mode): (i32, i32) = if kind & 0xC != 0xC { (kind >> 2, kind & 3) } else if kind != 0xF { (kind & 3, 4) } else { (0, 5) }
+    let r = v[0] & 0x3F
+    let g = v[1] & 0x1F
+    let b = v[2] & 0x1F
+    let s = v[3] & 0x1F
+    let x: [i32; 7] = [
+        astc_bit(v[1], 6),
+        astc_bit(v[1], 5),
+        astc_bit(v[2], 6),
+        astc_bit(v[2], 5),
+        astc_bit(v[3], 7),
+        astc_bit(v[3], 6),
+        astc_bit(v[3], 5),
+    ]
+    let is = 1i32 << mode
+    if is & 0x30 != 0 { g = g | x[0] << 6 }
+    if is & 0x3A != 0 { g = g | x[1] << 5 }
+    if is & 0x30 != 0 { b = b | x[2] << 6 }
+    if is & 0x3A != 0 { b = b | x[3] << 5 }
+    if is & 0x3D != 0 { s = s | x[6] << 5 }
+    if is & 0x2D != 0 { s = s | x[5] << 6 }
+    if is & 0x04 != 0 { s = s | x[4] << 7 }
+    if is & 0x3B != 0 { r = r | x[4] << 6 }
+    if is & 0x04 != 0 { r = r | x[3] << 6 }
+    if is & 0x10 != 0 { r = r | x[5] << 7 }
+    if is & 0x0F != 0 { r = r | x[2] << 7 }
+    if is & 0x05 != 0 { r = r | x[1] << 8 }
+    if is & 0x0A != 0 { r = r | x[0] << 8 }
+    if is & 0x05 != 0 { r = r | x[0] << 9 }
+    if is & 0x02 != 0 { r = r | x[6] << 9 }
+    if is & 0x01 != 0 { r = r | x[3] << 10 }
+    if is & 0x02 != 0 { r = r | x[5] << 10 }
+    let up: u32 = [1u32, 1, 2, 3, 4, 5][mode.to_u32()]
+    r = r << up.to_i32()
+    g = g << up.to_i32()
+    b = b << up.to_i32()
+    s = s << up.to_i32()
+    if mode != 5 {
+        g = r - g
+        b = r - b
+    }
+    let high = astc_swapped([r, g, b, 0x780], major)
+    let low: [i32; 4] = [high[0] - s, high[1] - s, high[2] - s, 0x780]
+    AstcEnds { low: astc_clamped(low, 0xFFF), high: astc_clamped(high, 0xFFF), wide: true, wide_alpha: true }
+}
+
+priv fn astc_wide_direct(v: [i32; 8]) -> AstcEnds {
+    let major = (v[4] & 0x80) >> 7 | (v[5] & 0x80) >> 6
+    if major == 3 {
+        return AstcEnds {
+            low: [v[0] << 4, v[2] << 4, (v[4] & 0x7F) << 5, 0x780]
+            high: [v[1] << 4, v[3] << 4, (v[5] & 0x7F) << 5, 0x780]
+            wide: true
+            wide_alpha: true
+        }
+    }
+    let mode = ((v[1] & 0x80) >> 7 | (v[2] & 0x80) >> 6 | (v[3] & 0x80) >> 5).to_u32()
+    let a = v[0] | (v[1] & 0x40) << 2
+    let b0 = v[2] & 0x3F
+    let b1 = v[3] & 0x3F
+    let c = v[1] & 0x3F
+    let d0 = v[4] & 0x7F
+    let d1 = v[5] & 0x7F
+    let bits: u32 = [7u32, 6, 7, 6, 5, 6, 5, 6][mode]
+    let x: [i32; 6] = [astc_bit(v[2], 6), astc_bit(v[3], 6), astc_bit(v[4], 6), astc_bit(v[5], 6), astc_bit(v[4], 5), astc_bit(v[5], 5)]
+    d0 = bc6_signed(d0 & (1i32 << bits.to_i32()) - 1, bits)
+    d1 = bc6_signed(d1 & (1i32 << bits.to_i32()) - 1, bits)
+    let is = 1i32 << mode.to_i32()
+    if is & 0xA4 != 0 { a = a | x[0] << 9 }
+    if is & 0x08 != 0 { a = a | x[2] << 9 }
+    if is & 0x50 != 0 { a = a | x[4] << 9 }
+    if is & 0x50 != 0 { a = a | x[5] << 10 }
+    if is & 0xA0 != 0 { a = a | x[1] << 10 }
+    if is & 0xC0 != 0 { a = a | x[2] << 11 }
+    if is & 0x04 != 0 { c = c | x[1] << 6 }
+    if is & 0xE8 != 0 { c = c | x[3] << 6 }
+    if is & 0x20 != 0 { c = c | x[2] << 7 }
+    if is & 0x5B != 0 {
+        b0 = b0 | x[0] << 6
+        b1 = b1 | x[1] << 6
+    }
+    if is & 0x12 != 0 {
+        b0 = b0 | x[2] << 7
+        b1 = b1 | x[3] << 7
+    }
+    let scale = 1i32 << (mode >> 1 ^ 3).to_i32()
+    a = a * scale
+    b0 = b0 * scale
+    b1 = b1 * scale
+    c = c * scale
+    d0 = d0 * scale
+    d1 = d1 * scale
+    let high = astc_clamped([a, a - b0, a - b1, 0x780], 0xFFF)
+    let low = astc_clamped([a - c, a - b0 - c - d0, a - b1 - c - d1, 0x780], 0xFFF)
+    AstcEnds { low: astc_swapped(low, major), high: astc_swapped(high, major), wide: true, wide_alpha: true }
+}
+
+priv fn astc_wide_half(value: i32) -> u16 {
+    let fine = value & 0x7FF
+    let power = value >> 11
+    let spread = if fine < 512 { 3 * fine } else if fine < 1536 { 4 * fine - 512 } else { 5 * fine - 2048 }
+    std.num.min<i32>(power << 10 | spread >> 3, 0x7BFF).to_u16()
+}
+
+priv fn astc_fill(across: u32, down: u32, half: bool, mut out: [u8]) {
+    for i in 0..across * down {
+        if half {
+            std.bytes.store_u64_le_slice(mut out, (i * 8).to_u64(), 0x3C00_3C00_0000_3C00)
+        } else {
+            std.bytes.store_u32_le_slice(mut out, (i * 4).to_u64(), 0xFFFF_00FF)
+        }
+    }
+}
+
+priv fn astc_flat(b: BlockBits, across: u32, down: u32, half: bool, mut out: [u8]) {
+    let wide = block_bits(b.low, b.high, 9, 1) == 1
+    if wide && !half {
+        astc_fill(across, down, half, mut out)
+        return
+    }
+    for i in 0..across * down {
+        for c in 0..4u32 {
+            let value = block_bits(b.low, b.high, 64 + c * 16, 16)
+            if half {
+                std.bytes.store_u16_le_slice(
+                    mut out,
+                    ((i * 4 + c) * 2).to_u64(),
+                    if wide { value.to_u16() } else { image_to_half(value.to_f32() / 65535.0) },
+                )
+            } else {
+                out[i * 4 + c] = (value >> 8).to_u8()
+            }
+        }
+    }
+}
+
+priv fn astc_decode(block: [u8], across: u32, down: u32, srgb: bool, half: bool, mut out: [u8]) {
+    let b = BlockBits { low: std.bytes.load_u64_le(block, 0), high: std.bytes.load_u64_le(block, 8) }
+    let mode = block_bits(b.low, b.high, 0, 11)
+    if mode & 0x1FF == 0x1FC {
+        astc_flat(b, across, down, half, mut out)
+        return
+    }
+    let .Some(grid) = astc_grid(mode) else {
+        astc_fill(across, down, half, mut out)
+        return
+    }
+    let planes: u32 = if grid.dual { 2 } else { 1 }
+    let count = grid.width * grid.height * planes
+    let weight_bits = astc_length(grid.range, count)
+    let parts = block_bits(b.low, b.high, 11, 2) + 1
+    if grid.width > across || grid.height > down || count > 64 || weight_bits < 24 || weight_bits > 96 || (parts == 4 && grid.dual) {
+        astc_fill(across, down, half, mut out)
+        return
+    }
+    let modes: [u32; 4] = [0; 4]
+    let below = 128 - weight_bits
+    let start: u32 = 17
+    let split = AstcSplit {}
+    if parts == 1 {
+        modes[0] = block_bits(b.low, b.high, 13, 4)
+    } else {
+        start = 29
+        split = astc_split(block_bits(b.low, b.high, 13, 10), parts, across * down < 31)
+        let packed = block_bits(b.low, b.high, 23, 6)
+        if packed & 3 == 0 {
+            for p in 0..parts { modes[p] = packed >> 2 }
+        } else {
+            let extra = parts * 3 - 4
+            below -= extra
+            packed = packed | block_bits(b.low, b.high, below, extra) << 6
+            for p in 0..parts { modes[p] = ((packed & 3) - 1 + (packed >> (2 + p) & 1)) << 2 | (packed >> (2 + parts + p * 2) & 3) }
+        }
+    }
+    let plane: u32 = 4
+    if grid.dual {
+        below -= 2
+        plane = block_bits(b.low, b.high, below, 2)
+    }
+    let numbers: u32 = 0
+    for p in 0..parts { numbers += (modes[p] >> 2) * 2 + 2 }
+    let range: u64 = 21
+    if numbers <= 18 && below > start {
+        for k in ASTC_COLORS_FROM..21 { if astc_length(k, numbers) <= below - start { range = k } }
+    }
+    if range == 21 {
+        astc_fill(across, down, half, mut out)
+        return
+    }
+    let raw: [u32; 18] = [0; 18]
+    astc_read(BlockBits { low: b.low, high: b.high, at: start }, range, numbers, mut raw)
+    let ends: [AstcEnds; 4] = [AstcEnds {}; 4]
+    let at: u32 = 0
+    for p in 0..parts {
+        let v: [i32; 8] = [0; 8]
+        let many = (modes[p] >> 2) * 2 + 2
+        for k in 0..many { v[k] = astc_color_value(range, raw[at + k]) }
+        at += many
+        ends[p] = astc_ends(modes[p], v)
+        if ends[p].wide && !half {
+            astc_fill(across, down, half, mut out)
+            return
+        }
+    }
+    let packed: [u32; 64] = [0; 64]
+    astc_read(BlockBits { low: b.high.reverse_bits(), high: b.low.reverse_bits() }, grid.range, count, mut packed)
+    let weights: [i32; 64] = [0; 64]
+    for k in 0..count { weights[k] = astc_weight_value(grid.range, packed[k]) }
+    let step_x = (1024 + across / 2) / (across - 1)
+    let step_y = (1024 + down / 2) / (down - 1)
+    for y in 0..down {
+        let high = (step_y * y * (grid.height - 1) + 32) >> 6
+        for x in 0..across {
+            let wide = (step_x * x * (grid.width - 1) + 32) >> 6
+            let e = ends[astc_part(split, x, y)]
+            let mixes: [i32; 2] = [0; 2]
+            for p in 0..planes { mixes[p] = astc_blend(weights, grid.width, wide, high, planes, p) }
+            for c in 0..4u32 {
+                let weight = if c == plane { mixes[1] } else { mixes[0] }
+                let place = (y * across + x) * 4 + c
+                let far = if c == 3 { e.wide_alpha } else { e.wide }
+                if far {
+                    let mixed = (e.low[c] << 4) * (64 - weight) + (e.high[c] << 4) * weight + 32 >> 6
+                    std.bytes.store_u16_le_slice(mut out, (place * 2).to_u64(), astc_wide_half(mixed))
+                    continue
+                }
+                let low = e.low[c] << 8 | (if srgb && c < 3 { 0x80 } else { e.low[c] })
+                let top = e.high[c] << 8 | (if srgb && c < 3 { 0x80 } else { e.high[c] })
+                let mixed = low * (64 - weight) + top * weight + 32 >> 6
+                if half {
+                    std.bytes.store_u16_le_slice(mut out, (place * 2).to_u64(), image_to_half(mixed.to_f32() / 65535.0))
+                } else {
+                    out[place] = (mixed >> 8).to_u8()
+                }
+            }
+        }
+    }
+}
+
+priv fn astc_blend(weights: [i32; 64], width: u32, wide: u32, high: u32, planes: u32, plane: u32) -> i32 {
+    let at = (high >> 4) * width + (wide >> 4)
+    let fx = wide & 15
+    let fy = high & 15
+    let both = fx * fy + 8 >> 4
+    let shares: [u32; 4] = [16 + both - fx - fy, fx - both, fy - both, both]
+    let places: [u32; 4] = [at, at + 1, at + width, at + width + 1]
+    let sum: i32 = 8
+    for k in 0..4u32 {
+        if shares[k] == 0 { continue }
+        let place = places[k] * planes + plane
+        if place < 64 { sum += weights[place] * shares[k].to_i32() }
+    }
+    sum >> 4
+}

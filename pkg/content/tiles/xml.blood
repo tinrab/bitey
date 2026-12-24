@@ -1,0 +1,161 @@
+namespace bitey.content
+
+priv struct JsonText { out: str = "", fresh: bool = true }
+
+priv fn JsonText.quoted(mut j: JsonText, text: str) { j.out.push(std.json.encode(text)) }
+priv fn JsonText.comma(mut j: JsonText) {
+    if !j.fresh { j.out.push(",") }
+    j.fresh = false
+}
+priv fn JsonText.key(mut j: JsonText, name: str) {
+    j.comma()
+    j.quoted(name)
+    j.out.push(":")
+}
+priv fn JsonText.pair(mut j: JsonText, name: str, value: str) {
+    j.key(name)
+    j.quoted(value)
+}
+priv fn JsonText.open(mut j: JsonText, mark: str) {
+    j.out.push(mark)
+    j.fresh = true
+}
+priv fn JsonText.close(mut j: JsonText, mark: str) {
+    j.out.push(mark)
+    j.fresh = false
+}
+
+priv fn xml_is_layer(name: str) -> bool { name == "layer" || name == "objectgroup" || name == "imagelayer" || name == "group" }
+
+priv fn xml_attrs(t: XmlTree, k: u64, mut j: JsonText) {
+    for i in 0..t.nodes[k].names.len() { j.pair(t.nodes[k].names[i], t.nodes[k].values[i]) }
+}
+
+priv fn xml_list(t: XmlTree, items: [u64], key: str, mut j: JsonText) {
+    if items.len() == 0 { return }
+    j.key(key)
+    j.open("[")
+    for k in items {
+        j.comma()
+        xml_object(t, k, mut j)
+    }
+    j.close("]")
+}
+
+priv fn xml_data(t: XmlTree, k: u64, mut j: JsonText) {
+    if xml_attr(t, k, "encoding") is .Some(e) { j.pair("encoding", e) }
+    if xml_attr(t, k, "compression") is .Some(c) { j.pair("compression", c) }
+    let chunks = xml_all(t, k, "chunk")
+    if chunks.len() > 0 {
+        j.key("chunks")
+        j.open("[")
+        for c in chunks {
+            j.comma()
+            j.open("{")
+            xml_attrs(t, c, mut j)
+            xml_cells(t, c, mut j)
+            j.close("}")
+        }
+        j.close("]")
+        return
+    }
+    xml_cells(t, k, mut j)
+}
+
+priv fn xml_cells(t: XmlTree, k: u64, mut j: JsonText) {
+    let tiles = xml_all(t, k, "tile")
+    if tiles.len() == 0 {
+        j.pair("data", t.nodes[k].text.trim())
+        return
+    }
+    let words: Vec<str> = []
+    for c in tiles { words.push(xml_attr(t, c, "gid") ?? "0") }
+    j.pair("data", std.text.join(words, ","))
+}
+
+priv fn xml_points(text: str, key: str, mut j: JsonText) {
+    j.key(key)
+    j.open("[")
+    for pair in text.split(" ") {
+        let parts = pair.split(",")
+        if parts.len() != 2 { continue }
+        j.comma()
+        j.open("{")
+        j.pair("x", parts[0])
+        j.pair("y", parts[1])
+        j.close("}")
+    }
+    j.close("]")
+}
+
+priv fn xml_object(t: XmlTree, k: u64, mut j: JsonText) {
+    let name = t.nodes[k].tag.clone()
+    j.open("{")
+    if xml_is_layer(name) {
+        j.pair("type", match name { "layer" => "tilelayer", "objectgroup" => "objectgroup", "imagelayer" => "imagelayer", _ => "group" })
+    }
+    if name == "property" {
+        if xml_attr(t, k, "name") is .Some(own) { j.pair("name", own) }
+        j.pair("type", xml_attr(t, k, "type") ?? "string")
+        j.pair("value", xml_attr(t, k, "value") ?? t.nodes[k].text)
+        j.close("}")
+        return
+    }
+    xml_attrs(t, k, mut j)
+    let sets: Vec<u64> = []
+    let layers: Vec<u64> = []
+    let tiles: Vec<u64> = []
+    let things: Vec<u64> = []
+    for c in t.nodes[k].kids {
+        match t.nodes[c].tag {
+            "tileset" => sets.push(c)
+            "layer" | "imagelayer" | "group" => layers.push(c)
+            "objectgroup" => {
+                if name == "tile" {
+                    j.key("objectgroup")
+                    xml_object(t, c, mut j)
+                } else { layers.push(c) }
+            }
+            "tile" => tiles.push(c)
+            "object" => things.push(c)
+            "data" => xml_data(t, c, mut j)
+            "image" => {
+                if xml_attr(t, c, "source") is .Some(s) { j.pair("image", s) }
+                if xml_attr(t, c, "width") is .Some(s) { j.pair("imagewidth", s) }
+                if xml_attr(t, c, "height") is .Some(s) { j.pair("imageheight", s) }
+                if xml_attr(t, c, "trans") is .Some(s) { j.pair("transparentcolor", s) }
+            }
+            "tileoffset" => {
+                j.key("tileoffset")
+                xml_object(t, c, mut j)
+            }
+            "properties" => xml_list(t, xml_all(t, c, "property"), "properties", mut j)
+            "animation" => xml_list(t, xml_all(t, c, "frame"), "animation", mut j)
+            "ellipse" | "point" => {
+                j.key(t.nodes[c].tag)
+                j.out.push("true")
+            }
+            "polygon" | "polyline" => xml_points(xml_attr(t, c, "points") ?? "", t.nodes[c].tag, mut j)
+            "text" => {
+                j.key("text")
+                j.open("{")
+                j.pair("text", t.nodes[c].text)
+                j.close("}")
+            }
+            _ => {}
+        }
+    }
+    xml_list(t, sets, "tilesets", mut j)
+    xml_list(t, layers, "layers", mut j)
+    xml_list(t, tiles, "tiles", mut j)
+    xml_list(t, things, "objects", mut j)
+    j.close("}")
+}
+
+priv fn xml_to_json(bytes: [u8], root: str) -> str fails { FormatError } {
+    let tree = xml_tree(bytes)?
+    let .Some(k) = xml_child(tree, 0, root) else { fail FormatError { text: "it has no $root" } }
+    let j = JsonText {}
+    xml_object(tree, k, mut j)
+    j.out.clone()
+}

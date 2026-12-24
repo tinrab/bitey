@@ -1,0 +1,76 @@
+namespace bitey.host
+
+priv fn video_mode(m: sdl.DisplayMode) -> bitey.VideoMode {
+    let density = positive_or_one(m.pixel_density)
+    let size = bitey.UVec2 { x: mode_side(m.w, density), y: mode_side(m.h, density) }
+    bitey.VideoMode { size, hertz: m.refresh_rate, density, bits: pixel_bits(m.format.bits) }
+}
+priv fn mode_side(points: i32, density: f32) -> u32 { (std.num.max(points, 0).to_f64() * density.to_f64()).round().to_u32() }
+
+priv fn pixel_bits(format: u32) -> u32 { if format >> 28 == 1 { (format >> 8) & 0xFF } else { 24 } }
+
+priv fn list_monitors() -> Vec<bitey.Monitor> needs { sdl.Api, sdl.Memory, bitey.host.c.C } {
+    let out: Vec<bitey.Monitor> = []
+    let count = [0i32]
+    let .Some(at) = sdl.Api.get_displays(mut count) else { return out }
+    let ids: Vec<sdl.DisplayID> = Vec.filled(std.num.max(count[0], 0).to_u64(), sdl.DisplayID { bits: 0 })
+    if ids.len() > 0 { at.read_all(mut ids.view_of_mut()) }
+    sdl.Api.free(at.address())
+    let first = sdl.Api.get_primary_display()
+    for id in ids {
+        let bounds = sdl.Rect {}
+        if !sdl.Api.get_display_bounds(id, mut bounds) { continue }
+        let name = if sdl.Api.get_display_name(id) is .Some(n) { (n.to_str() ?? "monitor").clone() } else { "monitor" }
+        let now = if sdl.Api.get_desktop_display_mode(id) is .Some(m) {
+            video_mode(m.read())
+        } else {
+            bitey.VideoMode { size: bitey.UVec2 { x: mode_side(bounds.w, 1.0), y: mode_side(bounds.h, 1.0) } }
+        }
+        out.push(bitey.Monitor {
+            id: id.bits
+            name
+            main: id == first
+            at: bitey.IVec2 { x: bounds.x, y: bounds.y }
+            size: now.size
+            scale: positive_or_one(sdl.Api.get_display_content_scale(id))
+            hertz: now.hertz
+            modes: list_modes(id)
+        })
+    }
+    out
+}
+
+priv fn list_modes(id: sdl.DisplayID) -> Vec<bitey.VideoMode> needs { sdl.Api, sdl.Memory, bitey.host.c.C } {
+    let out: Vec<bitey.VideoMode> = []
+    let count = [0i32]
+    let at = sdl.Api.get_fullscreen_display_modes(id, mut count)
+    if at == 0 { return out }
+    let n = std.num.max(count[0], 0).to_u64()
+    let rows = bitey.host.c.read(at, n * 8)
+    for i in 0..n {
+        let row = sdl.DisplayMode.At.from_address(std.bytes.load_u64_le(rows, i * 8))
+        if !row.is_null() { out.push(video_mode(row.read())) }
+    }
+    sdl.Api.free(at)
+    out
+}
+
+priv fn set_mode(at: sdl.Window, place: bitey.Placement, mode: Option<bitey.VideoMode>) needs { sdl.Api } {
+    let .Some(m) = mode else {
+        let _ = sdl.Api.set_window_fullscreen_mode(at, .None)
+        return
+    }
+    let display = if place is .On { monitor } { sdl.DisplayID { bits: monitor } } else { sdl.Api.get_display_for_window(at) }
+    let density = positive_or_one(m.density)
+    let closest = sdl.DisplayMode {}
+    if sdl.Api.get_closest_fullscreen_display_mode(
+        display,
+        window_side(m.size.x, 1.0 / density),
+        window_side(m.size.y, 1.0 / density),
+        m.hertz,
+        density != 1.0,
+        mut closest,
+    ) {
+        let _ = sdl.Api.set_window_fullscreen_mode(at, .Some(closest))
+    }
+}

@@ -1,0 +1,124 @@
+namespace bitey.content
+
+priv fn block_bits(low: u64, high: u64, at: u32, count: u32) -> u32 {
+    if count == 0 || at >= 128 { return 0 }
+    let value = if at >= 64 { high >> (at - 64) } else if at == 0 { low } else { (low >> at) | (high << (64 - at)) }
+    (value & ((1u64 << count) - 1)).to_u32()
+}
+
+priv fn block_byte(x: i32) -> u8 { if x <= 0 { 0 } else if x >= 255 { 255 } else { x.to_u8() } }
+
+priv fn block_wide(bits: u32, count: u32) -> i32 {
+    if count == 0 || count > 8 { return 0 }
+    let value = bits << (8 - count)
+    let step = count
+    while step < 8 {
+        value = value | (value >> step)
+        step = step * 2
+    }
+    (value & 255).to_i32()
+}
+
+@derive(Copy) priv struct BlockBits { low: u64 = 0, high: u64 = 0, at: u32 = 0 }
+
+priv fn block_take(mut b: BlockBits, count: u32) -> u32 {
+    let value = block_bits(b.low, b.high, b.at, count)
+    b.at += count
+    value
+}
+
+priv fn block_put(mut b: BlockBits, value: u32, count: u32) {
+    if count == 0 { return }
+    let kept = value.to_u64() & ((1u64 << count) - 1)
+    if b.at < 64 {
+        b.low = b.low | (kept << b.at)
+        if b.at + count > 64 { b.high = b.high | (kept >> (64 - b.at)) }
+    } else if b.at < 128 {
+        b.high = b.high | (kept << (b.at - 64))
+    }
+    b.at += count
+}
+
+priv fn block_plain(f: ImageFormat) -> ImageFormat {
+    match f {
+        .Bc4 => .R8
+        .Bc5 => .Rg8
+        .EacR => .R16Float
+        .EacRg => .Rg16Float
+        .Bc6h => .Rgba16Float
+        _ => if f.is_srgb() { .Rgba8Srgb } else { .Rgba8 }
+    }
+}
+
+priv fn block_decode(f: ImageFormat, block: [u8], mut out: [u8]) {
+    match f {
+        .Bc1Srgb | .Bc1 => bc1_decode(block, false, mut out)
+        .Bc2Srgb | .Bc2 => bc2_decode(block, mut out)
+        .Bc3Srgb | .Bc3 => bc3_decode(block, mut out)
+        .Bc4 => bc4_decode(block, 1, 0, mut out)
+        .Bc5 => {
+            bc4_decode(block, 2, 0, mut out)
+            bc4_decode(block[8..16], 2, 1, mut out)
+        }
+        .Bc6h => bc6_decode(block, false, mut out)
+        .Bc7Srgb | .Bc7 => bc7_decode(block, mut out)
+        .Etc2Srgb | .Etc2 => etc2_decode(block, false, mut out)
+        .Etc2MaskSrgb | .Etc2Mask => etc2_decode(block, true, mut out)
+        .Etc2AlphaSrgb | .Etc2Alpha => {
+            etc2_decode(block[8..16], false, mut out)
+            eac_alpha_decode(block, mut out)
+        }
+        .EacR => eac_wide_decode(block, false, 1, 0, mut out)
+        .EacRg => {
+            eac_wide_decode(block, false, 2, 0, mut out)
+            eac_wide_decode(block[8..16], false, 2, 1, mut out)
+        }
+        .AstcSrgb(tile) => {
+            let (across, down) = tile.size()
+            astc_decode(block, across, down, true, false, mut out)
+        }
+        .Astc(tile) => {
+            let (across, down) = tile.size()
+            astc_decode(block, across, down, false, false, mut out)
+        }
+        _ => {}
+    }
+}
+
+pub fn Image.unpacked(i: Image) -> Image fails { Image.Error } {
+    if !i.format.is_compressed() { return i.clone() }
+    image_check(i)?
+    let format = i.format
+    blocks_unpack(i, block_plain(format)) { block, mut out => block_decode(format, block, mut out) }?
+}
+
+priv fn blocks_unpack(i: Image, plain: ImageFormat, decode: ([u8], mut [u8]) -> ()) -> Image fails { Image.Error } {
+    image_check_size("", plain, i.width, i.height, i.layers, i.mips, i.depth)?
+    let out = image_like(i, i.width, i.height, plain, i.mips)
+    let (wide, high) = i.format.block()
+    let (across, down) = (wide.to_u64(), high.to_u64())
+    let size = i.format.block_bytes()
+    let texel = plain.block_bytes()
+    let texels = std.Vec.zeroed_u8(across * down * texel)
+    for mip in 0..i.mips {
+        let ImageLevel { at: from, size: layer_size, width, height } = i.level(mip)
+        let ImageLevel { at: to, size: to_size, .. } = out.level(mip)
+        let columns = (width.to_u64() + across - 1) / across
+        let rows = (height.to_u64() + down - 1) / down
+        let line = width.to_u64() * texel
+        for slice in 0..image_slices(i.layers, i.depth, mip) {
+            for row in 0..rows {
+                for column in 0..columns {
+                    let at = from + slice * layer_size + (row * columns + column) * size
+                    decode(i.bytes.view_of()[at..at + size], mut texels.view_of_mut())
+                    let count = std.num.min<u64>(across, width.to_u64() - column * across) * texel
+                    for y in 0..std.num.min<u64>(down, height.to_u64() - row * down) {
+                        let target = to + slice * to_size + (row * down + y) * line + column * across * texel
+                        out.bytes.copy_from_slice(target, texels.view_of(), y * across * texel, count)
+                    }
+                }
+            }
+        }
+    }
+    out
+}

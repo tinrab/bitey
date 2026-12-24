@@ -1,0 +1,86 @@
+namespace bitey
+
+@derive(Copy, std.Json) pub struct SavedEdge<T> { pub to: u64, pub value: T }
+
+priv fn graph_saved<T: std.Clone>(c: Graph<T>, i: u64) -> Vec<SavedEdge<T>> {
+    let all: Vec<SavedEdge<T>> = []
+    for k in 0..c.out[i].len() { all.push(SavedEdge<T> { to: c.out[i][k].to.to_u64(), value: c.out[i][k].value.clone() }) }
+    all
+}
+pub fn Derived.lost_graph<T>(c: Graph<T>) -> u64 { c.out.len() }
+pub fn Derived.lost_edges<T>(c: Graph<T>, i: u64) -> u64 { c.out[i].len() }
+priv fn graph_ends(text: str, to: (std.json.Value) -> std.json.Value) -> str {
+    let all = std.json.Value.parse(text) ?? std.json.Value.Null
+    let out: Vec<std.json.Value> = []
+    let k: u64 = 0
+    while all.at_view(k) is .Some(one) {
+        k += 1
+        let edge = std.json.object()
+        if one.get_view("to") is .Some(end) { edge.push("to", to(end)) }
+        if one.get_view("value") is .Some(value) { edge.push("value", value.to_owned()) }
+        out.push((move edge).finish())
+    }
+    bitey.json_list(out).encode()
+}
+pub fn graph_named(text: str, entities: bitey.Entities) -> str {
+    graph_ends(text) { end =>
+        let row = std.num.parse_u64(end.encode()) ?? 0
+        let e = entities.at(row)
+        std.json.Value.Str { value: "$e" }
+    }
+}
+priv fn graph_numbered(text: str) -> str {
+    graph_ends(text) { end =>
+        let named = if end is .Str { value } { bitey.Entity.parse(value) } else { Option<bitey.Entity>.None }
+        if named is .Some(e) { std.json.Value.from_u64(e.index.to_u64()) } else { end.clone() }
+    }
+}
+
+impl<T: std.Json + std.Clone + std.Storable> bitey.Leafy for Graph<T> {
+    fn kind() -> bitey.LeafKind { .Graph }
+    fn holds(c: Self, i: u64) -> bool { c.has(i) }
+    fn read(c: Self, i: u64) -> Option<str> {
+        if c.links(i).len() == 0 { return .None }
+        .Some(std.json.encode<Vec<SavedEdge<T>>>(graph_saved(c, i)))
+    }
+    fn write(mut c: Self, i: u64, text: str) -> bool {
+        if i >= bitey.MOST_ROWS { return false }
+        let .Ok(all) = (try std.json.decode<Vec<SavedEdge<T>>>(graph_numbered(text))) else { return false }
+        for t in all { if t.to >= bitey.MOST_ROWS { return false } }
+        for to in c.targets(i) { let _ = c.unlink(i, to) }
+        for t in all { c.link(i, t.to, t.value.clone()) }
+        true
+    }
+    fn remove(mut c: Self, i: u64) -> bool {
+        let had = c.links(i).len() > 0
+        for to in c.targets(i) { let _ = c.unlink(i, to) }
+        had
+    }
+    fn store(c: Self, mut out: std.json.Writer) {
+        out.begin_object()
+        for i in 0..c.out.len() {
+            if c.out[i].len() == 0 { continue }
+            out.key("$i")
+            out.value<Vec<SavedEdge<T>>>(graph_saved(c, i))
+        }
+        out.end_object()
+    }
+    fn restore(mut c: Self, data: [u8], mut state: bitey.Restore) fails { bitey.SaveError } {
+        if state.entities { return }
+        let from = std.json.Pull.new(data)
+        try {
+            from.enter_object()?
+            while from.next_field_key()? is .Some(raw) {
+                let i = std.num.parse_u64(std.json.key_str(raw)?) ?? std.u64.MAX
+                let all = from.decode<Vec<SavedEdge<T>>>()?
+                for t in all {
+                    if i >= state.rows || t.to >= state.rows { fail bitey.SaveError.Rows { path: state.path.clone() } }
+                    c.link(i, t.to, t.value.clone())
+                }
+            }
+        } catch {
+            std.json.Bad { at, expected, .. } => fail leaf_error(state, at, expected)
+            _ => ?
+        }
+    }
+}

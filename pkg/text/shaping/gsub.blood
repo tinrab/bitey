@@ -1,0 +1,237 @@
+namespace bitey.text
+
+fn gsub_apply(face: FaceView, mut b: ShapeBuffer, i: u64, kind: u8, at: u64, props: u32, depth: u32) -> Option<u64> {
+    let glyph = b.g[i].glyph.to_u64()
+    let form = font_u16(face.bytes, at)
+    match kind {
+        1 => {
+            let .Some(row) = ot_covered(face.bytes, at + font_u16(face.bytes, at + 2), glyph) else { return .None }
+            if form == 1 { b.change(face, i, (glyph + font_u16(face.bytes, at + 4)) % 65536) } else {
+                if row >= font_u16(face.bytes, at + 4) { return .None }
+                b.change(face, i, font_u16(face.bytes, at + 6 + row * 2))
+            }
+            .Some(i + 1)
+        }
+        2 => {
+            let .Some(row) = ot_covered(face.bytes, at + font_u16(face.bytes, at + 2), glyph) else { return .None }
+            if row >= font_u16(face.bytes, at + 4) { return .None }
+            let list = at + font_u16(face.bytes, at + 6 + row * 2)
+            gsub_split(face, mut b, i, list + 2, font_u16(face.bytes, list))
+        }
+        3 => {
+            let .Some(row) = ot_covered(face.bytes, at + font_u16(face.bytes, at + 2), glyph) else { return .None }
+            if row >= font_u16(face.bytes, at + 4) { return .None }
+            let set = at + font_u16(face.bytes, at + 6 + row * 2)
+            let pick = b.value.to_u64()
+            if pick == 0 || pick > font_u16(face.bytes, set) { return .None }
+            b.change(face, i, font_u16(face.bytes, set + pick * 2))
+            .Some(i + 1)
+        }
+        4 => {
+            let .Some(row) = ot_covered(face.bytes, at + font_u16(face.bytes, at + 2), glyph) else { return .None }
+            if row >= font_u16(face.bytes, at + 4) { return .None }
+            let set = at + font_u16(face.bytes, at + 6 + row * 2)
+            let seq = OtSequence {}
+            let m = OtMatch { props, mask: b.mask }
+            for k in 0..font_u16(face.bytes, set) {
+                let p = set + font_u16(face.bytes, set + 2 + k * 2)
+                let count = font_u16(face.bytes, p + 2)
+                if count == 1 {
+                    b.change(face, i, font_u16(face.bytes, p))
+                    return .Some(i + 1)
+                }
+                if !ot_input(face, b, i, m, p + 4, count, mut seq) { continue }
+                if !gsub_joins(b, seq) { continue }
+                return .Some(gsub_join(face, mut b, seq, font_u16(face.bytes, p)))
+            }
+            .None
+        }
+        5 => ot_context(face, mut b, i, at, .Plain, props, .Sub, depth)
+        6 => ot_context(face, mut b, i, at, .Chained, props, .Sub, depth)
+        8 => {
+            let .Some(row) = ot_covered(face.bytes, at + font_u16(face.bytes, at + 2), glyph) else { return .None }
+            let m = OtMatch { kind: .Cover, base: at, props, context: true }
+            let before = font_u16(face.bytes, at + 4)
+            let after_at = at + 6 + before * 2
+            let after = font_u16(face.bytes, after_at)
+            let list = after_at + 2 + after * 2
+            if row >= font_u16(face.bytes, list) { return .None }
+            if !ot_before(face, b, i, m, at + 6, before) || !ot_after(face, b, i, m, after_at + 2, after) { return .None }
+            b.change(face, i, font_u16(face.bytes, list + 2 + row * 2))
+            .Some(i + 1)
+        }
+        _ => .None
+    }
+}
+
+priv fn gsub_joins(b: ShapeBuffer, seq: OtSequence) -> bool {
+    let first = b.g[seq.ats[0]]
+    for k in 1..seq.count {
+        let g = b.g[seq.ats[k]]
+        if first.lig != 0 && first.part != 0 {
+            if g.lig != first.lig || g.part != first.part { return false }
+        } else if g.lig != 0 && g.part != 0 && g.lig != first.lig {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gsub_split(face: FaceView, mut b: ShapeBuffer, i: u64, list: u64, count: u64) -> Option<u64> {
+    if count == 0 {
+        let _ = b.g.remove_copy(i) ?? ShapeGlyph {}
+        return .Some(i)
+    }
+    b.change(face, i, font_u16(face.bytes, list))
+    if count == 1 { return .Some(i + 1) }
+    if b.g.len() + count > 1_000_000 { return .Some(i + 1) }
+    let whole = b.g[i].class == OT_LIGATURE
+    let first = b.g[i]
+    let fresh = first.lig == 0
+    first.flags |= SHAPE_SPLIT
+    if fresh { first.part = 0 }
+    if whole { first.class = OT_BASE }
+    b.g[i] = first
+    for k in 1..count {
+        b.g.insert_copy(i + k, first) ?? ()
+        b.change(face, i + k, font_u16(face.bytes, list + k * 2))
+        if fresh { b.g[i + k].part = std.num.min(k, 200).to_u8() }
+    }
+    .Some(i + count)
+}
+
+priv fn gsub_join(face: FaceView, mut b: ShapeBuffer, seq: OtSequence, glyph: u64) -> u64 {
+    let count = seq.count
+    let start = seq.ats[0]
+    let last = seq.ats[count - 1]
+    b.merge(start, last + 1)
+    let based = b.g[start].class != OT_MARK
+    let all_marks = !based
+    let total: u32 = 0
+    let marks_after = true
+    for k in 0..count {
+        let g = b.g[seq.ats[k]]
+        if g.class != OT_MARK {
+            all_marks = false
+            if k > 0 { marks_after = false }
+        }
+        total += g.parts.to_u32()
+    }
+    let joined = !(based && marks_after) && !all_marks
+    let serial = if joined { b.take_serial() } else { 0 }
+    let first = b.g[start]
+    let last_serial = first.lig
+    let last_parts = first.parts.to_u32()
+    let so_far = last_parts
+    b.change(face, start, glyph)
+    if joined {
+        b.g[start].lig = serial
+        b.g[start].part = 0
+        b.g[start].parts = std.num.min(total, 200).to_u8()
+        if face.font.classes == 0 { b.g[start].class = OT_LIGATURE }
+    }
+    b.g[start].flags |= SHAPE_JOINED
+    for k in 1..count {
+        for j in seq.ats[k - 1] + 1..seq.ats[k] {
+            if !joined { continue }
+            let part = b.g[j].part.to_u32()
+            if part == 0 { part = last_parts }
+            b.g[j].lig = serial
+            b.g[j].part = std.num.min(so_far - last_parts + std.num.min(part, last_parts), 200).to_u8()
+        }
+        let g = b.g[seq.ats[k]]
+        last_serial = g.lig
+        last_parts = g.parts.to_u32()
+        so_far += last_parts
+    }
+    if joined && last_serial != 0 {
+        let j = last + 1
+        while j < b.g.len() && b.g[j].lig == last_serial && b.g[j].part != 0 {
+            let part = b.g[j].part.to_u32()
+            b.g[j].lig = serial
+            b.g[j].part = std.num.min(so_far - last_parts + std.num.min(part, last_parts), 200).to_u8()
+            j += 1
+        }
+    }
+    let to = seq.ats[1]
+    let next: u64 = 1
+    for j in seq.ats[1]..b.g.len() {
+        if next < count && seq.ats[next] == j {
+            next += 1
+            continue
+        }
+        b.g[to] = b.g[j]
+        to += 1
+    }
+    b.g.truncate(to)
+    last + 2 - count
+}
+
+fn gsub_would(d: [u8], table: u64, index: u64, glyphs: [u32], alone: bool) -> bool {
+    let lookup = ot_lookup(d, table, index, 7)
+    if lookup.at == 0 || glyphs.is_empty() { return false }
+    for s in 0..lookup.subs { if gsub_would_sub(d, lookup.kind, ot_sub(d, lookup, s, 7), glyphs, alone) { return true } }
+    false
+}
+
+priv fn gsub_would_row(d: [u8], glyphs: [u32], m: OtMatch, values: u64, count: u64) -> bool {
+    if count != glyphs.len() { return false }
+    for k in 1..count { if !ot_fits(d, glyphs[k], m, font_u16(d, values + (k - 1) * 2)) { return false } }
+    true
+}
+
+priv fn gsub_would_sub(d: [u8], kind: u8, at: u64, glyphs: [u32], alone: bool) -> bool {
+    let first = glyphs[0].to_u64()
+    let form = font_u16(d, at)
+    if kind <= 3 { return glyphs.len() == 1 && ot_covered(d, at + font_u16(d, at + 2), first).is_some() }
+    if kind == 4 {
+        let .Some(row) = ot_covered(d, at + font_u16(d, at + 2), first) else { return false }
+        let set = at + font_u16(d, at + 6 + row * 2)
+        for k in 0..font_u16(d, set) {
+            let p = set + font_u16(d, set + 2 + k * 2)
+            if gsub_would_row(d, glyphs, OtMatch {}, p + 4, font_u16(d, p + 2)) { return true }
+        }
+        return false
+    }
+    if kind != 5 && kind != 6 { return false }
+    let chained = kind == 6
+    if form == 3 {
+        let p = at + 2
+        let before: u64 = 0
+        if chained {
+            before = font_u16(d, p)
+            p += 2 + before * 2
+        }
+        let count = font_u16(d, p)
+        p += if chained { 2 } else { 4 }
+        if chained && alone && (before != 0 || font_u16(d, p + count * 2) != 0) { return false }
+        return ot_covered(d, at + font_u16(d, p), first).is_some()
+            && gsub_would_row(d, glyphs, OtMatch { kind: .Cover, base: at }, p + 2, count)
+    }
+    let .Some(row) = ot_covered(d, at + font_u16(d, at + 2), first) else { return false }
+    let m = OtMatch {}
+    let sets = at + 4
+    if form == 2 {
+        m.kind = .Class
+        m.base = at + font_u16(d, at + (if chained { 6 } else { 4 }))
+        sets = at + (if chained { 10 } else { 6 })
+        row = ot_class(d, m.base, first)
+    }
+    if row >= font_u16(d, sets) || font_u16(d, sets + 2 + row * 2) == 0 { return false }
+    let set = at + font_u16(d, sets + 2 + row * 2)
+    for r in 0..font_u16(d, set) {
+        let p = set + font_u16(d, set + 2 + r * 2)
+        if !chained {
+            if gsub_would_row(d, glyphs, m, p + 4, font_u16(d, p)) { return true }
+            continue
+        }
+        let before = font_u16(d, p)
+        p += 2 + before * 2
+        let count = font_u16(d, p)
+        if count == 0 { continue }
+        let after = font_u16(d, p + 2 + (count - 1) * 2)
+        if alone && (before != 0 || after != 0) { continue }
+        if gsub_would_row(d, glyphs, m, p + 2, count) { return true }
+    }
+    false
+}

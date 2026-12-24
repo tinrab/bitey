@@ -1,0 +1,169 @@
+namespace stress.city
+
+const BLOCK: f32 = 24.0
+const STREET: f32 = 8.0
+
+@derive(Copy, Default, std.Json) pub struct Car {
+    pub along: f32 = 0.0
+    pub lane: f32 = 0.0
+    pub speed: f32 = 8.0
+    pub reach: f32 = 0.0
+    pub across: bool = false
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub cars: bitey.Column<Car>
+    pub side: u64 = 1
+    pub houses: u64 = 0
+    pub trees: u64 = 0
+}
+
+pub struct Kit {
+    pub cube: bitey.Handle<bitey.content.Mesh>
+    pub crown: bitey.Handle<bitey.content.Mesh>
+    pub walls: Vec<bitey.Handle<bitey.content.Material>>
+    pub paints: Vec<bitey.Handle<bitey.content.Material>>
+    pub grass: bitey.Handle<bitey.content.Material>
+    pub stone: bitey.Handle<bitey.content.Material>
+    pub leaves: bitey.Handle<bitey.content.Material>
+    pub bark: bitey.Handle<bitey.content.Material>
+}
+
+fn windows(wall: bitey.Color, warm: u64) -> (bitey.content.Image, bitey.content.Image) {
+    let (color, light) = (bitey.content.Image.new(64, 64, .Rgba8Srgb), bitey.content.Image.new(64, 64, .Rgba8Srgb))
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let (column, row) = (x / 16, y / 16)
+            let glass = x % 16 >= 4 && x % 16 < 12 && y % 16 >= 3 && y % 16 < 12
+            let lit = glass && (column.to_u64() * 7 + row.to_u64() * 5 + warm) % 6 == 0
+            color.set_pixel(x, y, if glass { bitey.Color.linear(0.05, 0.08, 0.12) } else { wall })
+            light.set_pixel(x, y, if lit { bitey.Color.linear(1.0, 0.72, 0.36) } else { bitey.Color.linear(0.0, 0.0, 0.0) })
+        }
+    }
+    color.build_mips()
+    light.build_mips()
+    (color, light)
+}
+
+fn furnish(mut assets: bitey.content.World) -> Kit {
+    let walls: Vec<bitey.Handle<bitey.content.Material>> = []
+    for k in 0..12u64 {
+        let wall = bitey.Color.oklch(0.55 + (k % 4).to_f32() * 0.09, 0.05, (k * 47 % 360).to_f32())
+        let (color, light) = windows(wall, k)
+        walls.push(assets.materials.add(bitey.content.Material {
+            color_image: assets.images.add(move color)
+            emissive_image: assets.images.add(move light)
+            emissive: bitey.Vec3.splat(1.4)
+            roughness: 0.6
+        }))
+    }
+    Kit {
+        cube: assets.meshes.add(bitey.content.Mesh.cube(1.0))
+        crown: assets.meshes.add(bitey.content.Mesh.sphere(1.0, 10, 14))
+        walls: move walls
+        paints: [
+            assets.materials.add(
+                bitey.content.Material { color: bitey.Color.oklch(0.65, 0.17, k.to_f32() * 45.0), roughness: 0.25, metallic: 0.2 },
+            ) for k in 0..8u64
+        ]
+        grass: assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x5C8A4A), roughness: 0.6 })
+        stone: assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x9A9890), roughness: 0.6 })
+        leaves: assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x3F7A45), roughness: 0.6 })
+        bark: assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x6B4A32), roughness: 0.6 })
+    }
+}
+
+fn boxed(x: f32, base: f32, z: f32, size: bitey.Vec3) -> bitey.Transform {
+    bitey.Transform { scale: size, ..bitey.Transform.new(x, base + size.y * 0.5, z) }
+}
+
+fn build(mut w: World, kit: Kit, column: u64, row: u64) {
+    let half = w.side.to_f32() * 0.5
+    let pitch = BLOCK + STREET
+    let (x, z) = ((column.to_f32() + 0.5 - half) * pitch, (row.to_f32() + 0.5 - half) * pitch)
+    let middle = std.f32.max(1.0 - bitey.Vec2 { x, y: z }.length() / (half * pitch), 0.0)
+    let random = bitey.Random.seeded(column * 8191 + row + 11)
+    let park = random.below(9) == 0
+    let _ = w.spawn_mesh(kit.cube, if park { kit.grass } else { kit.stone }, boxed(x, 0.0, z, bitey.Vec3 { x: BLOCK, y: 0.2, z: BLOCK }))
+    for k in 0..if park { 14u64 } else { 9u64 } {
+        if park {
+            let (at, tall) = (bitey.Vec2 { x: x + random.range(-10.0, 10.0), y: z + random.range(-10.0, 10.0) }, random.range(1.6, 3.0))
+            let _ = w.spawn_mesh(kit.cube, kit.bark, boxed(at.x, 0.2, at.y, bitey.Vec3 { x: 0.3, y: tall, z: 0.3 }))
+            let _ = w.spawn_mesh(
+                kit.crown,
+                kit.leaves,
+                bitey.Transform { scale: bitey.Vec3.splat(tall * 0.6), ..bitey.Transform.new(at.x, tall + 0.9, at.y) },
+            )
+            w.trees += 1
+            continue
+        }
+        let at = bitey.Vec2 { x: x + ((k % 3).to_f32() - 1.0) * 7.6, y: z + ((k / 3).to_f32() - 1.0) * 7.6 }
+        let floors = 2.0 + random.range(0.0, 4.0) + middle * middle * random.range(4.0, 34.0)
+        let size = bitey.Vec3 { x: random.range(5.4, 7.2), y: floors.round() * 1.6, z: random.range(5.4, 7.2) }
+        let wall = kit.walls[random.below(kit.walls.len())]
+        let _ = w.spawn_mesh(kit.cube, wall, boxed(at.x, 0.2, at.y, size))
+        let _ = w.spawn_mesh(kit.cube, kit.stone, boxed(at.x, 0.2 + size.y, at.y, bitey.Vec3 { x: size.x * 0.4, y: 0.9, z: size.z * 0.3 }))
+        w.houses += 1
+    }
+}
+
+fn drive(mut w: World, kit: Kit, count: u64) {
+    let pitch = BLOCK + STREET
+    let reach = w.side.to_f32() * 0.5 * pitch
+    let random = bitey.Random.seeded(5)
+    for k in 0..count {
+        let street = (random.below(w.side + 1).to_f32() - w.side.to_f32() * 0.5) * pitch
+        let side: f32 = if k % 2 == 0 { 1.7 } else { -1.7 }
+        let car = Car {
+            along: random.range(-reach, reach)
+            lane: street + side
+            speed: random.range(6.0, 13.0) * if k % 2 == 0 { 1.0 } else { -1.0 }
+            reach
+            across: k % 4 < 2
+        }
+        let i = w.spawn_mesh(kit.cube, kit.paints[k % kit.paints.len()], bitey.Transform.new(0.0, 0.7, 0.0))
+        w.cars.insert(i, car)
+    }
+}
+
+@derive(bitey.Each)
+pub fn roll(mut car: Car, mut at: bitey.Transform, @bitey.Each(is: .Shared) time: bitey.Time) {
+    car.along += car.speed * time.delta
+    if car.along > car.reach { car.along -= car.reach * 2.0 }
+    if car.along < -car.reach { car.along += car.reach * 2.0 }
+    at.translation = if car.across {
+        bitey.Vec3 { x: car.along, y: 0.7, z: car.lane }
+    } else {
+        bitey.Vec3 { x: car.lane, y: 0.7, z: car.along }
+    }
+    at.scale = if car.across { bitey.Vec3 { x: 3.6, y: 1.2, z: 1.7 } } else { bitey.Vec3 { x: 1.7, y: 1.2, z: 3.6 } }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let kit = furnish(mut s.assets)
+        let wide = w.side.to_f32() * (BLOCK + STREET) + STREET
+        let _ = w.spawn_mesh(
+            kit.cube,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x3A3C42), roughness: 0.6 }),
+            boxed(0.0, -0.4, 0.0, bitey.Vec3 { x: wide, y: 0.4, z: wide }),
+        )
+        for row in 0..w.side { for column in 0..w.side { build(mut w, kit, column, row) } }
+        drive(mut w, kit, w.side * w.side * 5)
+        w.scene.settings.cascades.distance = 220.0
+    }
+    fn tick(mut w: World, mut s: show.Stage) { roll.each(mut w.cars, mut w.engine.transforms, w.engine.time) }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let t = w.engine.time.elapsed.to_f32() * 0.05 + 0.7
+        let far = std.f32.max(w.side.to_f32() * (BLOCK + STREET) * 0.42, 60.0)
+        let eye = bitey.Vec3 { x: t.sin() * far, y: 40.0 + far * 0.16, z: t.cos() * far }
+        w.engine.transforms.insert(s.eye, bitey.Transform.from_translation(eye).looking_at(bitey.Vec3 { y: 12.0 }, bitey.Vec3.UP))
+        s.note("${w.houses} houses, ${w.trees} trees, ${w.cars.count()} cars")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.play(World { side: std.num.max(stress.kit.count(24), 1), ..World.default() }, stress.kit.every_frame(show.solid("City")))
+}

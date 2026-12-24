@@ -1,0 +1,399 @@
+namespace bitey.render
+
+const PROBE_WORDS: u64 = 128
+const PROBE_HARMONICS: u64 = 44
+const PROBE_SIZE: u32 = 128
+const PROBE_LEVELS: u32 = 6
+const PROBE_WIDE: u32 = 512
+const PROBE_MIPS: u32 = 9
+const MAP_WORDS: u64 = 8
+const LIGHT_VOLUME_WORDS: u64 = 24
+
+@derive(std.Eq, Default) pub struct NearImage {
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub version: u32 = 0
+    pub slot: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub ready: bool = false
+}
+priv struct VolumeSpot { image: NearImage, low: bitey.UVec2, cells: bitey.Vec3 }
+
+priv fn near_pool(label: str) -> bitey.gpu.Pool { bitey.gpu.Pool.new(label, bitey.gpu.BufferUsage { storage: true, uniform: true }) }
+
+pub struct Nearby {
+    pub probes: bitey.gpu.Pool = near_pool("probe rows")
+    pub rows: bitey.gpu.Pool = near_pool("baked rows")
+    pub cubes: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub light: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub source: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub levels: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub held: Vec<NearImage> = []
+    pub pending: Vec<bitey.gpu.Command> = []
+    priv used: Vec<bitey.gpu.GroupId> = []
+    priv spots: Vec<VolumeSpot> = []
+    priv map_images: Vec<NearImage> = []
+    priv map_words: Vec<u32> = []
+    priv map_version: u64 = 0
+}
+
+fn Nearby.new() -> Nearby { Nearby {} }
+
+priv fn Nearby.share(n: Nearby, mut core: Core) {
+    for k in 0..core.effects.rows.len() {
+        if n.cubes.is_some() {
+            core.effects.rows[k].around.probe_rows = n.probes.id
+            core.effects.rows[k].around.probe_bytes = if core.binds_pictures { AROUND_ROW_BYTES } else { n.probes.bytes() }
+            core.effects.rows[k].around.probe_cubes = n.cubes
+        }
+        if n.rows.id.is_some() {
+            core.effects.rows[k].around.volume_rows = n.rows.id
+            core.effects.rows[k].around.volume_bytes = if core.binds_pictures { AROUND_ROW_BYTES } else { n.rows.bytes() }
+        }
+        if n.light.is_some() { core.effects.rows[k].around.volumes = n.light }
+    }
+}
+
+priv fn near_image(assets: bitey.content.World, image: bitey.Handle<bitey.content.Image>) -> Option<NearImage> {
+    let .Some(picture) = assets.images.get(image) else { return .None }
+    .Some(NearImage { image, version: assets.images.version(image), width: picture.width, height: picture.height })
+}
+
+priv fn NearImage.same(a: NearImage, b: NearImage) -> bool { a.image == b.image && a.version == b.version }
+
+fn Nearby.prepare(mut a: Nearby, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    bitey.gpu.release_groups(mut a.used)
+    a.pending.clear()
+    core.near_boxes.clear()
+    if core.binds_pictures {
+        let _ = a.probes.reserve(AROUND_ROW_BYTES / 4)
+        let _ = a.rows.reserve(AROUND_ROW_BYTES / 4)
+    }
+    a.prepare_rows(mut core, frame, assets)
+    a.prepare_probes(mut core, frame, assets)
+    for one in a.map_images { if one.ready { core.share_picture(one.slot) } }
+    if core.binds_pictures && (a.probes.bytes() > AROUND_ROW_BYTES || a.rows.bytes() > AROUND_ROW_BYTES) {
+        core.problem(
+            "this gpu holds 128 rows of light probes and 64 KiB of lightmaps and light volumes at once, and the rest reads wrong light",
+        )
+    }
+    a.share(mut core)
+}
+
+fn Nearby.record(a: Nearby, mut out: Vec<bitey.gpu.Command>) { for command in a.pending { out.push(command.clone()) } }
+
+priv fn Nearby.prepare_maps(mut a: Nearby, mut core: Core, frame: Frame, assets: bitey.content.World) -> bool {
+    let stale = a.map_version != frame.maps.version
+    for one in a.map_images {
+        let now = near_image(assets, one.image)
+        if now is .Some(found) {
+            if !one.ready || found.version != one.version || found.width != one.width || found.height != one.height { stale = true }
+        } else if one.ready {
+            stale = true
+        }
+    }
+    if !stale { return false }
+    a.map_version = frame.maps.version
+    a.map_images.clear()
+    a.map_words.clear()
+    for row in frame.maps.rows {
+        if !row.used {
+            for _ in 0..MAP_WORDS { a.map_words.push(0) }
+            continue
+        }
+        let at = a.map_images.len()
+        for k in 0..a.map_images.len() { if a.map_images[k].image == row.image { at = k } }
+        if at == a.map_images.len() {
+            let one = NearImage { image: row.image }
+            if near_image(assets, row.image) is .Some(found) {
+                one = NearImage { slot: core.texture_slot(row.image), ready: true, ..found }
+            }
+            a.map_images.push(one)
+        }
+        let one = a.map_images[at]
+        bitey.gpu.push_four(mut a.map_words, row.rect.min.x, row.rect.min.y, row.rect.max.x, row.rect.max.y)
+        a.map_words.push(one.slot)
+        a.map_words.push((if one.ready { row.strength } else { 0.0 }).to_bits())
+        a.map_words.push(if row.smooth { one.width | (one.height << 16) } else { 0 })
+        a.map_words.push(0)
+    }
+    true
+}
+
+priv fn Nearby.prepare_rows(mut a: Nearby, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    let changed = a.prepare_maps(mut core, frame, assets)
+    let maps = a.map_words.len()
+    if frame.volumes.is_empty() {
+        if changed && maps > 0 { let _ = a.rows.write(0, a.map_words) }
+        return
+    }
+    a.prepare_light(mut core, frame, assets)
+    let words: Vec<u32> = if changed { a.map_words.clone() } else { [] }
+    let from_word = if changed { 0 } else { maps }
+    let next = maps
+    for v in frame.volumes {
+        let spot: Option<VolumeSpot> = .None
+        for s in a.spots { if s.image.image == v.image { spot = .Some(s) } }
+        let .Some(s) = spot else { continue }
+        push_box_rows(mut words, v.at)
+        bitey.gpu.push_four(mut words, v.half.x, v.half.y, v.half.z, v.fade)
+        bitey.gpu.push_four(mut words, s.low.x.to_f32(), s.low.y.to_f32(), 0.0, v.strength)
+        bitey.gpu.push_four(mut words, s.cells.x, s.cells.y, s.cells.z, 0.0)
+        core.near_boxes.push(
+            BakedBox {
+                sphere: bitey.Sphere { center: v.at.at, radius: v.half.length() }
+                code: VOLUME_CODE | (next / 4).to_u32()
+                layers: v.layers
+            },
+        )
+        next += LIGHT_VOLUME_WORDS
+    }
+    if words.len() > 0 {
+        if a.rows.reserve(next) && !changed {
+            let _ = a.rows.write(0, a.map_words)
+        }
+        let _ = a.rows.write(from_word, words)
+    }
+}
+
+priv fn push_box_rows(mut out: Vec<u32>, at: bitey.Affine3) {
+    for axis in [at.x, at.y, at.z] { bitey.gpu.push_four(mut out, axis.x, axis.y, axis.z, -axis.dot(at.at)) }
+}
+
+priv fn volume_images(frame: Frame, assets: bitey.content.World) -> Vec<NearImage> {
+    let wanted: Vec<NearImage> = []
+    for v in frame.volumes {
+        let .Some(found) = near_image(assets, v.image) else { continue }
+        let known = false
+        for w in wanted { if w.same(found) { known = true } }
+        if !known { wanted.push(found) }
+    }
+    wanted
+}
+
+priv fn pack_volumes(sizes: [bitey.UVec2]) -> Vec<Option<bitey.UVec2>> {
+    let side: u32 = 16
+    let places: Vec<Option<bitey.UVec2>> = []
+    while side <= 2048 {
+        let shelf = bitey.gpu.Shelf { gap: 0, ..bitey.gpu.Shelf.new(side, side) }
+        places = shelf.pack(sizes)
+        let all = true
+        for p in places { if p.is_none() { all = false } }
+        if all { break }
+        side = side * 2
+    }
+    places
+}
+
+priv fn Nearby.prepare_light(mut a: Nearby, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    let wanted = volume_images(frame, assets)
+    let same = wanted.len() <= a.spots.len()
+    for w in wanted {
+        let there = false
+        for s in a.spots { if s.image.same(w) { there = true } }
+        if !there { same = false }
+    }
+    if same { return }
+    a.light.release()
+    a.light = bitey.gpu.TextureId {}
+    a.spots.clear()
+    let sizes: Vec<bitey.UVec2> = []
+    let deep: u32 = 1
+    let good: Vec<NearImage> = []
+    for w in wanted {
+        let .Some(picture) = assets.images.get(w.image) else { continue }
+        if picture.layers % 6 != 0 || !(picture.format is .Rgba16Float) || !picture.is_valid() {
+            core.problem("a light volume needs an rgba16 float image with six layers for each step of its depth")
+            continue
+        }
+        sizes.push(bitey.UVec2 { x: picture.width, y: picture.height })
+        deep = std.num.max(deep, picture.layers)
+        good.push(w.clone())
+    }
+    if good.is_empty() { return }
+    let places = pack_volumes(sizes)
+    let wide: u32 = 1
+    let high: u32 = 1
+    for k in 0..good.len() {
+        if places[k] is .Some(at) {
+            wide = std.num.max(wide, at.x + sizes[k].x)
+            high = std.num.max(high, at.y + sizes[k].y)
+        }
+    }
+    a.light = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "light volumes"
+            width: wide
+            height: high
+            layers: deep
+            format: HDR
+            shape: .D3
+            usage: bitey.gpu.TextureUsage { sampled: true, copied: true }
+        },
+    )
+    for k in 0..good.len() {
+        let .Some(at) = places[k] else {
+            core.problem("the light volumes don't fit into one texture")
+            continue
+        }
+        let .Some(picture) = assets.images.get(good[k].image) else { continue }
+        for layer in 0..picture.layers {
+            bitey.gpu.Gpu.write_texture(
+                a.light,
+                bitey.gpu.TextureRegion { layer, x: at.x, y: at.y, width: picture.width, height: picture.height },
+                picture.layer_bytes(0, layer),
+            )
+        }
+        a.spots.push(
+            VolumeSpot {
+                image: good[k]
+                low: at
+                cells: bitey.Vec3 { x: picture.width.to_f32(), y: picture.height.to_f32(), z: (picture.layers / 6).to_f32() }
+            },
+        )
+    }
+}
+
+priv fn Nearby.probe_slot(mut a: Nearby, found: NearImage) -> Option<u32> {
+    for k in 0..a.held.len() { if a.held[k].ready && a.held[k].same(found) { return .Some(k.to_u32()) } }
+    .None
+}
+
+priv fn Nearby.prepare_probes(mut a: Nearby, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    if frame.probes.is_empty() { return }
+    let wanted: Vec<NearImage> = []
+    for p in frame.probes {
+        let .Some(found) = near_image(assets, p.image) else { continue }
+        let known = false
+        for w in wanted { if w.same(found) { known = true } }
+        if !known { wanted.push(found) }
+    }
+    if wanted.is_empty() { return }
+    if wanted.len() > a.held.len() {
+        let room = std.num.min(std.num.max(wanted.len(), a.held.len() * 2), 341)
+        a.make_room(room.to_u32())
+    }
+    let _ = a.probes.reserve(std.num.max(frame.probes.len(), a.held.len()) * PROBE_WORDS)
+    for k in 0..a.held.len() {
+        let kept = false
+        for w in wanted { if w.same(a.held[k]) { kept = true } }
+        if !kept { a.held[k].ready = false }
+    }
+    for w in wanted {
+        if a.probe_slot(w).is_some() { continue }
+        let free = a.held.len()
+        for k in 0..a.held.len() { if !a.held[k].ready && free == a.held.len() { free = k } }
+        if free == a.held.len() {
+            core.problem("a scene can show 341 reflection probes at once")
+            break
+        }
+        let .Some(id) = core.load_image(assets, w.image.index, false) else { continue }
+        let cube = if assets.images.get(w.image) is .Some(source) { source.cube } else { false }
+        a.fill_probe(mut core, free.to_u32(), id, cube)
+        a.held[free] = NearImage { ready: true, ..w }
+    }
+    for k in 0..frame.probes.len() {
+        let p = frame.probes[k]
+        let .Some(found) = near_image(assets, p.image) else { continue }
+        let .Some(slot) = a.probe_slot(found) else { continue }
+        let words: Vec<u32> = []
+        push_box_rows(mut words, p.at)
+        bitey.gpu.push_four(mut words, p.half.x, p.half.y, p.half.z, if p.diffuse { 1.0 } else { 0.0 })
+        let walls = if p.correct { p.walls } else { bitey.Vec3 {} }
+        bitey.gpu.push_four(mut words, walls.x, walls.y, walls.z, p.strength)
+        bitey.gpu.push_four(mut words, p.eye.x, p.eye.y, p.eye.z, slot.to_f32())
+        let turn = p.turn.mul(bitey.Quat.from_axes(p.at.x, p.at.y, p.at.z))
+        bitey.gpu.push_four(mut words, turn.x, turn.y, turn.z, turn.w)
+        bitey.gpu.push_four(mut words, p.fade.x, p.fade.y, p.fade.z, 0.0)
+        let _ = a.probes.write(k * PROBE_WORDS + PROBE_HARMONICS, words)
+        core.near_boxes.push(
+            BakedBox { sphere: bitey.Sphere { center: p.at.at, radius: p.half.length() }, code: k.to_u32(), layers: p.layers },
+        )
+    }
+}
+
+priv fn Nearby.make_room(mut a: Nearby, room: u32) needs { bitey.gpu.Gpu } {
+    a.cubes.release()
+    a.levels.release()
+    a.held.clear()
+    for _ in 0..room { a.held.push(NearImage {}) }
+    let _ = a.probes.reserve(room.to_u64() * PROBE_WORDS)
+    a.cubes = bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc {
+        label: "probes"
+        width: PROBE_SIZE
+        height: PROBE_SIZE
+        layers: room * 6
+        mips: PROBE_LEVELS
+        format: HDR
+        shape: .CubeArray
+        usage: bitey.gpu.TextureUsage { sampled: true, writable: true }
+    })
+    if a.source.is_none() { a.source = compute_image("probe source", PROBE_WIDE, PROBE_WIDE / 2, PROBE_MIPS) }
+    a.levels = bitey.gpu.Gpu.create_buffer(
+        bitey.gpu.BufferDesc { label: "probe levels", size: (room * PROBE_LEVELS).to_u64() * 256, usage: bitey.gpu.BufferUsage.UNIFORM },
+    )
+    let words: Vec<u32> = []
+    for slot in 0..room {
+        for level in 0u32..PROBE_LEVELS {
+            let part = level.to_f32() / (PROBE_LEVELS - 1).to_f32()
+            words.push((part * part).to_bits())
+            words.push(if level == 0 { 1 } else { 96 })
+            words.push(slot * 6)
+            for _ in 3u64..64 { words.push(0) }
+        }
+    }
+    bitey.gpu.Gpu.write_buffer(a.levels, 0, words)
+}
+
+priv fn Nearby.fill_probe(mut a: Nearby, mut c: Core, slot: u32, image: bitey.gpu.TextureId, cube: bool) needs { bitey.gpu.Gpu } {
+    a.pending.push(.BeginCompute { label: "probe" })
+    let slots = convert_slots(cube)
+    let flags: Vec<str> = if cube { ["CUBE"] } else { [] }
+    let group = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc {
+            label: "probe image"
+            slots: slots.clone()
+            bindings: [bitey.gpu.Binding.mip(a.source, 0), bitey.gpu.Binding.texture(image), bitey.gpu.Binding.sampler(c.repeat)]
+        },
+    )
+    a.used.push(group)
+    let pipeline = c.kernel("bitey::environment_image", "environment_convert", slots, flags)
+    effect_dispatch(mut a.pending, pipeline, group, PROBE_WIDE / 8, PROBE_WIDE / 16, 1)
+    let reduce = c.kernel("bitey::environment_reduce", "environment_reduce", reduce_slots(), [])
+    for level in 1u32..PROBE_MIPS {
+        let next = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc {
+                label: "probe reduce"
+                slots: reduce_slots()
+                bindings: [bitey.gpu.Binding.mip(a.source, level), bitey.gpu.Binding.mip(a.source, level - 1)]
+            },
+        )
+        a.used.push(next)
+        effect_dispatch(mut a.pending, reduce, next, environment_cells(PROBE_WIDE, level), environment_cells(PROBE_WIDE / 2, level), 1)
+    }
+    let specular = c.kernel("bitey::environment_specular", "environment_specular_pass", specular_slots(), [])
+    for level in 0u32..PROBE_LEVELS {
+        let next = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+            label: "probe reflections"
+            slots: specular_slots()
+            bindings: [
+                bitey.gpu.Binding.Buffer { id: a.levels, offset: (slot * PROBE_LEVELS + level).to_u64() * 256, size: 16 },
+                bitey.gpu.Binding.texture(a.source),
+                bitey.gpu.Binding.sampler(c.repeat),
+                bitey.gpu.Binding.mip(a.cubes, level),
+            ]
+        })
+        a.used.push(next)
+        let cells = environment_cells(PROBE_SIZE, level)
+        effect_dispatch(mut a.pending, specular, next, cells, cells, 6)
+    }
+    let irradiance = c.kernel("bitey::environment_irradiance", "environment_irradiance_pass", irradiance_slots(), [])
+    let last = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+        label: "probe irradiance"
+        slots: irradiance_slots()
+        bindings: [a.probes.row(slot.to_u64(), PROBE_WORDS * 4, HARMONICS_BYTES), bitey.gpu.Binding.mip(a.source, 3)]
+    })
+    a.used.push(last)
+    effect_dispatch(mut a.pending, irradiance, last, 1, 1, 1)
+    a.pending.push(.EndCompute)
+}

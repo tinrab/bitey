@@ -1,0 +1,448 @@
+namespace bitey.audio
+
+priv const MP3_LOW: [u64; 16] = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+priv const MP3_HIGH: [u64; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+
+@derive(Copy, Default) priv struct Mp3Part {
+    size: u64 = 0
+    pairs: u64 = 0
+    gain: u64 = 0
+    squeeze: u64 = 0
+    kind: u64 = 0
+    mixed: bool = false
+    tables: [u64; 3] = [0; 3]
+    dips: [u64; 3] = [0; 3]
+    ends: [u64; 2] = [0; 2]
+    lift: bool = false
+    double: bool = false
+    quads: u64 = 0
+    shared: u64 = 0
+}
+
+@derive(Default) priv struct Mp3Reader {
+    index: u64 = 0
+    held: Vec<u8> = []
+    lines: Vec<f32> = []
+    scratch: Vec<f32> = []
+    tail: Vec<f32> = []
+    slots: Vec<f32> = []
+    ring: Vec<f32> = []
+    turn: u64 = 0
+    ready: Vec<f32> = []
+    factors: Vec<u8> = []
+    limits: Vec<u8> = []
+}
+
+priv fn mp3_long_edge(slot: u64, band: u64) -> u64 {
+    let set: u64 = if slot < 6 { slot } else if slot < 8 { 5 } else { 6 }
+    let sum: u64 = 0
+    for i in 0..std.num.min(band, 22) { sum += MP3_LONG[set * 22 + i].to_u64() }
+    sum
+}
+
+priv fn mp3_part(data: [u8], mut at: u64, m: Mp3) -> Mp3Part fails { Flaw } {
+    let p = Mp3Part {
+        size: bitey.high_bits(data, mut at, 12)
+        pairs: bitey.high_bits(data, mut at, 9)
+        gain: bitey.high_bits(data, mut at, 8)
+        squeeze: bitey.high_bits(data, mut at, if m.old { 4 } else { 9 })
+    }
+    if p.pairs > 288 { fail .Broken("an mp3 block is malformed") }
+    if bitey.high_flag(data, mut at) {
+        p.kind = bitey.high_bits(data, mut at, 2)
+        p.mixed = bitey.high_flag(data, mut at)
+        if p.kind == 0 { fail .Broken("an mp3 block is malformed") }
+        for i in 0..2 { p.tables[i] = bitey.high_bits(data, mut at, 5) }
+        for i in 0..3 { p.dips[i] = bitey.high_bits(data, mut at, 3) }
+        let short = p.kind == 2 && !p.mixed
+        let edge: u64 = if m.old || short { 36 } else { 54 }
+        if m.slot == 8 { edge = if short { 72 } else { 108 } }
+        p.ends = [edge, 576]
+    } else {
+        for i in 0..3 { p.tables[i] = bitey.high_bits(data, mut at, 5) }
+        let one = bitey.high_bits(data, mut at, 4)
+        let two = bitey.high_bits(data, mut at, 3)
+        p.ends = [mp3_long_edge(m.slot, one + 1), mp3_long_edge(m.slot, one + two + 2)]
+    }
+    if m.old { p.lift = bitey.high_flag(data, mut at) }
+    p.double = bitey.high_flag(data, mut at)
+    p.quads = bitey.high_bits(data, mut at, 1)
+    p
+}
+
+priv fn mp3_factors(data: [u8], mut at: u64, m: Mp3, mut p: Mp3Part, tilted: bool, second: bool, mut factors: [u8], mut limits: [u8]) {
+    let shape: u64 = if p.kind != 2 { 0 } else if p.mixed { 2 } else { 1 }
+    let counts: [u64; 4] = [0; 4]
+    let sizes: [u64; 4] = [0; 4]
+    if m.old {
+        sizes = [MP3_LOW[p.squeeze], MP3_HIGH[p.squeeze], 0, 0]
+        counts = match shape { 0 => [11, 10, 0, 0], 1 => [18, 18, 0, 0], _ => [17, 18, 0, 0] }
+    } else {
+        let set: u64 = 0
+        let x = p.squeeze
+        if tilted {
+            x = x >> 1
+            if x < 180 {
+                set = 3
+                sizes = [x / 36, x % 36 / 6, x % 6, 0]
+            } else if x < 244 {
+                set = 4
+                x -= 180
+                sizes = [(x & 63) >> 4, (x & 15) >> 2, x & 3, 0]
+            } else {
+                set = 5
+                x -= 244
+                sizes = [x / 3, x % 3, 0, 0]
+            }
+        } else if x < 400 {
+            sizes = [(x >> 4) / 5, (x >> 4) % 5, (x & 15) >> 2, x & 3]
+        } else if x < 500 {
+            set = 1
+            x -= 400
+            sizes = [(x >> 2) / 5, (x >> 2) % 5, x & 3, 0]
+        } else {
+            set = 2
+            x -= 500
+            sizes = [x / 3, x % 3, 0, 0]
+            p.lift = true
+        }
+        for i in 0..4 { counts[i] = MP3_SPLITS[(set * 3 + shape) * 4 + i].to_u64() }
+    }
+    let k: u64 = 0
+    for part in 0..4u64 {
+        for _ in 0..counts[part] {
+            let group: u64 = if k < 6 { 8 } else if k < 11 { 4 } else if k < 16 { 2 } else { 1 }
+            let kept = second && shape == 0 && (p.shared & group) != 0
+            if !kept { factors[k] = bitey.high_bits(data, mut at, sizes[part]).to_u8() }
+            limits[k] = if m.old { 7 } else { ((1u64 << sizes[part]) - 1).to_u8() }
+            k += 1
+        }
+    }
+    while k < factors.len() {
+        factors[k] = 0
+        limits[k] = 255
+        k += 1
+    }
+}
+
+priv fn mp3_lines(data: [u8], mut at: u64, end: u64, m: Mp3, p: Mp3Part, mut lines: [f32]) fails { Flaw } {
+    let i: u64 = 0
+    let stop = p.pairs * 2
+    for area in 0..3u64 {
+        let until = if area < 2 { std.num.min(p.ends[area], stop) } else { stop }
+        let table = p.tables[area]
+        if table == 0 {
+            while i < until {
+                lines[i] = 0.0
+                i += 1
+            }
+            continue
+        }
+        if i >= until { continue }
+        let which = MP3_BOOKS[table]
+        if which == 99 { fail .Broken("an mp3 block is malformed") }
+        let book = m.books[which]
+        let width = MP3_WIDTHS[which]
+        let wider = MP3_WIDER[table]
+        while i < until {
+            let pair = prefix_read(book, data, mut at)
+            let x = pair / width
+            let y = pair % width
+            if x == 15 && wider > 0 { x += bitey.high_bits(data, mut at, wider) }
+            if x > 0 { lines[i] = if bitey.high_flag(data, mut at) { -m.powers[x] } else { m.powers[x] } } else { lines[i] = 0.0 }
+            if y == 15 && wider > 0 { y += bitey.high_bits(data, mut at, wider) }
+            if y > 0 { lines[i + 1] = if bitey.high_flag(data, mut at) { -m.powers[y] } else { m.powers[y] } } else { lines[i + 1] = 0.0 }
+            i += 2
+            if at > end { break }
+        }
+        if at > end { break }
+    }
+    while i + 4 <= 576 && at < end {
+        let four: u64 = if p.quads == 0 { prefix_read(m.books[15], data, mut at) } else { 15 - bitey.high_bits(data, mut at, 4) }
+        for k in 0..4u64 {
+            let on = (four & (8 >> k)) != 0
+            lines[i + k] = if !on { 0.0 } else if bitey.high_flag(data, mut at) { -1.0 } else { 1.0 }
+        }
+        if at > end { break }
+        i += 4
+    }
+    while i < 576 {
+        lines[i] = 0.0
+        i += 1
+    }
+}
+
+priv fn mp3_gains(p: Mp3Part, bands: Mp3Bands, factors: [u8], mut lines: [f32]) {
+    let base = p.gain.to_f32() - 210.0
+    let step: f32 = if p.double { 4.0 } else { 2.0 }
+    let at: u64 = 0
+    for b in 0..bands.widths.len() {
+        let factor = factors[b].to_f32()
+        if b < bands.long && p.lift && p.kind != 2 { factor += MP3_LIFT[b].to_f32() }
+        let power = base - step * factor
+        if bands.windows[b] < 3 { power -= 8.0 * p.dips[bands.windows[b]].to_f32() }
+        let gain = std.f32.exp2(power * 0.25)
+        for i in at..at + bands.widths[b] { lines[i] *= gain }
+        at += bands.widths[b]
+    }
+}
+
+priv fn mp3_stereo(m: Mp3, joint: u64, p: Mp3Part, bands: Mp3Bands, factors: [u8], limits: [u8], mut lines: [f32]) {
+    let count = bands.widths.len()
+    let tilted: [bool; 40] = [false; 40]
+    if (joint & 1) != 0 {
+        let busy: [bool; 4] = [false; 4]
+        let at: u64 = 576
+        for back in 0..count {
+            let b = count - 1 - back
+            at -= bands.widths[b]
+            let w = bands.windows[b]
+            if w == 3 && (busy[0] || busy[1] || busy[2]) { busy[3] = true }
+            if busy[w] { continue }
+            for i in at..at + bands.widths[b] { if lines[576 + i] != 0.0 { busy[w] = true } }
+            tilted[b] = !busy[w]
+        }
+    }
+    let at: u64 = 0
+    for b in 0..count {
+        let end = at + bands.widths[b]
+        let from = b
+        if b == count - 1 && bands.windows[b] == 3 { from = b - 1 }
+        if b >= count - 3 && bands.windows[b] < 3 { from = b - 3 }
+        let place = factors[from]
+        if tilted[b] && place < limits[from] {
+            let left: f32 = 1.0
+            let right: f32 = 1.0
+            if m.old {
+                let ratio = std.f32.tan(place.to_f32() * std.f32.PI / 12.0)
+                left = if place == 6 { 1.0 } else { ratio / (1.0 + ratio) }
+                right = if place == 6 { 0.0 } else { 1.0 / (1.0 + ratio) }
+            } else {
+                let step: f32 = if (p.squeeze & 1) != 0 { 0.5 } else { 0.25 }
+                let less = std.f32.exp2(-step * ((place + 1) / 2).to_f32())
+                if (place & 1) != 0 { left = less } else { right = less }
+            }
+            for i in at..end {
+                let x = lines[i]
+                lines[i] = x * left
+                lines[576 + i] = x * right
+            }
+        } else if (joint & 2) != 0 {
+            for i in at..end {
+                let x = lines[i]
+                let y = lines[576 + i]
+                lines[i] = (x + y) * 0.70710678
+                lines[576 + i] = (x - y) * 0.70710678
+            }
+        }
+        at = end
+    }
+}
+
+priv const MP3_CROSS: [f32; 8] = [0.51449576, 0.47173197, 0.31337745, 0.18191320, 0.09457419, 0.04096558, 0.01419856, 0.00369997]
+priv const MP3_KEEP: [f32; 8] = [0.85749293, 0.88174200, 0.94962865, 0.98331459, 0.99551782, 0.99916056, 0.99989920, 0.99999316]
+
+priv fn mp3_waves(m: Mp3, p: Mp3Part, bands: Mp3Bands, mut lines: [f32], mut scratch: [f32], mut tail: [f32], mut slots: [f32]) {
+    let at: u64 = 0
+    for b in 0..bands.widths.len() {
+        let width = bands.widths[b]
+        if bands.windows[b] == 0 {
+            for i in 0..width { for w in 0..3u64 { scratch[at + i * 3 + w] = lines[at + w * width + i] } }
+            for i in at..at + width * 3 { lines[i] = scratch[i] }
+            at += width * 3
+        } else if bands.windows[b] == 3 {
+            at += width
+        }
+    }
+    let smooth: u64 = if p.kind != 2 { 32 } else if p.mixed { 2 } else { 1 }
+    for sub in 1..smooth {
+        for i in 0..8u64 {
+            let x = lines[sub * 18 - 1 - i]
+            let y = lines[sub * 18 + i]
+            lines[sub * 18 - 1 - i] = x * MP3_KEEP[i] + y * MP3_CROSS[i]
+            lines[sub * 18 + i] = y * MP3_KEEP[i] - x * MP3_CROSS[i]
+        }
+    }
+    let out: [f32; 36] = [0.0; 36]
+    for sub in 0..32u64 {
+        let kind = if p.mixed && sub < 2 { 0 } else { p.kind }
+        let from = lines[sub * 18..sub * 18 + 18]
+        if kind == 2 {
+            for i in 0..36 { out[i] = 0.0 }
+            for w in 0..3u64 {
+                for i in 0..12u64 {
+                    let sum: f32 = 0.0
+                    for k in 0..6u64 { sum += from[k * 3 + w] * m.short_waves[i * 6 + k] }
+                    out[6 + w * 6 + i] += sum * m.slopes[72 + i]
+                }
+            }
+        } else {
+            for i in 0..36u64 {
+                let sum: f32 = 0.0
+                let wave = m.waves.view_of()[i * 18..i * 18 + 18]
+                for k in 0..18u64 { sum += from[k] * wave[k] }
+                out[i] = sum * m.slopes[kind * 36 + i]
+            }
+        }
+        for i in 0..18u64 {
+            let x = out[i] + tail[sub * 18 + i]
+            tail[sub * 18 + i] = out[18 + i]
+            slots[i * 32 + sub] = if (i & sub & 1) != 0 { -x } else { x }
+        }
+    }
+}
+
+priv fn mp3_synthesis(m: Mp3, slot: [f32], turn: u64, mut ring: [f32], mut out: [f32]) {
+    let sums: [f32; 16] = [0.0; 16]
+    let gaps: [f32; 16] = [0.0; 16]
+    for k in 0..16u64 {
+        sums[k] = slot[k] + slot[31 - k]
+        gaps[k] = slot[k] - slot[31 - k]
+    }
+    let tones: [f32; 32] = [0.0; 32]
+    for n in 0..32u64 {
+        let wave = m.turns.view_of()[n * 16..n * 16 + 16]
+        let sum: f32 = 0.0
+        if (n & 1) == 0 { for k in 0..16u64 { sum += sums[k] * wave[k] } } else { for k in 0..16u64 { sum += gaps[k] * wave[k] } }
+        tones[n] = sum
+    }
+    let base = turn * 64
+    for i in 0..16u64 { ring[base + i] = tones[16 + i] }
+    ring[base + 16] = 0.0
+    for i in 17..48u64 { ring[base + i] = -tones[48 - i] }
+    for i in 48..64u64 { ring[base + i] = -tones[i - 48] }
+    for j in 0..32u64 {
+        let sum: f32 = 0.0
+        for i in 0..8u64 {
+            let near = ((turn + i * 2) & 15) * 64
+            let far = ((turn + i * 2 + 1) & 15) * 64
+            sum += ring[near + j] * m.window[i * 64 + j] + ring[far + 32 + j] * m.window[i * 64 + 32 + j]
+        }
+        out[j] = sum
+    }
+}
+
+priv fn mp3_run(mut r: Mp3Reader, data: [u8], m: Mp3, index: u64) fails { Flaw } {
+    let at = m.marks[index]
+    let .Some(b) = mp3_block(data, at) else { fail .Broken("an mp3 block is damaged") }
+    let end = at + mp3_size(b, m.free)
+    at += 4
+    if b.checked { at += 2 }
+    let side = mp3_side(m.old, m.channels)
+    if at + side > end { fail .Broken("an mp3 block is malformed") }
+    let bit = at * 8
+    let back = bitey.high_bits(data, mut bit, if m.old { 9 } else { 8 })
+    let _ = bitey.high_bits(data, mut bit, if m.old { if m.channels == 1 { 5 } else { 3 } } else { m.channels })
+    let shared: [u64; 2] = [0; 2]
+    if m.old { for c in 0..m.channels { shared[c] = bitey.high_bits(data, mut bit, 4) } }
+    let rounds: u64 = if m.old { 2 } else { 1 }
+    let parts: [Mp3Part; 4] = [Mp3Part {}; 4]
+    for g in 0..rounds {
+        for c in 0..m.channels {
+            parts[g * 2 + c] = mp3_part(data, mut bit, m)?
+            parts[g * 2 + c].shared = shared[c]
+        }
+    }
+    let kept = r.held.len()
+    let whole = back <= kept
+    let from = kept - std.num.min(back, kept)
+    r.held.push_bytes(data[at + side..end])
+    let main = std.mem.take(mut r.held)
+    let spot = from * 8
+    for g in 0..rounds {
+        for c in 0..m.channels {
+            let p = parts[g * 2 + c]
+            let lines_at = c * 576
+            let stop = spot + p.size
+            if !whole || stop > main.len() * 8 {
+                if whole { fail .Broken("an mp3 block is malformed") }
+                for i in 0..576u64 { r.lines[lines_at + i] = 0.0 }
+                spot = stop
+                continue
+            }
+            let read_at = spot
+            let tilted = c == 1 && (b.joint & 1) != 0
+            mp3_factors(
+                main,
+                mut read_at,
+                m,
+                mut p,
+                tilted,
+                g == 1,
+                mut r.factors[c * 40..(c + 1) * 40],
+                mut r.limits[c * 40..(c + 1) * 40],
+            )
+            parts[g * 2 + c] = p
+            mp3_lines(main, mut read_at, stop, m, p, mut r.lines[lines_at..lines_at + 576])?
+            let bands = m.bands[if p.kind != 2 { 0u64 } else if p.mixed { 2u64 } else { 1u64 }]
+            mp3_gains(p, bands, r.factors[c * 40..(c + 1) * 40], mut r.lines[lines_at..lines_at + 576])
+            spot = stop
+        }
+        if m.channels == 2 && b.joint != 0 {
+            let p = parts[g * 2 + 1]
+            let bands = m.bands[if p.kind != 2 { 0u64 } else if p.mixed { 2u64 } else { 1u64 }]
+            mp3_stereo(m, b.joint, p, bands, r.factors[40..80], r.limits[40..80], mut r.lines)
+        }
+        for c in 0..m.channels {
+            let p = parts[g * 2 + c]
+            let bands = m.bands[if p.kind != 2 { 0u64 } else if p.mixed { 2u64 } else { 1u64 }]
+            mp3_waves(m, p, bands, mut r.lines[c * 576..(c + 1) * 576], mut r.scratch, mut r.tail[c * 576..(c + 1) * 576], mut r.slots)
+            for i in 0..18u64 {
+                let turn = (r.turn + 160 - i) & 15
+                mp3_synthesis(
+                    m,
+                    r.slots[i * 32..i * 32 + 32],
+                    turn,
+                    mut r.ring[c * 1024..(c + 1) * 1024],
+                    mut r.ready[c * 1152 + (g * 18 + i) * 32..c * 1152 + (g * 18 + i + 1) * 32],
+                )
+            }
+        }
+        r.turn = (r.turn + 160 - 18) & 15
+    }
+    if main.len() > 511 { main.drop_front(main.len() - 511) }
+    r.held = move main
+}
+
+priv fn mp3_seek(mut r: Mp3Reader, data: [u8], m: Mp3, frame: u64) -> u64 {
+    r.held = []
+    r.lines = Vec.filled(1152, 0.0f32)
+    r.scratch = Vec.filled(576, 0.0f32)
+    r.tail = Vec.filled(1152, 0.0f32)
+    r.slots = Vec.filled(576, 0.0f32)
+    r.ring = Vec.filled(2048, 0.0f32)
+    r.ready = Vec.filled(2304, 0.0f32)
+    r.factors = Vec.filled(80, 0u8)
+    r.limits = Vec.filled(80, 0u8)
+    r.turn = 0
+    let goal = std.num.min((frame + m.skip) / m.span, m.marks.len())
+    let start = goal - std.num.min(goal, 2)
+    let store: u64 = 0
+    while start > 0 && store < 511 {
+        start -= 1
+        store += m.marks[start + 1] - m.marks[start] - std.num.min(6 + mp3_side(m.old, m.channels), m.marks[start + 1] - m.marks[start])
+    }
+    r.index = goal
+    for i in start..std.num.min(goal, m.marks.len()) { if (try mp3_run(mut r, data, m, i)).is_err() { r.held.clear() } }
+    heard_start(goal, m.span, m.skip)
+}
+
+priv fn heard_start(index: u64, span: u64, skip: u64) -> u64 { std.num.max(index * span, skip) - skip }
+
+priv fn heard_part(index: u64, span: u64, skip: u64, frames: u64) -> (u64, u64) {
+    let from = std.num.clamp(skip, index * span, (index + 1) * span) - index * span
+    let to = std.num.clamp(skip + frames, index * span, (index + 1) * span) - index * span
+    (from, to)
+}
+
+priv fn mp3_next(mut r: Mp3Reader, data: [u8], m: Mp3, fold: Fold, mut out: Vec<f32>) -> u64 fails { Flaw } {
+    while r.index < m.marks.len() {
+        mp3_run(mut r, data, m, r.index)?
+        let (from, to) = heard_part(r.index, m.span, m.skip, m.frames)
+        r.index += 1
+        if to <= from { continue }
+        fold_lines(fold, r.ready, 1152, from, to, mut out)
+        return to - from
+    }
+    0
+}

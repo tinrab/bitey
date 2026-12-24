@@ -1,0 +1,169 @@
+namespace bitey.text
+
+priv const TAG_TRUETYPE: u64 = 0x00010000
+priv const TAG_APPLE: u64 = 0x74727565
+priv const TAG_OPENTYPE: u64 = 0x4F54544F
+priv const TAG_COLLECTION: u64 = 0x74746366
+priv const TAG_WOFF: u64 = 0x774F4646
+priv const TAG_WOFF2: u64 = 0x774F4632
+priv const FONT_MOST_FACES: u64 = 256
+
+@derive(Copy) pub struct FontTable { pub at: u64 = 0, pub size: u64 = 0 }
+
+fn font_u8(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+fn font_u16(d: [u8], at: u64) -> u64 { if at + 2 <= d.len() { std.bytes.load_u16_be(d, at).to_u64() } else { 0 } }
+fn font_u24(d: [u8], at: u64) -> u64 { font_u8(d, at) * 65536 + font_u16(d, at + 1) }
+fn font_u32(d: [u8], at: u64) -> u64 { if at + 4 <= d.len() { std.bytes.load_u32_be(d, at).to_u64() } else { 0 } }
+fn font_i8(d: [u8], at: u64) -> f32 {
+    let v = font_u8(d, at)
+    if v >= 128 { v.to_f32() - 256.0 } else { v.to_f32() }
+}
+fn font_i16(d: [u8], at: u64) -> f32 {
+    let v = font_u16(d, at)
+    if v >= 32768 { v.to_f32() - 65536.0 } else { v.to_f32() }
+}
+fn font_i32(d: [u8], at: u64) -> f64 {
+    let v = font_u32(d, at)
+    if v >= 2147483648 { v.to_f64() - 4294967296.0 } else { v.to_f64() }
+}
+fn font_f2(d: [u8], at: u64) -> f32 { font_i16(d, at) / 16384.0 }
+fn font_fixed(d: [u8], at: u64) -> f32 { (font_i32(d, at) / 65536.0).to_f32() }
+
+@inline
+priv fn font_search(d: [u8], list: u64, count: u64, stride: u64, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if font_u16(d, list + mid * stride) < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn font_search_wide(d: [u8], list: u64, count: u64, stride: u64, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if font_u32(d, list + mid * stride) < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn font_tag(name: str) -> u32 {
+    let tag: u32 = 0
+    for i in 0..4u64 { tag = tag * 256 + (if i < name.len() { name.byte(i).to_u32() } else { 32 }) }
+    tag
+}
+
+fn font_tag_name(tag: u32) -> str {
+    let out = ""
+    for shift in [24u32, 16, 8, 0] {
+        let c = (tag >> shift) & 255
+        if c > 32 && c < 127 { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn font_table(d: [u8], base: u64, name: str) -> FontTable fails { Error } {
+    let tag = font_tag(name)
+    for i in 0..font_u16(d, base + 4) {
+        let record = base + 12 + i * 16
+        if font_u32(d, record) != tag.to_u64() { continue }
+        let at = font_u32(d, record + 8)
+        let size = font_u32(d, record + 12)
+        if at + size > d.len() { fail .Broken { text: "a table reaches past the end of the file" } }
+        return FontTable { at, size }
+    }
+    FontTable {}
+}
+
+priv fn font_need(t: FontTable, size: u64, name: str) fails { Error } {
+    if t.at == 0 { fail .Broken { text: "the $name table is missing" } }
+    if t.size < size { fail .Broken { text: "the $name table is too short" } }
+}
+
+fn font_faces(d: [u8]) -> u32 {
+    if font_u32(d, 0) != TAG_COLLECTION { return 1 }
+    std.num.min(font_u32(d, 8), FONT_MOST_FACES).to_u32()
+}
+
+priv fn font_start(d: [u8], index: u32) -> u64 fails { Error } {
+    if index >= font_faces(d) { fail .Broken { text: "the file has no face $index" } }
+    if font_u32(d, 0) == TAG_COLLECTION { font_u32(d, 12 + index.to_u64() * 4) } else { 0 }
+}
+
+priv fn font_push_u16(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+priv fn font_push_u32(mut out: Vec<u8>, v: u64) {
+    font_push_u16(mut out, v >> 16)
+    font_push_u16(mut out, v & 65535)
+}
+
+priv struct FontPart { tag: u32, bytes: Vec<u8> }
+
+priv fn font_assemble(flavor: u64, parts: Vec<FontPart>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count = parts.len()
+    let power: u64 = 1
+    let log: u64 = 0
+    while power * 2 <= count {
+        power *= 2
+        log += 1
+    }
+    font_push_u32(mut out, flavor)
+    font_push_u16(mut out, count)
+    font_push_u16(mut out, power * 16)
+    font_push_u16(mut out, log)
+    font_push_u16(mut out, std.num.max(count, power) * 16 - power * 16)
+    let at = 12 + count * 16
+    for p in parts {
+        font_push_u32(mut out, p.tag.to_u64())
+        font_push_u32(mut out, 0)
+        font_push_u32(mut out, at)
+        font_push_u32(mut out, p.bytes.len())
+        at += (p.bytes.len() + 3) / 4 * 4
+    }
+    for p in parts {
+        out.append_copy(p.bytes)
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    out
+}
+
+priv const FONT_UNPACKED: u64 = 134_217_728
+
+fn font_unpack(move bytes: Vec<u8>) -> Vec<u8> fails { Error } {
+    let sign = font_u32(bytes, 0)
+    if sign == TAG_WOFF { return font_unwoff(bytes)? }
+    if sign == TAG_WOFF2 { return font_unwoff2(bytes)? }
+    bytes
+}
+
+priv fn font_unwoff(d: [u8]) -> Vec<u8> fails { Error } {
+    let count = font_u16(d, 12)
+    let parts: Vec<FontPart> = []
+    let total: u64 = 0
+    for i in 0..count {
+        let record = 44 + i * 20
+        let at = font_u32(d, record + 4)
+        let packed = font_u32(d, record + 8)
+        let size = font_u32(d, record + 12)
+        if record + 20 > d.len() || at + packed > d.len() { fail .Broken { text: "a table reaches past the end of the file" } }
+        total += size
+        if total > FONT_UNPACKED { fail .Broken { text: "the unpacked font is too large" } }
+        let from: [u8] = d[at..at + packed]
+        let bytes: Vec<u8> = if packed == size { from.to_vec() } else {
+            try {
+                std.compress.deflate.inflate_zlib(from, std.compress.deflate.Options { max_out: size })?
+            } catch {
+                _ => { fail .Broken { text: "a packed table is damaged" } }
+            }
+        }
+        if bytes.len() != size { fail .Broken { text: "a packed table has the wrong size" } }
+        parts.push(FontPart { tag: font_u32(d, record).to_u32(), bytes: move bytes })
+    }
+    font_assemble(font_u32(d, 4), parts)
+}

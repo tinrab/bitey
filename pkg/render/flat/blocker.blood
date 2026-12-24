@@ -1,0 +1,128 @@
+namespace bitey.render
+
+@derive(Default, std.Eq, std.Json, std.Show) pub struct Blocker {
+    pub points: Vec<bitey.Vec2> = []
+    pub starts: Vec<u32> = []
+    pub open: bool = false
+    pub lit: bool = false
+    pub rim: f32 = 0.0
+    pub layers: u32 = 0xFFFF_FFFF
+}
+
+@derive(Copy) pub struct BlockerRow {
+    pub first: u32 = 0
+    pub count: u32 = 0
+    pub open: bool = false
+    pub lit: bool = false
+    pub rim: f32 = 0.0
+    pub layers: u32 = 0
+    pub min: bitey.Vec2 = bitey.Vec2 {}
+    pub max: bitey.Vec2 = bitey.Vec2 {}
+}
+
+pub fn Blocker.new(points: [bitey.Vec2]) -> Blocker { Blocker { points: points.to_vec() } }
+
+pub fn Blocker.rect(width: f32, height: f32) -> Blocker {
+    let b = Blocker {}
+    b.add_rect(bitey.Rect { min: bitey.Vec2 { x: -0.5 * width, y: -0.5 * height }, max: bitey.Vec2 { x: 0.5 * width, y: 0.5 * height } })
+    b
+}
+
+pub fn Blocker.circle(radius: f32, corners: u32) -> Blocker {
+    let b = Blocker {}
+    let count = std.num.max(corners, 3)
+    for k in 0..count { b.points.push(bitey.Vec2.from_angle(k.to_f32() / count.to_f32() * std.f32.TAU).scaled(radius)) }
+    b
+}
+
+pub fn Blocker.line(points: [bitey.Vec2]) -> Blocker { Blocker { points: points.to_vec(), open: true } }
+
+pub fn Blocker.rects(rects: [bitey.Rect]) -> Blocker {
+    let b = Blocker {}
+    for r in rects { b.add_rect(r) }
+    b
+}
+
+pub fn Blocker.add(mut b: Blocker, points: [bitey.Vec2]) {
+    if b.points.len() > 0 { b.starts.push(b.points.len().to_u32()) }
+    for p in points { b.points.push(p) }
+}
+
+pub fn Blocker.add_rect(mut b: Blocker, r: bitey.Rect) {
+    b.add([r.min, bitey.Vec2 { x: r.max.x, y: r.min.y }, r.max, bitey.Vec2 { x: r.min.x, y: r.max.y }])
+}
+
+priv fn extract_flat_lights(mut frame: Frame, engine: bitey.engine.World, scene: World, t: f32) {
+    frame.flat_lights.clear()
+    frame.blockers.clear()
+    frame.blocker_points.clear()
+    let shadows = false
+    for i in scene.flat_lights.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(light) = scene.flat_lights.get(i) else { continue }
+        if frame.hidden.has(i) || !(light.intensity > 0.0) { continue }
+        let at = shown_at(engine, i, t)
+        let along = bitey.Vec2 { x: at.y.x, y: at.y.y }.normalized()
+        if along.length_squared() < 0.5 { along = bitey.Vec2 { y: 1.0 } }
+        let scale = at.max_scale()
+        shadows = shadows || light.shadows
+        frame.flat_lights.push(FlatLightRow {
+            kind: light.kind, color: bitey.Vec3 { x: light.color.r, y: light.color.g, z: light.color.b }.scaled(light.intensity)
+            at: bitey.Vec2 { x: at.at.x, y: at.at.y }, along, radius: std.num.max(light.radius * scale, 0.0001), core: light.core * scale
+            falloff: light.falloff, inner: light.inner, outer: light.outer, height: light.height * scale, slope: light.slope
+            shadows: light.shadows, soft: light.soft * scale, image: light.image, layers: frame.layers.viewer(
+                scene.mask_of(i, light.layers),
+            )
+        })
+    }
+    if !shadows { return }
+    for i in scene.blockers.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(blocker) = scene.blockers.get(i) else { continue }
+        if frame.hidden.has(i) || blocker.points.len() < 2 { continue }
+        let at = shown_at(engine, i, t)
+        let layers = frame.layers.word(scene, i, blocker.layers)
+        for part in 0..=blocker.starts.len() {
+            let from = if part == 0 { 0 } else { blocker.starts[part - 1].to_u64() }
+            let to = if part == blocker.starts.len() { blocker.points.len() } else { blocker.starts[part].to_u64() }
+            if to > blocker.points.len() || from + 2 > to { continue }
+            frame.push_blocker(blocker, blocker.points.view_of()[from..to], at, layers)
+        }
+    }
+}
+
+priv fn Frame.push_blocker(mut frame: Frame, blocker: Blocker, points: [bitey.Vec2], at: bitey.Affine3, layers: u32) {
+    let first = frame.blocker_points.len()
+    let area: f32 = 0.0
+    let min = bitey.Vec2 { x: std.f32.MAX, y: std.f32.MAX }
+    let max = bitey.Vec2 { x: -std.f32.MAX, y: -std.f32.MAX }
+    for p in points {
+        let q = at.point(bitey.Vec3 { x: p.x, y: p.y })
+        frame.blocker_points.push(bitey.Vec2 { x: q.x, y: q.y })
+        min = bitey.Vec2 { x: std.num.min(min.x, q.x), y: std.num.min(min.y, q.y) }
+        max = bitey.Vec2 { x: std.num.max(max.x, q.x), y: std.num.max(max.y, q.y) }
+    }
+    let count = points.len()
+    for k in 0..count {
+        let a = frame.blocker_points[first + k]
+        let b = frame.blocker_points[first + (k + 1) % count]
+        area += a.x * b.y - a.y * b.x
+    }
+    if area < 0.0 {
+        for k in 0..count / 2 {
+            let a = frame.blocker_points[first + k]
+            frame.blocker_points[first + k] = frame.blocker_points[first + count - 1 - k]
+            frame.blocker_points[first + count - 1 - k] = a
+        }
+    }
+    frame.blockers.push(
+        BlockerRow {
+            first: first.to_u32()
+            count: count.to_u32()
+            open: blocker.open
+            lit: blocker.lit
+            rim: blocker.rim
+            layers
+            min
+            max
+        },
+    )
+}

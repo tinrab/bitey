@@ -1,0 +1,228 @@
+namespace bitey.tools
+
+pub struct Edit { pub name: str, pub back: Vec<EditTurn>, pub forth: Vec<EditTurn>, priv key: str = "", priv at: u64 = 0 }
+pub enum EditTurn {
+    Set { entity: Option<bitey.Entity>, path: str, value: Option<str> }
+    Make { all: Vec<Kept> }
+    Drop { all: Vec<bitey.Entity> }
+    Paint { kind: str, id: u64, value: str }
+}
+
+priv const SAME_EDIT: u64 = 45
+
+priv fn renamed(text: str, names: [(bitey.Entity, bitey.Entity)]) -> str {
+    if !text.contains("\"#") { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if !(text.byte(i) == '"' && text.byte(i + 1) == '#') {
+            i += 1
+            continue
+        }
+        let end = i + 2
+        while end < text.len() && text.byte(end) != '"' { end += 1 }
+        if end >= text.len() { break }
+        let inner: str = text[i + 1..end].clone()
+        if bitey.Entity.parse(inner) is .Some(e) {
+            out.push(text[from..i])
+            out.push(std.json.encode<bitey.Entity>(renamed_entity(e, names)))
+            from = end + 1
+        }
+        i = end + 1
+    }
+    out.push(text[from..text.len()])
+    out
+}
+priv fn renamed_entity(e: bitey.Entity, names: [(bitey.Entity, bitey.Entity)]) -> bitey.Entity {
+    for (old, new) in names { if old == e { return new } }
+    e
+}
+priv fn renamed_turn(t: EditTurn, names: [(bitey.Entity, bitey.Entity)]) -> EditTurn {
+    match t {
+        .Set { entity, path, value } => {
+            let who: Option<bitey.Entity> = if entity is .Some(e) { .Some(renamed_entity(e, names)) } else { .None }
+            let text: Option<str> = if value is .Some(v) { .Some(renamed(v, names)) } else { .None }
+            .Set { entity: who, path: path.clone(), value: text }
+        }
+        .Drop { all } => .Drop { all: [renamed_entity(e, names) for e in all] }
+        .Make { all } => {
+            let next: Vec<Kept> = []
+            for k in all {
+                next.push(
+                    Kept {
+                        entity: renamed_entity(k.entity, names)
+                        group: k.group
+                        parts: [bitey.remote.Part { path: p.path.clone(), value: renamed(p.value, names) } for p in k.parts]
+                    },
+                )
+            }
+            .Make { all: move next }
+        }
+        .Paint { .. } => t.clone()
+    }
+}
+priv fn renamed_change(c: Edit, names: [(bitey.Entity, bitey.Entity)]) -> Edit {
+    Edit {
+        name: c.name.clone()
+        back: [renamed_turn(t, names) for t in c.back]
+        forth: [renamed_turn(t, names) for t in c.forth]
+        key: ""
+        at: 0
+    }
+}
+
+pub fn Workbench.push(mut b: Workbench, move c: Edit) {
+    b.undone.clear()
+    b.changes += 1
+    c.at = b.answers
+    if b.done.len() > 0 && c.key.len() > 0 {
+        let last = b.done.len() - 1
+        if b.done[last].key == c.key && b.answers - b.done[last].at <= SAME_EDIT {
+            b.done[last].forth = c.forth.clone()
+            b.done[last].at = b.answers
+            return
+        }
+    }
+    b.done.push(move c)
+    if b.done.len() > b.most { b.done.drop_front(b.done.len() - b.most) }
+}
+
+pub fn Workbench.turn<W: bitey.World + bitey.Saved>(
+    mut b: Workbench,
+    mut w: W,
+    mut assets: bitey.content.World,
+    turns: [EditTurn],
+    mut out: Findings,
+) -> Vec<(bitey.Entity, bitey.Entity)> {
+    let names: Vec<(bitey.Entity, bitey.Entity)> = []
+    let picked: Vec<bitey.Entity> = []
+    for raw in turns {
+        match renamed_turn(raw, names) {
+            .Set { entity, path, value } => {
+                let who: Option<bitey.remote.Who> = if entity is .Some(e) { .Some(.Exact(e)) } else { .None }
+                let text = value ?? "null"
+                if value.is_none() && entity is .Some(e) {
+                    if row_of(mut w, .Exact(e)) is .Some(row) { let _ = bitey.Saved.remove(mut w, path, row) }
+                } else if bench_write(mut w, b.leaves, who, path, text, true) is .Err(reason) { out.problems.push(reason.clone()) }
+                if entity is .Some(e) { if !picked.contains(e) { picked.push(e) } }
+            }
+            .Make { all } => {
+                let made = b.restore(mut w, all, mut out.problems)
+                for (old, new) in made { names.push((old, new)) }
+                if made.len() > 0 { picked.push(made[0].1) }
+            }
+            .Drop { all } => for e in all { if row_of(mut w, .Exact(e)) is .Some(row) { let _ = despawn_row(mut w, row) } }
+            .Paint { kind, id, value } => { let _ = asset_write(mut assets, kind, id, value) }
+        }
+    }
+    out.picked = .Some(move picked)
+    names
+}
+fn Workbench.rename(mut b: Workbench, names: [(bitey.Entity, bitey.Entity)]) {
+    if names.len() == 0 { return }
+    b.done = [renamed_change(c, names) for c in b.done]
+    b.undone = [renamed_change(c, names) for c in b.undone]
+}
+
+priv fn json_change(before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = after else { return after.clone() }
+    let .Object { keys: old, .. } = before else { return after.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if before.get_view(keys[i]) is .Some(was) {
+            if was.encode() != values[i].encode() { out.push(keys[i], json_change(was, values[i])) }
+        } else { out.push(keys[i], values[i].clone()) }
+    }
+    for i in 0..old.len() { if after.get_view(old[i]).is_none() { out.push(old[i], std.json.Value.Null) } }
+    (move out).finish()
+}
+pub fn Workbench.set<W: bitey.World + bitey.Saved>(
+    mut b: Workbench,
+    mut w: W,
+    mut assets: bitey.content.World,
+    entities: [bitey.Entity],
+    path: str,
+    value: Option<str>,
+    mut out: Findings,
+) {
+    let .Some(at) = b.leaf(path) else {
+        out.problems.push("there is no `$path`")
+        return
+    }
+    let leaf = b.leaves[at].clone()
+    if leaf.fixed {
+        out.problems.push("`$path` can only be read")
+        return
+    }
+    let tree = leaf.kind is .Tree | .Links
+    let text: Option<str> = .None
+    if value is .Some(given) {
+        let whole = if bitey.has_links(given) { assets.load_links(given, mut out.problems) } else { given.clone() }
+        if !tree && b.types.misfit(leaf.component, std.json.Value.parse(whole) ?? std.json.Value.Null) is .Some(reason) {
+            out.problems.push(reason.clone())
+            return
+        }
+        text = .Some(move whole)
+    }
+    let who: Vec<Option<bitey.Entity>> = if leaf.kind.per_entity() {
+        [Option.Some(e) for e in entities]
+    } else {
+        [Option<bitey.Entity>.None]
+    }
+    if who.len() == 0 { return }
+    let main = who.len() - 1
+    let (back, forth): (Vec<EditTurn>, Vec<EditTurn>) = ([], [])
+    let change: Option<std.json.Value> = .None
+    let verb = "Change"
+    let key = path.clone()
+    for k in 0..who.len() {
+        let one = who[main - k]
+        let row: u64 = 0
+        let place: Option<bitey.remote.Who> = .None
+        if one is .Some(e) {
+            let .Some(found) = row_of(mut w, .Exact(e)) else { continue }
+            row = found
+            place = .Some(.Exact(e))
+            key.push(" ${e.index}:${e.generation}")
+        }
+        let before = bench_read(mut w, leaf, row)
+        let next = text.clone()
+        if k == 0 {
+            if text is .Some(new) && before is .Some(old) && !tree {
+                change = .Some(
+                    json_change(std.json.Value.parse(old) ?? std.json.Value.Null, std.json.Value.parse(new) ?? std.json.Value.Null),
+                )
+            }
+        } else if change is .Some(part) {
+            let .Some(old) = before else { continue }
+            next = .Some(bitey.json_merged(std.json.Value.parse(old) ?? std.json.Value.Null, part).encode())
+        }
+        if next is .Some(new) {
+            if bench_write(mut w, b.leaves, place, path, new, true) is .Err(reason) {
+                if k == 0 {
+                    out.problems.push(reason.clone())
+                    return
+                }
+                continue
+            }
+        } else if !bitey.Saved.remove(mut w, path, row) { continue }
+        let after = bench_read(mut w, leaf, row)
+        if before == after { continue }
+        if before.is_none() && after.is_some() {
+            for more in bitey.add_needed(mut w, b.leaves, path, row) {
+                back.push(.Set { entity: one, path: more.clone(), value: .None })
+                forth.push(.Set { entity: one, path: more.clone(), value: bitey.Saved.read(w, more, row) })
+            }
+        }
+        if before.is_none() { verb = "Add" }
+        if after.is_none() { verb = "Remove" }
+        back.push(.Set { entity: one, path: path.clone(), value: before.clone() })
+        forth.push(.Set { entity: one, path: path.clone(), value: after.clone() })
+    }
+    if back.len() == 0 { return }
+    if !leaf.kind.per_entity() && !b.touched.contains(path) { b.touched.push(path.clone()) }
+    if verb != "Change" { key = "" }
+    let what = b.label_of(at)
+    b.push(Edit { name: "$verb $what", back: move back, forth: move forth, key: move key })
+}

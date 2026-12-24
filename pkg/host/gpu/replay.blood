@@ -1,0 +1,446 @@
+namespace bitey.host
+
+const REPLAY_PIPELINE: u32 = 0x8000_0000
+const REPLAY_VIEWPORT: u32 = 0x4000_0000
+const REPLAY_INDEX: u32 = 0x2000_0000
+
+@derive(Copy) priv struct Replay {
+    encoder: webgpu.CommandEncoder
+    render: Option<webgpu.RenderPassEncoder> = .None
+    compute: Option<webgpu.ComputePassEncoder> = .None
+    skipping: bool = false
+    bad: u32 = 0
+    set: u32 = 0
+    wanted: u32 = 0
+    told: bool = false
+    width: u32 = 0
+    height: u32 = 0
+}
+
+fn Rig.ready(mut r: Rig, mut p: Replay) -> bool {
+    if p.bad & (REPLAY_PIPELINE | REPLAY_VIEWPORT) != 0 || p.bad & 0xFF != 0 { return false }
+    let need = (1u32 << std.num.min(p.wanted, 8)) - 1
+    if p.set & need == need { return true }
+    if !p.told { r.note("a draw or dispatch needs ${p.wanted} groups and some are not set") }
+    p.told = true
+    false
+}
+fn Replay.flag(mut p: Replay, bit: u32, wrong: bool) { p.bad = if wrong { p.bad | bit } else { p.bad & (0xFFFF_FFFF ^ bit) } }
+fn Replay.outside(p: Replay) -> bool { p.render.is_none() && p.compute.is_none() }
+
+fn Rig.raw_buffer(mut r: Rig, id: bitey.gpu.BufferId, what: str) -> Option<webgpu.Buffer> {
+    if r.buffers.has(id) { return .Some(r.buffers.rows[id.index].raw) }
+    r.note("$what uses a stale buffer")
+    .None
+}
+
+fn Rig.begin_render(
+    mut r: Rig,
+    mut p: Replay,
+    label: str,
+    colors: Vec<bitey.gpu.Target>,
+    depth: Option<bitey.gpu.DepthTarget>,
+    mut s: bitey.host.c.Scratch,
+) needs { webgpu.Live } {
+    p.bad = REPLAY_PIPELINE | REPLAY_INDEX
+    p.width = 0
+    p.height = 0
+    let at: Vec<webgpu.RenderPassColorAttachment> = Vec.with_capacity(colors.len())
+    for t in colors {
+        if !r.textures.has(t.texture) {
+            r.note("pass $label draws into a stale texture")
+            p.skipping = true
+            return
+        }
+        let row = t.texture.index
+        let solid = r.textures.rows[row].shape == .D3
+        let key = GpuViewKey { shape: if solid { .D3 } else { .D2 }, mip: t.mip, layer: if solid { 0 } else { t.layer } }
+        let .Some(view_) = r.view(row, key) else {
+            p.skipping = true
+            return
+        }
+        p.width = std.num.max(r.textures.rows[row].width >> t.mip, 1)
+        p.height = std.num.max(r.textures.rows[row].height >> t.mip, 1)
+        let resolve_target = match t.resolve {
+            .Some(to) => {
+                let found: Option<webgpu.TextureView> = if r.textures.has(to) { r.view(to.index, GpuViewKey {}) } else { .None }
+                if found.is_none() { r.note("pass $label resolves into a stale texture") }
+                found ?? webgpu.TextureView.null()
+            }
+            .None => webgpu.TextureView.null()
+        }
+        let clear = t.clear ?? bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+        at.push(webgpu.RenderPassColorAttachment {
+            view_
+            depth_slice: if solid { t.layer } else { 0xFFFF_FFFF }
+            load_op: if t.clear.is_some() { webgpu.LoadOp.Clear } else { webgpu.LoadOp.Load }
+            resolve_target
+            store_op: if t.store { webgpu.StoreOp.Store } else { webgpu.StoreOp.Discard }
+            clear_value: webgpu.Color { r: clear.r.to_f64(), g: clear.g.to_f64(), b: clear.b.to_f64(), a: clear.a.to_f64() }
+        })
+    }
+    let depth_stencil_attachment = webgpu.RenderPassDepthStencilAttachment.At.null()
+    if depth is .Some(d) {
+        if !r.textures.has(d.texture) {
+            r.note("pass $label uses a stale depth texture")
+            p.skipping = true
+            return
+        }
+        let .Some(view_) = r.view(d.texture.index, GpuViewKey { layer: d.layer }) else {
+            p.skipping = true
+            return
+        }
+        if colors.len() == 0 {
+            p.width = r.textures.rows[d.texture.index].width
+            p.height = r.textures.rows[d.texture.index].height
+        }
+        depth_stencil_attachment = if d.read_only {
+            webgpu.RenderPassDepthStencilAttachment {
+                view_
+                depth_read_only: 1
+                stencil_read_only: if d.stencil { 1 } else { 0 }
+            }.put(mut s)
+        } else {
+            webgpu.RenderPassDepthStencilAttachment {
+                view_
+                depth_load_op: if d.clear.is_some() { webgpu.LoadOp.Clear } else { webgpu.LoadOp.Load }
+                depth_store_op: if d.store { webgpu.StoreOp.Store } else { webgpu.StoreOp.Discard }
+                depth_clear_value: d.clear ?? 0.0
+                stencil_load_op: if !d.stencil { webgpu.LoadOp.Undefined } else if d.clear_stencil.is_some() { webgpu.LoadOp.Clear } else {
+                    webgpu.LoadOp.Load
+                }
+                stencil_store_op: if !d.stencil { webgpu.StoreOp.Undefined } else if d.store { webgpu.StoreOp.Store } else {
+                    webgpu.StoreOp.Discard
+                }
+                stencil_clear_value: d.clear_stencil ?? 0
+            }.put(mut s)
+        }
+    }
+    let name = gpu_label(label, mut s)
+    p.render = webgpu.Api.command_encoder_begin_render_pass(p.encoder, webgpu.RenderPassDescriptor {
+        label: name
+        color_attachment_count: at.len()
+        color_attachments: webgpu.RenderPassColorAttachment.put_all(at, mut s)
+        depth_stencil_attachment
+    })
+    p.skipping = p.render.is_none()
+}
+
+fn Replay.end(mut p: Replay) needs { webgpu.Live } {
+    if p.render is .Some(pass) {
+        webgpu.Api.render_pass_encoder_end(pass)
+        webgpu.Api.render_pass_encoder_release(pass)
+    }
+    if p.compute is .Some(pass) {
+        webgpu.Api.compute_pass_encoder_end(pass)
+        webgpu.Api.compute_pass_encoder_release(pass)
+    }
+    p.render = .None
+    p.compute = .None
+    p.skipping = false
+    p.bad = 0
+    p.set = 0
+    p.wanted = 0
+    p.told = false
+}
+
+fn Rig.set_pipeline(mut r: Rig, mut p: Replay, id: bitey.gpu.PipelineId) needs { webgpu.Live } {
+    let known = r.pipelines.has(id)
+    if !known { r.note("a pass uses a stale pipeline") }
+    let done = false
+    if known {
+        r.settle(id.index)
+        match r.pipelines.rows[id.index] {
+            .Render { raw, groups } => if p.render is .Some(pass) {
+                webgpu.Api.render_pass_encoder_set_pipeline(pass, raw)
+                p.wanted = groups
+                done = true
+            }
+            .Compute { raw, groups } => if p.compute is .Some(pass) {
+                webgpu.Api.compute_pass_encoder_set_pipeline(pass, raw)
+                p.wanted = groups
+                done = true
+            }
+            .Making { .. } | .Refused => {
+                p.flag(REPLAY_PIPELINE, true)
+                return
+            }
+            .Shaders => {}
+        }
+        if !done { r.note("a pipeline of the wrong kind for its pass") }
+    }
+    p.flag(REPLAY_PIPELINE, !done)
+}
+
+fn Rig.set_group(mut r: Rig, mut p: Replay, index: u32, id: bitey.gpu.GroupId, offsets: [u32]) needs { webgpu.Live } {
+    if index > 7 {
+        r.note("group index $index is too high")
+        return
+    }
+    let known = r.groups.has(id)
+    p.flag(1u32 << index, !known)
+    if !known {
+        r.note("a pass uses a stale group at $index")
+        return
+    }
+    p.set = p.set | (1u32 << index)
+    let raw = r.groups.rows[id.index]
+    if p.render is .Some(pass) {
+        webgpu.Api.render_pass_encoder_set_bind_group(pass, index, .Some(raw), std.ffi.CSize.from_u64(offsets.len()), offsets)
+    }
+    if p.compute is .Some(pass) {
+        webgpu.Api.compute_pass_encoder_set_bind_group(pass, index, .Some(raw), std.ffi.CSize.from_u64(offsets.len()), offsets)
+    }
+}
+
+fn Rig.transfer(mut r: Rig, p: Replay, c: bitey.gpu.Command) needs { webgpu.Live } {
+    if !p.outside() {
+        r.note("a copy inside a pass")
+        return
+    }
+    match c {
+        .CopyBuffer { from, from_offset, to, to_offset, size } => {
+            let .Some(a) = r.raw_buffer(from, "a copy") else { return }
+            let .Some(b) = r.raw_buffer(to, "a copy") else { return }
+            if size > 0 { webgpu.Api.command_encoder_copy_buffer_to_buffer(p.encoder, a, from_offset, b, to_offset, size) }
+        }
+        .CopyTexture { from, to, width, height } => {
+            if !r.textures.has(from) || !r.textures.has(to) {
+                r.note("a copy uses a stale texture")
+                return
+            }
+            webgpu.Api.command_encoder_copy_texture_to_texture(
+                p.encoder
+                webgpu.TexelCopyTextureInfo { texture: r.textures.rows[from.index].raw, aspect: webgpu.TextureAspect.All }
+                webgpu.TexelCopyTextureInfo { texture: r.textures.rows[to.index].raw, aspect: webgpu.TextureAspect.All }
+                webgpu.Extent3D { width, height, depth_or_array_layers: 1 }
+            )
+        }
+        .ClearBuffer { id, offset, size } => {
+            let .Some(raw) = r.raw_buffer(id, "a clear") else { return }
+            webgpu.Api.command_encoder_clear_buffer(p.encoder, raw, offset, if size == 0 { 0xFFFF_FFFF_FFFF_FFFF } else { size })
+        }
+        .ClearTexture { id } => {
+            if !r.textures.has(id) {
+                r.note("a clear uses a stale texture")
+                return
+            }
+            if !r.clears {
+                r.note("this device can't clear a texture with a command")
+                return
+            }
+            webgpu.Api.command_encoder_clear_texture(
+                p.encoder,
+                r.textures.rows[id.index].raw,
+                webgpu.ImageSubresourceRange {
+                    aspect: webgpu.TextureAspect.All
+                    mip_level_count: 0xFFFF_FFFF
+                    array_layer_count: 0xFFFF_FFFF
+                },
+            )
+        }
+        _ => {}
+    }
+}
+
+fn Rig.draw(mut r: Rig, mut p: Replay, pass: webgpu.RenderPassEncoder, c: bitey.gpu.Command) needs { webgpu.Live } {
+    if !r.ready(mut p) { return }
+    match c {
+        .Draw { vertices, instances, first_vertex, first_instance } => webgpu.Api.render_pass_encoder_draw(
+            pass,
+            vertices,
+            instances,
+            first_vertex,
+            first_instance,
+        )
+        .DrawMeshTasks { .. } | .DrawMeshTasksIndirect { .. } | .DrawMeshTasksIndirectCount { .. } => r.draw_meshes(pass, c)
+        _ => {
+            if p.bad & REPLAY_INDEX != 0 {
+                r.note("an indexed draw without an index buffer")
+                return
+            }
+            match c {
+                .DrawIndexed {
+                    indices
+                    instances
+                    first_index
+                    base_vertex
+                    first_instance
+                } => webgpu.Api.render_pass_encoder_draw_indexed(
+                    pass,
+                    indices,
+                    instances,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                )
+                .DrawIndexedIndirect { id, offset, count } => {
+                    let .Some(raw) = r.raw_buffer(id, "an indirect draw") else { return }
+                    r.draw_many(pass, raw, offset, count)
+                }
+                .DrawIndexedIndirectCount { id, offset, count_id, count_offset, most } => {
+                    let .Some(raw) = r.raw_buffer(id, "an indirect draw") else { return }
+                    let .Some(count) = r.raw_buffer(count_id, "an indirect draw") else { return }
+                    if most == 0 { return }
+                    if r.limits.indirect_count {
+                        webgpu.Api.render_pass_encoder_multi_draw_indexed_indirect_count(pass, raw, offset, count, count_offset, most)
+                    } else {
+                        r.draw_many(pass, raw, offset, most)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn Rig.draw_many(r: Rig, pass: webgpu.RenderPassEncoder, raw: webgpu.Buffer, offset: u64, count: u32) needs { webgpu.Live } {
+    if count == 0 { return }
+    if r.options.level == .Full {
+        webgpu.Api.render_pass_encoder_multi_draw_indexed_indirect(pass, raw, offset, count)
+        return
+    }
+    for k in 0..count.to_u64() { webgpu.Api.render_pass_encoder_draw_indexed_indirect(pass, raw, offset + k * DRAW_BYTES) }
+}
+
+fn Rig.draw_meshes(mut r: Rig, pass: webgpu.RenderPassEncoder, c: bitey.gpu.Command) needs { webgpu.Live } {
+    if !r.limits.mesh_shaders {
+        r.note("a draw of mesh shaders, which this device can't do")
+        return
+    }
+    match c {
+        .DrawMeshTasks { x, y, z } => webgpu.Extension.render_pass_encoder_draw_mesh_tasks(pass, x, y, z)
+        .DrawMeshTasksIndirect { id, offset, count } => {
+            let .Some(raw) = r.raw_buffer(id, "an indirect draw") else { return }
+            if count > 0 { webgpu.Extension.render_pass_encoder_draw_mesh_tasks_indirect(pass, raw, offset, count) }
+        }
+        .DrawMeshTasksIndirectCount { id, offset, count_id, count_offset, most } => {
+            let .Some(raw) = r.raw_buffer(id, "an indirect draw") else { return }
+            let .Some(count) = r.raw_buffer(count_id, "an indirect draw") else { return }
+            if most == 0 { return }
+            if r.limits.indirect_count {
+                webgpu.Extension.render_pass_encoder_draw_mesh_tasks_indirect_count(pass, raw, offset, count, count_offset, most)
+            } else {
+                webgpu.Extension.render_pass_encoder_draw_mesh_tasks_indirect(pass, raw, offset, most)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn Rig.replay(mut r: Rig, mut p: Replay, c: bitey.gpu.Command, mut s: bitey.host.c.Scratch) needs { webgpu.Live } {
+    match c {
+        .BeginRender { label, colors, depth } => {
+            if !p.outside() {
+                r.note("pass $label begins inside a pass")
+                p.end()
+            }
+            s.rewind(0)
+            r.begin_render(mut p, label, colors, depth, mut s)
+        }
+        .BeginCompute { label } => {
+            if !p.outside() {
+                r.note("pass $label begins inside a pass")
+                p.end()
+            }
+            s.rewind(0)
+            p.bad = REPLAY_PIPELINE
+            let name = gpu_label(label, mut s)
+            p.compute = webgpu.Api.command_encoder_begin_compute_pass(p.encoder, .Some(webgpu.ComputePassDescriptor { label: name }))
+            p.skipping = p.compute.is_none()
+        }
+        .EndRender | .EndCompute => p.end()
+        .CopyBuffer { .. } | .CopyTexture { .. } | .ClearBuffer { .. } | .ClearTexture { .. } => r.transfer(p, c)
+        .BuildRayMesh { .. } | .BuildScene { .. } => r.build(p, c)
+        .Timestamp { index } => r.stamp(p, index)
+        _ => {
+            if p.skipping { return }
+            if p.outside() {
+                r.note("a draw or dispatch outside a pass")
+                return
+            }
+            r.inside(mut p, c)
+        }
+    }
+}
+
+fn Rig.inside(mut r: Rig, mut p: Replay, c: bitey.gpu.Command) needs { webgpu.Live } {
+    match c {
+        .SetPipeline { id } => r.set_pipeline(mut p, id)
+        .SetGroup { index, id } => r.set_group(mut p, index, id, [])
+        .SetGroupAt { index, id, offset } => r.set_group(mut p, index, id, [offset])
+        .SetIndex { id } => {
+            let .Some(pass) = p.render else { return }
+            let found = r.raw_buffer(id, "a pass")
+            p.flag(REPLAY_INDEX, found.is_none())
+            if found is .Some(raw) {
+                webgpu.Api.render_pass_encoder_set_index_buffer(pass, raw, webgpu.IndexFormat.Uint32, 0, 0xFFFF_FFFF_FFFF_FFFF)
+            }
+        }
+        .SetViewport { x, y, width, height } => {
+            let .Some(pass) = p.render else { return }
+            let empty = !(width > 0.0 && height > 0.0)
+            p.flag(REPLAY_VIEWPORT, empty)
+            if !empty { webgpu.Api.render_pass_encoder_set_viewport(pass, x, y, width, height, 0.0, 1.0) }
+        }
+        .SetStencil { value } => {
+            let .Some(pass) = p.render else { return }
+            webgpu.Api.render_pass_encoder_set_stencil_reference(pass, value)
+        }
+        .SetScissor { x, y, width, height } => {
+            let .Some(pass) = p.render else { return }
+            let left = std.num.min(x, p.width)
+            let top = std.num.min(y, p.height)
+            webgpu.Api.render_pass_encoder_set_scissor_rect(
+                pass,
+                left,
+                top,
+                std.num.min(width, p.width - left),
+                std.num.min(height, p.height - top),
+            )
+        }
+        .Dispatch { x, y, z } => {
+            let .Some(pass) = p.compute else { return }
+            if r.ready(mut p) { webgpu.Api.compute_pass_encoder_dispatch_workgroups(pass, x, y, z) }
+        }
+        .DispatchIndirect { id, offset } => {
+            let .Some(pass) = p.compute else { return }
+            let .Some(raw) = r.raw_buffer(id, "an indirect dispatch") else { return }
+            if r.ready(mut p) { webgpu.Api.compute_pass_encoder_dispatch_workgroups_indirect(pass, raw, offset) }
+        }
+        _ => {
+            let .Some(pass) = p.render else {
+                r.note("a draw inside a compute pass")
+                return
+            }
+            r.draw(mut p, pass, c)
+        }
+    }
+}
+
+fn Rig.finish(mut r: Rig, encoder: webgpu.CommandEncoder, before: u32) needs { webgpu.Live } {
+    let made = webgpu.Api.command_encoder_finish(encoder, .None)
+    webgpu.Api.command_encoder_release(encoder)
+    let .Some(commands) = made else { return }
+    if r.errors.head().count == before { webgpu.Api.queue_submit(r.queue, std.ffi.CSize.from_u64(1), [commands]) }
+    webgpu.Api.command_buffer_release(commands)
+}
+
+fn Rig.submit(mut r: Rig, commands: [bitey.gpu.Command]) needs { webgpu.Live } {
+    if !r.open || r.lost() || r.options.only_shaders || commands.len() == 0 { return }
+    let .Some(encoder) = webgpu.Api.device_create_command_encoder(r.device, .None) else { return }
+    let s = bitey.host.c.Scratch.new(8192)
+    defer bitey.host.c.Scratch.drop(move s)
+    let before = r.errors.head().count
+    let p = Replay { encoder }
+    for c in commands { r.replay(mut p, c, mut s) }
+    if !p.outside() {
+        r.note("a pass was not ended")
+        p.end()
+    }
+    r.resolve_clock(encoder)
+    r.finish(encoder, before)
+    r.read_clock()
+    if r.errors.head().count == before { r.shrink() } else { r.built.clear() }
+    let _ = webgpu.Api.device_poll(r.device, 0, .None)
+}

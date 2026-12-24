@@ -1,0 +1,226 @@
+namespace bitey.tools
+
+pub struct TracyOptions {
+    pub port: u16 = 8086
+    pub program: str = "bitey"
+    pub about: str = ""
+}
+@derive(Copy) priv struct Held { pool: u64, key: u64, bytes: u64 }
+priv struct Names { texts: Vec<str> = [], places: Map<str, u64> = Map.new() }
+pub linear struct Tracy {
+    pub port: u16
+    pub options: TracyOptions
+    priv listener: Option<std.os.Fd>
+    priv viewer: Option<std.os.Fd>
+    priv watched: bool
+    priv leaving: bool
+    priv heard: std.bytes.Bytes
+    priv items: std.bytes.Bytes
+    priv cuts: Vec<u64>
+    priv said: std.bytes.Bytes
+    priv sent: u64
+    priv names: Names
+    priv tracks: Names
+    priv held: Map<(u64, u64), u64>
+    priv open: Vec<bool>
+    priv context: u64
+    priv last: u64
+    priv last_memory: u64
+    priv began: u64
+    priv frames: u64
+    priv logged: u64
+}
+
+pub const TRACY_PROTOCOL: u32 = 76
+priv const SHIBBOLETH: str = "TracyPrf"
+priv const BLOCK_BYTES: u64 = 196_608
+priv const MOST_BEHIND: u64 = 67_108_864
+priv const LONGEST_TEXT: u64 = 60_000
+priv const QUERY_BYTES: u64 = 13
+priv const HELLO_BYTES: u64 = 12
+priv const FAREWELL_TRIES: u64 = 200
+priv const MAIN_TRACK: u64 = 0
+
+fn Names.id(mut n: Names, text: str) -> u64 {
+    if n.places.lookup(text) is .Some(at) { return at }
+    let at = n.texts.len()
+    n.texts.push(text.clone())
+    n.places.insert(text.clone(), at)
+    at
+}
+
+pub fn Tracy.off() -> Tracy { tracy_new(.None, 0, TracyOptions {}, 0) }
+priv fn tracy_new(move listener: Option<std.os.Fd>, port: u16, options: TracyOptions, began: u64) -> Tracy {
+    let names = Names {}
+    let _ = names.id(options.program)
+    let tracks = Names {}
+    let _ = tracks.id("game")
+    Tracy {
+        port, options: options.clone(), listener: move listener, viewer: .None, watched: false, leaving: false
+        heard: std.bytes.Bytes.new(), items: std.bytes.Bytes.new(), cuts: [], said: std.bytes.Bytes.new(), sent: 0
+        names: move names, tracks: move tracks, held: Map.new(), open: [], context: std.u64.MAX, last: 0, last_memory: 0, began, frames: 0, logged: 0
+    }
+}
+pub fn Tracy.open(options: TracyOptions) -> Tracy needs { std.sys.Net, std.sys.Clock } fails { ListenError } {
+    let listener = listen_locally(options.port, 2)?
+    let Listener { socket, port } = move listener
+    tracy_new(.Some(move socket), port, options, std.sys.Clock.now())
+}
+pub fn Tracy.is_on(t: Tracy) -> bool { t.listener is .Some(_) }
+pub fn Tracy.is_watched(t: Tracy) -> bool { t.watched }
+
+pub fn Tracy.begin(mut t: Tracy, name: str) needs { std.sys.Clock } {
+    t.open.push(t.watched)
+    if !t.watched { return }
+    let place = t.names.id(name)
+    tracy_track(mut t, MAIN_TRACK)
+    tracy_zone_starts(mut t, place, std.sys.Clock.now())
+}
+pub fn Tracy.end(mut t: Tracy) needs { std.sys.Clock } {
+    let told = t.open.pop() catch { NotFound => return }
+    if !told { return }
+    tracy_track(mut t, MAIN_TRACK)
+    tracy_zone_ends(mut t, std.sys.Clock.now())
+}
+pub fn Tracy.zone(mut t: Tracy, name: str, work: () -> () from { work }) needs { std.sys.Clock } {
+    t.begin(name)
+    work()
+    t.end()
+}
+pub fn Tracy.span(mut t: Tracy, track: str, name: str, start: u64, end: u64) {
+    if !t.watched || start < t.began || end < start { return }
+    let line = t.tracks.id(track)
+    let place = t.names.id(name)
+    if line == MAIN_TRACK { return }
+    tracy_track(mut t, line)
+    tracy_zone_starts(mut t, place, start)
+    tracy_zone_ends(mut t, end)
+    t.context = std.u64.MAX
+}
+pub fn Tracy.frame(mut t: Tracy) needs { std.sys.Clock } {
+    t.frames += 1
+    if !t.watched { return }
+    t.items.push_byte(70)
+    t.items.push_u64_le(std.sys.Clock.now())
+    t.items.push_u64_le(0)
+    tracy_cut(mut t)
+}
+pub fn Tracy.plot(mut t: Tracy, name: str, value: f64) needs { std.sys.Clock } {
+    if !t.watched || !value.is_finite() { return }
+    let id = tracy_text_id(t.names.id(name))
+    tracy_track(mut t, MAIN_TRACK)
+    t.items.push_byte(47)
+    t.items.push_u64_le(id)
+    tracy_time(mut t, std.sys.Clock.now())
+    t.items.push_u64_le(value.to_bits())
+    tracy_cut(mut t)
+}
+pub fn Tracy.numbers(mut t: Tracy, diagnostics: bitey.Diagnostics) needs { std.sys.Clock } {
+    if !t.watched { return }
+    for i in 0..diagnostics.series.len() {
+        if diagnostics.series[i].total > 0 { t.plot(diagnostics.series[i].name, diagnostics.series[i].last()) }
+    }
+}
+pub fn Tracy.memory(mut t: Tracy, name: str, bytes: u64) needs { std.sys.Clock } {
+    if !t.watched { return }
+    let id = tracy_text_id(t.names.id(name))
+    t.items.push_byte(93)
+    t.items.push_u64_le(id)
+    t.items.push_byte(1)
+    t.items.push_byte(1)
+    t.items.push_byte(1)
+    t.items.push_u32_le(0)
+    tracy_cut(mut t)
+    t.plot(name, bytes.to_f64())
+}
+pub fn Tracy.hold(mut t: Tracy, pool: str, key: u64, bytes: u64) needs { std.sys.Clock } {
+    if !t.is_on() { return }
+    t.release(pool, key)
+    let at = t.names.id(pool)
+    t.held.insert((at, key), bytes)
+    if t.watched { tracy_holds(mut t, at, key, bytes, std.sys.Clock.now()) }
+}
+pub fn Tracy.release(mut t: Tracy, pool: str, key: u64) needs { std.sys.Clock } {
+    if !t.is_on() { return }
+    let at = t.names.id(pool)
+    if t.held.remove((at, key)) is .None { return }
+    if !t.watched { return }
+    tracy_pool(mut t, at)
+    t.items.push_byte(28)
+    tracy_serial_time(mut t, std.sys.Clock.now())
+    t.items.push_u32_le(tracy_track_id(MAIN_TRACK))
+    t.items.push_u64_le(tracy_place(key))
+    tracy_cut(mut t)
+}
+pub fn Tracy.message(mut t: Tracy, text: str, color: u32) needs { std.sys.Clock } {
+    if !t.watched { return }
+    let shown = text[0..text.floor_char_boundary(std.num.min(text.len(), LONGEST_TEXT))]
+    tracy_track(mut t, MAIN_TRACK)
+    t.items.push_byte(99)
+    t.items.push_u16_le(shown.len().to_u16())
+    t.items.push_str(shown)
+    t.items.push_byte(3)
+    t.items.push_u64_le(std.sys.Clock.now())
+    t.items.push_u24_le(color & 0xFF_FFFF)
+    tracy_cut(mut t)
+}
+pub fn Tracy.logs(mut t: Tracy, logs: bitey.Logs) needs { std.sys.Clock } {
+    let end = logs.dropped + logs.lines.len()
+    if t.watched {
+        for at in std.num.max(t.logged, logs.dropped)..end {
+            let line = logs.lines[at - logs.dropped].clone()
+            let color: u32 = match line.level { .Error => 0x50_50F0, .Warn => 0x40_B0F0, .Info => 0xE0_E4E8, _ => 0x98_A0A8 }
+            t.message(line.shown(), color)
+        }
+    }
+    t.logged = end
+}
+
+priv fn tracy_text_id(at: u64) -> u64 { (at + 1) * 16 }
+priv fn tracy_track_id(at: u64) -> u32 { at.to_u32() + 1 }
+priv fn tracy_place(key: u64) -> u64 { key.wrapping_add(1) & 0x0FFF_FFFF_FFFF }
+priv fn tracy_cut(mut t: Tracy) {
+    let from = if t.cuts.len() > 0 { t.cuts[t.cuts.len() - 1] } else { 0 }
+    let end = t.items.len()
+    if end - from < BLOCK_BYTES { return }
+    t.cuts.push(end)
+}
+priv fn tracy_track(mut t: Tracy, track: u64) {
+    if t.context == track { return }
+    t.context = track
+    t.last = 0
+    t.items.push_byte(62)
+    t.items.push_u32_le(tracy_track_id(track))
+}
+priv fn tracy_time(mut t: Tracy, now: u64) {
+    t.items.push_u64_le(now.wrapping_sub(t.last))
+    t.last = now
+}
+priv fn tracy_serial_time(mut t: Tracy, now: u64) {
+    t.items.push_u64_le(now.wrapping_sub(t.last_memory))
+    t.last_memory = now
+}
+priv fn tracy_zone_starts(mut t: Tracy, place: u64, now: u64) {
+    t.items.push_byte(15)
+    tracy_time(mut t, now)
+    t.items.push_u64_le(tracy_text_id(place))
+}
+priv fn tracy_zone_ends(mut t: Tracy, now: u64) {
+    t.items.push_byte(17)
+    tracy_time(mut t, now)
+    tracy_cut(mut t)
+}
+priv fn tracy_pool(mut t: Tracy, pool: u64) {
+    t.items.push_byte(101)
+    t.items.push_u64_le(tracy_text_id(pool))
+}
+priv fn tracy_holds(mut t: Tracy, pool: u64, key: u64, bytes: u64, now: u64) {
+    tracy_pool(mut t, pool)
+    t.items.push_byte(26)
+    tracy_serial_time(mut t, now)
+    t.items.push_u32_le(tracy_track_id(MAIN_TRACK))
+    t.items.push_u64_le(tracy_place(key))
+    t.items.push_u32_le((bytes & 0xFFFF_FFFF).to_u32())
+    t.items.push_u16_le(((bytes >> 32) & 0xFFFF).to_u16())
+    tracy_cut(mut t)
+}

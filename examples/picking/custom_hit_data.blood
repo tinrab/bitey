@@ -1,0 +1,99 @@
+namespace picking.custom_hit_data
+
+pub struct Strike {
+    pub hit: bitey.Hit
+    pub corners: [bitey.Vec3; 3]
+    pub angle: f32
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub targets: bitey.Column<bool>
+    pub strike: Option<Strike> = .None
+    pub hover: bitey.Hover
+}
+
+fn strike(
+    engine: bitey.engine.World,
+    scene: bitey.render.World,
+    assets: bitey.content.World,
+    hit: bitey.Hit,
+    ray: bitey.Ray,
+) -> Option<Strike> {
+    let .Some(shown) = scene.meshes.get(hit.entity) else { return .None }
+    let .Some(mesh) = assets.meshes.get(shown.mesh) else { return .None }
+    let .Some(global) = engine.globals.get(hit.entity) else { return .None }
+    let corners = [bitey.Vec3 {}; 3]
+    for k in 0u64..3 { corners[k] = global.affine.point(mesh.position(mesh.indices[hit.part * 3 + k].to_u64())) }
+    .Some(Strike { hit, corners, angle: ray.direction.neg().angle_to(hit.normal) })
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(24.0, 1))
+        let gray = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x39424E), roughness: 0.6 })
+        let _ = w.spawn_mesh(ground, gray, bitey.Transform.new(0.0, 0.0, 0.0))
+        let colors: [u32; 3] = [0xD9594C, 0x62A87C, 0x4C86C6]
+        for k in 0u64..3 {
+            let mesh = if k == 0 {
+                bitey.content.Mesh.cube(1.7)
+            } else if k == 1 {
+                bitey.content.Mesh.ico_sphere(1.1, 1)
+            } else {
+                bitey.content.Mesh.cylinder(0.9, 1.9, 12)
+            }
+            mesh.split_faces()
+            mesh.compute_flat_normals()
+            let shape = s.assets.meshes.add(move mesh)
+            let paint = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(colors[k]), roughness: 0.6 })
+            let at = bitey.Transform.new(k.to_f32() * 2.8 - 2.8, 1.15, 0.0).with_rotation(bitey.Quat.from_rotation_y(0.5))
+            let i = w.spawn_mesh(shape, paint, at)
+            w.targets.insert(i, true)
+        }
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        show.glide(
+            frame,
+            [
+                show.stop(0, show.spot(s.options, bitey.Vec3 { x: -2.8, y: 1.2, z: 0.9 }), false),
+                show.stop(40, show.spot(s.options, bitey.Vec3 { x: 0.3, y: 1.6, z: 0.9 }), false),
+            ],
+        )
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        s.point(mut w.hover, mut w.engine, w.scene)
+        w.strike = .None
+        if w.hover.pointer(.Mouse) is .Some(p) {
+            if p.hits.len() > 0 && p.rays.len() > 0 { w.strike = strike(w.engine, w.scene, s.assets, p.hits[0], p.rays[0].ray) }
+        }
+        let .Some(found) = w.strike else { return }
+        if !w.targets.has(found.hit.entity) { return }
+        let lift = found.hit.normal.scaled(0.02)
+        let edge = [found.corners[0].add(lift), found.corners[1].add(lift), found.corners[2].add(lift)]
+        w.scene.lines.ring(edge, bitey.Color.hex(0xFFD166))
+        for k in 0u64..3 { w.scene.lines.line(found.hit.at.add(lift), edge[k], bitey.Color.hex(0xFFD166)) }
+        w.scene.lines.arrow(found.hit.at, found.hit.at.add(found.hit.normal), bitey.Color.WHITE)
+        for l in mut w.scene.lines.all { l.width = 3.0 }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let .Some(found) = w.strike else { return }
+        if !w.targets.has(found.hit.entity) { return }
+        let view = s.view(w.engine, w.scene)
+        let weights = found.hit.weights.to_array()
+        for k in 0u64..3 { s.ui.world_text(10 + k, view, found.corners[k], bitey.ui.decimal_text(weights[k], 2)) }
+        s.note("triangle ${found.hit.part}, struck at ${bitey.degrees(found.angle).round().to_i32()} degrees")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let view = show.View.Solid { eye: bitey.Vec3 { x: 0.0, y: 2.8, z: 5.8 }, target: bitey.Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    show.run<World>(
+        show.Options {
+            view
+            pointer: true
+            help: "Point at a shape to see the triangle, its corner weights, and the angle"
+            ..show.solid("Hit data of the game's own")
+        },
+    )
+}

@@ -1,0 +1,121 @@
+namespace picking.dragdrop_picking
+
+@derive(Copy, Default) pub struct Piece { pub kind: u32 = 0, pub home: bitey.Vec3 = bitey.Vec3 {}, pub placed: bool = false }
+@derive(Copy, Default) pub struct Hole { pub kind: u32 = 0, pub full: bool = false }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub pieces: bitey.Column<Piece>
+    pub holes: bitey.Column<Hole>
+    pub hover: bitey.Hover
+}
+
+const COLORS: [u32; 5] = [0xE4572E, 0xF3A712, 0x5FB36A, 0x3A86C8, 0xA173C9]
+const ORDER: [u32; 5] = [3, 0, 4, 1, 2]
+
+fn piece_place(k: u64) -> bitey.Vec3 { bitey.Vec3 { x: k.to_f32() * 210.0 - 420.0, y: 170.0, z: 0.0 } }
+fn hole_place(k: u64) -> bitey.Vec3 { bitey.Vec3 { x: k.to_f32() * 210.0 - 420.0, y: -130.0, z: 0.0 } }
+
+fn World.fits(w: World, piece: u64, hole: u64) -> bool {
+    let .Some(p) = w.pieces.get(piece) else { return false }
+    let .Some(h) = w.holes.get(hole) else { return false }
+    p.kind == h.kind && !h.full
+}
+
+fn World.is_loose(w: World, i: u64) -> bool { match w.pieces.get(i) { .Some(p) => !p.placed, .None => false } }
+
+fn World.drop_on(mut w: World, piece: u64, hole: u64) {
+    if !w.fits(piece, hole) { return }
+    let .Some(to) = w.engine.transforms.get(hole) else { return }
+    let home = to.translation
+    w.pieces.edit(piece) { mut p =>
+        p.home = home
+        p.placed = true
+    }
+    w.holes.edit(hole) { mut h => h.full = true }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let atlas = try { picking.kit.sheet()? } catch { e => {
+            s.ui.toast(e.message(), .Danger)
+            return
+        } }
+        let frames = atlas.frames(bitey.Handle {})
+        let parts = [bitey.render.frame_sprite(frames, k, 1.0) for k in 0u32..picking.kit.PIECES]
+        let image = s.assets.images.add((move atlas).finish())
+        let shelf = w.spawn_sprite(
+            bitey.render.Sprite { size: bitey.Vec2 { x: 1090.0, y: 210.0 }, color: bitey.Color.hex(0x262C36) },
+            bitey.Transform.new(0.0, -130.0, 0.0),
+        )
+        w.scene.pointing.insert(shelf, bitey.render.Pointing.ignored())
+        for k in 0u64..5 {
+            let kind = ORDER[k]
+            let hole = parts[kind.to_u64()].clone()
+            hole.image = image
+            hole.size = bitey.Vec2.splat(172.0)
+            hole.order = 1.0
+            let i = w.spawn_sprite(hole, bitey.Transform.from_translation(hole_place(k)))
+            w.holes.insert(i, Hole { kind })
+            let piece = parts[k].clone()
+            piece.image = image
+            piece.size = bitey.Vec2.splat(160.0)
+            piece.color = bitey.Color.hex(COLORS[k])
+            let j = w.spawn_sprite(piece, bitey.Transform.from_translation(piece_place(k)))
+            w.pieces.insert(j, Piece { kind: k.to_u32(), home: piece_place(k) })
+            w.scene.pointing.insert(j, bitey.render.Pointing { cursor: .Some(.Hand), held_cursor: .Some(.Move) })
+        }
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let o = s.options.clone()
+        show.glide(frame, [
+            show.stop(0, show.spot(o, piece_place(0)), true), show.stop(14, show.spot(o, hole_place(1)), false)
+            show.stop(22, show.spot(o, piece_place(3)), true), show.stop(38, show.spot(o, hole_place(0)), false)
+            show.stop(46, show.spot(o, piece_place(1)), true), show.stop(
+                58,
+                show.spot(o, hole_place(3).add(bitey.Vec3 { x: -30.0, y: 34.0 })),
+                true,
+            )
+        ])
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        s.point(mut w.hover, mut w.engine, w.scene)
+        for e in w.hover.events.clone() {
+            match e.kind {
+                .Drag => {
+                    let .Some(i) = e.on else { continue }
+                    if !w.is_loose(i) { continue }
+                    w.engine.transforms.edit(i) { mut t =>
+                        t.translation = t.translation.add(bitey.Vec3 { x: e.by.x, y: -e.by.y, z: 0.0 })
+                    }
+                }
+                .Drop => {
+                    let .Some(hole) = e.on else { continue }
+                    if e.other is .Some(piece) { w.drop_on(piece, hole) }
+                }
+                _ => {}
+            }
+        }
+        for i in w.pieces.rows() {
+            let .Some(piece) = w.pieces.get(i) else { continue }
+            let home = piece.home
+            let mine = w.hover.is_held(i) && w.is_loose(i)
+            let near = w.hover.is_over(i) && w.is_loose(i)
+            w.scene.sprites.edit(i) { mut sprite => sprite.order = if mine { 3.0 } else { 2.0 } }
+            w.engine.transforms.edit(i) { mut t =>
+                t.scale = bitey.Vec3.splat(if mine { 1.12 } else if near { 1.05 } else { 1.0 })
+                if !mine { t.translation = t.translation.lerp(home, 0.2) }
+            }
+        }
+        for i in w.holes.rows() {
+            let ready = false
+            if w.hover.is_target(i) { if w.hover.dragged() is .Some(piece) { ready = w.fits(piece, i) } }
+            w.scene.sprites.edit(i) { mut sprite => sprite.color = bitey.Color.hex(if ready { 0x8C99AB } else { 0x11141A }) }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { pointer: true, help: "Drag each piece to the hole of its shape", ..show.flat("Drag and drop") })
+}

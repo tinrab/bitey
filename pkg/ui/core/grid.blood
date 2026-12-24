@@ -1,0 +1,431 @@
+namespace bitey.ui
+
+priv struct TableSeats { start: bitey.Vec2 = bitey.Vec2 {}, gap: bitey.Vec2 = bitey.Vec2 {}, bases: Vec<f32> = [] }
+
+@derive(Copy) priv struct Seat { x: f32, y: f32, w: f32, h: f32 }
+
+priv fn ui_table_seat(u: Ui, t: u32, n: Node, c: u64, m: Node, own: Place, lattice: TableSeats, at: bitey.Vec2) -> Seat {
+    let s = own.margin
+    let sides = bitey.Vec2 { x: s.left + s.right, y: s.top + s.bottom }
+    let cell = u.tree.cells[m.cell - 1]
+    let room_w = track_sum(u.tree.tables[t].wide, cell.col, cell.cols, lattice.gap.x)
+    let room_h = track_sum(u.tree.tables[t].tall, cell.row, cell.rows, lattice.gap.y)
+    let cx = at.x + lattice.start.x + track_sum(
+        u.tree.tables[t].wide,
+        0,
+        cell.col,
+        lattice.gap.x,
+    ) + if cell.col > 0 { lattice.gap.x } else {
+        0.0
+    }
+    let cy = at.y + lattice.start.y + track_sum(
+        u.tree.tables[t].tall,
+        0,
+        cell.row,
+        lattice.gap.y,
+    ) + if cell.row > 0 { lattice.gap.y } else {
+        0.0
+    }
+    let cw = between(if m.wl is .Fill(_) { room_w - sides.x } else { len_in(m.wl, m.w, room_w) }, m.min_w, m.max_w)
+    let ch = m.h
+    if m.hl is .Fill(_) {
+        ch = between(room_h - sides.y, m.min_h, m.max_h)
+    } else if m.hl is .Of(_, _) {
+        ch = between(len_in(m.hl, m.h, room_h), m.min_h, m.max_h)
+    }
+    let on_base = cell.row.to_u64() < lattice.bases.len() && ui_on_base(u, n, m) && !(m.hl is .Fill(_))
+    let px = cx + s.left + align_by(own.x ?? n.align, room_w - cw - sides.x)
+    let py = cy + s.top + if on_base { lattice.bases[cell.row] - s.top - ui_base(u, c) } else {
+        align_by(own.y ?? n.justify, room_h - ch - sides.y)
+    }
+    Seat { x: px, y: py, w: cw, h: ch }
+}
+
+priv fn ui_table_seats(mut u: Ui, i: u64, t: u32, n: Node, w: f32, h: f32) -> TableSeats {
+    let kids = ui_children(u, i, n.end.to_u64())
+    let down = gap_between(n)
+    let _ = ui_table_tall(mut u, t, kids, down, if n.hl is .Fit { .None } else { .Some(h) })
+    if n.line_spread is .Grow && !(n.hl is .Fit) {
+        let more = u.tree.tables[t].plan.more
+        let sizes = std.mem.take(mut u.tree.tables[t].tall)
+        track_grow(u.tree.tables[t].plan.rows, more, mut sizes, down, h)
+        u.tree.tables[t].tall = move sizes
+    }
+    let columns = u.tree.tables[t].wide.len().to_u32()
+    let lines = u.tree.tables[t].tall.len().to_u32()
+    let (x, more_x) = spread_by(n.spread, w - track_sum(u.tree.tables[t].wide, 0, columns, n.gap), columns)
+    let free = std.f32.max(h - track_sum(u.tree.tables[t].tall, 0, lines, down), 0.0)
+    let (y, more_y) = spread_by(n.line_spread, free, lines)
+    let bases = ui_table_bases(u, t, n, kids)
+    TableSeats {
+        start: bitey.Vec2 { x, y: if n.line_spread is .None && !(n.hl is .Fit) { align_by(n.lines, free) } else { y } }
+        gap: bitey.Vec2 { x: n.gap + more_x, y: down + more_y }
+        bases: move bases
+    }
+}
+
+@derive(Copy, std.Eq, std.Show) pub struct Track { pub size: Len = .Fill(1.0), pub least: f32 = 0.0, pub most: f32 = 1000000.0 }
+
+pub fn Track.fixed(size: f32) -> Track { Track { size: .Fixed(size) } }
+pub fn Track.fill(weight: f32) -> Track { Track { size: .Fill(weight) } }
+pub fn Track.fit() -> Track { Track { size: .Fit } }
+pub fn Track.of(share: f32, plus: f32) -> Track { Track { size: .Of(share, plus) } }
+pub fn Track.at_least(t: Track, least: f32) -> Track { Track { least, ..t } }
+pub fn Track.at_most(t: Track, most: f32) -> Track { Track { most, ..t } }
+pub fn Track.times(t: Track, count: u32) -> Vec<Track> { Vec.filled(count.to_u64(), t) }
+
+pub struct GridPlan {
+    pub across: Option<u32> = .None
+    pub columns: Vec<Track> = []
+    pub rows: Vec<Track> = []
+    pub more: Track = Track { size: .Fit }
+    pub areas: Vec<str> = []
+    pub least: f32 = 0.0
+    pub collapse: bool = false
+    pub down: bool = false
+    pub dense: bool = false
+}
+
+pub fn GridPlan.even(columns: u32) -> GridPlan { GridPlan { across: .Some(columns) } }
+pub fn GridPlan.tracks(columns: [Track]) -> GridPlan { GridPlan { columns: columns.to_vec() } }
+pub fn GridPlan.fitting(least: f32) -> GridPlan { GridPlan { least: std.f32.max(least, 1.0) } }
+
+@derive(Copy) priv struct Cell {
+    col: u32 = 0
+    row: u32 = 0
+    cols: u32 = 1
+    rows: u32 = 1
+    set_col: bool = false
+    set_row: bool = false
+    area: u64 = 0
+}
+@derive(Copy) priv struct NamedArea { name: u64, at: Cell }
+
+priv struct Lattice {
+    plan: GridPlan = GridPlan {}
+    names: Vec<NamedArea> = []
+    count: u32 = 0
+    lines: u32 = 0
+    wide: Vec<f32> = []
+    tall: Vec<f32> = []
+}
+
+priv fn grid_names(areas: [str]) -> Vec<NamedArea> {
+    let out: Vec<NamedArea> = []
+    for r in 0..areas.len() {
+        let words = areas[r].split(" ").filter { w => w.len() > 0 }
+        for c in 0..words.len() {
+            if words[c].starts_with(".") { continue }
+            let name = key(words[c])
+            let col = c.to_u32()
+            let row = r.to_u32()
+            let known = false
+            for a in mut out {
+                if a.name != name { continue }
+                known = true
+                if row == a.at.row { a.at.cols = std.num.max(a.at.cols, col + 1 - std.num.min(a.at.col, col)) }
+                a.at.rows = std.num.max(a.at.rows, row + 1 - a.at.row)
+            }
+            if !known { out.push(NamedArea { name, at: Cell { col, row, set_col: true, set_row: true } }) }
+        }
+    }
+    out
+}
+
+priv fn ui_grid(mut u: Ui, key: u64, plan: GridPlan, b: Box) {
+    if plan.across is .Some(columns) {
+        let _ = ui_open(mut u, key, .Grid(std.num.max(columns, 1)), b, 0)
+        return
+    }
+    let names = grid_names(plan.areas)
+    let wide: u32 = 0
+    for a in names { wide = std.num.max(wide, a.at.col + a.at.cols) }
+    let count = std.num.max(std.num.max(plan.columns.len().to_u32(), wide), 1)
+    let t = u.tree.tables.len().to_u32()
+    u.tree.tables.push(Lattice { plan: plan.clone(), names, count })
+    let _ = ui_open(mut u, key, .Table(t), b, 0)
+}
+
+priv fn place_cell(p: Place) -> Cell {
+    let out = Cell { cols: std.num.clamp(p.columns, 1, 1024), rows: std.num.clamp(p.rows, 1, 1024), area: p.area ?? 0 }
+    if p.column is .Some(column) {
+        out.col = std.num.min(column, 1023)
+        out.set_col = true
+    }
+    if p.row is .Some(row) {
+        out.row = std.num.min(row, 65535)
+        out.set_row = true
+    }
+    out
+}
+
+priv fn ui_cell(mut u: Ui, flags: u32, place: Option<Place>) -> u32 {
+    if flags & FLOAT != 0 || u.work.open.len() == 0 { return 0 }
+    let .Table(t) = u.tree.nodes[u.work.open[u.work.open.len() - 1].node].flow else { return 0 }
+    let c = if place is .Some(p) { place_cell(p) } else { Cell {} }
+    if c.area != 0 {
+        for a in u.tree.tables[t].names { if a.name == c.area { c = a.at } }
+    }
+    u.tree.cells.push(c)
+    u.tree.cells.len().to_u32()
+}
+
+priv fn grid_free(taken: [bool], across: u32, minor: u32, major: u32, wide: u32, tall: u32) -> bool {
+    for y in major..major + tall {
+        for x in minor..minor + wide {
+            let at = y.to_u64() * across.to_u64() + x.to_u64()
+            if at < taken.len() && taken[at] { return false }
+        }
+    }
+    true
+}
+
+priv fn grid_take(mut taken: Vec<bool>, across: u32, minor: u32, major: u32, wide: u32, tall: u32) {
+    let need = (major + tall).to_u64() * across.to_u64()
+    while taken.len() < need { taken.push(false) }
+    for y in major..major + tall {
+        for x in minor..minor + wide { taken[y.to_u64() * across.to_u64() + x.to_u64()] = true }
+    }
+}
+
+priv fn ui_children(u: Ui, i: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let c = i + 1
+    while c < end {
+        if u.tree.nodes[c].flags & FLOAT == 0 { out.push(c) }
+        c = u.tree.nodes[c].end.to_u64()
+    }
+    out
+}
+
+priv fn ui_seat(mut u: Ui, t: u32, kids: [u64], count: u32) {
+    let down = u.tree.tables[t].plan.down
+    let dense = u.tree.tables[t].plan.dense
+    let listed = u.tree.tables[t].plan.rows.len().to_u32()
+    let across = if down { std.num.max(listed, 1) } else { std.num.max(count, 1) }
+    let taken: Vec<bool> = []
+    let seats: Vec<Option<(u32, u32)>> = Vec.filled(kids.len(), .None)
+    for k in 0..kids.len() {
+        let c = u.tree.cells[u.tree.nodes[kids[k]].cell - 1]
+        if !c.set_col || !c.set_row { continue }
+        let (minor, major) = if down { (c.row, c.col) } else { (c.col, c.row) }
+        let (wide, tall) = if down { (c.rows, c.cols) } else { (c.cols, c.rows) }
+        minor = std.num.min(minor, across - 1)
+        wide = std.num.min(wide, across - minor)
+        grid_take(mut taken, across, minor, major, wide, tall)
+        seats[k] = .Some((minor, major))
+    }
+    let at_minor: u32 = 0
+    let at_major: u32 = 0
+    for k in 0..kids.len() {
+        let c = u.tree.cells[u.tree.nodes[kids[k]].cell - 1]
+        let (wide, tall) = if down { (c.rows, c.cols) } else { (c.cols, c.rows) }
+        wide = std.num.min(wide, across)
+        if seats[k] is .None {
+            let set_minor = if down { c.set_row } else { c.set_col }
+            let set_major = if down { c.set_col } else { c.set_row }
+            let minor = if down { c.row } else { c.col }
+            let major = if down { c.col } else { c.row }
+            let x = at_minor
+            let y = at_major
+            if dense || set_minor || set_major {
+                x = 0
+                y = if set_major { major } else { 0 }
+            }
+            if set_minor { x = std.num.min(minor, across - 1) }
+            loop {
+                if x + wide <= across && grid_free(taken, across, x, y, wide, tall) { break }
+                if set_minor {
+                    if x + wide > across { wide = across - x }
+                    if grid_free(taken, across, x, y, wide, tall) { break }
+                    y += 1
+                    continue
+                }
+                x += 1
+                if x + wide > across {
+                    if set_major {
+                        x = 0
+                        break
+                    }
+                    x = 0
+                    y += 1
+                }
+            }
+            grid_take(mut taken, across, x, y, wide, tall)
+            seats[k] = .Some((x, y))
+            if !dense && !set_minor && !set_major {
+                at_minor = x + wide
+                at_major = y
+                if at_minor >= across {
+                    at_minor = 0
+                    at_major += 1
+                }
+            }
+        }
+        let (x, y) = seats[k] ?? (0, 0)
+        wide = std.num.min(wide, across - x)
+        let seat = if down {
+            Cell { col: y, row: x, cols: tall, rows: wide, ..c }
+        } else {
+            Cell { col: x, row: y, cols: wide, rows: tall, ..c }
+        }
+        u.tree.cells[u.tree.nodes[kids[k]].cell - 1] = seat
+    }
+    let columns: u32 = if down { 1 } else { across }
+    let lines: u32 = if down { across } else { listed }
+    for k in 0..kids.len() {
+        let c = u.tree.cells[u.tree.nodes[kids[k]].cell - 1]
+        columns = std.num.max(columns, c.col + c.cols)
+        lines = std.num.max(lines, c.row + c.rows)
+    }
+    u.tree.tables[t].count = std.num.max(columns, u.tree.tables[t].plan.columns.len().to_u32())
+    u.tree.tables[t].lines = lines
+}
+
+@inline priv fn track_at(tracks: [Track], more: Track, i: u64) -> Track { if i < tracks.len() { tracks[i] } else { more } }
+
+priv fn track_known(t: Track, content: f32, inner: Option<f32>) -> f32 {
+    let size = match t.size {
+        .Fixed(v) => v
+        .Fit => content
+        .Of(share, plus) => if inner is .Some(room) { std.f32.max(share * room + plus, 0.0) } else { content }
+        .Fill(_) => if inner is .Some(_) { 0.0 } else { content }
+    }
+    between(size, t.least, t.most)
+}
+
+priv fn track_sizes(tracks: [Track], more: Track, content: [f32], gap: f32, inner: Option<f32>) -> Vec<f32> {
+    let n = content.len()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(track_known(track_at(tracks, more, i), content[i], inner)) }
+    let .Some(room) = inner else { return out }
+    let left = room - gap * (std.num.max(n, 1) - 1).to_f32()
+    let weight: f32 = 0.0
+    for i in 0..n {
+        let k = len_weight(track_at(tracks, more, i).size)
+        if k > 0.0 { weight += k } else { left -= out[i] }
+    }
+    if weight <= 0.0 { return out }
+    let free = std.f32.max(left, 0.0)
+    let each = free / weight
+    for _ in 0..4u32 {
+        let held: f32 = 0.0
+        let loose: f32 = 0.0
+        for i in 0..n {
+            let t = track_at(tracks, more, i)
+            let k = len_weight(t.size)
+            if k <= 0.0 { continue }
+            let got = between(k * each, t.least, t.most)
+            out[i] = got
+            if got != k * each { held += got } else { loose += k }
+        }
+        if loose <= 0.0 { break }
+        let next = std.f32.max(free - held, 0.0) / loose
+        if next == each { break }
+        each = next
+    }
+    out
+}
+
+@derive(Copy) priv struct SpanNeed { from: u32, count: u32, size: f32 }
+
+priv fn track_contents(tracks: [Track], more: Track, count: u32, needs: [SpanNeed], gap: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(count.to_u64(), 0.0)
+    for n in needs { if n.count == 1 { out[n.from] = std.f32.max(out[n.from], n.size) } }
+    for n in needs {
+        if n.count <= 1 { continue }
+        let have = gap * (n.count - 1).to_f32()
+        let soft: u32 = 0
+        for i in n.from..n.from + n.count {
+            let t = track_at(tracks, more, i.to_u64())
+            have += track_known(t, out[i], .None)
+            if !(t.size is .Fixed(_)) { soft += 1 }
+        }
+        if soft == 0 || have >= n.size { continue }
+        let extra = (n.size - have) / soft.to_f32()
+        for i in n.from..n.from + n.count {
+            if !(track_at(tracks, more, i.to_u64()).size is .Fixed(_)) { out[i] += extra }
+        }
+    }
+    out
+}
+
+priv fn track_sum(sizes: [f32], from: u32, count: u32, gap: f32) -> f32 {
+    let out: f32 = if count > 0 { gap * (count - 1).to_f32() } else { 0.0 }
+    for i in from..from + count { if i.to_u64() < sizes.len() { out += sizes[i] } }
+    out
+}
+
+priv fn ui_table_wide(mut u: Ui, t: u32, kids: [u64], gap: f32, inner: Option<f32>) -> f32 {
+    let least = u.tree.tables[t].plan.least
+    let listed = u.tree.tables[t].plan.columns.len().to_u32()
+    let count = std.num.max(u.tree.tables[t].count, 1)
+    if least > 0.0 {
+        let most = if u.tree.tables[t].plan.collapse { std.num.clamp(kids.len(), 1, 1024).to_f32() } else { 1024.0 }
+        count = if inner is .Some(room) {
+            std.f32.clamp(std.f32.floor((room + gap) / (least + gap)), 1.0, most).to_u32()
+        } else {
+            std.num.clamp(kids.len(), 1, 1024).to_u32()
+        }
+    } else if listed > 0 { count = std.num.max(listed, 1) }
+    for a in u.tree.tables[t].names { if least <= 0.0 { count = std.num.max(count, a.at.col + a.at.cols) } }
+    ui_seat(mut u, t, kids, count)
+    let columns = u.tree.tables[t].count
+    let needs: Vec<SpanNeed> = []
+    for c in kids {
+        let cell = u.tree.cells[u.tree.nodes[c].cell - 1]
+        let m: view Node = u.tree.nodes[c]
+        needs.push(
+            SpanNeed {
+                from: cell.col
+                count: cell.cols
+                size: if least > 0.0 { least } else { (if m.wl is .Fill(_) { m.min_w } else { m.w }) + own_room(u, m).x }
+            },
+        )
+    }
+    let more = Track { size: if u.tree.tables[t].plan.down { u.tree.tables[t].plan.more.size } else { .Fill(1.0) } }
+    let content = track_contents(u.tree.tables[t].plan.columns, more, columns, needs, gap)
+    let sizes = track_sizes(u.tree.tables[t].plan.columns, more, content, gap, inner)
+    let sum = track_sum(sizes, 0, columns, gap)
+    u.tree.tables[t].wide = sizes
+    sum
+}
+
+priv fn ui_table_tall(mut u: Ui, t: u32, kids: [u64], gap: f32, inner: Option<f32>) -> f32 {
+    let lines = u.tree.tables[t].lines
+    let needs: Vec<SpanNeed> = []
+    for c in kids {
+        let cell = u.tree.cells[u.tree.nodes[c].cell - 1]
+        let m: view Node = u.tree.nodes[c]
+        needs.push(
+            SpanNeed {
+                from: cell.row
+                count: cell.rows
+                size: (if m.hl is .Fill(_) { std.f32.max(m.min_h, m.h) } else { m.h }) + own_room(u, m).y
+            },
+        )
+    }
+    let more = u.tree.tables[t].plan.more
+    let content = track_contents(u.tree.tables[t].plan.rows, more, lines, needs, gap)
+    let sizes = track_sizes(u.tree.tables[t].plan.rows, more, content, gap, inner)
+    let sum = track_sum(sizes, 0, lines, gap)
+    u.tree.tables[t].tall = sizes
+    sum
+}
+
+priv fn ui_table_natural(mut u: Ui, i: u64, t: u32, mut n: Node) -> (f32, f32) {
+    let kids = ui_children(u, i, u.tree.nodes.len())
+    let w = ui_table_wide(mut u, t, kids, n.gap, .None)
+    let h = ui_table_tall(mut u, t, kids, gap_between(n), .None)
+    n.main = h
+    n.cross = w
+    (w, h)
+}
+
+priv fn track_grow(tracks: [Track], more: Track, mut sizes: Vec<f32>, gap: f32, room: f32) {
+    let free = room - track_sum(sizes, 0, sizes.len().to_u32(), gap)
+    let soft: u32 = 0
+    for i in 0..sizes.len() { if track_at(tracks, more, i).size is .Fit { soft += 1 } }
+    if free <= 0.0 || soft == 0 { return }
+    for i in 0..sizes.len() { if track_at(tracks, more, i).size is .Fit { sizes[i] += free / soft.to_f32() } }
+}

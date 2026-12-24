@@ -1,0 +1,460 @@
+namespace bitey.content
+
+priv const ASE_MOST_PIXELS: u64 = 268_435_456
+
+@derive(Copy) priv struct AseLayer {
+    visible: bool = true
+    group: bool = false
+    level: u32 = 0
+    blend: u32 = 0
+    opacity: f32 = 1.0
+    set: u32 = 0
+}
+priv struct AseCel {
+    layer: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    depth: i32 = 0
+    opacity: f32 = 1.0
+    width: u32 = 0
+    height: u32 = 0
+    pixels: Vec<u32> = []
+}
+priv struct AseSet { width: u32 = 1, height: u32 = 1, count: u32 = 0, pixels: Vec<u32> = [] }
+priv struct AseFile {
+    width: u32 = 0
+    height: u32 = 0
+    depth: u32 = 32
+    clear: u32 = 0
+    fades: bool = false
+    total: u32 = 0
+    held: u64 = 0
+    palette: Vec<u32> = []
+    layers: Vec<AseLayer> = []
+    sets: Map<u32, AseSet> = Map.new()
+    frames: Vec<Vec<AseCel>> = []
+    seconds: Vec<f32> = []
+    events: Vec<str> = []
+    clips: Vec<FrameClip> = []
+    slices: Vec<FrameSlice> = []
+}
+priv struct AseReader { bytes: Vec<u8> = [], at: u64 = 0, end: u64 = 0, broken: bool = false }
+
+priv fn frame_is_ase(bytes: [u8]) -> bool { bytes.len() >= 128 && bytes[4] == 0xE0 && bytes[5] == 0xA5 }
+
+priv fn AseReader.step(mut r: AseReader, count: u64) -> Option<u64> {
+    if r.at + count > r.end {
+        r.broken = true
+        return .None
+    }
+    r.at += count
+    .Some(r.at - count)
+}
+priv fn AseReader.u8(mut r: AseReader) -> u32 { if r.step(1) is .Some(at) { r.bytes[at].to_u32() } else { 0 } }
+priv fn AseReader.u16(mut r: AseReader) -> u32 { if r.step(2) is .Some(at) { std.bytes.load_u16_le(r.bytes, at).to_u32() } else { 0 } }
+priv fn AseReader.u32(mut r: AseReader) -> u32 { if r.step(4) is .Some(at) { std.bytes.load_u32_le(r.bytes, at) } else { 0 } }
+priv fn AseReader.i16(mut r: AseReader) -> i32 {
+    let v = r.u16().to_i32()
+    if v >= 32768 { v - 65536 } else { v }
+}
+priv fn AseReader.i32(mut r: AseReader) -> i32 {
+    let v = r.u32().to_i64()
+    (if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }).to_i32()
+}
+priv fn AseReader.skip(mut r: AseReader, count: u64) { r.at = std.num.min(r.at + count, r.end) }
+priv fn AseReader.text(mut r: AseReader) -> str {
+    let n = std.num.min(r.u16().to_u64(), r.end - r.at)
+    let out = std.text.from_utf8_lossy(r.bytes.view_of()[r.at..r.at + n])
+    r.at += n
+    out
+}
+
+priv fn ase_color(f: AseFile, bytes: [u8], at: u64) -> u32 {
+    match f.depth {
+        32 => std.bytes.load_u32_le(bytes, at)
+        16 => bytes[at].to_u32() * 0x01_0101 | (bytes[at + 1].to_u32() << 24)
+        _ => {
+            let k = bytes[at].to_u32()
+            if k == f.clear || k.to_u64() >= f.palette.len() { 0 } else { f.palette[k] }
+        }
+    }
+}
+
+priv fn ase_pixels(f: AseFile, bytes: [u8], count: u64) -> Vec<u32> fails { FormatError } {
+    let size = (f.depth / 8).to_u64()
+    if bytes.len() < count * size { fail map_broken("a cel has too few pixels") }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for k in 0..count { out.push(ase_color(f, bytes, k * size)) }
+    out
+}
+
+priv fn ase_unpack(mut r: AseReader, most: u64) -> Vec<u8> fails { FormatError } {
+    let packed = r.bytes.view_of()[r.at..r.end]
+    try {
+        std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: most })?
+    } catch {
+        _ => fail map_broken("a cel does not unpack")
+    }
+}
+
+priv fn ase_read(bytes: [u8]) -> LoadedFrames fails { FormatError } {
+    let r = AseReader { bytes: bytes.to_vec(), end: bytes.len() }
+    r.at = 6
+    let count = r.u16()
+    let f = AseFile { width: r.u16(), height: r.u16() }
+    f.depth = r.u16()
+    f.fades = r.u32() & 1 != 0
+    f.total = count
+    r.at = 28
+    f.clear = r.u8()
+    if f.depth != 32 { if f.depth != 16 && f.depth != 8 { fail map_broken("it has ${f.depth} bits a pixel") } }
+    if f.width == 0 || f.height == 0 || f.width.to_u64() * f.height.to_u64() * std.num.max(count, 1).to_u64() > ASE_MOST_PIXELS {
+        fail map_broken("its pictures are empty or too large")
+    }
+    if f.depth != 8 { f.clear = std.u32.MAX }
+    r.at = 128
+    for k in 0..count {
+        let start = r.at
+        r.end = bytes.len()
+        let size = r.u32().to_u64()
+        if r.u16() != 0xF1FA || size < 16 || start + size > bytes.len() { fail map_broken("frame $k is damaged") }
+        let few = r.u16()
+        f.seconds.push(r.u16().to_f32() / 1000.0)
+        r.skip(2)
+        let many = r.u32()
+        f.frames.push([])
+        f.events.push("")
+        let last: u32 = 0
+        for _ in 0..if many == 0 { few } else { many } {
+            let from = r.at
+            r.end = start + size
+            let length = r.u32().to_u64()
+            let kind = r.u16()
+            if length < 6 || from + length > start + size { fail map_broken("a chunk of frame $k is damaged") }
+            r.end = from + length
+            ase_chunk(mut f, mut r, kind, k, last)?
+            if kind != 0x2020 { last = kind }
+            r.at = from + length
+        }
+        r.at = start + size
+    }
+    ase_pack(f)?
+}
+
+priv fn ase_chunk(mut f: AseFile, mut r: AseReader, kind: u32, frame: u32, last: u32) fails { FormatError } {
+    match kind {
+        0x2004 => ase_layer(mut f, mut r)
+        0x2005 => ase_cel(mut f, mut r, frame)?
+        0x2019 => {
+            let size = std.num.min(r.u32(), 65536)
+            let first = r.u32()
+            let to = r.u32()
+            r.skip(8)
+            while f.palette.len() < size.to_u64() { f.palette.push(0) }
+            let k = first
+            while k <= to && !r.broken && k < 65536 {
+                let named = r.u16() & 1 != 0
+                let color = r.u32()
+                if named { let _ = r.text() }
+                if k.to_u64() < f.palette.len() { f.palette[k] = color }
+                k += 1
+            }
+        }
+        0x0004 | 0x0011 => {
+            if f.palette.len() > 0 { return }
+            let packets = r.u16()
+            for _ in 0..packets {
+                for _ in 0..r.u8() { f.palette.push(0) }
+                let n = r.u8()
+                for _ in 0..if n == 0 { 256u32 } else { n } {
+                    if r.broken { return }
+                    let red = r.u8()
+                    let green = r.u8()
+                    f.palette.push(red | (green << 8) | (r.u8() << 16) | 0xFF00_0000)
+                }
+            }
+        }
+        0x2018 => {
+            let n = r.u16()
+            r.skip(8)
+            for _ in 0..n {
+                if r.broken { return }
+                let from = r.u16()
+                let to = r.u16()
+                let way: FrameWay = match r.u8() { 1 => .Back, 2 => .PingPong, 3 => .PingPongBack, _ => .Forward }
+                let times = frame_times(r.u16())
+                r.skip(10)
+                let clip = FrameClip { name: r.text(), way, times }
+                for k in from..std.num.min(to + 1, f.total) { clip.frames.push(k) }
+                f.clips.push(move clip)
+            }
+        }
+        0x2020 => { if r.u32() & 1 != 0 && last == 0x2005 { f.events[frame] = r.text() } }
+        0x2022 => ase_slice(mut f, mut r)
+        0x2023 => ase_set(mut f, mut r)?
+        _ => {}
+    }
+}
+
+priv fn ase_layer(mut f: AseFile, mut r: AseReader) {
+    let flags = r.u16()
+    let kind = r.u16()
+    let level = r.u16()
+    r.skip(4)
+    let blend = r.u16()
+    let opacity = r.u8().to_f32() / 255.0
+    r.skip(3)
+    let _ = r.text()
+    let layer = AseLayer { visible: flags & 1 != 0, group: kind == 1, level, blend, opacity: if f.fades { opacity } else { 1.0 } }
+    if kind == 2 { layer.set = r.u32() }
+    ase_nest(f, level, mut layer)
+    f.layers.push(move layer)
+}
+
+priv fn ase_nest(f: AseFile, level: u32, mut layer: AseLayer) {
+    if level == 0 { return }
+    let k = f.layers.len()
+    while k > 0 {
+        k -= 1
+        if !f.layers[k].group || f.layers[k].level + 1 != level { continue }
+        if !f.layers[k].visible { layer.visible = false }
+        return
+    }
+}
+
+priv fn ase_cel(mut f: AseFile, mut r: AseReader, frame: u32) fails { FormatError } {
+    let cel = AseCel { layer: r.u16() }
+    cel.x = r.i16()
+    cel.y = r.i16()
+    cel.opacity = r.u8().to_f32() / 255.0
+    let kind = r.u16()
+    cel.depth = r.i16()
+    r.skip(5)
+    if kind == 1 {
+        let from = r.u16()
+        if from >= frame { return }
+        for other in f.frames[from] {
+            if other.layer != cel.layer { continue }
+            cel.width = other.width
+            cel.height = other.height
+            cel.pixels = other.pixels.clone()
+        }
+        f.held += cel.pixels.len()
+        if f.held > ASE_MOST_PIXELS { fail map_broken("its pictures are too large") }
+        f.frames[frame].push(move cel)
+        return
+    }
+    cel.width = r.u16()
+    cel.height = r.u16()
+    let count = cel.width.to_u64() * cel.height.to_u64()
+    if f.held + count > ASE_MOST_PIXELS { fail map_broken("its pictures are too large") }
+    if kind == 0 { cel.pixels = ase_pixels(f, r.bytes.view_of()[r.at..r.end], count)? }
+    if kind == 2 {
+        let bytes = ase_unpack(mut r, count * 4)?
+        cel.pixels = ase_pixels(f, bytes, count)?
+    }
+    if kind == 3 { ase_tiles(f, mut r, mut cel, count)? }
+    if cel.pixels.len() < cel.width.to_u64() * cel.height.to_u64() { return }
+    f.held += cel.pixels.len()
+    f.frames[frame].push(move cel)
+}
+
+priv fn ase_tiles(f: AseFile, mut r: AseReader, mut cel: AseCel, count: u64) fails { FormatError } {
+    if r.u16() != 32 { fail map_broken("a tile map cel has an unknown size of tile") }
+    let ids = r.u32()
+    let flip_x = r.u32()
+    let flip_y = r.u32()
+    let turn = r.u32()
+    r.skip(10)
+    let bytes = ase_unpack(mut r, count * 4)?
+    if bytes.len() < count * 4 || cel.layer.to_u64() >= f.layers.len() { return }
+    let .Some(set) = f.sets.get_view(f.layers[cel.layer].set) else { return }
+    let wide = cel.width.to_u64() * set.width.to_u64()
+    let tall = cel.height.to_u64() * set.height.to_u64()
+    if wide * tall > ASE_MOST_PIXELS { fail map_broken("a tile map cel is too large") }
+    let out: Vec<u32> = [0u32 for _ in 0..wide * tall]
+    for k in 0..count {
+        let word = std.bytes.load_u32_le(bytes, k * 4)
+        let tile = word & ids
+        if tile == 0 || tile >= set.count { continue }
+        let x = k % cel.width.to_u64() * set.width.to_u64()
+        let y = k / cel.width.to_u64() * set.height.to_u64()
+        for row in 0..set.height {
+            for column in 0..set.width {
+                let (u, v) = (
+                    if word & flip_x != 0 { set.width - 1 - column } else { column },
+                    if word & flip_y != 0 { set.height - 1 - row } else { row },
+                )
+                let (s, t) = if word & turn != 0 && set.width == set.height { (v, u) } else { (u, v) }
+                out[(y + row.to_u64()) * wide + x + column.to_u64()] = set.pixels[((tile * set.height + t).to_u64()) * set.width.to_u64() + s.to_u64()]
+            }
+        }
+    }
+    cel.width = wide.to_u32()
+    cel.height = tall.to_u32()
+    cel.pixels = move out
+}
+
+priv fn ase_slice(mut f: AseFile, mut r: AseReader) {
+    let keys = r.u32()
+    let flags = r.u32()
+    r.skip(4)
+    let name = r.text()
+    for _ in 0..keys {
+        if r.broken { return }
+        let one = FrameSlice { name: name.clone(), frame: r.u32() }
+        one.area = ase_rect(mut r)
+        if flags & 1 != 0 { one.center = .Some(ase_rect(mut r)) }
+        if flags & 2 != 0 {
+            let x = r.i32().to_f32()
+            one.pivot = .Some(bitey.Vec2 { x, y: r.i32().to_f32() })
+        }
+        f.slices.push(move one)
+    }
+}
+
+priv fn ase_rect(mut r: AseReader) -> bitey.Rect {
+    let x = r.i32().to_f32()
+    let y = r.i32().to_f32()
+    let w = r.u32().to_f32()
+    bitey.Rect.sized(bitey.Vec2.new(x, y), bitey.Vec2.new(w, r.u32().to_f32()))
+}
+
+priv fn ase_set(mut f: AseFile, mut r: AseReader) fails { FormatError } {
+    let id = r.u32()
+    let flags = r.u32()
+    let set = AseSet { count: r.u32() }
+    set.width = std.num.max(r.u16(), 1)
+    set.height = std.num.max(r.u16(), 1)
+    r.skip(16)
+    let _ = r.text()
+    if flags & 1 != 0 { r.skip(8) }
+    if flags & 2 == 0 { return }
+    r.skip(4)
+    let count = set.width.to_u64() * set.height.to_u64() * set.count.to_u64()
+    if count > ASE_MOST_PIXELS { fail map_broken("a tile set is too large") }
+    let bytes = ase_unpack(mut r, count * 4)?
+    set.pixels = ase_pixels(f, bytes, count)?
+    f.sets.insert(id, move set)
+}
+
+priv fn ase_channel(mode: u32, b: f32, s: f32) -> f32 {
+    match mode {
+        1 => b * s
+        2 => b + s - b * s
+        3 => ase_channel(8, s, b)
+        4 => std.num.min(b, s)
+        5 => std.num.max(b, s)
+        6 => if b == 0.0 { 0.0 } else if b >= 1.0 - s { 1.0 } else { b / (1.0 - s) }
+        7 => if b >= 1.0 { 1.0 } else if 1.0 - b >= s { 0.0 } else { 1.0 - (1.0 - b) / s }
+        8 => if s < 0.5 { b * s * 2.0 } else { 1.0 - (1.0 - b) * (2.0 - s * 2.0) }
+        9 => {
+            let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() }
+            if s <= 0.5 { b - (1.0 - 2.0 * s) * b * (1.0 - b) } else { b + (2.0 * s - 1.0) * (d - b) }
+        }
+        10 => (b - s).abs()
+        11 => b + s - 2.0 * b * s
+        16 => std.num.min(b + s, 1.0)
+        17 => std.num.max(b - s, 0.0)
+        18 => if b == 0.0 { 0.0 } else if b >= s { 1.0 } else { b / s }
+        _ => s
+    }
+}
+
+priv fn ase_light(c: bitey.Vec3) -> f32 { c.x * 0.3 + c.y * 0.59 + c.z * 0.11 }
+priv fn ase_spread(c: bitey.Vec3) -> f32 { std.num.max(std.num.max(c.x, c.y), c.z) - std.num.min(std.num.min(c.x, c.y), c.z) }
+priv fn ase_with_light(c: bitey.Vec3, light: f32) -> bitey.Vec3 {
+    let d = light - ase_light(c)
+    let out = bitey.Vec3 { x: c.x + d, y: c.y + d, z: c.z + d }
+    let low = std.num.min(std.num.min(out.x, out.y), out.z)
+    let high = std.num.max(std.num.max(out.x, out.y), out.z)
+    let gray = bitey.Vec3 { x: light, y: light, z: light }
+    if low < 0.0 { out = gray.add(out.sub(gray).scaled(light / (light - low))) }
+    if high > 1.0 { out = gray.add(out.sub(gray).scaled((1.0 - light) / (high - light))) }
+    out
+}
+priv fn ase_with_spread(c: bitey.Vec3, spread: f32) -> bitey.Vec3 {
+    let low = std.num.min(std.num.min(c.x, c.y), c.z)
+    let now = ase_spread(c)
+    if now <= 0.0 { return bitey.Vec3 {} }
+    bitey.Vec3 { x: (c.x - low) * spread / now, y: (c.y - low) * spread / now, z: (c.z - low) * spread / now }
+}
+
+priv fn ase_mix(mode: u32, b: bitey.Vec3, s: bitey.Vec3) -> bitey.Vec3 {
+    match mode {
+        12 => ase_with_light(ase_with_spread(s, ase_spread(b)), ase_light(b))
+        13 => ase_with_light(ase_with_spread(b, ase_spread(s)), ase_light(b))
+        14 => ase_with_light(s, ase_light(b))
+        15 => ase_with_light(b, ase_light(s))
+        _ => bitey.Vec3 { x: ase_channel(mode, b.x, s.x), y: ase_channel(mode, b.y, s.y), z: ase_channel(mode, b.z, s.z) }
+    }
+}
+
+priv fn ase_vec(word: u32) -> bitey.Vec3 {
+    bitey.Vec3 { x: (word & 255).to_f32() / 255.0, y: ((word >> 8) & 255).to_f32() / 255.0, z: ((word >> 16) & 255).to_f32() / 255.0 }
+}
+
+priv fn ase_over(below: u32, above: u32, opacity: f32, mode: u32) -> u32 {
+    let sa = (above >> 24).to_f32() / 255.0 * opacity
+    if sa <= 0.0 { return below }
+    let ba = (below >> 24).to_f32() / 255.0
+    if mode == 0 && sa >= 1.0 { return above }
+    let s = ase_vec(above)
+    let b = ase_vec(below)
+    let mixed = if mode == 0 || ba <= 0.0 { s } else { s.scaled(1.0 - ba).add(ase_mix(mode, b, s).scaled(ba)) }
+    let a = sa + ba * (1.0 - sa)
+    let out = mixed.scaled(sa / a).add(b.scaled(ba * (1.0 - sa) / a))
+    ase_byte(out.x) | (ase_byte(out.y) << 8) | (ase_byte(out.z) << 16) | (ase_byte(a) << 24)
+}
+priv fn ase_byte(x: f32) -> u32 { (bitey.saturate(x) * 255.0 + 0.5).to_u32() }
+
+priv fn ase_picture(f: AseFile, frame: u64) -> Image {
+    let words: Vec<u32> = [0u32 for _ in 0..f.width.to_u64() * f.height.to_u64()]
+    let order: Vec<u64> = [k for k in 0..f.frames[frame].len()]
+    order.sort_by_key { k =>
+        (
+            f.frames[frame][k].layer.to_i32() + f.frames[frame][k].depth + 100_000
+        ).to_u64() * 131_072 + (f.frames[frame][k].depth + 65_536).to_u64()
+    }
+    for k in order {
+        let cel = f.frames[frame][k]
+        if cel.layer.to_u64() >= f.layers.len() || !f.layers[cel.layer].visible { continue }
+        let mode = f.layers[cel.layer].blend
+        let opacity = cel.opacity * f.layers[cel.layer].opacity
+        for y in 0..cel.height.to_i32() {
+            let to_y = cel.y + y
+            if to_y < 0 || to_y >= f.height.to_i32() { continue }
+            for x in 0..cel.width.to_i32() {
+                let to_x = cel.x + x
+                if to_x < 0 || to_x >= f.width.to_i32() { continue }
+                let at = to_y.to_u64() * f.width.to_u64() + to_x.to_u64()
+                words[at] = ase_over(words[at], cel.pixels[y.to_u64() * cel.width.to_u64() + x.to_u64()], opacity, mode)
+            }
+        }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(words.len() * 4)
+    for w in words { bytes.push_u32_le(w) }
+    Image.from_rgba(f.width, f.height, move bytes)
+}
+
+priv fn ase_pack(f: AseFile) -> LoadedFrames fails { FormatError } {
+    let atlas = Atlas.new(AtlasOptions { width: 64, height: 64, most: IMAGE_MAX_SIDE, turn: false })
+    let pictures: Vec<(str, Image)> = []
+    for k in 0..f.frames.len() { pictures.push(("$k", ase_picture(f, k))) }
+    let places = try { atlas.pack(pictures)? } catch { e => fail map_broken(e.message()) }
+    let out = Frames { size: bitey.UVec2 { x: atlas.image.width, y: atlas.image.height }, slices: f.slices.clone() }
+    for k in 0..places.len() {
+        let part = atlas.parts[places[k]].clone()
+        part.seconds = f.seconds[k]
+        part.event = f.events[k].clone()
+        out.parts.push(move part)
+    }
+    for clip in f.clips {
+        let kept = clip.clone()
+        kept.frames.retain { k => k.to_u64() < places.len() }
+        if kept.frames.len() > 0 { out.clips.push(move kept) }
+    }
+    if out.clips.len() == 0 && out.parts.len() > 1 { out.clips.push(FrameClip { frames: [k.to_u32() for k in 0..out.parts.len()] }) }
+    out.index_names()
+    LoadedFrames { frames: move out, picture: LoadedImage { image: .Some(atlas.finish()) } }
+}

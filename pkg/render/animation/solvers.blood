@@ -1,0 +1,96 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum AimSpace { World, Model }
+
+@derive(std.Json) pub struct Limb {
+    pub end: str = ""
+    pub lower: str = ""
+    pub upper: str = ""
+    pub target: bitey.Vec3 = bitey.Vec3 {}
+    pub follow: Option<bitey.Entity> = .None
+    pub pole: Option<bitey.Vec3> = .None
+    pub turn: Option<bitey.Quat> = .None
+    pub hold: bool = true
+    pub space: AimSpace = .World
+    pub weight: f32 = 1.0
+}
+
+@derive(std.Json) pub struct Gaze {
+    pub node: str = ""
+    pub target: bitey.Vec3 = bitey.Vec3 {}
+    pub follow: Option<bitey.Entity> = .None
+    pub forward: bitey.Vec3 = bitey.Vec3 { z: 1.0 }
+    pub limit: f32 = 1.2
+    pub links: u32 = 1
+    pub space: AimSpace = .World
+    pub weight: f32 = 1.0
+}
+
+@derive(Default, std.Json) pub struct Solvers { pub limbs: Vec<Limb> = [], pub gazes: Vec<Gaze> = [] }
+
+priv fn solver_target(
+    engine: bitey.engine.World,
+    back: bitey.Affine3,
+    target: bitey.Vec3,
+    follow: Option<bitey.Entity>,
+    space: AimSpace,
+) -> Option<bitey.Vec3> {
+    if follow is .Some(entity) {
+        let .Some(row) = engine.entities.row(entity) else { return .None }
+        return .Some(back.point(engine.global(row).point(target)))
+    }
+    if space is .Model { .Some(target) } else { .Some(back.point(target)) }
+}
+
+priv fn solver_parent(model: bitey.content.Model, name: str, below: u32) -> Option<u32> {
+    if name.len() > 0 { return model.node(name) }
+    model.nodes[below.to_u64()].parent
+}
+
+fn animation_solve(
+    engine: bitey.engine.World,
+    solvers: Solvers,
+    rig: Rig,
+    model: bitey.content.Model,
+    row: u64,
+    mut pose: bitey.content.Pose,
+    mut touched: Vec<u32>,
+) {
+    let back = engine.global(row).inverse()
+    let turn_back = back.parts().rotation
+    let bends: Vec<bitey.content.Bend> = []
+    let gazes: Vec<bitey.content.Gaze> = []
+    let used: Vec<u32> = []
+    for r in solvers.limbs {
+        if !(r.weight > 0.0) { continue }
+        let .Some(end) = model.node(r.end) else { continue }
+        let .Some(lower) = solver_parent(model, r.lower, end) else { continue }
+        let .Some(upper) = solver_parent(model, r.upper, lower) else { continue }
+        let .Some(target) = solver_target(engine, back, r.target, r.follow, r.space) else { continue }
+        let bend = bitey.content.Bend { upper, lower, end, target, hold: r.hold, weight: r.weight }
+        if r.pole is .Some(pole) { bend.pole = .Some(if r.space is .Model { pole } else { back.point(pole) }) }
+        if r.turn is .Some(turn) { bend.turn = .Some(if r.space is .Model { turn } else { turn_back.mul(turn) }) }
+        bends.push(bend)
+        for node in [upper, lower, end] { used.push(node) }
+    }
+    for g in solvers.gazes {
+        if !(g.weight > 0.0) { continue }
+        let .Some(node) = model.node(g.node) else { continue }
+        let .Some(target) = solver_target(engine, back, g.target, g.follow, g.space) else { continue }
+        gazes.push(bitey.content.Gaze { node, target, forward: g.forward, limit: g.limit, links: g.links, weight: g.weight })
+        let at = node
+        for _ in 0..std.num.max(g.links, 1) {
+            used.push(at)
+            let .Some(up) = model.nodes[at.to_u64()].parent else { break }
+            at = up
+        }
+    }
+    if used.len() == 0 { return }
+    for n in 0..std.num.min(rig.nodes.len(), pose.locals.len()) {
+        if touched[n] != 0 || used.contains(n.to_u32()) { continue }
+        if engine.entities.row(rig.nodes[n]) is .Some(e) { if engine.transforms.get(e) is .Some(t) { pose.locals[n] = t.to_owned() } }
+    }
+    for g in gazes { let _ = pose.gaze(model, g) }
+    for b in bends { let _ = pose.bend(model, b) }
+    for node in used { if node.to_u64() < touched.len() { touched[node.to_u64()] |= bitey.content.TURNED } }
+}

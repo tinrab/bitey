@@ -1,0 +1,144 @@
+namespace bitey.text
+
+@derive(Copy, std.Eq) pub enum Joining { None, Right, Dual, Causes, Left, Through, Alaph, Dalath }
+
+fn join_type(c: u32) -> Joining {
+    if c < 0x600 { return .None }
+    if c == 0x200D { return .Causes }
+    if c == 0x200C || c == 0x202F || c == 0x180E { return .None }
+    if text_is_mark(c)
+        || c >= 0x180B && c <= 0x180F
+        || c == 0x200E
+        || c == 0x200F
+        || c >= 0x202A && c <= 0x202E
+        || c == 0x61C
+        || c == 0x2060
+        || c == 0xAD {
+        return .Through
+    }
+    if c < 0x700 { return join_arabic(c) }
+    if c < 0x750 {
+        return match c {
+            0x710 => .Alaph
+            0x715 | 0x716 | 0x72A | 0x72F => .Dalath
+            0x717 | 0x718 | 0x719 | 0x71E | 0x728 | 0x72C | 0x74D => .Right
+            _ => if c >= 0x712 { .Dual } else { .None }
+        }
+    }
+    if c < 0x780 {
+        return match c {
+            0x759 | 0x75A | 0x75B | 0x76B | 0x76C | 0x771 | 0x773 | 0x774 | 0x778 | 0x779 => .Right
+            _ => .Dual
+        }
+    }
+    if c >= 0x7CA && c <= 0x7EA { return .Dual }
+    if c == 0x7FA { return .Causes }
+    if c >= 0x840 && c < 0x859 {
+        return match c {
+            0x840 | 0x846 | 0x847 | 0x849 | 0x854 | 0x856 | 0x857 | 0x858 => .Right
+            _ => .Dual
+        }
+    }
+    if c >= 0x860 && c < 0x86B {
+        return match c {
+            0x861 | 0x866 => .None
+            0x867 | 0x869 | 0x86A => .Right
+            _ => .Dual
+        }
+    }
+    if c >= 0x870 && c < 0x8C9 {
+        if c < 0x883 || c == 0x88E { return .Right }
+        if c < 0x886 { return .Causes }
+        return match c {
+            0x887 | 0x888 | 0x890 | 0x891 | 0x8AD => .None
+            0x8AA | 0x8AB | 0x8AC | 0x8AE | 0x8B1 | 0x8B2 | 0x8B9 => .Right
+            _ => .Dual
+        }
+    }
+    if c == 0x1807 || c >= 0x1820 && c < 0x1879 || c >= 0x1887 && c < 0x18AB { return .Dual }
+    if c == 0x180A { return .Causes }
+    if c >= 0xA840 && c < 0xA872 { return .Dual }
+    if c == 0xA872 || c == 0x10D00 { return .Left }
+    if c > 0x10D00 && c < 0x10D24 { return if c == 0x10D22 { .Right } else { .Dual } }
+    if c >= 0x1E900 && c < 0x1E944 { return .Dual }
+    if c == 0x1E94B { return .Through }
+    .None
+}
+
+priv fn join_arabic(c: u32) -> Joining {
+    if c < 0x620 || c == 0x621 || c == 0x674 || c >= 0x660 && c < 0x66E || c == 0x6D4 || c == 0x6DD || c == 0x6DE || c == 0x6E9 {
+        return .None
+    }
+    if c == 0x640 { return .Causes }
+    if c >= 0x6F0 { return if c >= 0x6FA && c <= 0x6FC || c == 0x6FF { .Dual } else { .None } }
+    let right = c >= 0x622 && c <= 0x625
+        || c == 0x627
+        || c == 0x629
+        || c >= 0x62F && c <= 0x632
+        || c == 0x648
+        || c >= 0x671 && c <= 0x673
+        || c >= 0x675 && c <= 0x677
+        || c >= 0x688 && c <= 0x699
+    let more = c == 0x6C0
+        || c >= 0x6C3 && c <= 0x6CB
+        || c == 0x6CD
+        || c == 0x6CF
+        || c == 0x6D2
+        || c == 0x6D3
+        || c == 0x6D5
+        || c == 0x6EE
+        || c == 0x6EF
+    if right || more { return .Right }
+    if c == 0x6E5 || c == 0x6E6 { return .None }
+    .Dual
+}
+
+priv fn join_forward(kind: Joining) -> bool { kind == .Dual || kind == .Left || kind == .Causes }
+priv fn join_backward(kind: Joining) -> bool { kind == .Dual || kind == .Right || kind == .Causes || kind == .Alaph || kind == .Dalath }
+
+@derive(Copy, std.Eq, Default) pub enum JoinForm { @std.Default(default) None, Isolated, Final, Final2, Final3, Medial, Medial2, Initial }
+
+fn JoinForm.mask(f: JoinForm) -> u32 {
+    match f {
+        .None => 0
+        .Isolated => 2
+        .Final => 4
+        .Final2 => 8
+        .Final3 => 16
+        .Medial => 32
+        .Medial2 => 64
+        .Initial => 128
+    }
+}
+
+fn join_forms(mut chars: Vec<Char>, from: u64, to: u64) {
+    let last: Option<u64> = .None
+    let last_kind: Joining = .None
+    let joined = false
+    for i in from..to {
+        let kind = join_type(chars[i].code)
+        if kind == .Through { continue }
+        let together = join_forward(last_kind) && join_backward(kind)
+        if last is .Some(p) {
+            if last_kind == .Alaph && join_backward(kind) {
+                chars[p].form = if joined { .Medial2 } else { .Isolated }
+            } else { chars[p].form = join_form(last_kind, joined, together, chars[p].form) }
+        }
+        if kind == .Alaph && !together {
+            chars[i].form = if last_kind == .Dalath { .Final3 } else if last_kind != .None { .Final2 } else { .None }
+        } else { chars[i].form = .None }
+        joined = together
+        last_kind = kind
+        last = .Some(i)
+    }
+    if last is .Some(p) { chars[p].form = join_form(last_kind, joined, false, chars[p].form) }
+    for i in from + 1..to { if chars[i].code >= 0x180B && chars[i].code <= 0x180F { chars[i].form = chars[i - 1].form } }
+}
+
+priv fn join_form(kind: Joining, before: bool, after: bool, given: JoinForm) -> JoinForm {
+    if kind == .None { return .None }
+    if given != .None { return given }
+    if before && after { return .Medial }
+    if before { return .Final }
+    if after { .Initial } else { .Isolated }
+}

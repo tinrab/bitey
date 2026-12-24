@@ -1,0 +1,118 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq) pub enum KindDepth { Write, Test, Ignore }
+pub struct KindBind { pub declare: str, pub bind: Bind }
+pub struct KindCode {
+    pub pass: MaterialPass = .Scene
+    pub vertex: Vec<u32> = []
+    pub vertex_entry: str = "main"
+    pub fragment: Vec<u32> = []
+    pub fragment_entry: str = "main"
+}
+pub struct MaterialKind {
+    pub name: str = "standard"
+    pub row: str = ""
+    pub words: u32 = 0
+    pub attributes: Vec<str> = []
+    pub conditions: Vec<str> = []
+    pub displace: Option<str> = .None
+    pub surface: Option<str> = .None
+    pub shade: Option<str> = .None
+    pub forward: bool = false
+    pub binds: Vec<KindBind> = []
+    pub cull: Option<bitey.gpu.Cull> = .None
+    pub depth: KindDepth = .Write
+    pub blend: Option<bitey.gpu.Blend> = .None
+    pub stencil: Option<bitey.gpu.Stencil> = .None
+    pub mark: u32 = 1
+    pub compiled: Vec<KindCode> = []
+}
+
+pub fn use_kind<T: bitey.gpu.Row>(mut material: bitey.content.Material, kind: KindOf<T>, row: T) {
+    material.kind = kind.id
+    material.extra = bitey.gpu.words_of(row)
+}
+
+pub fn MaterialKind.fit(k: MaterialKind, key: BatchKey) -> BatchKey {
+    let out = key
+    if k.cull is .Some(cull) { out.sides = match cull { .None => .Both, .Back => .Front, .Front => .Back } }
+    let front = k.cull is .Some(.Front)
+    let mixes = k.blend is .Some(blend) && !(blend is .Opaque)
+    out.marks = k.stencil.is_some()
+    out.sorted = !out.marks && (!(k.depth is .Write) || mixes)
+    if out.marks { out.fogless = false }
+    out.odd = k.displace.is_some() || front || out.sorted || out.marks
+    out
+}
+
+pub fn MaterialKind.compile(k: MaterialKind, pass: MaterialPass, mut desc: bitey.gpu.RenderDesc) {
+    for code in k.compiled {
+        if code.pass != pass { continue }
+        if code.vertex.len() > 0 {
+            desc.binary = code.vertex.clone()
+            desc.vertex = code.vertex_entry.clone()
+        }
+        if code.fragment.len() > 0 {
+            desc.fragment_binary = code.fragment.clone()
+            desc.fragment = .Some(code.fragment_entry.clone())
+        }
+    }
+}
+
+fn kind_module(kind: u32) -> str { if kind == 0 { "bitey::material" } else { "bitey::kind_$kind" } }
+
+pub fn MaterialKind.flags(k: MaterialKind) -> Vec<str> {
+    let flags = k.conditions.clone()
+    if k.displace.is_some() { flags.push("DISPLACE") }
+    if k.surface.is_some() { flags.push("SURFACE") }
+    if k.shade.is_some() { flags.push("SHADE") }
+    if k.glows() { flags.push("GLOWS") }
+    flags
+}
+
+pub fn MaterialKind.module(k: MaterialKind) -> str {
+    let out = "#import bitey::material\n"
+    if k.row.is_empty() {
+        out.push("struct KindRow {\n    unused: u32,\n}\nfn kind_row(material: u32) -> KindRow {\n    return KindRow();\n}\n")
+    } else if row_loader(k.row) is .Some(loader) {
+        out.push(k.row)
+        out.push("\n")
+        out.push(loader)
+    } else {
+        out.push("#row of the kind ${k.name} has a field that isn't a number, a vector, a matrix, an array, or a struct of these\n")
+    }
+    for i in 0..k.binds.len() {
+        out.push("#if DEPTH\n@group(1) @binding($i) ${k.binds[i].declare};\n#else\n@group(3) @binding($i) ${k.binds[i].declare};\n#endif\n")
+    }
+    for name in k.attributes { out.push("const ${attribute_constant(name)}: u32 = ${attribute_key(name)}u;\n") }
+    if k.displace is .Some(text) {
+        out.push(text)
+        out.push("\n")
+    }
+    if k.surface is .Some(text) {
+        out.push("#if !DEPTH || MASK || THIN || NORMALS\n")
+        out.push(text)
+        out.push("\n#endif\n")
+    }
+    if k.shade is .Some(text) {
+        out.push("#if !DEPTH\n")
+        out.push(text)
+        out.push("\n#endif\n")
+    }
+    out
+}
+
+fn attribute_constant(name: str) -> str {
+    let out = "ATTRIBUTE_"
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        } else if i > 0 {
+            out.push("_")
+        }
+    }
+    out
+}

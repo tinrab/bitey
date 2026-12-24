@@ -1,0 +1,243 @@
+namespace bitey.content
+
+priv const MAP_MOST_CELLS: u64 = 67_108_864
+
+priv struct MapReader {
+    from: Reader
+    pictures: Vec<LoadedImage> = []
+    file: TileFile = TileFile {}
+    firsts: Vec<u32> = []
+    slots: Vec<Map<u32, u32>> = []
+}
+
+@derive(Default) pub struct TileSet {
+    pub name: str = ""
+    pub image: bitey.Handle<Image> = bitey.Handle {}
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub tile_width: u32 = 1
+    pub tile_height: u32 = 1
+    pub margin: u32 = 0
+    pub gap: u32 = 0
+    pub columns: u32 = 1
+    pub count: u32 = 0
+    pub offset: bitey.Vec2 = bitey.Vec2 {}
+    pub fits_cell: bool = false
+    pub traits: Vec<TileTrait> = []
+    pub motions: Vec<TileMotion> = []
+    pub kinds: Vec<str> = []
+    pub fields: Map<u32, MapFields> = Map.new()
+}
+
+priv fn map_broken(text: str) -> FormatError { FormatError { text: text.clone() } }
+
+priv fn map_beside(path: str, file: str) -> str fails { FormatError } {
+    let slashes = file.replace("\\", "/")
+    let folder = std.path.parent(inside_of(path)) ?? ""
+    let found = if slashes.starts_with("/") || slashes.contains(":") {
+        Option<str>.None
+    } else {
+        clean_path(in_source(source_of(path), std.path.join(folder, slashes)))
+    }
+    let .Some(clean) = found else { fail map_broken("the file '$file' is outside the asset folder") }
+    clean
+}
+
+priv fn map_read(mut r: MapReader, path: str) -> Vec<u8> fails { FormatError } {
+    let .Some(bytes) = r.from.find_place(path) else { fail map_broken("cannot read '$path', which it needs") }
+    bytes
+}
+
+priv fn map_is_xml(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == '<' { return true }
+        if b == '{' || b == '[' { return false }
+    }
+    false
+}
+
+priv fn map_picture(mut r: MapReader, path: str, file: str) -> bitey.Handle<Image> fails { FormatError } {
+    let full = map_beside(path, file)?
+    for k in 0..r.pictures.len() {
+        if r.pictures[k].path == full && r.pictures[k].image is .None { return bitey.Handle { index: k.to_u32(), generation: 1 } }
+    }
+    r.pictures.push(LoadedImage { path: full })
+    bitey.Handle { index: (r.pictures.len() - 1).to_u32(), generation: 1 }
+}
+
+priv fn map_set(mut r: MapReader, n: std.json.DocNode, path: str, first: u32) fails { FormatError } {
+    let source = json_text(n, "source")
+    if source.len() > 0 {
+        let full = map_beside(path, source)?
+        let bytes = map_read(mut r, full)?
+        let text = if map_is_xml(bytes) { xml_to_json(bytes, "tileset")? } else { xml_text(bytes) }
+        let doc = try { std.json.Doc.parse(text)? } catch { e => fail map_broken("the json of '$full' is broken: ${e.format()}") }
+        return map_set_body(mut r, doc.root(), full, first)?
+    }
+    map_set_body(mut r, n, path, first)?
+}
+
+priv fn map_set_body(mut r: MapReader, n: std.json.DocNode, path: str, first: u32) fails { FormatError } {
+    let set = TileSet {
+        name: json_text(n, "name")
+        tile_width: std.num.max(json_size(n, "tilewidth", 1), 1), tile_height: std.num.max(json_size(n, "tileheight", 1), 1)
+        margin: json_size(n, "margin", 0), gap: json_size(n, "spacing", 0)
+        columns: std.num.max(json_size(n, "columns", 1), 1), count: json_size(n, "tilecount", 0)
+        width: json_size(n, "imagewidth", 0), height: json_size(n, "imageheight", 0)
+        fits_cell: json_text(n, "tilerendersize") == "grid"
+    }
+    if json_get(n, "tileoffset") is .Some(o) { set.offset = bitey.Vec2 { x: json_real(o, "x", 0.0), y: -json_real(o, "y", 0.0) } }
+    let slots: Map<u32, u32> = Map.new()
+    let image = json_text(n, "image")
+    if image.len() > 0 {
+        let key = map_color(json_text(n, "transparentcolor"))
+        if key is .Some(color) {
+            let full = map_beside(path, image)?
+            let picture = map_decoded(mut r, full)?
+            map_key_out(mut picture, color)
+            set.image = bitey.Handle { index: r.pictures.len().to_u32(), generation: 1 }
+            r.pictures.push(LoadedImage { path: "", image: .Some(move picture) })
+        } else { set.image = map_picture(mut r, path, image)? }
+    } else { map_collection(mut r, n, path, mut set, mut slots)? }
+    if json_get(n, "tiles") is .Some(tiles) {
+        let it = tiles.elems()
+        while it.next(tiles) is .Some(tile) {
+            let id = json_size(tile, "id", 0)
+            let k = slots.lookup(id) ?? id
+            if k >= 1_000_000 { continue }
+            map_tile(mut set, tile, k, slots)
+        }
+    }
+    r.file.sets.push(move set)
+    r.firsts.push(first)
+    r.slots.push(move slots)
+}
+
+priv fn map_decoded(mut r: MapReader, path: str) -> Image fails { FormatError } {
+    let bytes = map_read(mut r, path)?
+    let picture = try { decode_image(bytes, path)? } catch { e => fail map_broken(e.message()) }
+    try { picture.converted(.Rgba8Srgb)? } catch { e => fail map_broken(e.message()) }
+}
+
+priv fn map_key_out(mut picture: Image, color: bitey.Color) {
+    let key = color.packed() & 0xFF_FFFF
+    let k: u64 = 0
+    while k + 4 <= picture.bytes.len() {
+        let word = picture.bytes[k].to_u32() | (picture.bytes[k + 1].to_u32() << 8) | (picture.bytes[k + 2].to_u32() << 16)
+        if word == key { for n in 0u64..4 { picture.bytes[k + n] = 0 } }
+        k += 4
+    }
+}
+
+priv fn map_collection(mut r: MapReader, n: std.json.DocNode, path: str, mut set: TileSet, mut slots: Map<u32, u32>) fails { FormatError } {
+    let .Some(tiles) = json_get(n, "tiles") else { return }
+    let images: Vec<Image> = []
+    let it = tiles.elems()
+    let wide: u32 = 1
+    let tall: u32 = 1
+    while it.next(tiles) is .Some(tile) {
+        let file = json_text(tile, "image")
+        if file.len() == 0 { continue }
+        let full = map_beside(path, file)?
+        let picture = map_decoded(mut r, full)?
+        wide = std.num.max(wide, picture.width)
+        tall = std.num.max(tall, picture.height)
+        slots.insert(json_size(tile, "id", 0), images.len().to_u32())
+        images.push(move picture)
+    }
+    if images.len() == 0 { return }
+    let count = images.len().to_u32()
+    let columns = std.num.clamp((count.to_f32() * (tall + 2).to_f32() / (wide + 2).to_f32()).sqrt().ceil().to_u32(), 1, count)
+    let lines = (count + columns - 1) / columns
+    let width = columns.to_u64() * (wide + 2).to_u64()
+    let height = lines.to_u64() * (tall + 2).to_u64()
+    if width > IMAGE_MAX_SIDE.to_u64() || height > IMAGE_MAX_SIDE.to_u64() {
+        fail map_broken("its tile images need a sheet of $width by $height")
+    }
+    let sheet = Image.new(width.to_u32(), height.to_u32(), .Rgba8Srgb)
+    for k in 0..images.len() {
+        let x = (k % columns.to_u64()) * (wide + 2).to_u64() + 1
+        let y = (k / columns.to_u64()) * (tall + 2).to_u64() + 1 + (tall - images[k].height).to_u64()
+        let row = images[k].width.to_u64() * 4
+        for line in 0..images[k].height.to_u64() {
+            sheet.bytes.copy_from_slice(((y + line) * width + x) * 4, images[k].bytes.view_of(), line * row, row)
+        }
+    }
+    set.image = bitey.Handle { index: r.pictures.len().to_u32(), generation: 1 }
+    r.pictures.push(LoadedImage { path: "", image: .Some(move sheet) })
+    set.width = width.to_u32()
+    set.height = height.to_u32()
+    set.tile_width = wide
+    set.tile_height = tall
+    set.margin = 1
+    set.gap = 2
+    set.columns = columns
+    set.count = count
+}
+
+priv fn map_tile(mut set: TileSet, n: std.json.DocNode, k: u32, slots: Map<u32, u32>) {
+    let fields = map_fields(n)
+    let t = TileTrait { flags: std.num.clamp(fields.whole("flags") ?? 0, 0, 0xFFFF_FFFF).to_u32() }
+    if fields.flag("solid") ?? false { t.flags = t.flags | TILE_SOLID }
+    if fields.flag("ledge") ?? false { t.flags = t.flags | TILE_LEDGE }
+    if json_get(n, "objectgroup") is .Some(group) { map_outline(mut t, group, set) }
+    if t != (TileTrait {}) {
+        while set.traits.len() <= k.to_u64() { set.traits.push(TileTrait {}) }
+        set.traits[k] = t
+    }
+    if fields.all.len() > 0 { set.fields.insert(k, move fields) }
+    let kind = json_text(n, "class")
+    if kind.len() == 0 { kind = json_text(n, "type") }
+    if kind.len() > 0 {
+        while set.kinds.len() <= k.to_u64() { set.kinds.push("") }
+        set.kinds[k] = move kind
+    }
+    let .Some(list) = json_get(n, "animation") else { return }
+    let motion = TileMotion { tile: k }
+    let it = list.elems()
+    while it.next(list) is .Some(f) {
+        let id = json_size(f, "tileid", 0)
+        motion.frames.push(TileFrame { tile: slots.lookup(id) ?? id, seconds: json_real(f, "duration", 100.0) / 1000.0 })
+    }
+    if motion.frames.len() > 0 { set.motions.push(move motion) }
+}
+
+priv fn map_outline(mut t: TileTrait, group: std.json.DocNode, set: TileSet) {
+    let .Some(list) = json_get(group, "objects") else { return }
+    let size = bitey.Vec2 { x: set.tile_width.to_f32(), y: set.tile_height.to_f32() }
+    let points: Vec<bitey.Vec2> = []
+    let it = list.elems()
+    while it.next(list) is .Some(o) {
+        let corner = bitey.Vec2 { x: json_real(o, "x", 0.0), y: json_real(o, "y", 0.0) }
+        let outline = map_points(o, "polygon")
+        if outline.len() == 0 {
+            let far = bitey.Vec2 { x: json_real(o, "width", 0.0), y: json_real(o, "height", 0.0) }
+            outline = [bitey.Vec2 {}, bitey.Vec2 { x: far.x }, bitey.Vec2 { x: far.x, y: -far.y }, bitey.Vec2 { y: -far.y }]
+        }
+        for p in outline { points.push(bitey.Vec2 { x: corner.x + p.x, y: corner.y - p.y }.div(size)) }
+    }
+    if points.len() < 3 { return }
+    for p in mut points { p.y = 1.0 - p.y }
+    let area = bitey.Rect.from_points(points).intersect(bitey.Rect { max: bitey.Vec2 { x: 1.0, y: 1.0 } })
+    if area.is_empty() { return }
+    t.area = area
+    if t.flags & (TILE_SOLID | TILE_LEDGE) == 0 { t.flags = t.flags | TILE_SOLID }
+    let left = area.min.y
+    let right = area.min.y
+    for p in points {
+        if p.x <= area.min.x + 0.01 { left = std.num.max(left, p.y) }
+        if p.x >= area.max.x - 0.01 { right = std.num.max(right, p.y) }
+    }
+    if area.height() <= 0.0 { return }
+    t.left = bitey.saturate((left - area.min.y) / area.height())
+    t.right = bitey.saturate((right - area.min.y) / area.height())
+}
+
+priv fn map_points(n: std.json.DocNode, key: str) -> Vec<bitey.Vec2> {
+    let out: Vec<bitey.Vec2> = []
+    let .Some(list) = json_get(n, key) else { return out }
+    if !list.is_array() { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(p) { out.push(bitey.Vec2 { x: json_real(p, "x", 0.0), y: -json_real(p, "y", 0.0) }) }
+    out
+}

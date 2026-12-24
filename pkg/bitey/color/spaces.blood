@@ -1,0 +1,156 @@
+namespace bitey
+
+priv const XYZ_OF_SRGB: Mat3 = Mat3 {
+    x: Vec3 { x: 0.41239080, y: 0.21263901, z: 0.01933082 }
+    y: Vec3 { x: 0.35758434, y: 0.71516868, z: 0.11919478 }
+    z: Vec3 { x: 0.18048079, y: 0.07219232, z: 0.95053215 }
+}
+priv const SRGB_OF_XYZ: Mat3 = Mat3 {
+    x: Vec3 { x: 3.24096994, y: -0.96924364, z: 0.05563008 }
+    y: Vec3 { x: -1.53738318, y: 1.87596750, z: -0.20397696 }
+    z: Vec3 { x: -0.49861076, y: 0.04155506, z: 1.05697151 }
+}
+priv const D50_OF_SRGB: Mat3 = Mat3 {
+    x: Vec3 { x: 0.43606575, y: 0.22249318, z: 0.01392392 }
+    y: Vec3 { x: 0.38515151, y: 0.71688701, z: 0.09708132 }
+    z: Vec3 { x: 0.14307842, y: 0.06061981, z: 0.71409936 }
+}
+priv const SRGB_OF_D50: Mat3 = Mat3 {
+    x: Vec3 { x: 3.13413585, y: -0.97879548, z: 0.07195539 }
+    y: Vec3 { x: -1.61738600, y: 1.91625438, z: -0.22897676 }
+    z: Vec3 { x: -0.49066222, y: 0.03344287, z: 1.40538604 }
+}
+
+@inline
+pub fn Color.linear_part(c: Color) -> Vec3 { Vec3 { x: c.r, y: c.g, z: c.b } }
+
+@inline
+priv fn color_of(v: Vec3) -> Color { Color { r: v.x, g: v.y, b: v.z, a: 1.0 } }
+
+pub fn Color.xyz(x: f32, y: f32, z: f32) -> Color { color_of(SRGB_OF_XYZ.transform(Vec3 { x, y, z })) }
+pub fn Color.to_xyz(c: Color) -> Vec3 { XYZ_OF_SRGB.transform(c.linear_part()) }
+
+pub fn Color.from_space(r: f32, g: f32, b: f32, gamut: Gamut) -> Color {
+    let v = Vec3 { x: r, y: g, z: b }
+    if gamut == Gamut.SRGB { color_of(v) } else { color_of(gamut.to(Gamut.SRGB).transform(v)) }
+}
+
+pub fn Color.to_space(c: Color, gamut: Gamut) -> Vec3 {
+    let v = c.linear_part()
+    if gamut == Gamut.SRGB { v } else { Gamut.SRGB.to(gamut).transform(v) }
+}
+
+pub fn Color.display_p3(r: f32, g: f32, b: f32) -> Color {
+    color_of(SRGB_OF_P3.transform(Vec3 { x: srgb_to_linear(r), y: srgb_to_linear(g), z: srgb_to_linear(b) }))
+}
+
+pub fn Color.to_display_p3(c: Color) -> Vec3 {
+    let v = P3_OF_SRGB.transform(c.linear_part())
+    Vec3 { x: linear_to_srgb(v.x), y: linear_to_srgb(v.y), z: linear_to_srgb(v.z) }
+}
+
+pub fn Color.in_gamut(c: Color, gamut: Gamut) -> bool {
+    let v = c.to_space(gamut)
+    v.min_element() >= -0.0001 && v.max_element() <= 1.0001
+}
+
+pub fn Color.fitted(c: Color, gamut: Gamut) -> Color {
+    if c.in_gamut(gamut) { return c }
+    let v = c.to_oklab()
+    if v.x >= 1.0 { return Color.WHITE.with_alpha(c.a) }
+    if v.x <= 0.0 { return Color.BLACK.with_alpha(c.a) }
+    let (lo, hi): (f32, f32) = (0.0, 1.0)
+    for _ in 0u32..18 {
+        let k = (lo + hi) * 0.5
+        if Color.oklab(v.x, v.y * k, v.z * k).in_gamut(gamut) { lo = k } else { hi = k }
+    }
+    let out = Color.oklab(v.x, v.y * lo, v.z * lo).to_space(gamut).clamp(Vec3.ZERO, Vec3.ONE)
+    Color.from_space(out.x, out.y, out.z, gamut).with_alpha(c.a)
+}
+
+pub fn Color.hwb(h: f32, white: f32, black: f32) -> Color {
+    let sum = white + black
+    if sum >= 1.0 {
+        let gray = white / sum
+        return Color.srgb(gray, gray, gray)
+    }
+    Color.hsv(h, 1.0 - white / (1.0 - black), 1.0 - black)
+}
+
+pub fn Color.to_hwb(c: Color) -> Vec3 {
+    let v = c.to_hsv()
+    Vec3 { x: v.x, y: (1.0 - v.y) * v.z, z: 1.0 - v.z }
+}
+
+priv const LAB_WHITE: Vec3 = Vec3 { x: 0.96429568, y: 1.0, z: 0.82510460 }
+
+priv fn lab_bend(t: f32) -> f32 { if t > 0.008856452 { std.f32.cbrt(t) } else { t * 7.787037 + 0.13793103 } }
+
+priv fn lab_unbend(t: f32) -> f32 { if t > 0.20689656 { t * t * t } else { (t - 0.13793103) / 7.787037 } }
+
+pub fn Color.lab(l: f32, a: f32, b: f32) -> Color {
+    let y = (l + 16.0) / 116.0
+    let v = Vec3 { x: lab_unbend(y + a / 500.0), y: lab_unbend(y), z: lab_unbend(y - b / 200.0) }
+    color_of(SRGB_OF_D50.transform(v.mul(LAB_WHITE)))
+}
+
+pub fn Color.to_lab(c: Color) -> Vec3 {
+    let v = D50_OF_SRGB.transform(c.linear_part()).div(LAB_WHITE)
+    let (x, y, z) = (lab_bend(v.x), lab_bend(v.y), lab_bend(v.z))
+    Vec3 { x: 116.0 * y - 16.0, y: 500.0 * (x - y), z: 200.0 * (y - z) }
+}
+
+pub fn Color.lch(l: f32, c: f32, h: f32) -> Color {
+    let (s, k) = std.f32.sin_cos(radians(h))
+    Color.lab(l, c * k, c * s)
+}
+
+pub fn Color.to_lch(c: Color) -> Vec3 {
+    let v = c.to_lab()
+    Vec3 { x: v.x, y: std.f32.hypot(v.y, v.z), z: std.f32.rem_euclid(degrees(std.f32.atan2(v.z, v.y)), 360.0) }
+}
+
+pub fn Color.distance(a: Color, b: Color) -> f32 { a.to_oklab().distance(b.to_oklab()) }
+
+priv fn delta_hue(a: f32, b: f32) -> f32 {
+    if a == 0.0 && b == 0.0 { 0.0 } else { std.f32.rem_euclid(degrees(std.f32.atan2(b, a)), 360.0) }
+}
+
+pub fn Color.delta_e(a: Color, b: Color) -> f32 {
+    let (p, q) = (a.to_lab(), b.to_lab())
+    let chroma = (std.f32.hypot(p.y, p.z) + std.f32.hypot(q.y, q.z)) * 0.5
+    let c7 = std.f32.pow(chroma / 25.0, 7.0)
+    let stretch = 1.5 - 0.5 * std.f32.sqrt(c7 / (c7 + 1.0))
+    let (pa, qa) = (p.y * stretch, q.y * stretch)
+    let (pc, qc) = (std.f32.hypot(pa, p.z), std.f32.hypot(qa, q.z))
+    let (ph, qh) = (delta_hue(pa, p.z), delta_hue(qa, q.z))
+    let gray = pc * qc == 0.0
+    let turn = if gray { 0.0 } else { qh - ph }
+    if turn > 180.0 { turn -= 360.0 }
+    if turn < -180.0 { turn += 360.0 }
+    let hue = if gray {
+        ph + qh
+    } else if (qh - ph).abs() <= 180.0 {
+        (ph + qh) * 0.5
+    } else if ph + qh < 360.0 {
+        (ph + qh + 360.0) * 0.5
+    } else {
+        (ph + qh - 360.0) * 0.5
+    }
+    let (light, mean) = ((p.x + q.x) * 0.5, (pc + qc) * 0.5)
+    let near = 1.0 - 0.17 * radians(hue - 30.0).cos() + 0.24 * radians(2.0 * hue).cos()
+    let shape = near + 0.32 * radians(3.0 * hue + 6.0).cos() - 0.20 * radians(4.0 * hue - 63.0).cos()
+    let off = (light - 50.0) * (light - 50.0)
+    let bend = (hue - 275.0) / 25.0
+    let m7 = std.f32.pow(mean / 25.0, 7.0)
+    let twist = -radians(60.0 * std.f32.exp(-bend * bend)).sin() * 2.0 * std.f32.sqrt(m7 / (m7 + 1.0))
+    let dl = (q.x - p.x) / (1.0 + 0.015 * off / std.f32.sqrt(20.0 + off))
+    let dc = (qc - pc) / (1.0 + 0.045 * mean)
+    let dh = 2.0 * std.f32.sqrt(pc * qc) * (radians(turn) * 0.5).sin() / (1.0 + 0.015 * mean * shape)
+    std.f32.sqrt(math_max(dl * dl + dc * dc + dh * dh + twist * dc * dh, 0.0))
+}
+
+pub fn Color.contrast(a: Color, b: Color) -> f32 {
+    let (x, y) = (math_max(a.luminance(), 0.0), math_max(b.luminance(), 0.0))
+    (math_max(x, y) + 0.05) / (math_min(x, y) + 0.05)
+}

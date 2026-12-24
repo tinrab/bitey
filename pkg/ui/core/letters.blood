@@ -1,0 +1,322 @@
+namespace bitey.ui
+
+@derive(Copy) priv struct LetterSpot {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    clip: u32 = 0
+    place: u32 = 0
+    color: u32 = 0
+    alpha: f32 = 1.0
+    bent: f32 = 0.0
+}
+
+priv fn ui_paint_dressed(
+    mut u: Ui,
+    mut overlay: bitey.render.Overlay,
+    glyphs: [bitey.text.Glyph],
+    marks: [bitey.text.Band],
+    style: bitey.text.Style,
+    spot: LetterSpot,
+) {
+    let s = u.scale
+    let k = spot.x / s
+    let outlined = style.outline > 0.0 && style.outline_color >> 24 != 0
+    let grow: f32 = if outlined { style.outline } else { 0.0 }
+    if style.shadow >> 24 != 0 {
+        let color = packed_fade(style.shadow, spot.alpha)
+        let e = bitey.text.Effect { grow, soft: std.f32.max(style.shadow_size, 0.0), crisp: style.crisp, fitted: style.fitted }
+        ui_paint_letters(mut u, mut overlay, glyphs, e, style.shadow_offset, .Some(color), spot)
+        for m in marks {
+            ui_paint_mark(
+                u,
+                mut overlay,
+                m,
+                k,
+                spot,
+                bitey.render.QuadLook { shadow: color, shadow_size: e.soft, shadow_spread: grow, shadow_offset: style.shadow_offset },
+            )
+        }
+    }
+    if outlined {
+        let color = packed_fade(style.outline_color, spot.alpha)
+        ui_paint_letters(
+            mut u,
+            mut overlay,
+            glyphs,
+            bitey.text.Effect { grow, crisp: style.crisp, fitted: style.fitted },
+            bitey.Vec2 {},
+            .Some(color),
+            spot,
+        )
+        for m in marks { ui_paint_mark(u, mut overlay, m, k, spot, bitey.render.QuadLook { shadow: color, shadow_spread: grow }) }
+    }
+}
+
+priv fn ui_paint_mark(
+    u: Ui,
+    mut overlay: bitey.render.Overlay,
+    m: bitey.text.Band,
+    x: f32,
+    spot: LetterSpot,
+    look: bitey.render.QuadLook,
+) {
+    let y = spot.y / u.scale
+    let at = bitey.Rect {
+        min: bitey.Vec2 { x: x + m.rect.min.x, y: y + m.rect.min.y }
+        max: bitey.Vec2 { x: x + m.rect.max.x, y: y + m.rect.max.y }
+    }
+    let index = (overlay.looks.len() - u.looks.list.len()).to_u32() | LOOK_NOW
+    overlay.looks.push(look)
+    ui_paint_box(u, mut overlay, at, index, 0xFFFF_FFFF, spot.clip, 1.0)
+}
+
+priv fn ui_paint_letters(
+    mut u: Ui,
+    mut overlay: bitey.render.Overlay,
+    glyphs: [bitey.text.Glyph],
+    e: bitey.text.Effect,
+    by: bitey.Vec2,
+    color: Option<u32>,
+    spot: LetterSpot,
+) {
+    let s = u.scale
+    let zoom = if spot.bent > 0.0 { spot.bent } else { 1.0 }
+    let dx = std.f32.round(by.x * s)
+    let dy = std.f32.round(by.y * s)
+    for g in glyphs {
+        if g.size <= 0.0 { continue }
+        if color is .None && g.colored {
+            overlay.quads.push(
+                bitey.render.Quad {
+                    x: spot.x + g.x * s
+                    y: spot.y + g.y * s
+                    width: g.width * s
+                    height: g.height * s
+                    uv: g.uv
+                    color: packed_fade(g.color, spot.alpha)
+                    kind: .ColorGlyph
+                    clip: spot.clip
+                    place: spot.place
+                },
+            )
+            continue
+        }
+        let real = g.size * s * zoom
+        let k = std.f32.max(real / bitey.text.TEXT_SHARPEST, 1.0)
+        let pen = g.at.x * s
+        let line = g.at.y * s
+        let shift: u32 = 0
+        if spot.bent <= 0.0 && k <= 1.0 {
+            line = std.f32.round(line)
+            if e.crisp || real > 40.0 { pen = std.f32.round(pen) } else {
+                let quarter = std.f32.floor(pen * 4.0 + 0.5) * 0.25
+                pen = std.f32.floor(quarter)
+                shift = ((quarter - pen) * 4.0).to_u32()
+            }
+        }
+        let own = bitey.text.Effect {
+            grow: e.grow * s * zoom / k
+            soft: e.soft * s * zoom / k
+            crisp: e.crisp
+            fitted: e.fitted && spot.bent <= 0.0
+        }
+        let slot = u.fonts.effect(g, real / k, shift, own)
+        if slot.width == 0 { continue }
+        let unit = k / zoom
+        let ink: u32 = color ?? (if g.color != 0 { packed_fade(g.color, spot.alpha) } else { 0u32 })
+        if ink >> 24 == 0 { continue }
+        overlay.quads.push(bitey.render.Quad {
+            x: spot.x + pen + dx + slot.left.to_f32() * unit
+            y: spot.y + line + dy + slot.top.to_f32() * unit
+            width: slot.width.to_f32() * unit
+            height: slot.height.to_f32() * unit
+            uv: slot.uv()
+            color: ink
+            kind: .Glyph
+            clip: spot.clip
+            place: spot.place
+            row: if e.soft > 0.0 { 1 } else { 0 }
+        })
+    }
+}
+
+priv fn ui_paint_text(mut u: Ui, mut overlay: bitey.render.Overlay, n: Node) {
+    let run = n.run
+    let style = u.tree.texts[run].style
+    let natural = u.tree.texts[run].natural
+    let rich = u.tree.texts[run].rich
+    if rich is .Some(r)
+        && !style.wrap
+        && ((style.block.ellipsis && n.w + 0.5 < natural) || (n.w > natural + 0.5 && laid_right(u.tree.rich[r].laid))) {
+        if u.tree.texts[run].width != n.w {
+            let laid = u.fonts.lay_spans(u.tree.rich[r].runs, style, .Some(n.w))
+            u.tree.rich[r].laid = move laid
+            u.tree.texts[run].width = n.w
+        }
+    } else if rich is .None
+        && !style.wrap
+        && u.tree.texts[run].len > 0
+        && ((style.block.ellipsis && n.w + 0.5 < natural) || (n.w > natural + 0.5 && laid_right(u.fonts.kept(u.tree.texts[run].kept)))) {
+        let from = u.tree.texts[run].from
+        let to = from + u.tree.texts[run].len
+        let text: view str = u.text[from..to]
+        let kept = u.fonts.keep(text, style, .Some(n.w))
+        u.tree.texts[run].kept = kept
+        u.tree.texts[run].width = n.w
+    }
+    let laid_width = if u.tree.texts[run].width >= 0.0 { n.w } else { natural }
+    let shift = align_by(style.block.align, std.f32.max(n.w - laid_width, 0.0))
+    let s = u.scale
+    let x = std.f32.round((n.x + shift) * s)
+    let y = std.f32.round(n.y * s)
+    let clip = ui_snapped(u, u.work.clips[n.clip])
+    let color = packed_fade(n.color, n.alpha)
+    let place = ui_place_of(u, n.clip)
+    let bends = place != 0 && ui_bends(u, place)
+    let marks: Vec<bitey.text.Band> = if rich is .Some(r) {
+        u.tree.rich[r].laid.marks.clone()
+    } else {
+        u.fonts.kept(u.tree.texts[run].kept).marks.clone()
+    }
+    if rich is .Some(r) {
+        ui_paint_marks(u, u.tree.rich[r].laid.backs, mut overlay, n.x + shift, n.y, n, color)
+        ui_paint_pictures(u, u.tree.rich[r].laid.pictures, mut overlay, n.x + shift, n.y, n)
+    }
+    let spot = LetterSpot { x, y, clip: n.clip, place, color, alpha: n.alpha }
+    if style.dressed() {
+        let glyphs: Vec<bitey.text.Glyph> = if rich is .Some(r) {
+            u.tree.rich[r].laid.glyphs.clone()
+        } else {
+            u.fonts.kept(u.tree.texts[run].kept).glyphs.clone()
+        }
+        spot.bent = if bends { std.f32.max(u.work.places[place - 1].x.length(), u.work.places[place - 1].y.length()) } else { 0.0 }
+        ui_paint_dressed(mut u, mut overlay, glyphs, marks, style, spot)
+        if style.crisp || style.fitted {
+            for g in mut glyphs { if g.color == 0 { g.color = n.color } }
+            ui_paint_letters(
+                mut u,
+                mut overlay,
+                glyphs,
+                bitey.text.Effect { crisp: style.crisp, fitted: style.fitted },
+                bitey.Vec2 {},
+                .None,
+                spot,
+            )
+            ui_paint_marks(u, marks, mut overlay, n.x + shift, n.y, n, color)
+            return
+        }
+    }
+    if bends {
+        let glyphs: Vec<bitey.text.Glyph> = if rich is .Some(r) {
+            u.tree.rich[r].laid.glyphs.clone()
+        } else {
+            u.fonts.kept(u.tree.texts[run].kept).glyphs.clone()
+        }
+        ui_paint_bent(mut u, mut overlay, glyphs, spot)
+    } else if rich is .Some(r) {
+        ui_paint_glyphs(u.tree.rich[r].laid, mut overlay, s, clip, spot)
+    } else {
+        ui_paint_glyphs(u.fonts.kept(u.tree.texts[run].kept), mut overlay, s, clip, spot)
+    }
+    ui_paint_marks(u, marks, mut overlay, n.x + shift, n.y, n, color)
+}
+
+priv fn ui_bends(u: Ui, place: u32) -> bool {
+    let p = u.work.places[place - 1]
+    (p.x.x - 1.0).abs() + p.x.y.abs() + p.y.x.abs() + (p.y.y - 1.0).abs() > 0.002
+}
+
+priv fn ui_paint_bent(mut u: Ui, mut overlay: bitey.render.Overlay, glyphs: [bitey.text.Glyph], spot: LetterSpot) {
+    let s = u.scale
+    let p = u.work.places[spot.place - 1]
+    let grow = std.f32.max(p.x.length(), p.y.length()) * s
+    for g in glyphs {
+        if g.size <= 0.0 { continue }
+        let bent = g
+        if !g.is_sheet() {
+            let large = g.size * grow > bitey.render.FAR_LARGE_FROM
+            let slot = u.fonts.field(g, large)
+            if slot.width == 0 { continue }
+            bent.place_field(slot, large)
+        }
+        let c = if g.color != 0 { packed_fade(g.color, spot.alpha) } else { spot.color }
+        overlay.quads.push(
+            bitey.render.Quad {
+                x: spot.x + bent.x * s
+                y: spot.y + bent.y * s
+                width: bent.width * s
+                height: bent.height * s
+                uv: bent.uv
+                color: c
+                kind: if bent.colored { .ColorGlyph } else if bent.field { .Field } else { .Glyph }
+                clip: spot.clip
+                place: spot.place
+            },
+        )
+    }
+}
+
+priv fn laid_right(laid: bitey.text.Laid) -> bool {
+    for r in laid.rows { if r.rtl { return true } }
+    false
+}
+
+priv fn ui_paint_glyphs(laid: bitey.text.Laid, mut overlay: bitey.render.Overlay, s: f32, clip: bitey.Rect, spot: LetterSpot) {
+    for g in laid.glyphs {
+        if g.width <= 0.0 || g.height <= 0.0 { continue }
+        let gx = spot.x + (if g.field { g.x * s } else { std.f32.round(g.x * s) })
+        let gy = spot.y + (if g.field { g.y * s } else { std.f32.round(g.y * s) })
+        let gw = if g.field { g.width * s } else { std.f32.round(g.width * s) }
+        let gh = if g.field { g.height * s } else { std.f32.round(g.height * s) }
+        if gx >= clip.max.x || gy >= clip.max.y || gx + gw <= clip.min.x || gy + gh <= clip.min.y { continue }
+        let c = if g.color != 0 { packed_fade(g.color, spot.alpha) } else { spot.color }
+        overlay.quads.push(
+            bitey.render.Quad {
+                x: gx
+                y: gy
+                width: gw
+                height: gh
+                uv: g.uv
+                color: c
+                kind: if g.colored { .ColorGlyph } else if g.field { .Field } else { .Glyph }
+                clip: spot.clip
+                place: spot.place
+            },
+        )
+    }
+}
+
+priv fn ui_paint_pictures(u: Ui, pictures: [bitey.text.PlacedPicture], mut overlay: bitey.render.Overlay, x: f32, y: f32, n: Node) {
+    let s = u.scale
+    let place = ui_place_of(u, n.clip)
+    for p in pictures {
+        let left = std.f32.round((x + p.rect.min.x) * s)
+        let top = std.f32.round((y + p.rect.min.y) * s)
+        let width = std.f32.round(p.rect.width() * s)
+        let height = std.f32.round(p.rect.height() * s)
+        overlay.quads.push(
+            bitey.render.Quad {
+                x: left
+                y: top
+                width
+                height
+                uv: p.picture.uv
+                color: packed_fade(p.picture.color, n.alpha)
+                kind: .Image
+                image: p.picture.slot
+                clip: n.clip
+                place
+            },
+        )
+    }
+}
+
+priv fn ui_paint_marks(u: Ui, marks: [bitey.text.Band], mut overlay: bitey.render.Overlay, x: f32, y: f32, n: Node, color: u32) {
+    for m in marks {
+        let at = bitey.Rect {
+            min: bitey.Vec2 { x: x + m.rect.min.x, y: y + m.rect.min.y }
+            max: bitey.Vec2 { x: x + m.rect.max.x, y: y + m.rect.max.y }
+        }
+        ui_paint_box(u, mut overlay, at, u.plain, if m.color != 0 { m.color } else { color | 0xFF00_0000 }, n.clip, n.alpha)
+    }
+}

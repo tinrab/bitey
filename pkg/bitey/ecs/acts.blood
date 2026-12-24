@@ -1,0 +1,262 @@
+namespace bitey
+
+priv const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@derive(Copy, std.Eq, std.Show) pub struct At { pub row: Option<u64> = .None, pub first: Option<u64> = .None }
+@derive(std.Eq, std.Json) pub struct On<A> { pub acts: Vec<A> = [] }
+impl<A> Default for On<A> { fn default() -> On<A> { On<A> {} } }
+@derive(Copy) pub struct ActStep<A> { pub at: At, pub act: A }
+
+pub fn On.new<A>(move acts: Vec<A>) -> On<A> { On<A> { acts: move acts } }
+pub fn On.one<A>(move act: A) -> On<A> { On<A> { acts: [move act] } }
+pub fn On.add<A>(mut o: On<A>, move act: A) { o.acts.push(move act) }
+pub fn On.remove<A: std.Eq>(mut o: On<A>, act: A) -> bool {
+    let before = o.acts.len()
+    o.acts.retain { a => a != act }
+    o.acts.len() < before
+}
+pub fn On.clear<A>(mut o: On<A>) { o.acts.clear() }
+
+pub fn Derived.act_steps<A>() -> Vec<ActStep<A>> { [] }
+pub fn Derived.act_line(who: u64) -> Vec<u64> { if who == NOWHERE { [] } else { [who] } }
+pub fn Derived.act_line_up<T>(who: u64, tree: bitey.Tree<T>) -> Vec<u64> {
+    let out = bitey.Derived.act_line(who)
+    if who == NOWHERE { return out }
+    tree.ancestors_into(who, mut out)
+    out
+}
+pub fn Derived.act_steps_held<A: std.Clone + std.Storable>(mut out: Vec<ActStep<A>>, row: u64, who: u64, held: Option<On<A>>) {
+    let .Some(on) = held else { return }
+    for a in on.acts { out.push(ActStep<A> { at: At { row: .Some(row), first: .Some(who) }, act: a.clone() }) }
+}
+pub fn Derived.act_rows(line: Vec<u64>) -> u64 { line.len() }
+pub fn Derived.act_row(line: Vec<u64>, k: u64) -> u64 { line[k] }
+pub fn Derived.act_steps_always<A: std.Clone + std.Storable>(mut out: Vec<ActStep<A>>, who: u64, always: On<A>) {
+    let row: Option<u64> = if who == NOWHERE { .None } else { .Some(who) }
+    for a in always.acts { out.push(ActStep<A> { at: At { row, first: row }, act: a.clone() }) }
+}
+pub fn Derived.act_count<A>(steps: Vec<ActStep<A>>) -> u64 { steps.len() }
+pub fn Derived.act_at<A>(steps: Vec<ActStep<A>>, k: u64) -> At { steps[k].at }
+pub fn Derived.act_of<A: std.Clone>(steps: Vec<ActStep<A>>, k: u64) -> A { steps[k].act.clone() }
+
+pub trait act {}
+
+@deriver(bitey.derive_acts, outputs: ["fn {T}.run", "fn {T}.tell", "fn {T}.send"],
+    uses: [bitey.act, bitey.At, bitey.On, bitey.ActStep, bitey.Column, bitey.Sparse, bitey.Tree, std.Vec])
+pub trait Acts {}
+
+@budget(max_steps: 50000000)
+pub fn derive_acts(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { acts_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn acts_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (ops, first) = world_op(s, "a list of acts")?
+    let given = first.sig.params.clone()
+    if given.len() < 2 || given.len() > 3 {
+        fail std.meta.Refused {
+            field: "world"
+            reason: "write `fn world(mut w: World, act: SomeEnum, event: SomeEvent)`; the event may be left out"
+        }
+    }
+    let std.meta.TyNode.Named { def: acts, .. } = std.meta.ty_node(s, given[1].ty) else {
+        fail std.meta.Refused { field: "world", reason: "the second parameter must be an enum with one variant for each act" }
+    }
+    let std.meta.DefShape.Enum { variants, .. } = std.meta.def_info(s, acts).shape else {
+        fail std.meta.Refused { field: "world", reason: "the second parameter must be an enum with one variant for each act" }
+    }
+    let mark = std.meta.declared_use(s, "bitey.act")?
+    let at_def = std.meta.declared_use(s, "bitey.At")?
+    let on = std.meta.declared_use(s, "bitey.On")?
+    let step = std.meta.declared_use(s, "bitey.ActStep")?
+    let column = std.meta.declared_use(s, "bitey.Column")?
+    let sparse = std.meta.declared_use(s, "bitey.Sparse")?
+    let tree = std.meta.declared_use(s, "bitey.Tree")?
+    let vec = std.meta.declared_use(s, "std.Vec")?
+    let b = std.meta.builder(s)
+    let all = seats_of(s, mut b, given[0], 0)
+    let (u64_t, bool_t) = (std.meta.u64_ty(mut b), std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.Bool }))
+    let at_t = plan_named(mut b, at_def, [])
+    let nothing = std.meta.unit(mut b)
+
+    let arms: Vec<std.meta.MatchArm> = []
+    let used: Vec<str> = []
+    for op in ops {
+        let name = op.sig.name.clone()
+        let .Some(a) = mark_on(op, mark) else { fail std.meta.Refused { field: name, reason: "needs `@bitey.act(call: ..)`" } }
+        let .Some(callee) = std.meta.attr_fn(a.args, "call")? else {
+            fail std.meta.Refused { field: name, reason: "`@bitey.act` needs `call:`" }
+        }
+        let found: Option<std.meta.Variant> = for v in variants {
+            if std.text.camel_case(v.name, '_') == name { break Option.Some(v.clone()) }
+        } else {
+            Option<std.meta.Variant>.None
+        }
+        let .Some(v) = found else {
+            fail std.meta.Refused { field: name, reason: "`${type_shown(s, b, given[1].ty)}` has no variant with that name" }
+        }
+        used.push(v.name.clone())
+        let next: u64 = 0
+        let args: Vec<std.meta.CallArg> = []
+        for p in op.sig.params {
+            let writes = std.meta.is_inout(p.convention)
+            let field: Option<str> = for f in v.fields {
+                if f.name == p.name { break Option.Some(f.name.clone()) }
+            } else {
+                Option<str>.None
+            }
+            if field is .Some(f) {
+                let value = std.meta.local(mut b, "v_".concat(f))
+                args.push(std.meta.read_arg(value))
+                continue
+            }
+            if std.meta.ty_node(s, p.ty) is std.meta.TyNode.Named {
+                def, ..
+            } && def.id == at_def.id {
+                let value = std.meta.param(mut b, 2)
+                args.push(std.meta.read_arg(value))
+                continue
+            }
+            if given.len() == 3 && p.ty.id == given[2].ty.id {
+                let value = std.meta.param(mut b, 3)
+                args.push(std.meta.read_arg(value))
+                continue
+            }
+            if seat_of_type(s, b, all, p.ty, name)? is .Some(seat) {
+                let place = seat_at(mut b, seat)
+                args.push(if writes { std.meta.inout_arg(place) } else { std.meta.read_arg(place) })
+                continue
+            }
+            if v.positional && next < v.fields.len() {
+                let value = std.meta.local(mut b, "v_".concat(v.fields[next].name))
+                args.push(std.meta.read_arg(value))
+                next += 1
+                continue
+            }
+            fail std.meta.Refused {
+                field: name
+                reason: "`${p.name}: ${type_shown(s, b, p.ty)}` is not the world, a part of it, the event, `bitey.At`, or a field of `${v.name}`"
+            }
+        }
+        let pat = std.meta.variant_bind_pat(mut b, acts, v.name, "v_", v.fields)
+        let call = std.meta.fn_call(mut b, callee, args)
+        let body = call
+        if std.meta.ty_node(s, op.sig.return_type) is std.meta.TyNode.Unit {
+            let no = std.meta.bool_lit(mut b, false)
+            body = std.meta.block_tail(mut b, [call], no)
+        }
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    for v in variants {
+        if !used.contains(v.name) {
+            fail std.meta.Refused {
+                field: v.name.clone()
+                reason: "no operation of this list says what `${v.name}` does; add `fn ${std.text.camel_case(v.name, '_')}(..)`"
+            }
+        }
+    }
+
+    let act_param = std.meta.param(mut b, 1)
+    let run = std.meta.match_expr(mut b, act_param, arms)
+
+    let always_seat = seat_holding(s, b, all, on, given[1].ty, "world")?
+    let holder: Option<Seat> = .None
+    for x in all {
+        if x.item is .Some(t) {
+            if (x.of == column.id || x.of == sparse.id) && node_of(b, t) is std.meta.TyNode.Named { def, args } {
+                if def.id == on.id && args.len() == 1 && type_key(b, args[0]) == type_key(b, given[1].ty) { holder = .Some(x.clone()) }
+            }
+        }
+    }
+    if holder.is_none() && always_seat.is_none() {
+        fail std.meta.Refused {
+            field: "world"
+            reason: "the world needs a column of `bitey.On<${type_shown(s, b, given[1].ty)}>` or a field of that type for all entities"
+        }
+    }
+    let up = ""
+    if mark_on(first, mark) is .Some(a) { up = std.meta.attr_str(a.args, "up", "")? }
+    let climb: Option<Seat> = .None
+    if up.len() > 0 {
+        for x in all { if seat_named(x) == up && x.of == tree.id { climb = .Some(x.clone()) } }
+        if climb.is_none() { fail std.meta.Refused { field: "world", reason: "`up` names `$up`, which is no tree of the world" } }
+    }
+    let step_t = plan_named(mut b, step, [given[1].ty])
+    let steps_t = plan_named(mut b, vec, [step_t])
+    let line_t = plan_named(mut b, vec, [u64_t])
+    let act_t = given[1].ty
+    let who = std.meta.param(mut b, 1)
+    let (steps, line, k) = (std.meta.local(mut b, "steps"), std.meta.local(mut b, "line"), std.meta.local(mut b, "k"))
+    let fill: Vec<std.meta.Expr> = []
+    if holder is .Some(h) {
+        let (place, on_t, n) = (seat_at(mut b, h), plan_named(mut b, on, [act_t]), std.meta.local(mut b, "n"))
+        let row = quote { bitey.Derived.act_row($line, $n) }
+        let held = if h.of == column.id {
+            quote { bitey.Column.owned::<$(on_t)>($place, $row) }
+        } else {
+            quote { bitey.Sparse.owned::<$(on_t)>($place, $row) }
+        }
+        let add = quote { bitey.Derived.act_steps_held::<$(act_t)>(mut $steps, $row, $who, $held) }
+        let rows = quote { bitey.Derived.act_rows($line) }
+        fill.push(plan_loop(mut b, "n", rows, add, .None))
+    }
+    if always_seat is .Some(x) {
+        let place = seat_at(mut b, x)
+        fill.push(quote { bitey.Derived.act_steps_always::<$(act_t)>(mut $steps, $who, $place) })
+    }
+    let (w, one, at) = (
+        std.meta.param(mut b, 0),
+        quote { bitey.Derived.act_of::<$(act_t)>($steps, $k) },
+        quote { bitey.Derived.act_at::<$(act_t)>($steps, $k) },
+    )
+    let again: Vec<std.meta.CallArg> = [std.meta.inout_arg(w), std.meta.read_arg(one), std.meta.read_arg(at)]
+    if given.len() == 3 {
+        let event = std.meta.param(mut b, 2)
+        again.push(std.meta.read_arg(event))
+    }
+    let done = std.meta.fn_call(mut b, std.meta.emitted_def(0), again)
+    let yes = std.meta.bool_lit(mut b, true)
+    let no = std.meta.bool_lit(mut b, false)
+    let stop = std.meta.push_expr(mut b, std.meta.ExprNode.Break { value: yes })
+    let each = std.meta.if_expr(mut b, done, stop, nothing)
+    let count = quote { bitey.Derived.act_count::<$(act_t)>($steps) }
+    let looped = plan_loop(mut b, "k", count, each, .Some(no))
+    let filled = std.meta.block_tail(mut b, fill, looped)
+    let empty = quote { bitey.Derived.act_steps::<$(act_t)>() }
+    let with_steps = std.meta.let_expr(mut b, "steps", steps_t, empty, filled)
+    let climbed = quote { bitey.Derived.act_line($who) }
+    if climb is .Some(t) {
+        let .Some(kind) = t.item else { fail std.meta.Refused { field: "world", reason: "`$up` is no tree" } }
+        let place = seat_at(mut b, t)
+        climbed = quote { bitey.Derived.act_line_up::<$(kind)>($who, $place) }
+    }
+    let tell = std.meta.let_expr(mut b, "line", line_t, climbed, with_steps)
+
+    let nowhere = std.meta.u64_lit(mut b, NOWHERE)
+    let send_args: Vec<std.meta.CallArg> = [std.meta.inout_arg(w), std.meta.read_arg(nowhere)]
+    if given.len() == 3 {
+        let event = std.meta.param(mut b, 1)
+        send_args.push(std.meta.read_arg(event))
+    }
+    let send = std.meta.fn_call(mut b, std.meta.emitted_def(1), send_args)
+
+    let run_params: Vec<std.meta.ParamSig> = [
+        plan_arg(given[0].name.clone(), given[0].ty, .Inout),
+        plan_arg("act", act_t, .Read),
+        plan_arg("at", at_t, .Read),
+    ]
+    let tell_params: Vec<std.meta.ParamSig> = [plan_arg(given[0].name.clone(), given[0].ty, .Inout), plan_arg("who", u64_t, .Read)]
+    let send_params: Vec<std.meta.ParamSig> = [plan_arg(given[0].name.clone(), given[0].ty, .Inout)]
+    if given.len() == 3 {
+        run_params.push(plan_arg("event", given[2].ty, .Read))
+        tell_params.push(plan_arg("event", given[2].ty, .Read))
+        send_params.push(plan_arg("event", given[2].ty, .Read))
+    }
+    let t = std.meta.def_info(s, s.target).name.clone()
+    std.meta.items(b, [
+        std.meta.Item.Fn { name: t.concat(".run"), params: run_params, return_type: bool_t, needs: [], overflow: .Default, body: run },
+        std.meta.Item.Fn { name: t.concat(".tell"), params: tell_params, return_type: bool_t, needs: [], overflow: .Default, body: tell },
+        std.meta.Item.Fn { name: t.concat(".send"), params: send_params, return_type: bool_t, needs: [], overflow: .Default, body: send },
+    ])
+}
+pub fn Derived.is_row(i: u64) -> bool { i != NOWHERE }

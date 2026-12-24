@@ -1,0 +1,88 @@
+namespace input.gamepad_rumble
+
+@derive(Copy, Default) pub struct Ask { pub pad: bitey.PadId = bitey.PadId {}, pub rumble: bitey.Rumble = bitey.Rumble {} }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub asks: Vec<Ask> = []
+    pub now: bitey.Rumble
+    pub left: f32 = 0.0
+}
+
+const NAMES: [str; 4] = ["South: a heavy thud", "East: a light buzz", "West: both for long", "North: stop"]
+const BUTTONS: [bitey.PadButton; 4] = [bitey.PadButton.SOUTH, bitey.PadButton.EAST, bitey.PadButton.WEST, bitey.PadButton.NORTH]
+
+fn rumble_of(k: u64) -> bitey.Rumble {
+    match k {
+        0 => bitey.Rumble { strong: 1.0, seconds: 0.3 }
+        1 => bitey.Rumble { weak: 0.6, seconds: 0.8 }
+        2 => bitey.Rumble { strong: 0.5, weak: 0.9, seconds: 2.0 }
+        _ => bitey.Rumble.STOP
+    }
+}
+
+fn motor(mut u: bitey.ui.Ui, at: bitey.Vec2, radius: f32, power: f32, time: f32, name: str) {
+    let shaken = at.add(bitey.Vec2 { x: (time * 90.0).sin(), y: (time * 77.0).cos() }.scaled(power * 6.0))
+    if power > 0.0 {
+        for k in 1u32..5 { input.kit.disc(mut u, at, radius + k.to_f32() * 22.0 * power, bitey.Color.CLEAR, input.kit.WARM) }
+    }
+    input.kit.disc(mut u, shaken, radius, input.kit.glow(power), if power > 0.0 { input.kit.INK } else { input.kit.EDGE })
+    input.kit.word(mut u, shaken, "${(power * 100.0).round().to_u32()} %", 24.0, if power > 0.5 { 0x10141A } else { input.kit.INK })
+    input.kit.word(mut u, at.add(bitey.Vec2 { x: 0.0, y: 190.0 }), name, 18.0, input.kit.FAINT)
+}
+
+impl show.Example for World {
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        match frame {
+            2 => [.PadAdded { pad: bitey.PadId { id: 1 } }]
+            6 => [.PadButton { pad: bitey.PadId { id: 1 }, button: bitey.PadButton.SOUTH, down: true }]
+            30 => [
+                .PadButton { pad: bitey.PadId { id: 1 }, button: bitey.PadButton.SOUTH, down: false },
+                .PadButton { pad: bitey.PadId { id: 1 }, button: bitey.PadButton.WEST, down: true },
+            ]
+            _ => []
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        w.left = std.num.max(w.left - w.engine.time.delta, 0.0)
+        for pad in w.engine.input.pads {
+            for k in 0u64..4 {
+                if !pad.connected || !pad.pressed(BUTTONS[k]) { continue }
+                w.now = rumble_of(k)
+                w.left = w.now.seconds
+                w.asks.push(Ask { pad: pad.id, rumble: w.now })
+            }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let on = w.left > 0.0
+        let time = w.engine.time.elapsed.to_f32()
+        motor(mut s.ui, bitey.Vec2 { x: 400.0, y: 250.0 }, 90.0, if on { w.now.strong } else { 0.0 }, time, "strong motor, slow")
+        motor(mut s.ui, bitey.Vec2 { x: 880.0, y: 250.0 }, 60.0, if on { w.now.weak } else { 0.0 }, time, "weak motor, fast")
+        input.kit.word(mut s.ui, bitey.Vec2 { x: 640.0, y: 250.0 }, "${bitey.ui.decimal_text(w.left, 1)} s", 30.0, input.kit.INK)
+        for k in 0u64..4 {
+            let held = w.engine.input.pads[0].held(BUTTONS[k])
+            let at = bitey.Rect.sized(bitey.Vec2.new(130.0 + k.to_f32() * 260.0, 530.0), bitey.Vec2.new(240.0, 60.0))
+            input.kit.plate(
+                mut s.ui,
+                at,
+                input.kit.glow(if held { 1.0 } else { 0.0 }),
+                if held { input.kit.INK } else { input.kit.EDGE },
+                10.0,
+            )
+            input.kit.word(mut s.ui, at.center(), NAMES[k], 17.0, if held { 0x10141A } else { input.kit.INK })
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let g = show.open(World.default(), show.Options { help: "A new rumble replaces the one before", ..show.screen("Rumble") })
+    bitey.app.beside() {
+        while g.next() {
+            for ask in std.mem.take(mut g.l.w.asks) { bitey.Platform.rumble(ask.pad, ask.rumble) }
+            g.draw()
+        }
+    }
+    g.close()
+}

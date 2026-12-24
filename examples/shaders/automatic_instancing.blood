@@ -1,0 +1,81 @@
+namespace shaders.automatic_instancing
+
+const WIDE: u32 = 128
+const HIGH: u32 = 72
+
+@derive(Copy, bitey.gpu.Row) pub struct Mosaic { pub picture: u32, pub wide: u32, pub high: u32, pub first: u32 }
+
+const MOSAIC: str = """
+fn displace(in: VertexIn, row: Mosaic) -> VertexIn {
+    var out = in;
+    let index = in.instance - row.first;
+    let cell = vec2f(f32(index % row.wide), f32(index / row.wide));
+    let size = vec2f(f32(row.wide), f32(row.high));
+    out.uv = (cell + 0.5) / size;
+    out.position.z += 0.6 * sin(length(cell - size * 0.5) * 0.25 - view.time * 3.0);
+    return out;
+}
+"""
+
+const COLOR: str = """
+fn surface(in: SurfaceIn, row: Mosaic) -> Surface {
+    var out = standard_surface(in);
+    out.color = texture_color_at(row.picture, in.uv, 0.0).rgb;
+    return out;
+}
+"""
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub draws: u32 = 0
+}
+
+fn sunset() -> bitey.content.Image {
+    shaders.kit.picture(256) { u, v =>
+        let sun = ((u - 0.5) * (u - 0.5) * 3.2 + (v - 0.45) * (v - 0.45)).sqrt()
+        let sky = bitey.Color.hex(0x2B1055).mix(bitey.Color.hex(0xFF7A59), v * 1.4, .Oklab)
+        if v > 0.68 {
+            bitey.Color.hex(0x120A2A).lerp(
+                bitey.Color.hex(0xFFB56B),
+                if bitey.fract(v * 40.0) < 0.4 && (u - 0.5).abs() < 0.16 { 0.8 } else { 0.05 },
+            )
+        } else if sun < 0.24 {
+            bitey.Color.hex(0xFFE29A)
+        } else {
+            sky
+        }
+    }
+}
+
+impl show.Example for World {
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let picture = r.picture(s.assets.images.add(sunset()))
+        let kind = r.add_kind_of<Mosaic>(bitey.render.MaterialKind { name: "mosaic", displace: .Some(MOSAIC), surface: .Some(COLOR) })
+        let cube = s.assets.meshes.add(bitey.content.Mesh.cube(0.085))
+        let material = s.assets.materials.add(bitey.content.Material { roughness: 0.6 })
+        let first: u32 = 0
+        for k in 0..WIDE * HIGH {
+            let x = (k % WIDE).to_f32() - WIDE.to_f32() * 0.5 + 0.5
+            let y = HIGH.to_f32() * 0.5 - (k / WIDE).to_f32() - 0.5
+            let i = w.spawn_mesh(cube, material, bitey.Transform.new(x * 0.1, y * 0.1, 0.0))
+            if k == 0 { first = i.to_u32() }
+        }
+        let _ = s.assets.materials.edit(material) { mut m =>
+            bitey.render.use_kind(mut m, kind, Mosaic { picture, wide: WIDE, high: HIGH, first })
+        }
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        if r.core.batches.view_draws.len() > 0 { w.draws = r.core.batches.view_draws[0].count }
+    }
+    fn ui(mut w: World, mut s: show.Stage) { s.note("${WIDE * HIGH} cubes with one mesh and one material: ${w.draws} draw") }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { x: 3.0, y: 1.5, z: 9.5 }, target: bitey.Vec3 {} }
+            ..show.solid("Many objects in one draw")
+        },
+    )
+}

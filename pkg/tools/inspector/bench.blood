@@ -1,0 +1,468 @@
+namespace bitey.tools
+
+@derive(Default) pub struct Workbench {
+    pub leaves: Vec<bitey.Leaf> = []
+    pub types: bitey.Types = bitey.Types.new()
+    pub steps: Steps = Steps {}
+    pub done: Vec<Edit> = []
+    pub undone: Vec<Edit> = []
+    pub most: u64 = 500
+    pub touched: Vec<str> = []
+    pub changes: u64 = 0
+    pub numbers: Vec<bitey.remote.NumberRow> = []
+    asks_numbers: bool = false
+    hints: Vec<PartHint> = []
+    name_at: Option<u64> = .None
+    tree_at: Option<u64> = .None
+    mesh_at: Option<u64> = .None
+    shown_at: Option<u64> = .None
+    clock: str = ""
+    ticker: str = ""
+    known: bool = false
+    answers: u64 = 0
+}
+pub struct Kept { pub entity: bitey.Entity, pub group: u64, pub parts: Vec<bitey.remote.Part> }
+priv const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+@derive(bitey.Saved, Default) priv struct PaintTypes { pub paint: bitey.content.Material = bitey.content.Material {} }
+
+pub fn Workbench.learn<W: bitey.Saved>(mut b: Workbench) {
+    if b.known { return }
+    b.known = true
+    b.leaves = bitey.leaves<W>()
+    b.types = bitey.types<W>()
+    for info in bitey.types<PaintTypes>().all { b.types.add(info) }
+    for i in 0..b.leaves.len() {
+        let l = b.leaves[i].clone()
+        b.hints.push(part_hint(l))
+        if is_sealed(l) {
+            b.leaves[i].fixed = true
+            if b.clock.len() == 0 && l.path.ends_with(".paused") { b.clock = l.path[0..l.path.len() - 6].clone() }
+            if b.ticker.len() == 0 && l.path.ends_with(".extra") { b.ticker = l.path.clone() }
+        }
+        if l.component == "bitey.Name" && l.kind.per_entity() && b.name_at.is_none() { b.name_at = .Some(i) }
+        if l.component == "bitey.ChildOf" && l.kind is .Tree && b.tree_at.is_none() { b.tree_at = .Some(i) }
+        if l.component == "bitey.render.MeshInstance" && b.mesh_at.is_none() { b.mesh_at = .Some(i) }
+        if l.component == "bitey.render.Visibility" && l.kind.per_entity() && b.shown_at.is_none() { b.shown_at = .Some(i) }
+    }
+}
+pub fn Workbench.leaf(b: Workbench, path: str) -> Option<u64> {
+    for i in 0..b.leaves.len() { if b.leaves[i].path == path { return .Some(i) } }
+    .None
+}
+pub fn Workbench.path_of(b: Workbench, component: str) -> str { leaf_of(b.leaves, component) }
+fn leaf_of(leaves: [bitey.Leaf], component: str) -> str {
+    for l in leaves { if l.component == component && l.kind.per_entity() { return l.path.clone() } }
+    ""
+}
+
+priv fn web_text(text: str, turn: (str) -> std.json.Value) -> str {
+    let all: Vec<std.json.Value> = []
+    for one in json_items(std.json.Value.parse(text) ?? std.json.Value.Null) {
+        let to = if one.get_view("to") is .Some(t) { t.encode() } else { "null" }
+        all.push(json_with(one, "to", .Some(turn(to))))
+    }
+    bitey.json_list(all).encode()
+}
+priv fn bench_write<W: bitey.World + bitey.Saved>(
+    mut w: W,
+    leaves: [bitey.Leaf],
+    who: Option<bitey.remote.Who>,
+    path: str,
+    value: str,
+    whole: bool,
+) -> Result<str, str> {
+    let web = false
+    for l in leaves { if l.path == path && l.kind is .Graph { web = true } }
+    if !web || value == "null" { return write_checked(mut w, leaves, who, path, value, whole) }
+    let text = web_text(value) { to =>
+        let named = std.json.decode<str>(to) ?? ""
+        let e = bitey.Entity.parse(named) ?? bitey.Entity {}
+        if e.generation == 0 { std.json.Value.parse(to) ?? std.json.Value.Null } else { std.json.Value.from_u64(e.index.to_u64()) }
+    }
+    write_checked(mut w, leaves, who, path, text, whole)
+}
+priv fn bench_read<W: bitey.World + bitey.Saved>(mut w: W, l: bitey.Leaf, row: u64) -> Option<str> {
+    let .Some(text) = bitey.Saved.read(w, l.path, row) else { return .None }
+    if l.kind is .Graph {
+        let named = ""
+        bitey.with_entities(mut w) { mut entities =>
+            named = web_text(text) { to =>
+                let at = std.num.parse_u64(to) ?? NOWHERE
+                if at != NOWHERE && entities.is_alive(at) {
+                    std.json.Value.parse(std.json.encode<bitey.Entity>(entities.at(at))) ?? std.json.Value.Null
+                } else {
+                    std.json.Value.from_u64(0)
+                }
+            }
+        }
+        return .Some(named)
+    }
+    if !(l.kind is .Tree | .Links) { return .Some(text) }
+    let parent = std.num.parse_u64(text) ?? NOWHERE
+    if entity_of(mut w, parent) is .Some(e) { .Some(std.json.encode<bitey.Entity>(e)) } else { .None }
+}
+
+fn sweep<W: bitey.World>(mut w: W) {
+    bitey.doom(mut w)
+    let entities = bitey.take_entities(mut w)
+    let doomed = std.mem.take(mut entities.doomed)
+    if doomed.len() > 0 { bitey.World.wipe(mut w, doomed) }
+    for i in doomed { entities.retire(i) }
+    bitey.give_entities(mut w, move entities)
+}
+priv fn group_of<W: bitey.World>(mut w: W, row: u64) -> u64 {
+    let g: u64 = 0
+    bitey.with_entities(mut w) { mut entities => g = entities.group(row) }
+    g
+}
+
+priv fn bench_family<W: bitey.World>(mut w: W, roots: [bitey.Entity]) -> Vec<bitey.Entity> {
+    let out: Vec<bitey.Entity> = []
+    let seen: Set<u64> = Set.new()
+    for e in roots { if row_of(mut w, .Exact(e)).is_some() && seen.insert(e.index.to_u64()) { out.push(e) } }
+    let at: u64 = 0
+    while at < out.len() {
+        let kids: Vec<u64> = []
+        bitey.World.kids(w, out[at].index.to_u64(), mut kids)
+        for k in kids { if seen.insert(k) { if entity_of(mut w, k) is .Some(e) { out.push(e) } } }
+        at += 1
+    }
+    out
+}
+pub fn Workbench.capture<W: bitey.World + bitey.Saved>(b: Workbench, mut w: W, roots: [bitey.Entity]) -> Vec<Kept> {
+    let out: Vec<Kept> = []
+    let held: Vec<u64> = []
+    for e in bench_family(mut w, roots) {
+        let row = e.index.to_u64()
+        bitey.held(w, row, mut held)
+        let kept = Kept { entity: e, group: group_of(mut w, row), parts: [] }
+        for at in held {
+            if b.leaves[at].kind is .Entities { continue }
+            if bench_read(mut w, b.leaves[at], row) is .Some(value) {
+                kept.parts.push(bitey.remote.Part { path: b.leaves[at].path.clone(), value: value.clone() })
+            }
+        }
+        out.push(move kept)
+    }
+    out
+}
+
+pub fn Workbench.restore<W: bitey.World + bitey.Saved>(
+    b: Workbench,
+    mut w: W,
+    all: [Kept],
+    mut problems: Vec<str>,
+) -> Vec<(bitey.Entity, bitey.Entity)> {
+    let names: Vec<(bitey.Entity, bitey.Entity)> = []
+    for k in all { names.push((k.entity, spawn_empty(mut w, k.group))) }
+    for i in 0..all.len() {
+        for p in all[i].parts {
+            let value = renamed(p.value, names)
+            if bench_write(mut w, b.leaves, .Some(.Exact(names[i].1)), p.path, value, true) is .Err(reason) {
+                problems.push("`${p.path}`: $reason")
+            }
+        }
+    }
+    names
+}
+
+pub fn Workbench.label_of(b: Workbench, at: u64) -> str {
+    let l = b.leaves[at].clone()
+    if l.label.len() > 0 { return l.label.clone() }
+    if l.component.contains(".") && l.kind.per_entity() { spaced_words(short_name(l.component)) } else { l.path.clone() }
+}
+
+pub fn Workbench.act<W: bitey.World + bitey.Saved>(
+    mut b: Workbench,
+    mut w: W,
+    mut assets: bitey.content.World,
+    a: Act,
+    mut out: Findings,
+) {
+    out.changed = true
+    match a {
+        .Write { entities, path, value } => {
+            let gone = false
+            if value == "null" && b.leaf(path) is .Some(at) { gone = b.leaves[at].kind is .Tree | .Links }
+            b.set(mut w, mut assets, entities, path, if gone { .None } else { .Some(value.clone()) }, mut out)
+        }
+        .Remove { entities, path } => b.set(mut w, mut assets, entities, path, .None, mut out)
+        .Moved { was } => {
+            let moved: Vec<bitey.Entity> = []
+            let (back, forth): (Vec<EditTurn>, Vec<EditTurn>) = ([], [])
+            for one in was {
+                let path = one.path.clone()
+                let .Some(at) = b.leaf(path) else { continue }
+                let .Some(row) = row_of(mut w, .Exact(one.entity)) else { continue }
+                let after = bench_read(mut w, b.leaves[at], row)
+                if after == Option<str>.Some(one.value.clone()) { continue }
+                if !moved.contains(one.entity) { moved.push(one.entity) }
+                back.push(.Set { entity: .Some(one.entity), path: path.clone(), value: .Some(one.value.clone()) })
+                forth.push(.Set { entity: .Some(one.entity), path: path.clone(), value: after.clone() })
+            }
+            if back.len() > 0 {
+                b.push(
+                    Edit {
+                        name: if moved.len() == 1 { "Move" } else { "Move ${moved.len()} entities" }
+                        back: move back
+                        forth: move forth
+                    },
+                )
+            }
+        }
+        .Send { path, value } => if !bitey.send(mut w, path, value) { out.problems.push("the value doesn't fit the events of `$path`") }
+        .Spawn { under, group, parts } => {
+            let e = spawn_empty(mut w, group)
+            for p in parts {
+                let text = if bitey.has_links(p.value) { assets.load_links(p.value, mut out.problems) } else { p.value.clone() }
+                if bench_write(mut w, b.leaves, .Some(.Exact(e)), p.path, text, false) is .Err(reason) {
+                    out.problems.push("`${p.path}`: $reason")
+                }
+            }
+            if row_of(mut w, .Exact(e)) is .Some(row) { for p in parts { let _ = bitey.add_needed(mut w, b.leaves, p.path, row) } }
+            if under is .Some(up) {
+                if b.tree_at is .Some(tree) {
+                    let _ = bench_write(mut w, b.leaves, .Some(.Exact(e)), b.leaves[tree].path, std.json.encode<bitey.Entity>(up), true)
+                }
+            }
+            b.adopt(mut w, [e], "Add an entity")
+            out.picked = .Some([e])
+        }
+        .Adopt { entities } => {
+            b.adopt(mut w, entities, "Add ${entities.len()} entities")
+            out.picked = .Some(entities.clone())
+        }
+        .Despawn { entities } => {
+            let kept = b.capture(mut w, entities)
+            if kept.len() == 0 { return }
+            for e in entities { if row_of(mut w, .Exact(e)) is .Some(row) { let _ = despawn_row(mut w, row) } }
+            b.push(
+                Edit {
+                    name: if kept.len() == 1 { "Delete an entity" } else { "Delete ${kept.len()} entities" }
+                    back: [.Make { all: kept.clone() }]
+                    forth: [.Drop { all: entities.clone() }]
+                },
+            )
+            out.picked = .Some([])
+        }
+        .Copy { entities } => {
+            let made: Vec<bitey.Entity> = []
+            for e in entities {
+                let kept = b.capture(mut w, [e])
+                let names = b.restore(mut w, kept, mut out.problems)
+                if names.len() > 0 { made.push(names[0].1) }
+            }
+            b.adopt(mut w, made, "Copy")
+            out.picked = .Some(move made)
+        }
+        .Asset { kind, id, value } => {
+            let .Some(before) = asset_read(assets, kind, id) else {
+                out.problems.push("there is no such $kind")
+                return
+            }
+            if !asset_write(mut assets, kind, id, value) {
+                out.problems.push("the value doesn't fit a $kind")
+                return
+            }
+            b.push(
+                Edit {
+                    name: "Change a $kind"
+                    back: [.Paint { kind: kind.clone(), id, value: before.clone() }]
+                    forth: [.Paint { kind: kind.clone(), id, value: value.clone() }]
+                    key: "asset $kind $id"
+                },
+            )
+        }
+        .NewAsset { kind, name } => if !asset_new(mut assets, kind, name) { out.problems.push("there is already a $kind called `$name`") }
+        .Open { text } => b.open(mut w, mut assets, text, mut out)
+        .Keep { entities } => {
+            let chosen = if entities.len() > 0 { entities.clone() } else { b.roots(mut w) }
+            let rows: Vec<u64> = [e.index.to_u64() for e in chosen]
+            let text = bitey.content.capture_scene(mut w, rows, assets, mut out.problems)
+            if entities.len() == 0 && b.touched.len() > 0 {
+                let shared = std.json.object()
+                for path in b.touched {
+                    let .Some(value) = bitey.Saved.read(w, path, 0) else { continue }
+                    shared.push(path, std.json.Value.parse(assets.name_links(value, mut out.problems)) ?? std.json.Value.Null)
+                }
+                text = bitey.json_pretty(
+                    json_with(std.json.Value.parse(text) ?? std.json.Value.Null, "resources", .Some((move shared).finish())),
+                )
+            }
+            out.level = .Some(move text)
+        }
+        .Undo => {
+            let .Some(c) = b.done.try_pop() else { return }
+            let names = b.turn(mut w, mut assets, c.back, mut out)
+            b.undone.push(move c)
+            b.rename(names)
+            b.changes += 1
+        }
+        .Redo => {
+            let .Some(c) = b.undone.try_pop() else { return }
+            let names = b.turn(mut w, mut assets, c.forth, mut out)
+            b.done.push(move c)
+            b.rename(names)
+            b.changes += 1
+        }
+        .Pause { on } => { let _ = bitey.Saved.write(mut w, b.clock.concat("paused"), 0, "$on") }
+        .Speed { scale } => { let _ = bitey.Saved.write(mut w, b.clock.concat("scale"), 0, std.json.encode<f32>(scale)) }
+        .Step { ticks } => b.advance(mut w, ticks)
+        .Reveal { entities, on } => {
+            let .Some(at) = b.shown_at else { return }
+            let path = b.leaves[at].path.clone()
+            let (back, forth): (Vec<EditTurn>, Vec<EditTurn>) = ([], [])
+            let state = if on { "Inherit" } else { "Never" }
+            for e in entities {
+                let .Some(row) = row_of(mut w, .Exact(e)) else { continue }
+                let before = bitey.Saved.read(w, path, row)
+                if write_checked(mut w, b.leaves, .Some(.Exact(e)), path, "{\"shown\":\"$state\"}", false) is .Err(reason) {
+                    out.problems.push(reason.clone())
+                    continue
+                }
+                back.push(.Set { entity: .Some(e), path: path.clone(), value: before.clone() })
+                forth.push(.Set { entity: .Some(e), path: path.clone(), value: bitey.Saved.read(w, path, row) })
+            }
+            if back.len() > 0 { b.push(Edit { name: if on { "Show" } else { "Hide" }, back: move back, forth: move forth }) }
+        }
+        .NextSystem => {
+            b.steps.wants_one()
+            b.advance(mut w, 1)
+        }
+        .RestOfTick => {
+            b.steps.finish()
+            b.advance(mut w, 1)
+        }
+        .Halt { system, on } => { if on { let _ = b.steps.halts.insert(system.clone()) } else { let _ = b.steps.halts.remove(system) } }
+        .Skip { system, on } => { if on { let _ = b.steps.skips.insert(system.clone()) } else { let _ = b.steps.skips.remove(system) } }
+    }
+}
+pub fn Workbench.count(mut b: Workbench, diagnostics: bitey.Diagnostics, profile: bitey.Profile) {
+    b.numbers.clear()
+    if !b.asks_numbers { return }
+    for i in 0..diagnostics.series.len() { b.numbers.push(number_row(diagnostics.series[i], diagnostics.series[i].name)) }
+    for i in 0..profile.rows.len() { b.numbers.push(number_row(profile.rows[i].series, profile.rows[i].name)) }
+}
+priv fn number_row(s: bitey.Series, name: str) -> bitey.remote.NumberRow {
+    bitey.remote.NumberRow { values: [s.at(i).to_f32() for i in 0..s.len()], ..bitey.remote.NumberRow.of(name, s) }
+}
+pub fn Workbench.advance<W: bitey.World + bitey.Saved>(b: Workbench, mut w: W, ticks: u64) {
+    if b.ticker.len() == 0 { return }
+    let _ = bitey.Saved.write(mut w, b.clock.concat("paused"), 0, "true")
+    let now = std.num.parse_u64(bitey.Saved.read(w, b.ticker, 0) ?? "0") ?? 0
+    let _ = bitey.Saved.write(mut w, b.ticker, 0, "${now + ticks}")
+}
+priv fn Workbench.adopt<W: bitey.World + bitey.Saved>(mut b: Workbench, mut w: W, entities: [bitey.Entity], name: str) {
+    let all: Vec<bitey.Entity> = entities.to_vec()
+    let kept = b.capture(mut w, all)
+    b.push(Edit { name: name.clone(), back: [.Drop { all: move all }], forth: [.Make { all: move kept }] })
+}
+
+pub fn Workbench.roots<W: bitey.World + bitey.Saved>(b: Workbench, mut w: W) -> Vec<bitey.Entity> {
+    let all = living_entities(mut w, 0)
+    let .Some(tree) = b.tree_at else { return all }
+    let path = b.leaves[tree].path.clone()
+    [e for e in all if bitey.Saved.read(w, path, e.index.to_u64()).is_none()]
+}
+pub fn Workbench.open<W: bitey.World + bitey.Saved>(
+    mut b: Workbench,
+    mut w: W,
+    mut assets: bitey.content.World,
+    text: str,
+    mut out: Findings,
+) {
+    let whole = if text.len() == 0 { bitey.content.capture_scene(mut w, [], assets, mut out.problems) } else { text.clone() }
+    let read = try bitey.content.decode_scene(whole, "the level", bitey.content.Prefabs.new())
+    match move read {
+        .Err(e) => out.problems.push(e.message())
+        .Ok(found) => {
+            let scene = move found
+            let before = b.roots(mut w)
+            let kept = b.capture(mut w, before)
+            for e in before { let _ = despawn_row(mut w, e.index.to_u64()) }
+            sweep(mut w)
+            b.touched.clear()
+            let shared: Vec<(str, str)> = []
+            for r in scene.resources {
+                b.touched.push(r.path.clone())
+                if bitey.Saved.read(w, r.path, 0) is .Some(value) { shared.push((r.path.clone(), value.clone())) }
+            }
+            let made = bitey.content.spawn_scene(mut w, scene, mut assets)
+            for p in scene.problems { out.problems.push(p.clone()) }
+            for p in made.problems { out.problems.push(p.clone()) }
+            let back: Vec<EditTurn> = [.Drop { all: made.entities.clone() }, .Make { all: kept.clone() }]
+            let fresh = b.capture(mut w, made.entities)
+            let forth: Vec<EditTurn> = [.Drop { all: before.clone() }, .Make { all: move fresh }]
+            for (path, old) in shared {
+                back.push(.Set { entity: .None, path: path.clone(), value: .Some(old.clone()) })
+                forth.push(.Set { entity: .None, path: path.clone(), value: bitey.Saved.read(w, path, 0) })
+            }
+            b.push(Edit { name: if text.len() == 0 { "Start a new level" } else { "Open a level" }, back: move back, forth: move forth })
+            out.picked = .Some([])
+        }
+    }
+}
+
+pub fn Workbench.answer<W: bitey.World + bitey.Saved>(
+    mut b: Workbench,
+    mut w: W,
+    mut assets: bitey.content.World,
+    ask: Inquiry,
+) -> Findings {
+    b.learn<W>()
+    b.answers += 1
+    let out = Findings {}
+    let picked = ask.picked.clone()
+    for a in ask.acts {
+        b.act(mut w, mut assets, a, mut out)
+        if out.picked is .Some(next) { picked = next.clone() }
+    }
+    if b.clock.len() > 0 {
+        let paused = bitey.Saved.read(w, b.clock.concat("paused"), 0) == Option<str>.Some("true")
+        if out.changed && (paused || out.level.is_some()) { sweep(mut w) }
+        let scale = std.num.parse_f64(bitey.Saved.read(w, b.clock.concat("scale"), 0) ?? "1") ?? 1.0
+        out.clock = Clock {
+            there: b.ticker.len() > 0
+            paused
+            scale: scale.to_f32()
+            tick: std.num.parse_u64(bitey.Saved.read(w, b.clock.concat("tick"), 0) ?? "0") ?? 0
+            length: (std.num.parse_f64(bitey.Saved.read(w, b.clock.concat("delta"), 0) ?? "0") ?? 0.0).to_f32()
+            inside: b.steps.inside
+        }
+    }
+    if !ask.known { out.shapes = .Some(Shapes { leaves: b.leaves.clone(), types: b.types.json() }) }
+    let alive: Vec<bitey.Entity> = []
+    for e in picked { if row_of(mut w, .Exact(e)).is_some() { alive.push(e) } }
+    if out.picked.is_some() || alive.len() != picked.len() { out.picked = .Some(alive.clone()) }
+    if ask.rows || out.changed { out.rows = .Some(b.rows(mut w, assets, ask.filter, ask.most)) }
+    if alive.len() > 0 {
+        let e = alive[alive.len() - 1]
+        let row = e.index.to_u64()
+        let held: Vec<u64> = []
+        bitey.held(w, row, mut held)
+        out.entity = .Some(e)
+        out.group = group_of(mut w, row)
+        for at in held {
+            if b.leaves[at].kind is .Entities { continue }
+            if bench_read(mut w, b.leaves[at], row) is .Some(value) {
+                out.parts.push(bitey.remote.Part { path: b.leaves[at].path.clone(), value: value.clone() })
+            }
+            let .Some(dates) = dates_leaf(b.leaves, at) else { continue }
+            let .Some(text) = bitey.Saved.read(w, b.leaves[dates].path, row) else { continue }
+            if (try std.json.decode<bitey.RowDates>(text)) is .Ok(found) {
+                out.dates.push(PartDates { path: b.leaves[at].path.clone(), at: found })
+            }
+        }
+    }
+    if ask.resource.len() > 0 { out.resource = bitey.Saved.read(w, ask.resource, 0) ?? "null" }
+    if ask.assets || out.changed { out.assets = .Some(asset_rows(assets)) }
+    if ask.asset is .Some(a) { out.asset = asset_read(assets, a.kind, a.id) ?? "" }
+    out.changes = b.changes
+    b.asks_numbers = ask.numbers
+    if ask.numbers { out.numbers = b.numbers.clone() }
+    if ask.watchers { out.watchers = b.watchers(mut w, assets) }
+    if ask.systems { out.systems = b.steps.rows() }
+    if b.done.len() > 0 { out.undo = b.done[b.done.len() - 1].name.clone() }
+    if b.undone.len() > 0 { out.redo = b.undone[b.undone.len() - 1].name.clone() }
+    out
+}

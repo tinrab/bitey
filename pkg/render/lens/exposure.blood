@@ -1,0 +1,214 @@
+namespace bitey.render
+
+@derive(bitey.Fields, Default, bitey.content.Refers, std.Json) pub struct AutoExposure {
+    pub least: f32 = -4.0
+    pub most: f32 = 4.0
+    pub dark_cut: f32 = 0.4
+    pub bright_cut: f32 = 0.05
+    pub brighter_speed: f32 = 1.5
+    pub darker_speed: f32 = 3.0
+    pub grey: f32 = 0.18
+    pub mask: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    @bitey.Saved(tip: "stops added at a measured brightness") pub correction: Option<Correction> = .None
+}
+
+const EXPOSURE_BINS: u64 = 192
+const EXPOSURE_STATE: u64 = 8
+
+@derive(Copy, bitey.gpu.Row) pub struct ExposureRow {
+    pub least: f32
+    pub most: f32
+    pub dark_cut: f32
+    pub bright_cut: f32
+    pub brighter: f32
+    pub darker: f32
+    pub grey: f32
+    pub fresh: f32
+    pub darkest: bitey.Vec2
+    pub dark: bitey.Vec2
+    pub bright: bitey.Vec2
+    pub brightest: bitey.Vec2
+    pub space: u32
+    pub exposure: f32
+    pub spare_a: u32 = 0
+    pub spare_b: u32 = 0
+}
+@derive(Copy, std.Eq, Default) pub struct ExposureSource {
+    pub image: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub mask: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub uniforms: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+}
+@derive(Copy, Default) pub struct ExposureMade {
+    pub entity: Option<u64> = .None
+    pub source: ExposureSource = ExposureSource {}
+    pub bins: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub state: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+pub struct Exposure {
+    pub still: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub rows: bitey.gpu.Arena = bitey.gpu.Arena.new("exposure", bitey.gpu.BufferUsage.UNIFORM)
+    pub views: Vec<ViewKept<bool, ExposureMade>> = []
+    pub backdrop: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub backdrops: Vec<ViewKept<bitey.gpu.BufferId, bitey.gpu.GroupId>> = []
+    pub measure: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub adapt: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+priv fn exposure_buffer(label: str, words: u64) -> bitey.gpu.BufferId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_buffer(bitey.gpu.BufferDesc { label: label.clone(), size: words * 4, usage: bitey.gpu.BufferUsage.STORAGE })
+}
+
+fn Exposure.new(mut core: Core) -> Exposure needs { bitey.gpu.Gpu } {
+    let still = exposure_buffer("still exposure", EXPOSURE_STATE)
+    let one: f32 = 1.0
+    bitey.gpu.Gpu.write_buffer(still, 0, [one.to_bits(), 0, one.to_bits(), 0, one.to_bits(), 0, 0, 0])
+    Exposure { still }
+}
+
+priv fn exposure_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.SAMPLER,
+        bitey.gpu.Slot.Storage { writable: true },
+        bitey.gpu.Slot.Storage { writable: true },
+    ]
+}
+
+priv fn exposure_row(look: AutoExposure, view: View, seconds: f32, fresh: bool) -> ExposureRow {
+    let c = look.correction ?? Correction {}
+    ExposureRow {
+        least: look.least
+        most: look.most
+        dark_cut: look.dark_cut
+        bright_cut: look.bright_cut
+        brighter: look.brighter_speed * seconds
+        darker: look.darker_speed * seconds
+        grey: look.grey
+        fresh: if fresh { 1.0 } else { 0.0 }
+        darkest: c.darkest
+        dark: c.dark
+        bright: c.bright
+        brightest: c.brightest
+        space: match view.blending { .Linear => 0, .Srgb => 1, .Oklab => 2 }
+        exposure: view.exposure
+    }
+}
+
+priv fn exposure_made(exposure: f32, mut parts: ViewParts) -> ExposureMade needs { bitey.gpu.Gpu } {
+    let made = ExposureMade {
+        bins: parts.buffer(exposure_buffer("exposure bins", EXPOSURE_BINS))
+        state: parts.buffer(exposure_buffer("exposure state", EXPOSURE_STATE))
+    }
+    let one: f32 = 1.0
+    let none: Vec<u32> = Vec.filled(EXPOSURE_BINS, 0)
+    bitey.gpu.Gpu.write_buffer(made.bins, 0, none)
+    bitey.gpu.Gpu.write_buffer(made.state, 0, [one.to_bits(), 0, 0, 0, exposure.to_bits(), 0, 0, 0])
+    made
+}
+
+fn Exposure.prepare(mut e: Exposure, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras {
+        let last = core.finisher(v)
+        core.effects.rows[v].measures = core.look(last).exposure.is_some() && core.targets[last].finishes
+        core.effects.rows[v].exposure = e.still
+        if core.look(v).exposure.is_some() && core.targets[v].finishes { any = true }
+    }
+    fit_views(mut e.views, if any { core.cameras } else { 0 })
+    fit_views(mut e.backdrops, if any { core.cameras } else { 0 })
+    if !any { return }
+    e.bind_backdrops(mut core)
+    e.measure = core.kernel("bitey::exposure", "exposure_measure", exposure_slots(), [])
+    e.adapt = core.kernel("bitey::exposure", "exposure_adapt", exposure_slots(), [])
+    e.rows.clear()
+    for v in 0..core.cameras {
+        let fresh = !e.views[v].on() || e.views[v].made.entity != core.views[v].entity || core.views[v].fresh
+        let _ = e.rows.push_row(exposure_row(core.look(v).exposure ?? AutoExposure {}, core.views[v], frame.time.real_delta, fresh))
+    }
+    let _ = e.rows.upload()
+    for v in 0..core.cameras {
+        if core.look(v).exposure.is_none() || !core.targets[v].finishes {
+            e.views[v].release()
+            continue
+        }
+        let look = core.look(v).exposure ?? AutoExposure {}
+        if e.views[v].renews(true) { e.views[v].made = exposure_made(core.views[v].exposure, mut e.views[v].parts) }
+        e.views[v].made.entity = core.views[v].entity
+        if assets.images.has(look.mask) { let _ = core.load_image(assets, look.mask.index, false) }
+        e.bind(core, v, ExposureSource {
+            image: core.effects.rows[v].shown.color
+            mask: core.image(look.mask) ?? core.white
+            uniforms: e.rows.id()
+        })
+        core.effects.rows[v].exposure = e.views[v].made.state
+    }
+}
+
+priv fn Exposure.bind(mut e: Exposure, core: Core, v: u64, source: ExposureSource) needs { bitey.gpu.Gpu } {
+    let made = e.views[v].made
+    if made.source == source { return }
+    made.source = source
+    made.group = e.views[v].parts.regroup(made.group, bitey.gpu.GroupDesc {
+        label: "exposure"
+        slots: exposure_slots()
+        bindings: [
+            e.rows.row<ExposureRow>(v)
+            bitey.gpu.Binding.texture(source.image)
+            bitey.gpu.Binding.texture(source.mask)
+            bitey.gpu.Binding.sampler(core.clamp)
+            bitey.gpu.Binding.buffer(made.bins, EXPOSURE_BINS * 4)
+            bitey.gpu.Binding.buffer(made.state, EXPOSURE_STATE * 4)
+        ]
+    })
+    e.views[v].made = made
+}
+
+priv fn Exposure.bind_backdrops(mut e: Exposure, mut core: Core) needs { bitey.gpu.Gpu } {
+    let slots: Vec<bitey.gpu.Slot> = [bitey.gpu.Slot.Uniform]
+    e.backdrop = core.screen("bitey::bloom", "bloom_backdrop", slots, HDR, .Opaque)
+    for v in 0..core.cameras {
+        if !e.backdrops[v].renews(core.effects.uniforms.id()) { continue }
+        e.backdrops[v].made = e.backdrops[v].parts.group(bitey.gpu.GroupDesc {
+            label: "backdrop"
+            slots: slots.clone()
+            bindings: [core.effects.uniform(core.effects.rows[v].view)]
+        })
+    }
+}
+
+fn Exposure.record_backdrop(e: Exposure, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if !core.effects.rows[view].measures
+        || core.views[view].clear.is_none()
+        || core.targets[view].starts_clear
+        || core.views[view].blending != .Linear {
+        return
+    }
+    effect_pass(mut out, "backdrop", bitey.gpu.Target { texture: core.targets[view].color }, e.backdrop, e.backdrops[view].made)
+}
+
+fn Exposure.lend(e: Exposure, core: Core, mut out: Vec<bitey.gpu.Command>) {
+    if e.views.is_empty() { return }
+    for v in 0..core.cameras {
+        if !core.effects.rows[v].measures { continue }
+        let from = e.views[core.finisher(v)].made.state
+        out.push(.CopyBuffer { from, from_offset: 0, to: core.uniforms.id, to_offset: v * VIEW_STRIDE + VIEW_MEASURED, size: 4 })
+        out.push(.CopyBuffer { from, from_offset: 16, to: core.uniforms.id, to_offset: v * VIEW_STRIDE + VIEW_STORED_BEFORE, size: 4 })
+        for row in 0u64..2 {
+            let to_offset = core.effects.uniforms.row_offset<EffectUniform>(v * 2 + row) + EFFECT_MEASURED
+            out.push(.CopyBuffer { from, from_offset: 0, to: core.effects.uniforms.id(), to_offset, size: 4 })
+            out.push(.CopyBuffer { from, from_offset: 16, to: core.effects.uniforms.id(), to_offset: to_offset + 4, size: 4 })
+        }
+    }
+}
+
+fn Exposure.record(e: Exposure, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= e.views.len() || !e.views[view].on() { return }
+    let made = core.effects.rows[view].shown
+    out.push(.BeginCompute { label: "exposure" })
+    effect_dispatch(mut out, e.measure, e.views[view].made.group, (made.width / 2 + 7) / 8, (made.height / 2 + 7) / 8, 1)
+    effect_dispatch(mut out, e.adapt, e.views[view].made.group, 1, 1, 1)
+    out.push(.EndCompute)
+}

@@ -1,0 +1,122 @@
+namespace shaders.gpu_readback
+
+const BUOYS: u64 = 24
+
+const SEA: str = """
+fn sea(p: vec2f, time: f32) -> vec3f {
+    var waves = array<vec4f, 4>(vec4f(0.6, 0.3, 0.28, 1.1), vec4f(-0.4, 0.9, 0.16, 1.7), vec4f(1.6, -0.5, 0.08, 2.3), vec4f(0.9, 2.1, 0.05, 3.1));
+    var out = vec3f(0.0);
+    for (var k = 0u; k < 4u; k += 1u) {
+        let wave = waves[k];
+        let phase = dot(wave.xy, p) + time * wave.w;
+        out += vec3f(sin(phase), cos(phase) * wave.xy) * wave.z;
+    }
+    return out;
+}
+"""
+
+const WATER: str = """
+#import shaders::sea
+fn displace(in: VertexIn, row: KindRow) -> VertexIn {
+    var out = in;
+    let water = sea(in.position.xz, view.time);
+    out.position.y += water.x;
+    out.normal = normalize(vec3f(-water.y, 1.0, -water.z));
+    return out;
+}
+"""
+
+const PROBE: str = """
+#import shaders::sea
+@group(0) @binding(0) var<storage, read> points: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> found: array<vec4f>;
+
+@compute @workgroup_size(8)
+fn cs(@builtin(global_invocation_id) id: vec3u) {
+    if id.x < arrayLength(&points) {
+        found[id.x] = vec4f(sea(points[id.x].xy, points[id.x].z), 0.0);
+    }
+}
+"""
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub buoys: Vec<u64> = []
+    pub found: Vec<f32> = []
+}
+
+impl show.Example for World {
+    fn frame(mut w: World, mut s: show.Stage) {
+        for k in 0..w.found.len() / 4 {
+            let height = w.found[k * 4] + 0.25
+            let up = bitey.Vec3 { x: -w.found[k * 4 + 1], y: 1.0, z: -w.found[k * 4 + 2] }.normalized()
+            w.engine.transforms.edit(w.buoys[k]) { mut t =>
+                t.translation.y = height
+                t.rotation = bitey.Quat.from_rotation_arc(bitey.Vec3.UP, up)
+            }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note("The GPU makes the waves, and tells the game a few frames later where each buoy floats, so no frame waits")
+    }
+}
+
+fn build(mut w: World, mut assets: bitey.content.World, kind: bitey.content.KindId) {
+    let sea = assets.meshes.add(bitey.content.Mesh.plane(30.0, 220))
+    let water = assets.materials.add(bitey.content.Material { kind, color: bitey.Color.hex(0x1573A8), roughness: 0.18 })
+    let _ = w.spawn_mesh(sea, water, bitey.Transform {})
+    let float = assets.meshes.add(bitey.content.Mesh.cone(0.32, 1.1, 24))
+    let random = bitey.Random.seeded(9)
+    for k in 0..BUOYS {
+        let paint = assets.materials.add(
+            bitey.content.Material { color: bitey.Color.hex(if k % 2 == 0 { 0xFF5A36 } else { 0xF7F3E8 }), roughness: 0.6 },
+        )
+        let at = bitey.Transform.new(
+            (k % 6).to_f32() * 2.0 - 5.0 + random.range(-0.5, 0.5),
+            0.0,
+            (k / 6).to_f32() * 2.2 - 4.5 + random.range(-0.5, 0.5),
+        )
+        w.buoys.push(w.spawn_mesh(float, paint, at))
+    }
+}
+
+fn points(w: World) -> Vec<u32> {
+    let words: Vec<u32> = []
+    for i in w.buoys {
+        let at = if w.engine.transforms.get(i) is .Some(t) { t.translation } else { bitey.Vec3 {} }
+        bitey.gpu.push_four(mut words, at.x, at.z, w.engine.time.elapsed.to_f32(), 0.0)
+    }
+    words
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let g = show.open(World.default(), show.Options { drawn: 100_000, ..show.solid("Reading back from the GPU") })
+    g.r.add_module("shaders::sea", SEA)
+    let kind = g.r.add_kind(bitey.render.MaterialKind { displace: .Some(WATER) })
+    build(mut g.l.w, mut g.l.stage.assets, kind)
+
+    let asked = g.r.add_buffer("points", BUOYS * 4, [])
+    let found = g.r.add_buffer("found", BUOYS * 4, [])
+    let _ = g.r.add_pass(
+        bitey.render.GamePass {
+            shader: PROBE
+            binds: [.Read { buffer: asked }, .Write { buffer: found }]
+            ..bitey.render.GamePass.new("probe", .Prepare, .Compute { x: (BUOYS.to_u32() + 7) / 8, y: 1, z: 1 })
+        },
+    )
+    let waiting: Vec<bitey.gpu.ReadId> = []
+    bitey.app.beside() {
+        while g.next() {
+            g.r.write_buffer(asked, 0, points(g.l.w))
+            g.draw()
+            waiting.push(bitey.gpu.Gpu.ask_buffer(g.r.buffer_id(found), 0, BUOYS * 16))
+            while !waiting.is_empty() {
+                let .Some(bytes) = bitey.gpu.Gpu.answer(waiting[0]) else { break }
+                let _ = waiting.try_remove(0)
+                if bytes.len() == BUOYS * 16 { g.l.w.found = [f32.from_bits(word) for word in bitey.gpu.words_from(bytes)] }
+            }
+        }
+    }
+    g.close()
+}

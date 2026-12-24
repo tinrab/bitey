@@ -1,0 +1,66 @@
+namespace gltf.gltf_extension_mesh_2d
+
+@derive(std.Json) struct Layer { node: str, order: f32 }
+@derive(std.Json) struct Flat { pixels_per_unit: f32, layers: Vec<Layer> = [] }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub spins: bitey.Column<f32>
+    pub model: bitey.Handle<bitey.content.Model>
+    pub root: Option<u64> = .None
+}
+
+fn flatten(mut w: World, mut assets: bitey.content.World, root: u64, flat: Flat) {
+    for layer in flat.layers {
+        let .Some(row) = w.engine.named_below(root, layer.node) else { continue }
+        let order = layer.order
+        w.engine.transforms.edit(row) { mut t => t.translation.z = order }
+        if w.scene.meshes.get(row) is .Some(mesh) { let _ = assets.materials.edit(mesh.material) { mut m => m.unlit = true } }
+        if order > 0.0 { w.spins.insert(row, if order > 1.0 { 0.5 } else { -0.3 }) }
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.model = s.assets.load_model("crest.glb", extensions: ["GAME_flat"])
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        if w.root is .None && s.assets.models.ready(w.model) {
+            let raw: Option<str> = .None
+            if s.assets.models.get(w.model) is .Some(model) { raw = model.extension("GAME_flat") }
+            if raw is .Some(text) {
+                let flat = std.json.decode<Flat>(text) ?? Flat { pixels_per_unit: 100.0 }
+                for x in [-380.0f32, 0.0f32, 380.0f32] {
+                    let size = flat.pixels_per_unit * if x == 0.0 { 1.5 } else { 0.8 }
+                    let .Some(root) = bitey.render.spawn_model(
+                        mut w.engine,
+                        mut w.scene,
+                        s.assets,
+                        w.model,
+                        bitey.Transform.new(x, 0.0, 0.0).with_scale(bitey.Vec3 { x: size, y: size, z: 1.0 }),
+                    ) else {
+                        return
+                    }
+                    flatten(mut w, mut s.assets, root, flat)
+                    w.root = .Some(root)
+                }
+            }
+        }
+        for i in w.spins.rows() {
+            let .Some(speed) = w.spins.get(i) else { continue }
+            let turn = bitey.Quat.from_rotation_z(w.engine.time.elapsed.to_f32() * speed)
+            w.engine.transforms.edit(i) { mut t => t.rotation = turn }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            help: "GAME_flat gives each node its layer and the size of a unit in pixels"
+            assets: models.folder()
+            ..show.flat("An extension for flat drawing")
+        },
+    )
+}

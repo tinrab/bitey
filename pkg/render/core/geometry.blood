@@ -1,0 +1,228 @@
+namespace bitey.render
+
+pub fn Core.mesh_row(c: Core, mesh: u32) -> u32 {
+    if mesh.to_u64() < c.geometry.mesh_rows.len() { c.geometry.mesh_rows[mesh.to_u64()] } else { NO_MESH }
+}
+pub fn Core.instance_row(c: Core, instance: Instance) -> u32 {
+    if c.geometry.own_meshes.len() > 0 && c.geometry.own_meshes.lookup(instance.entity) is .Some(own) { return own.row }
+    c.mesh_row(instance.mesh)
+}
+
+priv fn Core.new_row(mut c: Core) -> u32 {
+    let row = c.geometry.row_ranges.alloc(1)
+    while c.geometry.mesh_infos.len() <= row.to_u64() { c.geometry.mesh_infos.push(MeshInfo {}) }
+    c.geometry.mesh_infos[row.to_u64()] = MeshInfo {}
+    row
+}
+
+pub fn Core.sync_meshes(mut c: Core, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    for i in 0..assets.meshes.items.len() {
+        if i >= c.geometry.mesh_rows.len() {
+            let row = c.new_row()
+            c.geometry.mesh_rows.push(row)
+            c.write_mesh_row(row)
+        }
+        let row = c.geometry.mesh_rows[i]
+        let info = c.geometry.mesh_infos[row]
+        let generation = assets.meshes.items[i].generation
+        let version = assets.meshes.items[i].version
+        if info.generation == generation && info.version == version { continue }
+        if assets.meshes.items[i].stripped {
+            c.uploads.lacking.push(Landing { mesh: true, index: i.to_u32(), generation, version })
+            continue
+        }
+        if assets.meshes.at(i) is .Some(mesh) {
+            let size = (mesh.vertices.len() + mesh.indices.len() + mesh.skin.len()) * 4
+            if !c.may_send(size) {
+                c.uploads.waits += 1
+                if info.generation == generation || !info.ready { continue }
+                c.release_geometry(row)
+                c.geometry.mesh_infos[row] = MeshInfo {}
+                c.write_mesh_row(row)
+                c.geometry.changed_meshes.push(i.to_u32())
+                c.batches.pairs_stale = true
+                continue
+            }
+            c.spend(size)
+            c.put_mesh(row, mesh)
+            c.uploads.landed.push(Landing { mesh: true, index: i.to_u32(), generation, version })
+        } else if info.generation == generation && assets.meshes.items[i].state == bitey.content.State.Loading {
+            continue
+        } else {
+            c.release_geometry(row)
+            c.geometry.mesh_infos[row] = MeshInfo {}
+        }
+        c.geometry.mesh_infos[row].generation = generation
+        c.geometry.mesh_infos[row].version = version
+        c.write_mesh_row(row)
+        c.geometry.changed_meshes.push(i.to_u32())
+        if info.ready != c.geometry.mesh_infos[row].ready || info.meshlets != c.geometry.mesh_infos[row].meshlets {
+            c.batches.pairs_stale = true
+        }
+    }
+}
+
+pub fn Core.has_room(mut c: Core, ranges: bitey.gpu.Ranges, count: u32, words: u64) -> bool {
+    let fits = ranges.fits(count, c.limits.buffer / (words * 4))
+    if !fits { c.problem("the meshes need more memory than one buffer of this gpu can hold") }
+    fits
+}
+
+priv fn Core.release_geometry(mut c: Core, row: u32) {
+    let info = c.geometry.mesh_infos[row]
+    let _ = c.geometry.vertex_ranges.release(info.first_vertex, info.vertices)
+    let _ = c.geometry.index_ranges.release(info.first_index, info.index_room)
+    let _ = c.geometry.skin_ranges.release(info.first_skin, info.skins)
+}
+
+priv fn Core.put_mesh(mut c: Core, row: u32, mesh: bitey.content.Mesh) needs { bitey.gpu.Gpu } {
+    let vertices = (mesh.vertices.len() / bitey.content.VERTEX_WORDS).to_u32()
+    let indices = (mesh.indices.len() / 3 * 3).to_u32()
+    let skins = ((mesh.skin.len() + 1) / bitey.content.SKIN_WORDS).to_u32()
+    let total = indices
+    for level in mesh.levels { total += (level.indices.len() / 3 * 3).to_u32() }
+    let most: u32 = 0
+    for index in mesh.indices { most = std.num.max(most, index) }
+    for level in mesh.levels { for index in level.indices { most = std.num.max(most, index) } }
+    if total > 0 && most >= vertices {
+        c.problem("a mesh has an index past its last vertex")
+        c.release_geometry(row)
+        c.geometry.mesh_infos[row] = MeshInfo {}
+        return
+    }
+    let info = c.geometry.mesh_infos[row]
+    if info.vertices != vertices || info.index_room != total || info.skins != skins {
+        c.release_geometry(row)
+        if !c.has_room(c.geometry.vertex_ranges, vertices, bitey.content.VERTEX_WORDS)
+            || !c.has_room(c.geometry.index_ranges, total, 1)
+            || !c.has_room(c.geometry.skin_ranges, skins, bitey.content.SKIN_WORDS) {
+            c.geometry.mesh_infos[row] = MeshInfo {}
+            return
+        }
+        info.first_vertex = c.geometry.vertex_ranges.alloc(vertices)
+        info.first_index = c.geometry.index_ranges.alloc(total)
+        info.first_skin = c.geometry.skin_ranges.alloc(skins)
+        info.vertices = vertices
+        info.index_room = total
+        info.skins = skins
+    }
+    info.influences = mesh.influences
+    info.indices = indices
+    info.meshlets = mesh.meshlets.count > 0
+    info.levels = 0
+    let end = info.first_index.to_u64() + indices.to_u64()
+    for level in mesh.levels {
+        if info.levels == bitey.content.MOST_LEVELS { break }
+        let count = level.indices.len() / 3 * 3
+        if count == 0 { continue }
+        if c.geometry.indices.write(end, level.indices.view_of()[0..count]) { c.stale = true }
+        end += count
+        info.level_ends[info.levels] = end.to_u32()
+        info.level_errors[info.levels] = level.error
+        info.levels += 1
+    }
+    if info.levels > 0 { c.leveled = true }
+    info.ready = vertices > 0 && indices > 0 && mesh.shape == .Triangles
+    info.bounds = mesh.bounds
+    c.geometry.mesh_infos[row] = info
+    let used = vertices.to_u64() * bitey.content.VERTEX_WORDS
+    if c.geometry.vertices.write(info.first_vertex.to_u64() * bitey.content.VERTEX_WORDS, mesh.vertices.view_of()[0..used]) {
+        c.stale = true
+    }
+    if c.geometry.indices.write(info.first_index.to_u64(), mesh.indices.view_of()[0..indices.to_u64()]) { c.stale = true }
+    if skins > 0 { let _ = c.geometry.skin.write(info.first_skin.to_u64() * bitey.content.SKIN_WORDS, mesh.skin) }
+}
+
+pub fn Core.write_mesh_part(
+    mut c: Core,
+    mesh: u32,
+    first_vertex: u32,
+    vertices: [u32],
+    first_index: u32,
+    indices: [u32],
+) -> bool needs { bitey.gpu.Gpu } {
+    let row = c.mesh_row(mesh)
+    if row == NO_MESH { return false }
+    let info = c.geometry.mesh_infos[row]
+    let fits_vertices = first_vertex.to_u64() + vertices.len() / bitey.content.VERTEX_WORDS <= info.vertices.to_u64()
+    let fits_indices = first_index.to_u64() + indices.len() <= info.indices.to_u64()
+    if !info.ready || !fits_vertices || !fits_indices { return false }
+    let _ = c.geometry.vertices.write((info.first_vertex + first_vertex).to_u64() * bitey.content.VERTEX_WORDS, vertices)
+    let _ = c.geometry.indices.write((info.first_index + first_index).to_u64(), indices)
+    true
+}
+
+pub fn Core.write_mesh_row(mut c: Core, row: u32) {
+    let info = c.geometry.mesh_infos[row]
+    let center = info.bounds.center()
+    let half = info.bounds.half()
+    let words: Vec<u32> = [
+        center.x.to_bits()
+        center.y.to_bits()
+        center.z.to_bits()
+        half.length().to_bits()
+        half.x.to_bits()
+        half.y.to_bits()
+        half.z.to_bits()
+        info.first_index
+        info.indices
+        info.first_vertex
+        info.vertices
+        info.first_skin
+        info.first_attribute
+        info.attributes
+        0
+        0
+    ]
+    c.geometry.meshes.set(row.to_u64() * MESH_WORDS, words)
+}
+
+pub fn Core.own_mesh(mut c: Core, instance: Instance, frame: Frame) -> Option<u32> needs { bitey.gpu.Gpu } {
+    let source = c.mesh_row(instance.mesh)
+    if source == NO_MESH || !c.geometry.mesh_infos[source].ready { return .None }
+    let from = c.geometry.mesh_infos[source]
+    let now = frame.time.frame
+    if c.geometry.own_meshes.lookup(instance.entity) is .Some(own) {
+        if own.mesh == instance.mesh && own.generation == from.generation && own.version == from.version {
+            c.geometry.own_meshes.insert(instance.entity, OwnMesh { frame: now, ..own })
+            return .Some(own.row)
+        }
+        c.drop_own(own)
+        let _ = c.geometry.own_meshes.remove(instance.entity)
+        c.geometry.moved_rows.push(instance.entity)
+    }
+    if !c.geometry.vertex_ranges.fits(from.vertices, c.limits.buffer / (bitey.content.VERTEX_WORDS * 4)) {
+        c.problem("the animated meshes need more memory than one buffer of this gpu can hold, so some stay still")
+        return .None
+    }
+    let row = c.new_row()
+    let first = c.geometry.vertex_ranges.alloc(from.vertices)
+    c.geometry.mesh_infos[row] = MeshInfo { first_vertex: first, ..from }
+    c.write_mesh_row(row)
+    if c.geometry.vertices.reserve((first + from.vertices).to_u64() * bitey.content.VERTEX_WORDS) { c.stale = true }
+    c.geometry.own_meshes.insert(
+        instance.entity,
+        OwnMesh { row, mesh: instance.mesh, generation: from.generation, version: from.version, frame: now },
+    )
+    c.geometry.moved_rows.push(instance.entity)
+    .Some(row)
+}
+
+priv fn Core.drop_own(mut c: Core, own: OwnMesh) {
+    let info = c.geometry.mesh_infos[own.row]
+    let _ = c.geometry.vertex_ranges.release(info.first_vertex, info.vertices)
+    c.geometry.mesh_infos[own.row] = MeshInfo {}
+    let _ = c.geometry.row_ranges.release(own.row, 1)
+}
+
+pub fn Core.sweep_own(mut c: Core, frame: Frame) {
+    if c.geometry.own_meshes.len() == 0 { return }
+    let gone: Vec<u32> = []
+    for entity in c.geometry.own_meshes.keys_view() {
+        if c.geometry.own_meshes.lookup(entity) is .Some(own) { if own.frame != frame.time.frame { gone.push(entity) } }
+    }
+    for entity in gone {
+        if c.geometry.own_meshes.remove(entity) is .Some(own) { c.drop_own(own) }
+        c.geometry.moved_rows.push(entity)
+    }
+}

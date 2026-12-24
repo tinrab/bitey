@@ -1,0 +1,217 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Join { Miter, Round, Bevel }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Cap { Butt, Round, Square }
+
+@derive(std.Eq, Default, std.Json, std.Show) pub struct Stroke {
+    pub width: f32 = 1.0
+    pub join: Join = .Miter
+    pub cap: Cap = .Butt
+    pub miter_limit: f32 = 4.0
+    pub dashes: Vec<f32> = []
+    pub phase: f32 = 0.0
+}
+
+priv const STROKE_SMOOTH: f32 = 0.35
+
+priv fn stroke_arc(mut out: Vec<Vec2>, at: Vec2, from: Vec2, sweep: f32, tolerance: f32) {
+    let radius = from.length()
+    if radius <= 0.0 { return }
+    let step = 2.0 * std.f32.acos(std.f32.clamp(1.0 - tolerance / radius, 0.0, 0.9999))
+    let parts = std.num.clamp((sweep.abs() / std.f32.max(step, 0.01)).ceil(), 1.0, 256.0).to_u32()
+    for i in 1..parts { out.push(at.add(from.rotated(sweep * i.to_f32() / parts.to_f32()))) }
+}
+
+priv fn stroke_side(mut out: Vec<Vec2>, points: [Vec2], closed: bool, forward: bool, style: Stroke, tolerance: f32) {
+    let n = points.len()
+    let half = style.width * 0.5
+    for k in 0..n {
+        let i = if forward { k } else { n - 1 - k }
+        let at = points[i]
+        let ends = !closed && (i == 0 || i + 1 == n)
+        let before = points[if forward { (i + n - 1) % n } else { (i + 1) % n }]
+        let after = points[if forward { (i + 1) % n } else { (i + n - 1) % n }]
+        if ends {
+            let way = if k == 0 { after.sub(at) } else { at.sub(before) }
+            out.push(at.add_scaled(way.normalized().perp(), -half))
+            continue
+        }
+        let into = at.sub(before).normalized()
+        let away = after.sub(at).normalized()
+        let a = into.perp().scaled(-half)
+        let b = away.perp().scaled(-half)
+        let turn = into.cross(away)
+        let same = into.dot(away)
+        let least = std.f32.min(at.distance(before), at.distance(after))
+        let both = a.add(b)
+        let miter = both.scaled(2.0 * half * half / std.f32.max(both.length_squared(), half * half * 0.000001))
+        if same > 0.0 && turn.abs() < STROKE_SMOOTH && half * turn.abs() < least {
+            out.push(at.add(miter))
+            continue
+        }
+        if turn < 0.0 {
+            out.push(at.add(a))
+            out.push(at)
+            out.push(at.add(b))
+            continue
+        }
+        out.push(at.add(a))
+        match style.join {
+            .Round => stroke_arc(mut out, at, a, std.f32.atan2(turn, same), tolerance)
+            .Miter => if miter.length() <= half * style.miter_limit { out.push(at.add(miter)) }
+            .Bevel => {}
+        }
+        out.push(at.add(b))
+    }
+}
+
+priv fn stroke_cap(mut out: Vec<Vec2>, at: Vec2, way: Vec2, style: Stroke, tolerance: f32) {
+    let half = style.width * 0.5
+    let side = way.perp().scaled(-half)
+    match style.cap {
+        .Butt => {}
+        .Square => {
+            out.push(at.add(side).add_scaled(way, half))
+            out.push(at.sub(side).add_scaled(way, half))
+        }
+        .Round => stroke_arc(mut out, at, side, std.f32.PI, tolerance)
+    }
+}
+
+priv fn stroke_dot(mut out: Vec<Outline>, at: Vec2, style: Stroke, tolerance: f32) {
+    if style.cap == .Butt { return }
+    let points: Vec<Vec2> = []
+    let way = Vec2 { x: 1.0 }
+    let side = way.perp().scaled(-style.width * 0.5)
+    points.push(at.add(side))
+    stroke_cap(mut points, at, way, style, tolerance)
+    points.push(at.sub(side))
+    stroke_cap(mut points, at, way.neg(), style, tolerance)
+    out.push(Outline { points: move points, closed: true })
+}
+
+priv fn stroke_outline(mut out: Vec<Outline>, line: Outline, style: Stroke, tolerance: f32) {
+    let n = line.points.len()
+    if n == 0 { return }
+    if n == 1 {
+        stroke_dot(mut out, line.points[0], style, tolerance)
+        return
+    }
+    let points: Vec<Vec2> = []
+    if line.closed && n > 2 {
+        stroke_side(mut points, line.points, true, true, style, tolerance)
+        out.push(Outline { points: move points, closed: true })
+        let inner: Vec<Vec2> = []
+        stroke_side(mut inner, line.points, true, false, style, tolerance)
+        out.push(Outline { points: move inner, closed: true })
+        return
+    }
+    stroke_side(mut points, line.points, false, true, style, tolerance)
+    stroke_cap(mut points, line.points[n - 1], line.points[n - 1].sub(line.points[n - 2]).normalized(), style, tolerance)
+    stroke_side(mut points, line.points, false, false, style, tolerance)
+    stroke_cap(mut points, line.points[0], line.points[0].sub(line.points[1]).normalized(), style, tolerance)
+    out.push(Outline { points: move points, closed: true })
+}
+
+priv fn dash_total(dashes: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for d in dashes {
+        if d < 0.0 || !d.is_finite() { return 0.0 }
+        sum += d
+    }
+    sum
+}
+
+pub fn Outline.dashed(o: Outline, dashes: [f32], phase: f32) -> Vec<Outline> {
+    let out: Vec<Outline> = []
+    let total = dash_total(dashes)
+    let n = o.points.len()
+    let whole = o.length()
+    if !(total > 0.0) || n < 2 || !phase.is_finite() || whole / total * dashes.len().to_f32() > 100000.0 {
+        out.push(o.clone())
+        return out
+    }
+    let count = dashes.len()
+    let k: u64 = 0
+    let left = phase - (phase / total).floor() * total
+    if count % 2 == 1 {
+        let double = total * 2.0
+        left = phase - (phase / double).floor() * double
+    }
+    while left >= dashes[k % count] {
+        left -= dashes[k % count]
+        k += 1
+        if k > count * 4 { break }
+    }
+    let rest = dashes[k % count] - left
+    let started = k % 2 == 0
+    let now = Outline {}
+    if started { now.points.push(o.points[0]) }
+    let spans = edge_count(n, o.closed)
+    for i in 0..spans {
+        let a = o.points[i]
+        let b = o.points[(i + 1) % n]
+        let length = a.distance(b)
+        let at: f32 = 0.0
+        while rest < length - at {
+            at += rest
+            let p = a.lerp(b, at / length)
+            if k % 2 == 0 {
+                now.points.push(p)
+                if now.points.len() == 2 && now.points[0] == now.points[1] { let _ = now.points.pop() ?? p }
+                out.push(std.mem.take(mut now))
+            } else {
+                now.points.push(p)
+            }
+            k += 1
+            rest = dashes[k % count]
+        }
+        rest -= length - at
+        if k % 2 == 0 && now.points.len() > 0 && now.points[now.points.len() - 1] != b { now.points.push(b) }
+    }
+    if now.points.len() > 1 {
+        if o.closed && started && out.len() > 0 {
+            for p in out[0].points { if now.points[now.points.len() - 1] != p { now.points.push(p) } }
+            out[0] = move now
+        } else {
+            out.push(move now)
+        }
+    }
+    out
+}
+
+pub fn Path.dashed(p: Path, dashes: [f32], phase: f32) -> Path {
+    let out = Path {}
+    for line in p.outlines(p.fine()) {
+        for part in line.dashed(dashes, phase) { if part.closed { out.polygon(part.points) } else { out.polyline(part.points) } }
+    }
+    out
+}
+
+pub fn stroke_outlines(lines: [Outline], style: Stroke, tolerance: f32) -> Vec<Outline> {
+    let out: Vec<Outline> = []
+    if !(style.width > 0.0) { return out }
+    for line in lines {
+        if style.dashes.is_empty() {
+            stroke_outline(mut out, line, style, tolerance)
+        } else {
+            for part in line.dashed(style.dashes, style.phase) { stroke_outline(mut out, part, style, tolerance) }
+        }
+    }
+    out
+}
+
+pub fn Path.stroked(p: Path, style: Stroke) -> Path {
+    let fine = std.f32.max(p.fine(), style.width * 0.005)
+    let out = Path {}
+    for line in stroke_outlines(p.outlines(fine), style, fine) { out.polygon(line.points) }
+    out
+}
+
+pub fn Path.stroke(p: Path, style: Stroke, tolerance: f32) -> Triangles {
+    fill_outlines(stroke_outlines(p.outlines(tolerance), style, tolerance), .Winding)
+}
+
+pub fn Stroke.wide(width: f32) -> Stroke { Stroke { width } }
+
+pub fn Stroke.round(width: f32) -> Stroke { Stroke { width, join: .Round, cap: .Round } }

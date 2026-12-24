@@ -1,0 +1,469 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct RayLight {
+    pub direct: bool = true
+    pub indirect: bool = true
+    pub reflections: bool = true
+    pub denoise: bool = true
+    pub scale: f32 = 1.0
+    pub roughest: f32 = 0.5
+    pub cell: f32 = 0.2
+    pub distance: f32 = 1000.0
+    pub brightest: f32 = 64.0
+    pub memory: f32 = 32.0
+}
+
+pub fn RayLight.mode(r: RayLight) -> u32 {
+    let rough: u32 = if r.reflections { (std.num.clamp(r.roughest, 0.0, 1.0) * 255.0).to_u32() << 16 } else { 0 }
+    (if r.direct { ViewMode.RAYS_DIRECT } else { 0 }) | (if r.indirect { ViewMode.RAYS_BOUNCE } else { 0 }) | rough
+}
+
+const RAY_PARAM_STRIDE: u64 = 256
+const RAY_KEPT_WORDS: u64 = 24
+const RAY_CACHE_CELLS: u64 = 262144
+const RAY_CACHE_WORDS: u64 = 8
+priv const RAY_SMOOTHS: u64 = 5
+priv const RAY_DIRECT: u32 = 1
+priv const RAY_BOUNCE: u32 = 2
+priv const RAY_MIRROR: u32 = 4
+priv const RAY_FRESH: u32 = 8
+priv const RAY_MOTION: u32 = 16
+priv const RAY_FLAT: u32 = 32
+priv const RAY_BARE: u32 = 64
+
+@derive(Copy, std.Eq, Default) pub struct RayImages {
+    pub diffuse: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub shine: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+}
+@derive(Default) pub struct RayView {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub turn: u32 = 0
+    pub view: u64 = 0
+    pub settings: RayLight = RayLight {}
+    pub last_world_to_clip: bitey.Mat4 = bitey.Mat4 {}
+    pub last_eye: bitey.Vec3 = bitey.Vec3 {}
+    pub held: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub cache: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub images: Vec<bitey.gpu.TextureId> = []
+    pub params: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub bound: Vec<u32> = []
+    pub groups: Vec<bitey.gpu.GroupId> = []
+    pub glass: bool = false
+}
+@derive(Default) pub struct RayLighting {
+    pub views: ViewStore<RayView> = ViewStore {}
+    pub pipelines: Vec<bitey.gpu.PipelineId> = []
+    pub ready: bool = false
+    pub glass: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+priv const RAW_DIFFUSE: u64 = 0
+priv const RAW_SHINE: u64 = 1
+priv const SMOOTH_DIFFUSE: u64 = 2
+priv const SMOOTH_SHINE: u64 = 3
+priv const PAST: u64 = 4
+priv const GLASS: u64 = 10
+
+fn RayLighting.new(mut core: Core) -> RayLighting { RayLighting {} }
+
+priv fn ray_first_slots() -> Vec<bitey.gpu.Slot> {
+    [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.DEPTH, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.FLOAT]
+}
+priv const RAW_SLOT: bitey.gpu.Slot = .Texture { shape: .D2, depth: false, filterable: false }
+priv const CUBE_SLOT: bitey.gpu.Slot = .Texture { shape: .Cube, depth: false, filterable: true }
+priv const AGES_SLOT: bitey.gpu.Slot = .Writable { format: .Rgba32Float, shape: .D2 }
+
+priv fn ray_path_slots() -> Vec<bitey.gpu.Slot> {
+    let out = ray_first_slots()
+    for slot in [
+        bitey.gpu.Slot.Storage { writable: true },
+        bitey.gpu.Slot.Storage { writable: true },
+        CUBE_SLOT,
+        bitey.gpu.Slot.SAMPLER,
+        HDR_WRITE_SLOT,
+        HDR_WRITE_SLOT,
+    ] {
+        out.push(slot)
+    }
+    out
+}
+priv fn ray_glass_slots() -> Vec<bitey.gpu.Slot> {
+    let out = ray_first_slots()
+    for slot in [
+        bitey.gpu.Slot.Storage { writable: true },
+        bitey.gpu.Slot.Storage { writable: true },
+        CUBE_SLOT,
+        bitey.gpu.Slot.SAMPLER,
+        HDR_WRITE_SLOT,
+        bitey.gpu.Slot.FLOAT,
+        HDR_WRITE_SLOT,
+        bitey.gpu.Slot.FLOAT,
+    ] {
+        out.push(slot)
+    }
+    out
+}
+priv fn ray_settle_slots() -> Vec<bitey.gpu.Slot> {
+    let out = ray_first_slots()
+    for slot in [
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        RAW_SLOT,
+        HDR_WRITE_SLOT,
+        HDR_WRITE_SLOT,
+        AGES_SLOT,
+    ] {
+        out.push(slot)
+    }
+    out
+}
+priv fn ray_smooth_slots() -> Vec<bitey.gpu.Slot> {
+    let out = ray_first_slots()
+    for slot in [bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.FLOAT, RAW_SLOT, HDR_WRITE_SLOT, HDR_WRITE_SLOT] { out.push(slot) }
+    out
+}
+
+priv fn RayView.release(mut v: RayView) needs { bitey.gpu.Gpu } {
+    bitey.gpu.release_groups(mut v.groups)
+    for id in v.images { id.release() }
+    v.images.clear()
+    for id in [v.held, v.cache, v.params] { id.release() }
+    v.held = bitey.gpu.BufferId {}
+    v.cache = bitey.gpu.BufferId {}
+    v.params = bitey.gpu.BufferId {}
+    v.bound.clear()
+}
+
+priv fn ray_image(label: str, width: u32, height: u32, format: bitey.gpu.Format) -> bitey.gpu.TextureId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: label.clone()
+            width
+            height
+            format
+            usage: bitey.gpu.TextureUsage { sampled: true, writable: true }
+        },
+    )
+}
+
+priv fn ray_view(width: u32, height: u32) -> RayView needs { bitey.gpu.Gpu } {
+    let images: Vec<bitey.gpu.TextureId> = []
+    for label in ["ray diffuse", "ray shine", "ray smooth diffuse", "ray smooth shine", "ray past diffuse", "ray past shine"] {
+        images.push(ray_image(label, width, height, HDR))
+    }
+    images.push(ray_image("ray ages", width, height, .Rgba32Float))
+    for label in ["ray other diffuse", "ray other shine"] { images.push(ray_image(label, width, height, HDR)) }
+    images.push(ray_image("ray other ages", width, height, .Rgba32Float))
+    let pixels = width.to_u64() * height.to_u64()
+    RayView {
+        width
+        height
+        held: bitey.gpu.Gpu.create_buffer(
+            bitey.gpu.BufferDesc { label: "ray reservoirs", size: pixels * RAY_KEPT_WORDS * 4, usage: bitey.gpu.BufferUsage.STORAGE },
+        )
+        cache: bitey.gpu.Gpu.create_buffer(
+            bitey.gpu.BufferDesc {
+                label: "ray cache"
+                size: RAY_CACHE_CELLS * RAY_CACHE_WORDS * 4
+                usage: bitey.gpu.BufferUsage.STORAGE
+            },
+        )
+        params: bitey.gpu.Gpu.create_buffer(
+            bitey.gpu.BufferDesc {
+                label: "ray params"
+                size: RAY_PARAM_STRIDE * (RAY_SMOOTHS + 1)
+                usage: bitey.gpu.BufferUsage.UNIFORM
+            },
+        )
+        images: move images
+    }
+}
+
+fn RayLighting.start(mut l: RayLighting, mut core: Core, mut scene: RayScene) needs { bitey.gpu.Gpu } {
+    l.views.begin()
+    for v in 0..core.cameras {
+        let view = core.views[v]
+        let found: Option<u32> = .None
+        if view.rays is .Some(settings) && core.can_trace() {
+            scene.wanted = true
+            found = .Some(l.take(mut core, v, view, settings))
+        }
+        l.views.of.push(found)
+        if found is .Some(k) && l.ready {
+            let images = l.views.items[k].shown()
+            core.effects.rows[v].around.ray_diffuse = images.diffuse
+            core.effects.rows[v].around.ray_shine = images.shine
+        }
+    }
+    let gone = l.views.sweep()
+    for v in move gone { v.release() }
+}
+
+pub fn Core.can_trace(mut c: Core) -> bool {
+    let needed: u32 = if c.limits.rays { 11 } else { 10 }
+    if c.limits.storage_buffers >= needed { return true }
+    let allowed = c.limits.storage_buffers
+    let text = "light from rays needs $needed storage buffers in one shader, and this gpu allows $allowed"
+    c.problem(text)
+    false
+}
+
+priv fn RayLighting.take(mut l: RayLighting, mut core: Core, index: u64, view: View, settings: RayLight) -> u32 needs { bitey.gpu.Gpu } {
+    let scale = std.num.clamp(settings.scale, 0.1, 1.0)
+    let most = core.limits.buffer / (RAY_KEPT_WORDS * 4)
+    let pixels = view.width.to_f64() * view.height.to_f64() * (scale * scale).to_f64()
+    if pixels > most.to_f64() { scale *= (most.to_f64() / pixels).sqrt().to_f32() * 0.999 }
+    let width = std.num.max((view.width.to_f32() * scale).to_u32(), 2)
+    let height = std.num.max((view.height.to_f32() * scale).to_u32(), 2)
+    let at = l.views.take(view.key()) ?? std.u64.MAX
+    if at == std.u64.MAX {
+        at = l.views.add(view.key(), ray_view(width, height))
+    } else if l.views.items[at].width != width || l.views.items[at].height != height {
+        l.views.items[at].release()
+        l.views.items[at] = ray_view(width, height)
+    }
+    if core.views[index].fresh { l.views.items[at].turn = 0 }
+    l.views.items[at].turn += 1
+    l.views.items[at].view = index
+    l.views.items[at].settings = settings
+    at.to_u32()
+}
+
+priv fn RayView.shown(v: RayView) -> RayImages {
+    if v.settings.denoise {
+        RayImages { diffuse: v.images[SMOOTH_DIFFUSE], shine: v.images[SMOOTH_SHINE] }
+    } else {
+        RayImages { diffuse: v.images[RAW_DIFFUSE], shine: v.images[RAW_SHINE] }
+    }
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct RayParamRow {
+    pub last_world_to_clip: bitey.Mat4
+    pub last_eye: bitey.Vec3
+    pub turn: u32
+    pub width: u32
+    pub height: u32
+    pub view_width: u32
+    pub view_height: u32
+    pub ambient: bitey.Vec3
+    pub strength: f32
+    pub sky_turn: bitey.Quat
+    pub flags: u32
+    pub cell: f32
+    pub roughest: f32
+    pub distance: f32
+    pub brightest: f32
+    pub spread: u32
+    pub last: bool
+    pub memory: f32
+    pub back: bitey.Vec3
+    pub beyond: u32
+}
+
+priv fn RayView.write_params(mut r: RayView, core: Core, look: Look, sky: bool) needs { bitey.gpu.Gpu } {
+    let view = core.views[r.view]
+    let s = r.settings
+    let fresh = r.turn <= 1
+    if core.shift != bitey.Vec3.ZERO {
+        r.last_world_to_clip = shifted_matrix(r.last_world_to_clip, core.shift)
+        r.last_eye = r.last_eye.add(core.shift)
+    }
+    let flags: u32 = 0
+    if s.direct { flags |= RAY_DIRECT }
+    if s.indirect { flags |= RAY_BOUNCE }
+    if s.reflections { flags |= RAY_MIRROR }
+    if fresh { flags |= RAY_FRESH }
+    if core.targets[r.view].wants.motion { flags |= RAY_MOTION }
+    if view.is_orthographic() { flags |= RAY_FLAT }
+    if !s.denoise { flags |= RAY_BARE }
+    let back = view.clear ?? bitey.Color.linear(0.0, 0.0, 0.0)
+    let beyond: u32 = if sky && (look.show_environment || look.air.is_some()) { 1 } else if view.clear.is_some() { 2 } else { 0 }
+    let row = RayParamRow {
+        last_world_to_clip: if fresh { view.world_to_clip } else { r.last_world_to_clip }
+        last_eye: if fresh { view.eye } else { r.last_eye }
+        turn: r.turn
+        width: r.width
+        height: r.height
+        view_width: view.width
+        view_height: view.height
+        ambient: bitey.Vec3 { x: look.ambient.r, y: look.ambient.g, z: look.ambient.b }
+        strength: if sky { look.environment.strength } else { 0.0 }
+        sky_turn: look.environment.turn.inverse()
+        flags
+        cell: std.num.max(s.cell, 0.001)
+        roughest: s.roughest
+        distance: s.distance
+        brightest: s.brightest
+        spread: 1
+        last: false
+        memory: s.memory
+        back: bitey.Vec3 { x: back.r, y: back.g, z: back.b }
+        beyond
+    }
+    let words: Vec<u32> = []
+    for step in 0..=RAY_SMOOTHS {
+        row.spread = if step == 0 { 1u32 } else { 1u32 << (step - 1).to_u32() }
+        row.last = step == RAY_SMOOTHS
+        bitey.gpu.Row.push_words(row, mut words)
+        bitey.gpu.pad(mut words, RAY_PARAM_STRIDE / 4)
+    }
+    bitey.gpu.Gpu.write_buffer(r.params, 0, words)
+    r.last_world_to_clip = view.world_to_clip
+    r.last_eye = view.eye
+}
+
+priv fn RayView.first(r: RayView, core: Core, step: u64) -> Vec<bitey.gpu.Binding> {
+    let t = core.targets[r.view]
+    [
+        bitey.gpu.Binding.Buffer { id: r.params, offset: step * RAY_PARAM_STRIDE, size: bitey.gpu.stride_bytes<RayParamRow>() },
+        bitey.gpu.Binding.texture(t.depth),
+        bitey.gpu.Binding.texture(t.normals),
+        bitey.gpu.Binding.texture(t.motion),
+    ]
+}
+
+priv fn RayView.bind(mut r: RayView, core: Core, cube: bitey.gpu.TextureId) needs { bitey.gpu.Gpu } {
+    let t = core.targets[r.view]
+    let key: Vec<u32> = [
+        t.depth.index, t.depth.generation, t.normals.index, t.normals.generation, t.motion.index, t.motion.generation,
+        cube.index, cube.generation, if r.glass { 1 } else { 0 },
+    ]
+    if key == r.bound && r.groups.len() > 0 { return }
+    bitey.gpu.release_groups(mut r.groups)
+    r.bound = move key
+    let path = r.first(core, 0)
+    path.push(bitey.gpu.Binding.buffer(r.held, r.width.to_u64() * r.height.to_u64() * RAY_KEPT_WORDS * 4))
+    path.push(bitey.gpu.Binding.buffer(r.cache, RAY_CACHE_CELLS * RAY_CACHE_WORDS * 4))
+    path.push(bitey.gpu.Binding.texture(cube))
+    path.push(bitey.gpu.Binding.sampler(core.clamp))
+    path.push(bitey.gpu.Binding.texture(r.images[RAW_DIFFUSE]))
+    path.push(bitey.gpu.Binding.texture(r.images[RAW_SHINE]))
+    r.groups.push(bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc { label: "ray paths", slots: ray_path_slots(), bindings: move path }))
+    for odd in 0u64..2 {
+        let (now, last) = (PAST + odd * 3, PAST + (1 - odd) * 3)
+        let settle = r.first(core, 0)
+        for k in [RAW_DIFFUSE, RAW_SHINE, last, last + 1, last + 2, now, now + 1, now + 2] {
+            settle.push(bitey.gpu.Binding.texture(r.images[k]))
+        }
+        r.groups.push(
+            bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc { label: "ray settle", slots: ray_settle_slots(), bindings: move settle }),
+        )
+    }
+    if r.glass {
+        while r.images.len() < GLASS + 4 { r.images.push(ray_image("ray glass", r.width, r.height, HDR)) }
+        for odd in 0u64..2 {
+            let glass = r.first(core, 0)
+            glass.push(bitey.gpu.Binding.buffer(r.held, r.width.to_u64() * r.height.to_u64() * RAY_KEPT_WORDS * 4))
+            glass.push(bitey.gpu.Binding.buffer(r.cache, RAY_CACHE_CELLS * RAY_CACHE_WORDS * 4))
+            glass.push(bitey.gpu.Binding.texture(cube))
+            glass.push(bitey.gpu.Binding.sampler(core.clamp))
+            for k in [GLASS + odd, GLASS + 1 - odd, GLASS + 2 + odd, GLASS + 3 - odd] {
+                glass.push(bitey.gpu.Binding.texture(r.images[k]))
+            }
+            r.groups.push(
+                bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc { label: "ray glass", slots: ray_glass_slots(), bindings: move glass }),
+            )
+        }
+    }
+    for odd in 0u64..2 {
+        let now = PAST + odd * 3
+        for step in 1..=RAY_SMOOTHS {
+            let even = step % 2 == 0
+            let source = if step == 1 { now } else if even { SMOOTH_DIFFUSE } else { RAW_DIFFUSE }
+            let into = if even { RAW_DIFFUSE } else { SMOOTH_DIFFUSE }
+            let smooth = r.first(core, step)
+            for k in [source, source + 1, now + 2, into, into + 1] { smooth.push(bitey.gpu.Binding.texture(r.images[k])) }
+            r.groups.push(
+                bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc { label: "ray smooth", slots: ray_smooth_slots(), bindings: move smooth }),
+            )
+        }
+    }
+}
+
+fn RayLighting.prepare(
+    mut l: RayLighting,
+    mut core: Core,
+    frame: Frame,
+    environment: Environment,
+    scene: RayScene,
+) needs { bitey.gpu.Gpu } {
+    l.ready = false
+    if l.views.items.is_empty() { return }
+    l.pipelines.clear()
+    let kinds: [(str, Vec<bitey.gpu.Slot>); 6] = [
+        ("settle_cache", ray_path_slots())
+        ("feed", ray_path_slots())
+        ("begin", ray_path_slots())
+        ("share", ray_path_slots())
+        ("settle", ray_settle_slots())
+        ("smooth", ray_smooth_slots())
+    ]
+    l.ready = true
+    for (name, slots) in kinds {
+        let made = core.compute(
+            "bitey::rays::$name",
+            scene.flags(),
+            bitey.gpu.ComputeDesc { label: "ray $name", entry: "${name}_compute", groups: [core.slots(), scene.slots(), slots.clone()] },
+        )
+        l.pipelines.push(made)
+        if made.is_none() { l.ready = false }
+    }
+    let glass = l.ready && has_glass(core, frame, scene)
+    let films = l.ready && has_films(core, frame, scene, [.Alpha, .Premultiplied, .Add])
+    if glass || films {
+        l.glass = core.compute(
+            "bitey::rays::glass",
+            scene.flags(),
+            bitey.gpu.ComputeDesc { label: "ray glass", entry: "glass_compute", groups: [core.slots(), scene.slots(), ray_glass_slots()] },
+        )
+        let made = l.glass.is_some()
+        glass = glass && made
+        films = films && made
+    }
+    for one in mut l.views.items {
+        let v = one.view
+        let look = core.look(v)
+        let sky = environment.cube(v)
+        one.glass = (glass && one.settings.reflections) || (films && (one.settings.direct || one.settings.indirect))
+        one.write_params(core, look, sky.is_some())
+        one.bind(core, sky ?? environment.dark)
+        if one.glass {
+            core.effects.rows[v].around.ray_glass = one.images[GLASS + (one.turn % 2).to_u64()]
+            core.effects.rows[v].around.ray_behind = one.images[GLASS + 2 + (one.turn % 2).to_u64()]
+        }
+    }
+}
+
+priv fn RayView.go(r: RayView, mut out: Vec<bitey.gpu.Command>, pipeline: bitey.gpu.PipelineId, group: u64, tile: u32) {
+    out.push(.SetPipeline { id: pipeline })
+    out.push(.SetGroup { index: 2, id: r.groups[group] })
+    out.push(.Dispatch { x: (r.width + tile - 1) / tile, y: (r.height + tile - 1) / tile, z: 1 })
+}
+
+fn RayLighting.record(l: RayLighting, core: Core, scene: RayScene, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if !l.ready || !scene.on { return }
+    let .Some(at) = l.views.at(view) else { return }
+    let odd = (l.views.items[at].turn % 2).to_u64()
+    out.push(.BeginCompute { label: "ray light" })
+    out.push(.SetPipeline { id: l.pipelines[0] })
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 1, id: scene.group })
+    out.push(.SetGroup { index: 2, id: l.views.items[at].groups[0] })
+    out.push(.Dispatch { x: (RAY_CACHE_CELLS / 64).to_u32(), y: 1, z: 1 })
+    if l.views.items[at].settings.indirect || l.views.items[at].settings.reflections {
+        l.views.items[at].go(mut out, l.pipelines[1], 0, 32)
+    }
+    l.views.items[at].go(mut out, l.pipelines[2], 0, 8)
+    l.views.items[at].go(mut out, l.pipelines[3], 0, 8)
+    if l.views.items[at].glass { l.views.items[at].go(mut out, l.glass, 3 + odd, 8) }
+    if l.views.items[at].settings.denoise {
+        l.views.items[at].go(mut out, l.pipelines[4], 1 + odd, 8)
+        for step in 0..RAY_SMOOTHS {
+            l.views.items[at].go(mut out, l.pipelines[5], (if l.views.items[at].glass { 5 } else { 3 }) + odd * RAY_SMOOTHS + step, 8)
+        }
+    }
+    out.push(.EndCompute)
+}

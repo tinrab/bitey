@@ -1,0 +1,296 @@
+namespace bitey
+
+pub struct Locals {
+    pub transforms: view bitey.Column<Transform>
+    pub children: view bitey.Tree<ChildOf>
+    pub places: view bitey.Column<Place>
+    pub origin: view Origin
+}
+@derive(Default) pub struct TransformMarks {
+    pub transforms: bitey.Seen<Transform> = bitey.Seen<Transform> {}
+    pub children: bitey.Seen<ChildOf> = bitey.Seen<ChildOf> {}
+    pub globals: bitey.Seen<GlobalTransform> = bitey.Seen<GlobalTransform> {}
+    pub places: bitey.Seen<Place> = bitey.Seen<Place> {}
+    pub settled: bitey.Seen<Transform> = bitey.Seen<Transform> {}
+    pub housed: bitey.Seen<Place> = bitey.Seen<Place> {}
+    pub cell: IVec3 = IVec3 {}
+    pub size: f32 = CELL
+}
+@derive(Copy) priv struct FlowStep { row: u64, base: Affine3, by: Vec3, jump: bool }
+@derive(Copy) priv struct FlowTurn { snap: bool, moved: bool, resized: bool, by: Vec3 }
+
+@derive(bitey.System)
+pub fn propagate(
+    from: Locals,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    mut marks: TransformMarks,
+) {
+    flow_globals(from, mut globals, mut before, mut marks, false)
+}
+@derive(bitey.System)
+pub fn propagate_frame(
+    from: Locals,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    mut marks: TransformMarks,
+) {
+    flow_globals(from, mut globals, mut before, mut marks, true)
+}
+
+@derive(bitey.System)
+pub fn remember_globals(globals: bitey.Column<GlobalTransform>, mut before: bitey.Column<PreviousTransform>, mut marks: TransformMarks) {
+    for word in globals.news_words(mut marks.globals) {
+        let (p, k) = (word.to_u64() / bitey.WORDS, word.to_u64() % bitey.WORDS)
+        if p >= before.pages.len() { break }
+        let bits = globals.page(p).marks.bits[k] & before.page(p).marks.bits[k]
+        if bits == 0 { continue }
+        let moved = false
+        while bits != 0 {
+            let r = k * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            let now = globals.pages[p].at[r].affine
+            if before.pages[p].at[r].affine != now {
+                before.pages[p].at[r].affine = now
+                moved = true
+            }
+        }
+        if moved { before.pages[p].marks.touched |= 1u64 << k }
+    }
+}
+
+priv fn join_words(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i] <= b[j]) {
+            if j < b.len() && a[i] == b[j] { j += 1 }
+            out.push(a[i])
+            i += 1
+        } else {
+            out.push(b[j])
+            j += 1
+        }
+    }
+    out
+}
+priv fn tree_word(bits: [u64], w: u64) -> u64 { if w < bits.len() { bits[w] } else { 0 } }
+
+priv fn flow_words(transforms: bitey.Column<Transform>, globals: bitey.Column<GlobalTransform>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in 0..std.num.max(transforms.pages.len(), globals.pages.len()) { for k in 0..bitey.WORDS {
+        if transforms.page(p).marks.bits[k] | globals.page(p).marks.bits[k] != 0 { out.push((p * bitey.WORDS + k).to_u32()) }
+    } }
+    out
+}
+
+priv fn flow_globals(
+    from: Locals,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    mut marks: TransformMarks,
+    snap: bool,
+) {
+    let (words, turn) = flow_begin(from, globals, mut marks, snap)
+    if words.len() > 0 { flow_rows(from, mut globals, mut before, words, turn) }
+}
+
+priv fn flow_begin(from: Locals, globals: bitey.Column<GlobalTransform>, mut marks: TransformMarks, snap: bool) -> (Vec<u32>, FlowTurn) {
+    let resized = marks.size != from.origin.size
+    let turn = FlowTurn { snap, moved: resized || marks.cell != from.origin.cell, resized, by: Vec3 {} }
+    let words = join_words(from.transforms.news_words(mut marks.transforms), from.children.news_words(mut marks.children))
+    if from.places.pages.len() > 0 { words = join_words(words, from.places.news_words(mut marks.places)) }
+    if turn.moved {
+        turn.by = from.origin.between(marks.cell, from.origin.cell)
+        marks.cell = from.origin.cell
+        marks.size = from.origin.size
+        words = join_words(words, flow_words(from.transforms, globals))
+    }
+    (move words, turn)
+}
+priv fn flow_gone(bits: u64, mut globals: bitey.Column<GlobalTransform>, mut before: bitey.Column<PreviousTransform>, w: u64) {
+    let (p, k) = (w / bitey.WORDS, w % bitey.WORDS)
+    let gone = (globals.page(p).marks.bits[k] | before.page(p).marks.bits[k]) & (bits ^ std.u64.MAX)
+    while gone != 0 {
+        let i = w * 64 + gone.trailing_zeros()
+        gone &= gone - 1
+        globals.remove(i)
+        before.remove(i)
+    }
+}
+priv fn flow_dirty(words: [u32]) -> Vec<u64> {
+    let dirty: Vec<u64> = [0u64 for _ in 0..words[words.len() - 1].to_u64() / 64 + 1]
+    for word in words {
+        let w = word.to_u64()
+        dirty[w / 64] |= 1u64 << (w % 64)
+    }
+    dirty
+}
+priv fn flow_rows(
+    from: Locals,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    words: [u32],
+    turn: FlowTurn,
+) {
+    let snap = turn.snap
+    let near = !turn.moved && from.origin.cell == IVec3 {}
+    let dirty = flow_dirty(words)
+    let steps: Vec<FlowStep> = []
+    for word in words {
+        let w = word.to_u64()
+        let (p, k) = (w / bitey.WORDS, w % bitey.WORDS)
+        let bits = from.transforms.page(p).marks.bits[k]
+        flow_gone(bits, mut globals, mut before, w)
+        let linked = tree_word(from.children.bits, w) | tree_word(from.children.owns, w)
+        let loose = bits & (linked ^ std.u64.MAX)
+        if loose != 0 {
+            if turn.moved { linked |= loose }
+            else if near && from.places.page(p).marks.bits[k] & loose == 0 {
+                flow_loose(from.transforms.page(p), mut globals, mut before, p, k, loose, snap)
+            }
+            else { flow_placed(from.transforms.page(p), from.places.page(p), from.origin, mut globals, mut before, p, k, loose, snap) }
+        }
+        while linked != 0 {
+            let i = w * 64 + linked.trailing_zeros()
+            linked &= linked - 1
+            if flow_waits(from.children, dirty, i) { continue }
+            let by = if turn.moved && flow_rides(from.places, from.children, i) { Vec3 {} } else { turn.by }
+            steps.push(FlowStep { row: i, base: flow_base(globals, from.children, from.places, from.origin, i), by, jump: turn.resized })
+            while steps.len() > 0 {
+                let step = steps[steps.len() - 1]
+                steps.truncate(steps.len() - 1)
+                let base = step.base
+                let jump = step.jump
+                if from.transforms.get(step.row) is .Some(local) {
+                    base = step.base.mul(Affine3.from_transform(local))
+                    if turn.moved && !step.jump {
+                        jump = flow_follow(mut globals, mut before, step.row, base, step.by, snap)
+                    } else {
+                        jump = flow_put(mut globals, mut before, step.row, base, step.jump, snap)
+                    }
+                }
+                let kid = from.children.first_child(step.row)
+                while kid is .Some(c) {
+                    steps.push(FlowStep { row: c, base, by: step.by, jump })
+                    kid = from.children.next_sibling(c)
+                }
+            }
+        }
+    }
+}
+fn flow_rides(places: bitey.Column<Place>, children: bitey.Tree<ChildOf>, i: u64) -> bool {
+    if places.get(children.root(i)) is .Some(place) { place.rides } else { false }
+}
+priv fn flow_follow(
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    i: u64,
+    now: Affine3,
+    by: Vec3,
+    snap: bool,
+) -> bool {
+    let old = if globals.get(i) is .Some(g) { g.affine } else { return flow_put(mut globals, mut before, i, now, false, snap) }
+    let was = if before.get(i) is .Some(b) { b.affine } else { return flow_put(mut globals, mut before, i, now, true, snap) }
+    let slack = std.num.max(old.at.abs().max_element(), by.abs().max_element()) * 0.0000005f32
+    let steady = old.x == now.x && old.y == now.y && old.z == now.z && now.at.near(old.at.sub(by), slack)
+    let kept = if (steady && was == old) || (snap && !steady) { now } else { Affine3 { at: was.at.sub(by), ..was } }
+    globals.insert(i, GlobalTransform { affine: now })
+    before.insert(i, PreviousTransform { affine: kept })
+    false
+}
+priv fn flow_waits(children: bitey.Tree<ChildOf>, dirty: [u64], i: u64) -> bool {
+    let up = children.parent(i)
+    while up is .Some(a) {
+        if bitey.holds(dirty, a / 64) { return true }
+        up = children.parent(a)
+    }
+    false
+}
+fn flow_base(
+    globals: bitey.Column<GlobalTransform>,
+    children: bitey.Tree<ChildOf>,
+    places: bitey.Column<Place>,
+    origin: Origin,
+    i: u64,
+) -> Affine3 {
+    let root = i
+    let up = children.parent(i)
+    while up is .Some(a) {
+        if globals.get(a) is .Some(g) { return g.affine }
+        root = a
+        up = children.parent(a)
+    }
+    Affine3.from_translation(root_start(places, origin, root))
+}
+priv fn flow_put(
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    i: u64,
+    now: Affine3,
+    jumped: bool,
+    snap: bool,
+) -> bool {
+    let fresh = jumped || !before.has(i)
+    let known = globals.has(i)
+    let same = if globals.get(i) is .Some(g) { g.affine == now } else { false }
+    if !same { globals.insert(i, GlobalTransform { affine: now }) }
+    if fresh || (snap && !same) { before.insert(i, PreviousTransform { affine: now }) }
+    jumped || (fresh && known)
+}
+priv fn flow_loose(
+    from: bitey.Page<Transform>,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    p: u64,
+    k: u64,
+    rows: u64,
+    snap: bool,
+) {
+    let left = rows
+    if globals.page(p).marks.bits[k] & before.page(p).marks.bits[k] & rows == rows {
+        let moved = false
+        while left != 0 {
+            let r = k * 64 + left.trailing_zeros()
+            left &= left - 1
+            let now = Affine3.from_transform(from.at[r])
+            if globals.pages[p].at[r].affine == now { continue }
+            globals.pages[p].at[r].affine = now
+            if snap { before.pages[p].at[r].affine = now }
+            moved = true
+        }
+        if moved {
+            globals.pages[p].marks.touched |= 1u64 << k
+            if snap { before.pages[p].marks.touched |= 1u64 << k }
+        }
+        return
+    }
+    while left != 0 {
+        let r = k * 64 + left.trailing_zeros()
+        left &= left - 1
+        let _ = flow_put(mut globals, mut before, p * bitey.PAGE + r, Affine3.from_transform(from.at[r]), false, snap)
+    }
+}
+priv fn flow_placed(
+    from: bitey.Page<Transform>,
+    places: bitey.Page<Place>,
+    origin: Origin,
+    mut globals: bitey.Column<GlobalTransform>,
+    mut before: bitey.Column<PreviousTransform>,
+    p: u64,
+    k: u64,
+    rows: u64,
+    snap: bool,
+) {
+    let left = rows
+    let zero = origin.start(IVec3 {})
+    while left != 0 {
+        let r = k * 64 + left.trailing_zeros()
+        left &= left - 1
+        let start = zero
+        if places.has(r) { start = if places.at[r].rides { Vec3 {} } else { origin.start(places.at[r].cell) } }
+        let now = Affine3.from_transform(from.at[r])
+        now.at = now.at.add(start)
+        let _ = flow_put(mut globals, mut before, p * bitey.PAGE + r, now, false, snap)
+    }
+}

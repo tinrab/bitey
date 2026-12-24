@@ -1,0 +1,143 @@
+namespace bitey.content
+
+priv fn model_groups(w: World, path: str) -> Vec<Group> {
+    if path.len() > 0 {
+        if w.models.find(path) is .Some(h) { return w.models.items[h.index].groups.clone() }
+    }
+    [w.work.group]
+}
+
+priv fn model_part<T>(mut a: Assets<T>, path: str, label: str, move value: T, groups: Vec<Group>) -> bitey.Handle<T> {
+    if path.len() == 0 { return a.add(move value) }
+    a.put("$path#$label", move value, groups)
+}
+
+priv fn model_real<T>(local: bitey.Handle<T>, all: Vec<bitey.Handle<T>>) -> bitey.Handle<T> {
+    if local.generation == 0 || local.index.to_u64() >= all.len() { return bitey.Handle {} }
+    all[local.index]
+}
+
+priv fn model_shared_image(mut w: World, picture: LoadedImage, groups: Vec<Group>, keep: bool) -> bitey.Handle<Image> {
+    let pack: Option<ImagePack> = if picture.normal && w.pack != ImagePack.Plain { .Some(w.pack.for_normals()) } else { .None }
+    let options = ImageOptions { linear: picture.linear, pack, wrap: picture.wrap, wrap_y: picture.wrap_y, filter: picture.filter, keep }
+    let found: bitey.Handle<Image> = bitey.Handle {}
+    for group in groups { found = w.in_group(group) { mut a => image_want(mut a, picture.path, options) } }
+    found
+}
+
+priv fn model_bind(mut model: Model, meshes: Vec<bitey.Handle<Mesh>>, materials: Vec<bitey.Handle<Material>>) {
+    for n in 0..model.nodes.len() {
+        for p in 0..model.nodes[n].parts.len() {
+            let mesh = model_real(model.nodes[n].parts[p].mesh, meshes)
+            let material = model_real(model.nodes[n].parts[p].material, materials)
+            model.nodes[n].parts[p].mesh = mesh
+            model.nodes[n].parts[p].material = material
+            for v in 0..model.nodes[n].parts[p].variants.len() {
+                let other = model_real(model.nodes[n].parts[p].variants[v], materials)
+                model.nodes[n].parts[p].variants[v] = other
+            }
+        }
+    }
+}
+
+priv fn scene_label(name: str) -> str { "scene/$name" }
+
+priv fn model_name_scenes(mut w: World, path: str, scenes: Vec<ModelScene>) {
+    let prefix = "$path#scene/"
+    for i in 0..w.models.items.len() {
+        if !w.models.items[i].used || !w.models.items[i].path.starts_with(prefix) { continue }
+        let wanted: str = w.models.items[i].path[prefix.len()..].clone()
+        let from: bitey.Handle<Model> = bitey.Handle {}
+        for k in 0..scenes.len() { if wanted == "$k" { from = scenes[k].model } }
+        for scene in scenes { if from.generation == 0 && scene.name == wanted { from = scene.model } }
+        if from.generation == 0 || from.index.to_u64() == i { continue }
+        let copy: Option<Model> = .None
+        if w.models.get(from) is .Some(found) { copy = .Some(found.to_owned()) }
+        let to = w.models.handle_at(i)
+        if copy is .Some(model) { let _ = w.models.set(to, model.clone()) }
+    }
+}
+
+pub fn World.add_model(mut w: World, path: str, move loaded: Loaded) -> bitey.Handle<Model> { model_add(mut w, path, move loaded, true) }
+priv fn model_add(mut w: World, path: str, move loaded: Loaded, keep: bool) -> bitey.Handle<Model> {
+    let groups = model_groups(w, path)
+    for line in loaded.warnings { w.troubles.push("model '$path': $line") }
+    let images: Vec<bitey.Handle<Image>> = []
+    for picture in move std.mem.take(mut loaded.images) {
+        let at = images.len()
+        let from = move picture
+        let own = std.mem.take(mut from.image)
+        let h = match move own {
+            .Some(image) => model_part(mut w.images, path, "image/$at", move image, groups)
+            .None => model_shared_image(mut w, from, groups, keep)
+        }
+        images.push(h)
+    }
+    let materials: Vec<bitey.Handle<Material>> = []
+    for material in move std.mem.take(mut loaded.materials) {
+        let m = move material
+        for role in TEXTURE_ROLES {
+            let local = m.image(role)
+            if local.generation != 0 { m.set_image(role, model_real(local, images)) }
+        }
+        materials.push(model_part(mut w.materials, path, "material/${materials.len()}", move m, groups))
+    }
+    let meshes: Vec<bitey.Handle<Mesh>> = []
+    for mesh in move std.mem.take(mut loaded.meshes) {
+        meshes.push(model_part(mut w.meshes, path, "mesh/${meshes.len()}", move mesh, groups))
+    }
+    let clips: Vec<bitey.Handle<Clip>> = []
+    let bones = if loaded.clips.len() > 0 { loaded.model.bones() } else { [] }
+    for clip in move std.mem.take(mut loaded.clips) {
+        let own = move clip
+        if own.bones.len() == 0 { own.bones = bones.clone() }
+        clips.push(model_part(mut w.clips, path, "clip/${clips.len()}", move own, groups))
+    }
+    let main = loaded.scene.to_u64()
+    let model = std.mem.take(mut loaded.model)
+    model_bind(mut model, meshes, materials)
+    model.clips = move clips
+    let scenes: Vec<ModelScene> = []
+    for one in move std.mem.take(mut loaded.scenes) {
+        let k = scenes.len()
+        if k == main {
+            scenes.push(ModelScene { name: model.name.clone() })
+            continue
+        }
+        let LoadedScene { model: found, clips: moves } = move one
+        let other = move found
+        model_bind(mut other, meshes, materials)
+        let own: Vec<bitey.Handle<Clip>> = []
+        let frame = if moves.len() > 0 { other.bones() } else { [] }
+        for clip in move moves {
+            let moved = move clip
+            if moved.bones.len() == 0 { moved.bones = frame.clone() }
+            own.push(model_part(mut w.clips, path, "scene/$k/clip/${own.len()}", move moved, groups))
+        }
+        other.clips = move own
+        let name = other.name.clone()
+        scenes.push(ModelScene { name: move name, model: model_part(mut w.models, path, scene_label("$k"), move other, groups) })
+    }
+    let known = scenes.len()
+    if known == 0 { scenes.push(ModelScene { name: model.name.clone() }) }
+    let label = main
+    if known == 0 { label = 0 }
+    model.scenes = scenes.clone()
+    let h = if path.len() == 0 { w.models.add(move model) } else { w.models.put(path, move model, groups) }
+    scenes[label].model = h
+    let _ = w.models.edit(h) { mut m => m.scenes = scenes.clone() }
+    if path.len() == 0 { return h }
+    model_name_scenes(mut w, path, scenes)
+    asset_fail_parts(mut w, path)
+    h
+}
+
+pub fn World.scene_named(w: World, model: bitey.Handle<Model>, name: str) -> Option<bitey.Handle<Model>> {
+    let .Some(m) = w.models.get(model) else { return .None }
+    for scene in m.scenes { if scene.name == name { return .Some(scene.model) } }
+    .None
+}
+pub fn World.scene_at(w: World, model: bitey.Handle<Model>, at: u64) -> Option<bitey.Handle<Model>> {
+    let .Some(m) = w.models.get(model) else { return .None }
+    if at < m.scenes.len() { .Some(m.scenes[at].model) } else { .None }
+}

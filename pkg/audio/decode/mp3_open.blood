@@ -1,0 +1,207 @@
+namespace bitey.audio
+
+priv const MP3_RATES: [u32; 9] = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000]
+priv const MP3_SPEEDS: [u64; 32] = [
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
+]
+priv const MP3_WIDER: [u64; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 8, 10, 13, 4, 5, 6, 7, 8, 9, 11, 13]
+priv const MP3_BOOKS: [u64; 32] = [
+    99, 0, 1, 2, 99, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99, 12, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14,
+    14,
+]
+priv const MP3_WIDTHS: [u64; 16] = [2, 3, 3, 4, 4, 6, 6, 6, 8, 8, 8, 16, 16, 16, 16, 16]
+priv const MP3_LIFT: [u8; 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+
+@derive(Copy) priv struct Mp3Block { old: bool, slot: u64, rate: u32, speed: u64, padded: bool, checked: bool, channels: u64, joint: u64 }
+@derive(Default) priv struct Mp3Bands { long: u64 = 22, widths: Vec<u64> = [], windows: Vec<u64> = [] }
+
+@derive(Default) priv struct Mp3 {
+    old: bool = false
+    slot: u64 = 0
+    rate: u32 = 0
+    channels: u64 = 1
+    span: u64 = 1152
+    free: u64 = 0
+    skip: u64 = 0
+    frames: u64 = 0
+    marks: Vec<u64> = []
+    books: Vec<Prefix> = []
+    bands: Vec<Mp3Bands> = []
+    powers: Vec<f32> = []
+    slopes: Vec<f32> = []
+    waves: Vec<f32> = []
+    short_waves: Vec<f32> = []
+    turns: Vec<f32> = []
+    window: Vec<f32> = []
+}
+
+priv fn mp3_block(data: [u8], at: u64) -> Option<Mp3Block> {
+    if at + 4 > data.len() { return .None }
+    let word = std.bytes.load_u32_be(data, at).to_u64()
+    let version = (word >> 19) & 3
+    let speed = (word >> 12) & 15
+    let rate = (word >> 10) & 3
+    if (word >> 21) != 0x7ff || version == 1 || ((word >> 17) & 3) != 1 || speed == 15 || rate == 3 { return .None }
+    let slot = rate + (match version { 3 => 0u64, 2 => 3u64, _ => 6u64 })
+    let mode = (word >> 6) & 3
+    .Some(Mp3Block {
+        old: version == 3
+        slot
+        rate: MP3_RATES[slot]
+        speed: MP3_SPEEDS[speed + (if version == 3 { 0u64 } else { 16u64 })]
+        padded: ((word >> 9) & 1) != 0
+        checked: ((word >> 16) & 1) == 0
+        channels: if mode == 3 { 1 } else { 2 }
+        joint: if mode == 1 { (word >> 4) & 3 } else { 0 }
+    })
+}
+
+priv fn mp3_size(b: Mp3Block, free: u64) -> u64 {
+    let pad: u64 = if b.padded { 1 } else { 0 }
+    if b.speed == 0 { return if free == 0 { 0 } else { free + pad } }
+    (if b.old { 144000u64 } else { 72000u64 }) * b.speed / b.rate.to_u64() + pad
+}
+
+priv fn mp3_alike(a: Mp3Block, b: Mp3Block) -> bool { a.slot == b.slot && a.channels == b.channels && (a.speed == 0) == (b.speed == 0) }
+
+priv fn mp3_free(data: [u8], at: u64, b: Mp3Block) -> u64 {
+    let pad: u64 = if b.padded { 1 } else { 0 }
+    for size in 24..4096u64 {
+        let .Some(next) = mp3_block(data, at + size) else { continue }
+        if !mp3_alike(b, next) { continue }
+        let after: u64 = size - pad + (if next.padded { 1u64 } else { 0u64 })
+        if mp3_block(data, at + size + after) is .Some(third) { if mp3_alike(b, third) { return size - pad } }
+        if at + size + after == data.len() { return size - pad }
+    }
+    0
+}
+
+priv fn mp3_start(data: [u8], from: u64) -> Option<(u64, u64)> {
+    let last = std.num.min(data.len(), from + 65536)
+    for at in from..last {
+        if data[at] != 0xff { continue }
+        let .Some(b) = mp3_block(data, at) else { continue }
+        let free = if b.speed == 0 { mp3_free(data, at, b) } else { 0 }
+        let size = mp3_size(b, free)
+        if size == 0 { continue }
+        if at == from && at + size == data.len() { return .Some((at, free)) }
+        if mp3_block(data, at + size) is .Some(next) { if mp3_alike(b, next) { return .Some((at, free)) } }
+    }
+    .None
+}
+
+priv fn audio_ended(rest: [u8]) -> bool {
+    if rest.len() < 4 { return true }
+    if rest[0..3].eq(b"TAG") || rest[0..3].eq(b"ID3") || rest[0..4].eq(b"APET") || rest[0..4].eq(b"LYRI") { return true }
+    for x in rest { if x != 0 { return false } }
+    true
+}
+
+priv fn mp3_side(old: bool, channels: u64) -> u64 { if old { if channels == 1 { 17 } else { 32 } } else if channels == 1 { 9 } else { 17 } }
+
+priv fn mp3_open(data: [u8], from: u64) -> Mp3 fails { Flaw } {
+    let .Some((first, free)) = mp3_start(data, from) else { fail .Unsupported("it is no sound file that can be read") }
+    let .Some(kind) = mp3_block(data, first) else { fail .Broken("an mp3 block is damaged") }
+    let m = Mp3 { old: kind.old, slot: kind.slot, rate: kind.rate, channels: kind.channels, free, span: if kind.old { 1152 } else { 576 } }
+    let at = first
+    while at < data.len() {
+        let found = mp3_block(data, at)
+        let .Some(b) = found else {
+            if audio_ended(data[at..]) { break }
+            fail .Broken("an mp3 block is damaged")
+        }
+        if !mp3_alike(kind, b) {
+            if b.slot == kind.slot && b.speed != 0 && kind.speed != 0 {
+                fail .Unsupported("the number of channels changes within the file")
+            }
+            fail .Broken("an mp3 block is damaged")
+        }
+        let size = mp3_size(b, free)
+        if at + size > data.len() { fail .Broken("the file ends too soon") }
+        if size < 6 + mp3_side(b.old, b.channels) { fail .Broken("an mp3 block is damaged") }
+        m.marks.push(at)
+        at += size
+    }
+    let rest: u64 = 0
+    let tag = first + 4 + mp3_side(m.old, m.channels)
+    let end = if m.marks.len() > 1 { m.marks[1] } else { data.len() }
+    let described = false
+    if tag + 8 <= end && (data[tag..tag + 4].eq(b"Xing") || data[tag..tag + 4].eq(b"Info")) {
+        described = true
+        let flags = data[tag + 7]
+        let lame = tag + 8
+        if (flags & 1) != 0 { lame += 4 }
+        if (flags & 2) != 0 { lame += 4 }
+        if (flags & 4) != 0 { lame += 100 }
+        if (flags & 8) != 0 { lame += 4 }
+        if lame + 24 <= end && data[lame] != 0 {
+            let trims = std.bytes.load_u24_be(data, lame + 21).to_u64()
+            if trims != 0 {
+                m.skip = (trims >> 12) + 529
+                rest = std.num.max(trims & 4095, 529) - 529
+            }
+        }
+    } else if first + 40 <= end && data[first + 36..first + 40].eq(b"VBRI") {
+        described = true
+    }
+    if described { let _ = m.marks.try_remove(0) }
+    let total = m.marks.len() * m.span
+    m.frames = total - std.num.min(total, m.skip + rest)
+    mp3_tables(mut m)
+    m
+}
+
+priv fn mp3_bands(slot: u64, kind: u64, old: bool) -> Mp3Bands {
+    let set: u64 = if slot < 6 { slot } else if slot < 8 { 5 } else { 6 }
+    let long: u64 = match kind { 0 => 22, 1 => 0, _ => if old { 8 } else { 6 } }
+    let b = Mp3Bands { long }
+    let total: u64 = 0
+    for i in 0..long {
+        b.widths.push(MP3_LONG[set * 22 + i].to_u64())
+        b.windows.push(3)
+        total += MP3_LONG[set * 22 + i].to_u64()
+    }
+    if kind == 0 { return b }
+    for i in (if kind == 1 { 0u64 } else { 3u64 })..13 {
+        let width = std.num.min(MP3_SHORT[set * 13 + i].to_u64(), (576 - total) / 3)
+        for w in 0..3u64 {
+            b.widths.push(width)
+            b.windows.push(w)
+        }
+        total += width * 3
+    }
+    b
+}
+
+priv fn mp3_tables(mut m: Mp3) {
+    for t in 0..MP3_STARTS.len() - 1 {
+        let quick: Vec<u32> = Vec.filled(512, 0u32)
+        let pairs: Vec<(u32, u32)> = []
+        for i in MP3_STARTS[t]..MP3_STARTS[t + 1] {
+            prefix_put(mut quick, MP3_CODES[i].to_u32(), MP3_BITS[i].to_u64(), (i - MP3_STARTS[t]).to_u32(), 9, mut pairs)
+        }
+        m.books.push(prefix_close(mut quick, mut pairs, 9))
+    }
+    for kind in 0..3u64 { m.bands.push(mp3_bands(m.slot, kind, m.old)) }
+    m.powers = cube_powers(8210)
+    for kind in 0..4 {
+        for i in 0..36 {
+            let x = i.to_f64() + 0.5
+            let full = (std.f64.PI / 36.0 * x).sin()
+            m.slopes.push((match kind {
+                1 => if i < 18 { full } else if i < 24 { 1.0f64 } else if i < 30 { (std.f64.PI / 12.0 * (x - 18.0)).sin() } else { 0.0f64 }
+                2 => if i < 12 { (std.f64.PI / 12.0 * x).sin() } else { 0.0f64 }
+                3 => if i < 6 { 0.0f64 } else if i < 12 { (std.f64.PI / 12.0 * (x - 6.0)).sin() } else if i < 18 { 1.0f64 } else { full }
+                _ => full
+            }).to_f32())
+        }
+    }
+    for i in 0..36 { for k in 0..18 { m.waves.push((std.f64.PI / 72.0 * ((2 * i + 19) * (2 * k + 1)).to_f64()).cos().to_f32()) } }
+    for i in 0..12 { for k in 0..6 { m.short_waves.push((std.f64.PI / 24.0 * ((2 * i + 7) * (2 * k + 1)).to_f64()).cos().to_f32()) } }
+    for n in 0..32 { for k in 0..16 { m.turns.push((std.f64.PI / 64.0 * (n * (2 * k + 1)).to_f64()).cos().to_f32()) } }
+    for i in 0..512u64 {
+        let x = if i <= 256 { MP3_WINDOW[i] } else if (i & 63) == 0 { MP3_WINDOW[512 - i] } else { -MP3_WINDOW[512 - i] }
+        m.window.push(x.to_f32() / 65536.0)
+    }
+}

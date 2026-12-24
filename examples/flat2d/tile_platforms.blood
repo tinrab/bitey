@@ -1,0 +1,168 @@
+namespace flat2d.tile_platforms
+
+const TILE: f32 = 40.0
+const LEVEL: [str; 18] = [
+    "################################"
+    "#..............................#"
+    "#..............................#"
+    "#...........====...............#"
+    "#..............................#"
+    "#.......=...........====.......#"
+    "#..............................#"
+    "#...====............../#\\......#"
+    "#....................#####.....#"
+    "#..............................#"
+    "#.........====..=..............#"
+    "#...............=........======#"
+    "#................/\\............#"
+    "#.......s....../####\\..........#"
+    "#..../##\\.....#######......s.s.#"
+    "#.../####\\....########....######"
+    "################################"
+    "################################"
+]
+const SOLID: u32 = 0
+const LEDGE: u32 = 1
+const RISE: u32 = 2
+const FALL: u32 = 3
+const STEP: u32 = 4
+const BODY: bitey.Vec2 = bitey.Vec2 { x: 26.0, y: 52.0 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub map: u64 = 0
+    pub runner: u64 = 0
+    pub at: bitey.Vec2 = bitey.Vec2 { x: 100.0, y: 200.0 }
+    pub speed: bitey.Vec2
+    pub touch: bitey.render.TileSlide
+    pub walls: Vec<bitey.Rect> = []
+    pub outlines: bool = true
+}
+
+fn sheet() -> bitey.content.Image {
+    let image = bitey.content.Image.new(80, 16, .Rgba8Srgb)
+    let random = bitey.Random.seeded(4)
+    for x in 0..80u32 {
+        for y in 0..16u32 {
+            let (k, i) = (x / 16, x % 16)
+            let filled = match k { 1 => y < 5, 2 => y >= 15 - i, 3 => y >= i, 4 => y >= 8, _ => true }
+            if !filled { continue }
+            let top = match k { 2 => y - (15 - i), 3 => y - i, 4 => y - 8, _ => y }
+            let base = if k == 1 { 'n' } else if k == 4 { 'k' } else { 'N' }
+            let ink = if k == 1 && y == 4 {
+                'N'
+            } else if (k == 2 || k == 3) && top < 3 {
+                'g'
+            } else if random.chance(0.1) {
+                'n'
+            } else {
+                base
+            }
+            image.set_pixel(x, y, flat2d.kit.ink(ink))
+        }
+    }
+    image
+}
+
+fn corner() -> bitey.Vec2 { bitey.Vec2 { x: LEVEL[0].len().to_f32() * TILE * -0.5, y: LEVEL.len().to_f32() * TILE * -0.5 } }
+
+fn body(at: bitey.Vec2) -> bitey.Rect { bitey.Rect.sized(bitey.Vec2.new(at.x - BODY.x * 0.5, at.y), bitey.Vec2.new(BODY.x, BODY.y)) }
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let map = bitey.render.TileMap {
+            crisp: true
+            ..bitey.render.TileMap.new(
+                s.assets.images.add(sheet()),
+                bitey.content.Sheet.new(bitey.UVec2 { x: 80, y: 16 }, bitey.UVec2.splat(16)),
+                bitey.Vec2.splat(TILE),
+            )
+        }
+        map.give_flags([SOLID], bitey.content.TILE_SOLID)
+        map.give(LEDGE, bitey.content.TileTrait { flags: bitey.content.TILE_LEDGE })
+        map.give(RISE, bitey.content.TileTrait { flags: bitey.content.TILE_SOLID, left: 0.0, right: 1.0 })
+        map.give(FALL, bitey.content.TileTrait { flags: bitey.content.TILE_SOLID, left: 1.0, right: 0.0 })
+        map.give(
+            STEP,
+            bitey.content.TileTrait { flags: bitey.content.TILE_SOLID, area: bitey.Rect { max: bitey.Vec2 { x: 1.0, y: 0.5 } } },
+        )
+        for j in 0..LEVEL.len() {
+            for i in 0..LEVEL[j].len() {
+                let tile: u32 = match LEVEL[j].byte(i) {
+                    '#' => SOLID
+                    '=' => LEDGE
+                    '/' => RISE
+                    '\\' => FALL
+                    's' => STEP
+                    _ => { continue }
+                }
+                let (x, y) = (i.to_i32(), (LEVEL.len() - 1 - j).to_i32())
+                map.set(bitey.IVec2 { x, y }, tile)
+                if tile == SOLID { map.set_color(bitey.IVec2 { x, y }, bitey.Color.hex(0xFFFFFF).darker(0.012 * j.to_f32())) }
+            }
+        }
+        w.walls = map.solid_rects(bitey.content.TILE_SOLID)
+        w.map = w.engine.entities.spawn()
+        w.engine.transforms.insert(w.map, bitey.Transform.from_translation(corner().extend(0.0)))
+        w.scene.tile_maps.insert(w.map, move map)
+        let image = s.assets.images.add(flat2d.kit.walk_image())
+        let runner = bitey.render.Sprite {
+            image
+            size: bitey.Vec2.splat(56.0)
+            anchor: bitey.Vec2 { x: 0.45, y: 0.0 }
+            uv: flat2d.kit.walk_sheet().uv(0)
+            crisp: true
+            order: 2.0
+        }
+        w.runner = w.spawn_sprite(runner, bitey.Transform.new(0.0, 0.0, 0.0))
+        w.scene.sprite_players.insert(
+            w.runner,
+            bitey.render.SpritePlayer { speed: 1.4, ..bitey.render.SpritePlayer.new(flat2d.kit.walk_sheet(), flat2d.kit.WALK) },
+        )
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let step = w.engine.time.delta
+        let wish = w.engine.input.axis(bitey.Key.A, bitey.Key.D)
+        w.speed.x += (wish * 260.0 - w.speed.x) * std.num.min(step * 14.0, 1.0)
+        w.speed.y = std.num.max(w.speed.y - 1500.0 * step, -900.0)
+        if w.touch.down && w.engine.input.held(bitey.Key.SPACE) { w.speed.y = 640.0 }
+        let how = bitey.render.TileMove { drop: w.engine.input.held(bitey.Key.S), climb: 22.0 }
+        let way = w.speed.scaled(step)
+        if w.scene.tile_maps.get(w.map) is .Some(map) { w.touch = map.slide(body(w.at), way, how) }
+        w.at = w.at.add(w.touch.moved)
+        if w.touch.down || w.touch.up { w.speed.y = 0.0 }
+        if w.touch.left || w.touch.right { w.speed.x = 0.0 }
+        let at = w.at.add(corner())
+        let facing: f32 = if w.speed.x < -4.0 { -1.0 } else { 1.0 }
+        w.engine.transforms.edit(w.runner) { mut t =>
+            t.translation = at.extend(0.0)
+            t.scale.x = facing
+        }
+        let pace: f32 = if w.touch.down && w.speed.x.abs() > 20.0 { 1.4 } else { 0.0 }
+        w.scene.sprite_players.edit(w.runner) { mut p => p.speed = pace }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.TAB) { w.outlines = !w.outlines }
+        if w.outlines { for wall in w.walls { frame_box(mut w.scene, wall, bitey.Color.hex(0xE9C46A)) } }
+        let shown = bitey.render.shown_at(w.engine, w.runner, w.engine.time.overstep).at.xy()
+        frame_box(mut w.scene, body(shown.sub(corner())), bitey.Color.hex(if w.touch.down { 0x8ED1E0 } else { 0xF7B2C4 }))
+        s.note(if w.touch.slope { "on a slope" } else if w.touch.down { "on the ground" } else { "in the air" })
+    }
+}
+
+fn frame_box(mut scene: bitey.render.World, box: bitey.Rect, color: bitey.Color) {
+    let b = box.moved(corner())
+    let points = [b.min, bitey.Vec2 { x: b.max.x, y: b.min.y }, b.max, bitey.Vec2 { x: b.min.x, y: b.max.y }]
+    for k in 0u64..4 { scene.lines.line(points[k].extend(0.0), points[(k + 1) % 4].extend(0.0), color) }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            help: "A and D walk, Space jumps, S drops, Tab shows the walls"
+            script: "1 key D down\n30 key Space down\n40 key Space up\n95 key Space down\n105 key Space up\n150 key Space down\n160 key Space up"
+            ..show.flat("Running over tiles")
+        },
+    )
+}

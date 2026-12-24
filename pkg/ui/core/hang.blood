@@ -1,0 +1,155 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub enum Side { Below, Above, Right, Left }
+@derive(Copy, std.Eq, std.Show) pub struct Hang {
+    pub id: Id = Id {}
+    pub rect: bitey.Rect = bitey.Rect {}
+    pub side: Side = .Below
+    pub align: bitey.text.Align = .Start
+    pub gap: f32 = 4.0
+    pub shift: f32 = 0.0
+    pub arrow: f32 = 0.0
+    pub margin: f32 = 0.0
+    pub turns: bool = false
+}
+@derive(Copy) priv struct HangArrow { node: u32, at: bitey.Vec2, side: Side, size: f32 }
+
+pub fn Side.back(s: Side) -> Side {
+    match s {
+        .Below => .Above
+        .Above => .Below
+        .Right => .Left
+        .Left => .Right
+    }
+}
+
+pub fn Hang.turned(h: Hang) -> Hang {
+    if !h.side.upright() { return Hang { side: h.side.back(), ..h } }
+    match h.align {
+        .Start => Hang { align: .End, ..h }
+        .Center => Hang { shift: -h.shift, ..h }
+        .End => Hang { align: .Start, ..h }
+    }
+}
+
+pub fn Side.upright(s: Side) -> bool { s is .Below | .Above }
+
+pub fn Hang.of(id: Id, side: Side, align: bitey.text.Align) -> Hang { Hang { id, side, align } }
+pub fn Hang.pointed(h: Hang, arrow: f32) -> Hang { Hang { arrow, gap: std.f32.max(h.gap, arrow + 1.0), ..h } }
+
+priv fn hang_room(r: bitey.Rect, screen: bitey.Vec2, side: Side, gap: f32, margin: f32) -> f32 {
+    match side {
+        .Below => screen.y - margin - r.max.y - gap
+        .Above => r.min.y - gap - margin
+        .Right => screen.x - margin - r.max.x - gap
+        .Left => r.min.x - gap - margin
+    }
+}
+
+priv fn hang_side(h: Hang, r: bitey.Rect, size: bitey.Vec2, screen: bitey.Vec2) -> Side {
+    let sides: Vec<Side> = [h.side, h.side.back()]
+    if h.turns {
+        sides.push(if h.side.upright() { Side.Right } else { Side.Below })
+        sides.push(if h.side.upright() { Side.Left } else { Side.Above })
+    }
+    let best = h.side
+    let most: f32 = -1.0e9
+    for s in sides {
+        let need = if s.upright() { size.y } else { size.x }
+        let room = hang_room(r, screen, s, h.gap, h.margin) - need
+        if room >= 0.0 { return s }
+        if room > most {
+            most = room
+            best = s
+        }
+    }
+    best
+}
+
+priv fn hang_along(align: bitey.text.Align, from: f32, to: f32, size: f32, shift: f32) -> f32 {
+    match align {
+        .Start => from + shift
+        .Center => (from + to - size) * 0.5 + shift
+        .End => to - size - shift
+    }
+}
+
+priv fn hang_at(h: Hang, r: bitey.Rect, size: bitey.Vec2, screen: bitey.Vec2) -> (bitey.Vec2, Side) {
+    let side = hang_side(h, r, size, screen)
+    let at = match side {
+        .Below => bitey.Vec2 { x: hang_along(h.align, r.min.x, r.max.x, size.x, h.shift), y: r.max.y + h.gap }
+        .Above => bitey.Vec2 { x: hang_along(h.align, r.min.x, r.max.x, size.x, h.shift), y: r.min.y - size.y - h.gap }
+        .Right => bitey.Vec2 { x: r.max.x + h.gap, y: hang_along(h.align, r.min.y, r.max.y, size.y, h.shift) }
+        .Left => bitey.Vec2 { x: r.min.x - size.x - h.gap, y: hang_along(h.align, r.min.y, r.max.y, size.y, h.shift) }
+    }
+    at.x = std.f32.max(std.f32.min(at.x, screen.x - size.x - h.margin), std.f32.min(h.margin, std.f32.max(screen.x - size.x, 0.0)))
+    at.y = std.f32.max(std.f32.min(at.y, screen.y - size.y - h.margin), std.f32.min(h.margin, std.f32.max(screen.y - size.y, 0.0)))
+    (at, side)
+}
+
+priv fn hang_arrow(mut u: Ui, node: u32, h: Hang, r: bitey.Rect, at: bitey.Vec2, size: bitey.Vec2, side: Side) {
+    if h.arrow <= 0.0 { return }
+    let look = look_at(u, u.tree.nodes[node].look)
+    let edge = look.radius + h.arrow
+    let long = if side.upright() { size.x } else { size.y }
+    if long < edge * 2.0 { return }
+    let from = if side.upright() { at.x } else { at.y }
+    let aim = if side.upright() { (r.min.x + r.max.x) * 0.5 } else { (r.min.y + r.max.y) * 0.5 }
+    let far = if side.upright() { r.max.x } else { r.max.y }
+    let near = if side.upright() { r.min.x } else { r.min.y }
+    let spot = between(aim, from + edge, from + long - edge)
+    if spot > far || spot < near { return }
+    let tip = match side {
+        .Below => bitey.Vec2 { x: spot, y: at.y }
+        .Above => bitey.Vec2 { x: spot, y: at.y + size.y }
+        .Right => bitey.Vec2 { x: at.x, y: spot }
+        .Left => bitey.Vec2 { x: at.x + size.x, y: spot }
+    }
+    u.work.arrows.push(HangArrow { node, at: tip, side, size: h.arrow })
+}
+
+priv fn ui_paint_arrow(mut u: Ui, mut overlay: bitey.render.Overlay, a: HangArrow, look: u32, alpha: f32) {
+    let shown = look_at(u, look)
+    let line = shown.width
+    let part = look_only(shown)
+    let out = bitey.Rect { max: u.size }
+    match a.side {
+        .Below => out.max.y = a.at.y + line
+        .Above => out.min.y = a.at.y - line
+        .Right => out.max.x = a.at.x + line
+        .Left => out.min.x = a.at.x - line
+    }
+    let place = bitey.Affine2.around(a.at, bitey.Vec2 {}, bitey.QUARTER_PI, bitey.Vec2 { x: 1.0, y: 1.0 })
+    u.work.clips.push(out)
+    u.work.links.push(bitey.render.ClipLink {})
+    let outer = (u.work.clips.len() - 1).to_u32()
+    u.work.places.push(place)
+    u.work.clips.push(place.inverse().bounds(out))
+    u.work.links.push(bitey.render.ClipLink { place: u.work.places.len().to_u32(), up: outer })
+    let half = a.size * 0.70710678
+    let at = bitey.Rect {
+        min: bitey.Vec2 { x: a.at.x - half, y: a.at.y - half }
+        max: bitey.Vec2 { x: a.at.x + half, y: a.at.y + half }
+    }
+    overlay.looks.push(part)
+    let clip = (u.work.clips.len() - 1).to_u32()
+    let drawn = (overlay.looks.len() - 1).to_u32()
+    let r = ui_snapped(u, at)
+    overlay.quads.push(
+        bitey.render.Quad {
+            x: r.min.x
+            y: r.min.y
+            width: r.width()
+            height: r.height()
+            color: packed_fade(0xFFFF_FFFF, alpha)
+            look: drawn
+            kind: .Solid
+            clip
+            place: u.work.places.len().to_u32()
+        },
+    )
+}
+
+priv fn look_only(l: bitey.render.QuadLook) -> bitey.render.QuadLook {
+    bitey.render.QuadLook { fill: l.fill, border: l.border, width: l.width, radius: 1.0 }
+}

@@ -1,0 +1,362 @@
+namespace bitey.host
+
+@derive(Copy, std.Eq, std.Show) pub enum GpuLevel { Full, Browser, Least }
+
+@derive(Copy, Default) pub struct GpuOptions {
+    pub level: GpuLevel = .Full
+    pub software: bool = false
+    pub low_power: bool = false
+    pub only_shaders: bool = false
+    pub size: bitey.UVec2 = bitey.UVec2 { x: 1280, y: 720 }
+}
+
+@derive(Copy, std.Eq) priv struct GpuViewKey {
+    shape: bitey.gpu.Shape = .D2
+    mip: u32 = 0
+    mips: u32 = 1
+    layer: u32 = 0
+    layers: u32 = 1
+    depth_only: bool = false
+}
+@derive(Copy) priv struct GpuView { key: GpuViewKey, raw: webgpu.TextureView }
+
+@derive(Copy) priv struct GpuBuffer { raw: webgpu.Buffer, size: u64 }
+pub struct GpuRayMesh { priv raw: webgpu.BiteyRayMesh, priv desc: bitey.gpu.RayMeshDesc, priv built: bool = false }
+priv struct GpuTexture {
+    raw: webgpu.Texture
+    width: u32
+    height: u32
+    layers: u32
+    mips: u32
+    format: bitey.gpu.Format
+    shape: bitey.gpu.Shape
+    samples: u32 = 1
+    views: Vec<GpuView> = []
+}
+@derive(Copy) priv enum GpuPipeline {
+    Render { raw: webgpu.RenderPipeline, groups: u32 }
+    Compute { raw: webgpu.ComputePipeline, groups: u32 }
+    Making { work: webgpu.BiteyWork, groups: u32, compute: bool }
+    Refused
+    Shaders
+}
+
+@derive(std.Eq, std.Hash) priv struct GpuCode { source: str = "", words: Vec<u32> = [], unchecked: bool = false }
+
+pub struct Rig {
+    priv open: bool = false
+    priv failed: bool = false
+    priv epoch: u32 = 0
+    priv options: GpuOptions = GpuOptions {}
+    priv instance: webgpu.Instance = webgpu.Instance.null()
+    priv adapter: webgpu.Adapter = webgpu.Adapter.null()
+    priv device: webgpu.Device = webgpu.Device.null()
+    priv queue: webgpu.Queue = webgpu.Queue.null()
+    priv errors: webgpu.Errors
+    priv notes: Vec<str> = []
+    priv limits: bitey.gpu.Limits = bitey.gpu.Limits {}
+    priv partial: bool = false
+    priv borders: bool = false
+    priv clears: bool = false
+    priv side: u32 = 8192
+    priv buffers: bitey.gpu.Table<bitey.gpu.BufferId, GpuBuffer> = bitey.gpu.Table {}
+    priv textures: bitey.gpu.Table<bitey.gpu.TextureId, GpuTexture> = bitey.gpu.Table {}
+    priv samplers: bitey.gpu.Table<bitey.gpu.SamplerId, webgpu.Sampler> = bitey.gpu.Table {}
+    priv groups: bitey.gpu.Table<bitey.gpu.GroupId, webgpu.BindGroup> = bitey.gpu.Table {}
+    priv pipelines: bitey.gpu.Table<bitey.gpu.PipelineId, GpuPipeline> = bitey.gpu.Table {}
+    priv ray_meshes: bitey.gpu.Table<bitey.gpu.RayMeshId, GpuRayMesh> = bitey.gpu.Table {}
+    priv scenes: bitey.gpu.Table<bitey.gpu.SceneId, webgpu.BiteyScene> = bitey.gpu.Table {}
+    priv built: Vec<bitey.gpu.RayMeshId> = []
+    priv shrinking: Vec<bitey.gpu.RayMeshId> = []
+    priv layouts: Map<Vec<bitey.gpu.Slot>, webgpu.BindGroupLayout> = Map.new()
+    priv modules: Map<GpuCode, webgpu.ShaderModule> = Map.new()
+    priv sampler_ids: Map<bitey.gpu.SamplerDesc, bitey.gpu.SamplerId> = Map.new()
+    priv clock: GpuClock = GpuClock {}
+    priv asks: GpuAsks = GpuAsks {}
+    priv white: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    priv screen: GpuScreen = GpuScreen {}
+    priv sides: Vec<GpuSide> = []
+    priv widen: [bitey.gpu.PipelineId; 2] = [bitey.gpu.PipelineId {}; 2]
+}
+
+const FIRST_NATIVE_FEATURE: u32 = 0x0003_0000
+const FIRST_BITEY_FEATURE: u32 = 0x0004_0000
+const DRAW_BYTES: u64 = 20
+const MESH_STAGES: u64 = 0x18
+const RAY_INPUT: u64 = 0x400
+const ATOMIC_TEXTURE: u64 = 0x1_0000
+
+const WANTED_FEATURES: [webgpu.FeatureName; 35] = [
+    webgpu.FeatureName.MultiDrawIndirectCount
+    webgpu.FeatureName.TextureBindingArray
+    webgpu.FeatureName.SampledTextureAndStorageBufferArrayNonUniformIndexing
+    webgpu.FeatureName.PartiallyBoundBindingArray
+    webgpu.FeatureName.TextureAdapterSpecificFormatFeatures
+    webgpu.FeatureName.TextureCompressionBC
+    webgpu.FeatureName.TextureCompressionBCSliced3D
+    webgpu.FeatureName.TextureCompressionETC2
+    webgpu.FeatureName.TextureCompressionASTC
+    webgpu.FeatureName.TextureCompressionASTCSliced3D
+    webgpu.FeatureName.TextureFormat16bitNorm
+    webgpu.FeatureName.IndirectFirstInstance
+    webgpu.FeatureName.RG11B10UfloatRenderable
+    webgpu.FeatureName.Float32Filterable
+    webgpu.FeatureName.Float32Blendable
+    webgpu.FeatureName.BGRA8UnormStorage
+    webgpu.FeatureName.DepthClipControl
+    webgpu.FeatureName.TimestampQuery
+    webgpu.FeatureName.TimestampQueryInsideEncoders
+    webgpu.FeatureName.TimestampQueryInsidePasses
+    webgpu.FeatureName.ClearTexture
+    webgpu.FeatureName.AddressModeClampToBorder
+    webgpu.FeatureName.ShaderInt64
+    webgpu.FeatureName.TextureAtomic
+    webgpu.FeatureName.ShaderInt64AtomicMinMax
+    webgpu.FeatureName.ShaderInt64AtomicAllOps
+    webgpu.FeatureName.TextureInt64Atomic
+    webgpu.FeatureName.Subgroup
+    webgpu.FeatureName.SubgroupVertex
+    webgpu.FeatureName.SubgroupBarrier
+    webgpu.FeatureName.ShaderBarycentrics
+    webgpu.FeatureName.RayQuery
+    webgpu.FeatureName.RayHitVertexReturn
+    webgpu.FeatureName.MeshShader
+    webgpu.FeatureName.PassthroughShaders
+]
+
+priv fn gpu_instance(mut s: bitey.host.c.Scratch) -> webgpu.Instance needs { webgpu.Live, sdl.Api } fails { webgpu.Error } {
+    let extras = webgpu.InstanceExtras {
+        chain: webgpu.ChainedStruct { s_type: webgpu.SType.InstanceExtras }
+        backends: gpu_backends()
+    }.put(mut s)
+    webgpu.got(webgpu.Api.create_instance(.Some(webgpu.InstanceDescriptor { next_in_chain: extras.chain() })), "graphics instance")?
+}
+
+pub fn wanted_level() -> Option<GpuLevel> needs { sdl.Api } {
+    let .Some(word) = sdl.Api.get_hint(c"BITEY_GPU") else { return .None }
+    match word.to_str() ?? "" {
+        "full" => .Some(.Full)
+        "browser" => .Some(.Browser)
+        "least" => .Some(.Least)
+        _ => .None
+    }
+}
+
+pub fn GpuLevel.allows(level: GpuLevel, feature: webgpu.FeatureName) -> bool {
+    match level {
+        .Full => true
+        .Browser => feature.bits < FIRST_NATIVE_FEATURE
+        .Least => false
+    }
+}
+
+fn Rig.start(mut r: Rig, compatible: webgpu.Surface) needs { webgpu.Live, sdl.Api } fails { webgpu.Error } {
+    if r.errors.is_none() { r.errors = webgpu.Errors.open() }
+    let s = bitey.host.c.Scratch.new(16384)
+    defer bitey.host.c.Scratch.drop(move s)
+    if r.instance.is_null() { r.instance = gpu_instance(mut s)? }
+    r.options = gpu_wished(r.options)
+    r.adapter = r.choose_adapter(compatible, mut s)?
+    let level = r.options.level
+    let extended = level == .Full && webgpu.Extension.found()
+    let features = gpu_features(r.adapter, level, extended)
+    let native = webgpu.NativeLimits { chain: webgpu.ChainedStruct { s_type: webgpu.SType.NativeLimits } }.put(mut s)
+    let limits = webgpu.Limits { next_in_chain: native.chain().address() }
+    let _ = webgpu.Api.adapter_get_limits(r.adapter, mut limits)
+    let elements = std.bytes.load_u32_le(bitey.host.c.read(native.address() + 20, 4), 0)
+    let label = webgpu.text("bitey", mut s)
+    r.device = webgpu.request_device(r.instance, r.adapter, move webgpu.DeviceDescriptor {
+        label
+        required_feature_count: features.len()
+        required_features: webgpu.FeatureName.put_all(features, mut s)
+        required_limits: if level != .Least { limits.put(mut s) } else { webgpu.Limits.At.null() }
+    }, r.errors, mut s)?
+    if level == .Least {
+        limits = webgpu.Limits {}
+        let _ = webgpu.Api.device_get_limits(r.device, mut limits)
+    }
+    r.queue = webgpu.got(webgpu.Api.device_get_queue(r.device), "queue")?
+    r.partial = features.contains(webgpu.FeatureName.PartiallyBoundBindingArray)
+    r.borders = features.contains(webgpu.FeatureName.AddressModeClampToBorder)
+    r.clears = features.contains(webgpu.FeatureName.ClearTexture)
+    r.side = limits.max_texture_dimension_2d
+    r.limits = r.study_limits(features, limits, std.num.min(elements, 1024), extended)
+    r.open = true
+    r.clock = r.start_clock(features.contains(webgpu.FeatureName.TimestampQueryInsidePasses))
+    r.white = r.create_texture(bitey.gpu.TextureDesc { label: "white", width: 1, height: 1, format: .Rgba8Unorm })
+    let white = r.white
+    r.write_texture(white, bitey.gpu.TextureRegion { width: 1, height: 1 }, [255, 255, 255, 255])
+}
+
+fn Rig.choose_adapter(
+    mut r: Rig,
+    compatible: webgpu.Surface,
+    mut s: bitey.host.c.Scratch,
+) -> webgpu.Adapter needs { webgpu.Live, sdl.Api } fails { webgpu.Error } {
+    let o = r.options
+    let name = if o.software { "" } else { hint_text(c"BITEY_GPU_NAME") }
+    if o.software || !name.is_empty() {
+        if gpu_pick(r.instance, name, o.software, compatible) is .Some(adapter) { return adapter }
+        if o.software { let _ = webgpu.got<webgpu.Adapter>(.None, "software adapter")? }
+        r.note("no graphics card that can draw here is called '$name'; another one is used")
+    }
+    let power_preference = if o.low_power { webgpu.PowerPreference.LowPower } else { webgpu.PowerPreference.HighPerformance }
+    webgpu.request_adapter(r.instance, webgpu.RequestAdapterOptions { compatible_surface: compatible, power_preference }, mut s)?
+}
+
+priv fn gpu_features(adapter: webgpu.Adapter, level: GpuLevel, extended: bool) -> Vec<webgpu.FeatureName> needs { webgpu.Live } {
+    let features: Vec<webgpu.FeatureName> = []
+    for feature in WANTED_FEATURES {
+        let ours = feature.bits >= FIRST_BITEY_FEATURE || feature == webgpu.FeatureName.RayQuery
+        if (ours && !extended) || !level.allows(feature) { continue }
+        if webgpu.Api.adapter_has_feature(adapter, feature) != 0 { features.push(feature) }
+    }
+    features
+}
+
+fn Rig.study_limits(
+    r: Rig
+    features: Vec<webgpu.FeatureName>
+    limits: webgpu.Limits
+    elements: u32
+    extended: bool
+) -> bitey.gpu.Limits needs { webgpu.Live } {
+    let more = webgpu.BiteyLimits {}
+    if extended { webgpu.Extension.adapter_get_limits(r.adapter, mut more) }
+    let arrays = features.contains(webgpu.FeatureName.TextureBindingArray)
+    let int64 = features.contains(webgpu.FeatureName.ShaderInt64)
+    let meshes = features.contains(webgpu.FeatureName.MeshShader)
+    let rays = features.contains(webgpu.FeatureName.RayQuery)
+    bitey.gpu.Limits {
+        textures: if arrays { elements } else { 0 }
+        indirect_count: features.contains(webgpu.FeatureName.MultiDrawIndirectCount)
+        bc: features.contains(webgpu.FeatureName.TextureCompressionBC)
+        etc2: features.contains(webgpu.FeatureName.TextureCompressionETC2)
+        astc: features.contains(webgpu.FeatureName.TextureCompressionASTC)
+        wide: features.contains(webgpu.FeatureName.TextureFormat16bitNorm)
+        bc_volume: features.contains(webgpu.FeatureName.TextureCompressionBCSliced3D)
+        astc_volume: features.contains(webgpu.FeatureName.TextureCompressionASTCSliced3D)
+        borders: r.borders
+        float_filter: features.contains(webgpu.FeatureName.Float32Filterable)
+        buffer: std.num.min(limits.max_storage_buffer_binding_size, limits.max_buffer_size)
+        device: r.epoch
+        atomics64: int64 && features.contains(webgpu.FeatureName.ShaderInt64AtomicMinMax)
+        texture_atomics: extended && features.contains(webgpu.FeatureName.TextureAtomic)
+        texture_atomics64: extended && int64 && features.contains(webgpu.FeatureName.TextureInt64Atomic)
+        timestamps: features.contains(webgpu.FeatureName.TimestampQuery)
+            && features.contains(webgpu.FeatureName.TimestampQueryInsideEncoders)
+        bindless: arrays && features.contains(webgpu.FeatureName.SampledTextureAndStorageBufferArrayNonUniformIndexing)
+        storage_buffers: limits.max_storage_buffers_per_shader_stage
+        storage_textures: limits.max_storage_textures_per_shader_stage
+        sampled: limits.max_sampled_textures_per_shader_stage
+        side: limits.max_texture_dimension_2d
+        layers: limits.max_texture_array_layers
+        subgroups: features.contains(webgpu.FeatureName.Subgroup)
+        rays
+        ray_vertices: rays && features.contains(webgpu.FeatureName.RayHitVertexReturn)
+        ray_instances: if rays { more.max_scene_instances } else { 0 }
+        ray_triangles: if rays { more.max_ray_mesh_primitives } else { 0 }
+        mesh_shaders: meshes
+        mesh_vertices: if meshes { more.max_mesh_output_vertices } else { 0 }
+        mesh_primitives: if meshes { more.max_mesh_output_primitives } else { 0 }
+        spirv: features.contains(webgpu.FeatureName.PassthroughShaders)
+        builds_beside: webgpu.Extension.found()
+        samples: if extended && features.contains(webgpu.FeatureName.TextureAdapterSpecificFormatFeatures) { r.most_samples() } else { 4 }
+        first_instance: features.contains(webgpu.FeatureName.IndirectFirstInstance)
+    }
+}
+
+fn Rig.most_samples(r: Rig) -> u32 needs { webgpu.Live } {
+    let shared = 0xFFFF_FFFFu32
+    for format in [webgpu.TextureFormat.RGBA8UnormSrgb, webgpu.TextureFormat.RGBA16Float, webgpu.TextureFormat.Depth32Float] {
+        shared = shared & webgpu.Extension.adapter_get_format_flags(r.adapter, format)
+    }
+    if shared & 8 != 0 { 8 } else if shared & 4 != 0 { 4 } else { 1 }
+}
+
+pub fn start_gpu(options: GpuOptions) -> Rig needs { webgpu.Live, sdl.Api } fails { webgpu.Error } {
+    let r = Rig { options, errors: webgpu.Errors.none() }
+    try { r.start(webgpu.Surface.null())? } catch { e => {
+        r.close()
+        fail e
+    } }
+    r
+}
+
+fn Rig.release_all(mut r: Rig) needs { webgpu.Live } {
+    r.let_go()
+    r.screen.close()
+    for k in 0..r.sides.len() {
+        let main = r.enter_side(k)
+        r.let_go()
+        r.screen.close()
+        r.leave_side(k, main)
+    }
+    r.sides.clear()
+    r.groups.drain { group => webgpu.Api.bind_group_release(group) }
+    r.samplers.drain { sampler => webgpu.Api.sampler_release(sampler) }
+    r.pipelines.drain { pipeline => gpu_release_pipeline(pipeline) }
+    r.buffers.drain { buffer => webgpu.Api.buffer_release(buffer.raw) }
+    r.textures.drain { texture => gpu_release_texture(texture) }
+    r.scenes.drain { scene => webgpu.Extension.scene_release(scene) }
+    r.ray_meshes.drain { mesh => webgpu.Extension.ray_mesh_release(mesh.raw) }
+    webgpu.Extension.wait_for_work()
+    r.built.clear()
+    r.shrinking.clear()
+    r.layouts.for_each { _, layout => webgpu.Api.bind_group_layout_release(layout) }
+    r.modules.for_each { _, module => webgpu.Api.shader_module_release(module) }
+    r.layouts = Map.new()
+    r.modules = Map.new()
+    r.sampler_ids = Map.new()
+    r.clock.stop(r.device)
+    r.asks.stop(r.device)
+    r.widen = [bitey.gpu.PipelineId {}; 2]
+    r.screen.wide = Wide {}
+    if !r.queue.is_null() { webgpu.Api.queue_release(r.queue) }
+    if !r.device.is_null() { webgpu.Api.device_release(r.device) }
+    if !r.adapter.is_null() { webgpu.Api.adapter_release(r.adapter) }
+    r.queue = webgpu.Queue.null()
+    r.device = webgpu.Device.null()
+    r.adapter = webgpu.Adapter.null()
+    r.open = false
+}
+
+fn Rig.close(mut r: Rig) needs { webgpu.Live } {
+    r.release_all()
+    if !r.instance.is_null() { webgpu.Api.instance_release(r.instance) }
+    r.errors.close()
+    r = Rig { errors: webgpu.Errors.none() }
+}
+
+fn Rig.forget_lost(mut r: Rig) needs { webgpu.Live } {
+    r.release_all()
+    r.errors.recover()
+    r.failed = false
+    r.epoch += 1
+}
+
+pub fn Rig.adapter_name(r: Rig) -> str needs { webgpu.Live } {
+    if r.adapter.is_null() { return "none" }
+    let info = webgpu.AdapterInfo {}
+    let _ = webgpu.Api.adapter_get_info(r.adapter, mut info)
+    let name = info.device.to_text()
+    webgpu.Api.adapter_info_free_members(move info)
+    name
+}
+
+fn Rig.limits(r: Rig) -> bitey.gpu.Limits { r.limits }
+
+fn Rig.note(mut r: Rig, move text: str) { if r.notes.len() < 64 { r.notes.push(move text) } }
+
+fn Rig.lost(r: Rig) -> bool needs { webgpu.Live } { r.errors.head().lost != 0 }
+
+fn Rig.errors(mut r: Rig) -> Vec<str> needs { webgpu.Live } {
+    let out = std.mem.take(mut r.notes)
+    r.errors.drain(mut out)
+    out
+}
+
+priv fn gpu_label(t: str, mut s: bitey.host.c.Scratch) -> webgpu.StringView needs { webgpu.Live } {
+    if t.len() <= 200 { return webgpu.text(t, mut s) }
+    webgpu.text(t[0..t.floor_char_boundary(200)], mut s)
+}

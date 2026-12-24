@@ -1,0 +1,268 @@
+namespace bitey.render
+
+pub fn image_format(f: bitey.content.ImageFormat) -> bitey.gpu.Format {
+    match f {
+        .R8 => .R8Unorm
+        .Rg8 => .Rg8Unorm
+        .Rgba8Srgb => .Rgba8Srgb
+        .Rgba8 => .Rgba8Unorm
+        .R16 => .R16Unorm
+        .Rg16 => .Rg16Unorm
+        .Rgba16 => .Rgba16Unorm
+        .R16Float => .R16Float
+        .Rg16Float => .Rg16Float
+        .Rgba16Float => .Rgba16Float
+        .R32Float => .R32Float
+        .Rgba32Float => .Rgba32Float
+        .Rg11b10Float => .Rg11b10Float
+        .Bc1Srgb => .Bc1Srgb
+        .Bc1 => .Bc1Unorm
+        .Bc2Srgb => .Bc2Srgb
+        .Bc2 => .Bc2Unorm
+        .Bc3Srgb => .Bc3Srgb
+        .Bc3 => .Bc3Unorm
+        .Bc4 => .Bc4Unorm
+        .Bc5 => .Bc5Unorm
+        .Bc6h => .Bc6hFloat
+        .Bc7Srgb => .Bc7Srgb
+        .Bc7 => .Bc7Unorm
+        .Etc2Srgb => .Etc2Srgb
+        .Etc2 => .Etc2Unorm
+        .Etc2MaskSrgb => .Etc2MaskSrgb
+        .Etc2Mask => .Etc2MaskUnorm
+        .Etc2AlphaSrgb => .Etc2AlphaSrgb
+        .Etc2Alpha => .Etc2AlphaUnorm
+        .EacR => .EacRUnorm
+        .EacRg => .EacRgUnorm
+        .AstcSrgb(tile) => image_tile_format(tile, true)
+        .Astc(tile) => image_tile_format(tile, false)
+    }
+}
+fn image_format_as(f: bitey.content.ImageFormat, target: bool) -> bitey.gpu.Format {
+    if target && f == .Rgba8 { .Rgba8Srgb } else { image_format(f) }
+}
+
+priv fn image_tile_format(tile: bitey.content.AstcTile, srgb: bool) -> bitey.gpu.Format {
+    let (across, down) = tile.size()
+    .Astc { across: across.to_u8(), down: down.to_u8(), srgb }
+}
+pub fn image_reads(limits: bitey.gpu.Limits) -> bitey.content.ImageReads {
+    bitey.content.ImageReads {
+        bc: limits.bc
+        etc2: limits.etc2
+        astc: limits.astc
+        wide: limits.wide
+        bc_volume: limits.bc_volume
+        astc_volume: limits.astc_volume
+    }
+}
+
+pub fn Core.texture_slot(mut c: Core, handle: bitey.Handle<bitey.content.Image>) -> u32 { c.texture_slot_or(handle, WHITE_SLOT) }
+pub fn Core.texture_slot_or(mut c: Core, handle: bitey.Handle<bitey.content.Image>, fallback: u32) -> u32 {
+    if handle.generation == 0 { return fallback }
+    let i = handle.index.to_u64()
+    if i < c.image_generations.len() && c.image_generations[i] != handle.generation { return fallback }
+    c.image_slot(handle.index, fallback)
+}
+pub fn Core.image_is_crisp(c: Core, image: u32) -> bool { image.to_u64() < c.image_modes.len() && c.image_modes[image] >= SMOOTH_MODES }
+pub fn Core.image_slot(mut c: Core, image: u32, fallback: u32) -> u32 {
+    let slot = c.place_image(image, fallback)
+    if slot <= FLAT_SLOT { return slot }
+    picture_word(slot, if image.to_u64() < c.image_modes.len() { c.image_modes[image] } else { 0 })
+}
+priv fn Core.place_image(mut c: Core, image: u32, fallback: u32) -> u32 {
+    let i = image.to_u64()
+    while c.images.len() <= i { c.images.push(ImageInfo {}) }
+    if c.images[i].slot is .Some(slot) { return slot }
+    let slot = c.free_slot()
+    if slot == WHITE_SLOT { return fallback }
+    c.slots[slot] = TextureSlot {
+        image: image + 1
+        used: true
+        fallback
+        texture: if c.images[i].flat { c.images[i].texture } else { .None }
+    }
+    c.images[i].slot = .Some(slot)
+    c.stale = true
+    slot
+}
+pub fn Core.add_slot(mut c: Core, id: bitey.gpu.TextureId) -> u32 {
+    let slot = c.free_slot()
+    if slot == 0 && c.slots[0].used { return WHITE_SLOT }
+    c.slots[slot] = TextureSlot { used: true, texture: .Some(id) }
+    c.stale = true
+    slot
+}
+pub fn Core.replace_slot(mut c: Core, slot: u32, id: bitey.gpu.TextureId) {
+    c.slots[slot].texture = .Some(id)
+    c.stale = true
+}
+pub fn Core.drop_slot(mut c: Core, slot: u32) {
+    if slot <= FLAT_SLOT { return }
+    c.slots[slot] = TextureSlot {}
+    c.pictures.sets.drop(slot)
+    c.pictures.stack.forget(slot)
+    c.stale = true
+}
+priv fn Core.free_slot(mut c: Core) -> u32 {
+    for k in 0..c.slots.len() { if !c.slots[k].used { return k.to_u32() } }
+    if c.slots.len() >= c.limits.textures.to_u64() {
+        c.problem("the texture array is full")
+        return WHITE_SLOT
+    }
+    c.slots.push(TextureSlot {})
+    (c.slots.len() - 1).to_u32()
+}
+
+pub fn Core.image(c: Core, handle: bitey.Handle<bitey.content.Image>) -> Option<bitey.gpu.TextureId> {
+    let i = handle.index.to_u64()
+    if handle.generation == 0 || i >= c.images.len() || c.images[i].generation != handle.generation { .None } else { c.images[i].texture }
+}
+
+pub fn Core.load_image(
+    mut c: Core,
+    assets: bitey.content.World,
+    image: u32,
+    target: bool,
+) -> Option<bitey.gpu.TextureId> needs { bitey.gpu.Gpu } {
+    let i = image.to_u64()
+    while c.images.len() <= i { c.images.push(ImageInfo {}) }
+    if i >= assets.images.items.len() { return .None }
+    let generation = assets.images.items[i].generation
+    let version = assets.images.items[i].version
+    let info = c.images[i]
+    if info.texture.is_some() && info.generation == generation && info.version == version && (info.target || !target) {
+        return info.texture
+    }
+    let wanted = target || info.target
+    let next: Option<bitey.gpu.TextureId> = .None
+    if assets.images.items[i].stripped {
+        c.uploads.lacking.push(Landing { index: image, generation, version })
+        return if info.generation == generation { info.texture } else { Option<bitey.gpu.TextureId>.None }
+    }
+    if assets.images.at(i) is .Some(source) {
+        if !source.is_valid() {
+            c.problem("image ${assets.images.items[i].path} has the wrong number of bytes")
+        } else if source.format.is_compressed() && wanted {
+            c.problem("a camera can't draw into the compressed image ${assets.images.items[i].path}")
+        } else if source.fits(image_reads(c.limits)) && !c.halves(source.format, wanted) {
+            next = c.send_image(
+                Arriving { image, generation, version },
+                assets.images.items[i].path,
+                source,
+                image_format_as(source.format, wanted),
+                wanted,
+            )
+            if next.is_none() {
+                c.uploads.waits += 1
+                if info.generation == generation { return info.texture }
+                if info.slot is .Some(slot) {
+                    c.slots[slot].texture = .None
+                    c.stale = true
+                }
+                if info.texture is .Some(old) { old.release() }
+                c.images[i].texture = .None
+                c.images[i].generation = generation
+                c.images[i].version = version ^ 0x8000_0000
+                return .None
+            }
+            c.uploads.landed.push(Landing { index: image, generation, version })
+            c.know_image(i, source, wanted)
+        } else {
+            let plain: Option<bitey.content.Image> = try {
+                Option<bitey.content.Image>.Some(
+                    if c.halves(source.format, wanted) {
+                        source.converted(if source.format is .R32Float { .R16Float } else { .Rgba16Float })?
+                    } else {
+                        source.fitted(image_reads(c.limits))?
+                    },
+                )
+            } catch {
+                e => {
+                    c.problem("the image ${assets.images.items[i].path} can't be unpacked for this gpu: ${e.message()}")
+                    .None
+                }
+            }
+            if plain is .Some(ready) {
+                let id = create_image(assets.images.items[i].path, ready, image_format_as(ready.format, wanted), wanted)
+                write_whole_image(id, ready)
+                c.spend(ready.bytes.len())
+                c.uploads.landed.push(Landing { index: image, generation, version })
+                c.know_image(i, ready, wanted)
+                next = .Some(id)
+            }
+        }
+    }
+    if info.generation != generation && info.slot is .Some(slot) {
+        c.slots[slot].texture = .None
+        c.stale = true
+    }
+    if next.is_none() && assets.images.items[i].state == bitey.content.State.Loading && info.generation == generation {
+        return info.texture
+    }
+    if info.texture is .Some(old) { old.release() }
+    c.images[i].texture = next
+    c.images[i].generation = generation
+    c.images[i].version = version
+    c.images[i].target = wanted
+    if info.slot is .Some(slot) {
+        c.slots[slot].texture = if c.images[i].flat { next } else { .None }
+        c.stale = true
+    }
+    next
+}
+
+priv fn Core.halves(c: Core, format: bitey.content.ImageFormat, target: bool) -> bool {
+    !target && !c.limits.float_filter && format is (.Rgba32Float | .R32Float)
+}
+
+priv fn Core.know_image(mut c: Core, i: u64, source: bitey.content.Image, target: bool) {
+    c.images[i].flat = !source.cube
+        && source.layers == 1
+        && source.depth == 1
+        && (c.limits.float_filter || !(source.format is (.Rgba32Float | .R32Float)))
+    c.images[i].deep = source.depth > 1
+    c.images[i].width = source.width
+    c.images[i].height = source.height
+    c.images[i].mips = std.num.max(source.mips, 1)
+    c.images[i].format = image_format_as(source.format, target)
+}
+
+pub fn Core.sync_images(mut c: Core, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    c.uploads.landed.clear()
+    c.uploads.lacking.clear()
+    c.forget_arriving(assets)
+    c.image_generations.clear()
+    while c.image_modes.len() < assets.images.items.len() { c.image_modes.push(0) }
+    for i in 0..assets.images.items.len() {
+        c.image_generations.push(assets.images.items[i].generation)
+        if assets.images.at(i) is .Some(image) {
+            let mode = picture_mode(image, c.limits.borders && !c.binds_pictures)
+            if !c.told_borders && has_border(image) && (c.binds_pictures || !c.limits.borders) {
+                c.told_borders = true
+                c.problem(
+                    "this gpu has no borders for images, so '${assets.images.items[i].path}' and others go on with the color of their edge",
+                )
+            }
+            if c.binds_pictures && mode != c.image_modes[i] { c.stale = true }
+            c.image_modes[i] = mode
+        }
+    }
+    for i in 0..c.images.len() {
+        if c.images[i].slot.is_none() && c.images[i].texture.is_none() { continue }
+        if i >= assets.images.items.len() { continue }
+        let gone = assets.images.items[i].value.is_none()
+            && c.images[i].generation != assets.images.items[i].generation
+            && c.images[i].generation != 0
+        if gone && c.images[i].slot is .Some(slot) {
+            c.drop_slot(slot)
+            c.images[i].slot = .None
+        }
+        if gone && c.images[i].texture is .Some(old) {
+            old.release()
+            c.images[i].texture = .None
+        }
+        if gone { continue }
+        let _ = c.load_image(assets, i.to_u32(), c.images[i].target)
+    }
+}

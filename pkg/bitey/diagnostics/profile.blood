@@ -1,0 +1,103 @@
+namespace bitey
+
+@derive(Default) pub struct ProfileRow {
+    pub name: str = ""
+    pub calls: u64 = 0
+    pub spent: u64 = 0
+    pub total: u64 = 0
+    pub total_calls: u64 = 0
+    pub series: Series = Series {}
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Mark {
+    pub row: u32 = 0
+    pub lane: u32 = 0
+    pub start: u64 = 0
+    pub length: u64 = 0
+}
+pub struct Profile {
+    pub rows: Vec<ProfileRow> = []
+    priv places: Map<str, u64> = Map.new()
+    pub enabled: bool = true
+    pub most: u64 = 120
+    pub frames: u64 = 0
+    pub tracing: bool = false
+    pub marks: Vec<Mark> = []
+    pub most_marks: u64 = 1_000_000
+    pub ends: Vec<u64> = []
+}
+
+pub fn Profile.new() -> Profile { Profile {} }
+pub fn Profile.place(mut p: Profile, name: str) -> u64 {
+    if p.places.lookup(name) is .Some(found) { return found }
+    let at = p.rows.len()
+    p.rows.push(ProfileRow { name: name.clone(), series: Series { name: name.clone(), unit: "ms", most: p.most } })
+    p.places.insert(name.clone(), at)
+    at
+}
+pub fn Profile.record(mut p: Profile, name: str, nanoseconds: u64) {
+    if !p.enabled { return }
+    let at = p.place(name)
+    p.rows[at].calls += 1
+    p.rows[at].spent += nanoseconds
+}
+pub fn Profile.record_at(mut p: Profile, name: str, lane: u32, start: u64, end: u64) {
+    if !p.enabled { return }
+    let length = if end > start { end - start } else { 0 }
+    let at = p.place(name)
+    p.rows[at].calls += 1
+    p.rows[at].spent += length
+    if p.tracing && p.marks.len() < p.most_marks { p.marks.push(Mark { row: at.to_u32(), lane, start, length }) }
+}
+pub fn Profile.measure(mut p: Profile, name: str, work: () -> () from { work }) needs { std.sys.Clock } {
+    if !p.enabled {
+        work()
+        return
+    }
+    let start = std.sys.Clock.now()
+    work()
+    p.record_at(name, 0, start, std.sys.Clock.now())
+}
+pub fn Profile.end_frame(mut p: Profile) {
+    if !p.enabled { return }
+    p.frames += 1
+    if p.tracing { p.ends.push(p.marks.len()) }
+    for row in mut p.rows {
+        row.series.add(row.spent.to_f64() / 1.0e6)
+        row.total += row.spent
+        row.total_calls += row.calls
+        row.spent = 0
+        row.calls = 0
+    }
+}
+pub fn Profile.get(p: Profile, name: str) -> Option<view ProfileRow> {
+    match p.places.lookup(name) { .Some(at) => p.rows.get_view(at), .None => .None }
+}
+pub fn Profile.slowest(p: Profile, count: u64) -> Vec<u64> {
+    let cost: Vec<f64> = []
+    for row in p.rows { cost.push(row.series.average()) }
+    let order: Vec<u64> = []
+    for i in 0..p.rows.len() { order.push(i) }
+    order.sort_by { a, b => if cost[a] > cost[b] { .Less } else if cost[a] < cost[b] { .Greater } else { a.cmp(b) } }
+    order.truncate(count)
+    order
+}
+pub fn Profile.frame_average(p: Profile) -> f64 {
+    let sum: f64 = 0.0
+    for row in p.rows { sum += row.series.average() }
+    sum
+}
+pub fn Profile.table(p: Profile, count: u64) -> str {
+    let out: str = ""
+    for i in p.slowest(count) {
+        let s = p.rows[i].series.clone()
+        out.push("${std.text.fmt_f64_fixed(s.average(), 3)} ms, ${std.text.fmt_f64_fixed(s.max(), 3)} at most, ${p.rows[i].name}\n")
+    }
+    out
+}
+pub fn Profile.clear(mut p: Profile) {
+    p.rows.clear()
+    p.places = Map.new()
+    p.frames = 0
+    p.marks.clear()
+    p.ends.clear()
+}

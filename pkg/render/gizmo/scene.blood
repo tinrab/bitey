@@ -1,0 +1,136 @@
+namespace bitey.render
+
+pub fn Lines.camera(mut l: Lines, camera: Camera, at: bitey.Affine3, aspect: f32, far: f32, color: bitey.Color) {
+    let size = bitey.UVec2 { x: std.num.max((aspect * 1000.0).to_u32(), 1), y: 1000 }
+    let view = Camera.view(Camera { projection: camera.projection }, at, size)
+    l.frustum(view.clip_to_world, far, color)
+}
+
+pub fn Lines.light(mut l: Lines, light: Light, at: bitey.Affine3, color: bitey.Color) {
+    let forward = at.forward()
+    let (x, y) = line_basis(forward)
+    match light.kind {
+        .Directional => {
+            l.circle(at.at, forward, 0.3, color)
+            for side in [bitey.Vec3.ZERO, x, y, x.neg(), y.neg()] {
+                let from = at.at.add_scaled(side, 0.3)
+                l.arrow(from, from.add(forward), color)
+            }
+        }
+        .Point => {
+            if light.shape is .Rect { width, height } {
+                let (right, up) = (at.right().scaled(width * 0.5), at.up().scaled(height * 0.5))
+                l.ring([at.at.sub(right).sub(up), at.at.add(right).sub(up), at.at.add(right).add(up), at.at.sub(right).add(up)], color)
+                l.arrow(at.at, at.at.add(forward), color)
+                return
+            }
+            if light.size > 0.0 { l.sphere(bitey.Sphere { center: at.at, radius: light.size * 0.5 }, color) }
+            l.cross(at.at, 0.3, color)
+            l.sphere(bitey.Sphere { center: at.at, radius: light.range }, color)
+        }
+        .Spot => {
+            for angle in [light.inner, light.outer] {
+                let a = std.num.clamp(angle, 0.0, 1.5)
+                let base = at.at.add_scaled(forward, light.range * a.cos())
+                l.frustum_cone(at.at, base, 0.0, light.range * a.sin(), color)
+                l.arc(at.at, forward.scaled(light.range), x.scaled(light.range), -a, a, color)
+                l.arc(at.at, forward.scaled(light.range), y.scaled(light.range), -a, a, color)
+            }
+        }
+    }
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum LightMarks {
+    Own
+    One { color: bitey.Color }
+    Kinds { sun: bitey.Color, point: bitey.Color, spot: bitey.Color }
+}
+
+pub fn LightMarks.color_of(m: LightMarks, light: Light) -> bitey.Color {
+    match m {
+        .Own => light.color
+        .One { color } => color
+        .Kinds { sun, point, spot } => match light.kind { .Directional => sun, .Point => point, .Spot => spot }
+    }
+}
+
+pub fn show_light(engine: bitey.engine.World, mut scene: World, i: u64, colors: LightMarks) {
+    if !engine.globals.has(i) || engine.asleep.has(i) { return }
+    if scene.lights.get(i) is .Some(light) { scene.lines.light(light, shown_at(engine, i, engine.time.overstep), colors.color_of(light)) }
+}
+
+pub fn show_lights(engine: bitey.engine.World, mut scene: World, colors: LightMarks) {
+    let lines = std.mem.take(mut scene.lines)
+    for i in scene.lights.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(light) = scene.lights.get(i) else { continue }
+        lines.light(light, shown_at(engine, i, engine.time.overstep), colors.color_of(light))
+    }
+    scene.lines = move lines
+}
+
+pub fn show_cameras(engine: bitey.engine.World, mut scene: World, except: u64, aspect: f32, far: f32, color: bitey.Color) {
+    let lines = std.mem.take(mut scene.lines)
+    for i in scene.cameras.rows().with(engine.globals).without(engine.asleep) {
+        if i == except { continue }
+        let .Some(camera) = scene.cameras.get(i) else { continue }
+        lines.camera(camera, shown_at(engine, i, engine.time.overstep), aspect, far, color)
+    }
+    scene.lines = move lines
+}
+
+pub fn bounds_of(scene: World, assets: bitey.content.World, i: u64) -> Option<bitey.Aabb> {
+    if scene.sprites.get(i) is .Some(sprite) {
+        let size = sprite_size(sprite, assets)
+        let from = bitey.Vec2 { x: -sprite.anchor.x * size.x, y: -sprite.anchor.y * size.y }
+        let to = from.add(size)
+        return .Some(bitey.Aabb { min: from.min(to).extend(0.0), max: from.max(to).extend(0.0) })
+    }
+    let .Some(shown) = scene.meshes.get(i) else { return .None }
+    let .Some(mesh) = assets.meshes.get(shown.mesh) else { return .None }
+    if scene.skinned.get(i) is .Some(skinned) { if skinned.bounds.half().length_squared() > 0.0 { return .Some(skinned.bounds) } }
+    .Some(mesh.bounds)
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum BoundsFit { Loose, Tight }
+
+priv fn draw_bounds(
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    i: u64,
+    fit: BoundsFit,
+    color: bitey.Color,
+    mut lines: Lines,
+) {
+    if !engine.globals.has(i) || engine.asleep.has(i) { return }
+    let .Some(bounds) = bounds_of(scene, assets, i) else { return }
+    let at = shown_at(engine, i, engine.time.overstep)
+    if fit is .Tight { lines.box_at(at, bounds, color) } else { lines.box(bounds.transformed(at), color) }
+}
+
+pub fn show_bound(
+    engine: bitey.engine.World,
+    mut scene: World,
+    assets: bitey.content.World,
+    i: u64,
+    fit: BoundsFit,
+    color: bitey.Color,
+) {
+    let lines = std.mem.take(mut scene.lines)
+    draw_bounds(engine, scene, assets, i, fit, color, mut lines)
+    for k in engine.children.descendants_by_level(i) { draw_bounds(engine, scene, assets, k, fit, color, mut lines) }
+    scene.lines = move lines
+}
+
+pub fn show_bounds(engine: bitey.engine.World, mut scene: World, assets: bitey.content.World, fit: BoundsFit, color: bitey.Color) {
+    let lines = std.mem.take(mut scene.lines)
+    for i in scene.meshes.rows() { draw_bounds(engine, scene, assets, i, fit, color, mut lines) }
+    for i in scene.sprites.rows() { draw_bounds(engine, scene, assets, i, fit, color, mut lines) }
+    scene.lines = move lines
+}
+
+pub fn show_axes(engine: bitey.engine.World, mut scene: World, size: f32) {
+    let lines = std.mem.take(mut scene.lines)
+    for i in scene.meshes.rows().with(engine.globals).without(engine.asleep) { lines.axes(shown_at(engine, i, engine.time.overstep), size) }
+    scene.lines = move lines
+}

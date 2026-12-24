@@ -1,0 +1,112 @@
+namespace shaders.kind_portals
+
+const CLEAR: str = """
+fn shade(surface: Surface, row: KindRow) -> vec4f {
+    return vec4f(0.0);
+}
+"""
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub inside: Vec<u64> = []
+    pub comet: u64 = 0
+    pub turn: f32 = 0.0
+    pub smooth: bool = true
+}
+
+fn World.within(mut w: World, i: u64) {
+    w.scene.visibility.insert(i, bitey.render.Visibility { shadows: false })
+}
+
+impl show.Example for World {
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(30.0, 1))
+        let _ = w.spawn_mesh(
+            ground,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x4B5563), roughness: 0.6 }),
+            bitey.Transform.new(0.0, -1.25, 0.0),
+        )
+        let bar = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 2.2, y: 0.12, z: 0.12 }))
+        let brass = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xD9A441), metallic: 1.0, roughness: 0.3 })
+        for k in 0..12u64 {
+            let (y, z) = (if k % 2 == 0 { -1.04f32 } else { 1.04 }, if k % 4 < 2 { -1.04f32 } else { 1.04 })
+            let (turned, at) = match k / 4 {
+                0 => (bitey.Quat {}, bitey.Vec3 { y, z })
+                1 => (bitey.Quat.from_rotation_y(std.f32.HALF_PI), bitey.Vec3 { x: z, y })
+                _ => (bitey.Quat.from_rotation_z(std.f32.HALF_PI), bitey.Vec3 { x: y, z })
+            }
+            let _ = w.spawn_mesh(bar, brass, bitey.Transform.from_translation(at).with_rotation(turned))
+        }
+        let window = s.assets.meshes.add(bitey.content.Mesh.quad(2.0, 2.0))
+        let room = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 2.0, y: 2.0, z: 2.0 }))
+        let shapes = [
+            s.assets.meshes.add(bitey.content.Mesh.torus(0.5, 0.2, 32, 64))
+            s.assets.meshes.add(bitey.content.Mesh.sphere(0.65, 32, 64))
+            s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 0.85, y: 0.85, z: 0.85 }))
+            s.assets.meshes.add(bitey.content.Mesh.capsule(0.35, 0.7, 16, 32))
+        ]
+        let walls: [u32; 4] = [0xC2410C, 0x0F766E, 0x6D28D9, 0xBE185D]
+        let paints: [u32; 4] = [0xFDE68A, 0xF8FAFC, 0x86EFAC, 0x7DD3FC]
+        for k in 0..4u64 {
+            let mark = k.to_u32() + 1
+            let opening = r.add_kind(
+                bitey.render.MaterialKind {
+                    name: "opening $mark"
+                    shade: .Some(CLEAR)
+                    depth: .Test
+                    mark
+                    stencil: .Some(bitey.gpu.Stencil { passes: .Replace })
+                },
+            )
+            let behind = r.add_kind(
+                bitey.render.MaterialKind { name: "behind $mark", mark, stencil: .Some(bitey.gpu.Stencil { compare: .Equal }) },
+            )
+            let turned = bitey.Quat.from_rotation_y(k.to_f32() * std.f32.HALF_PI)
+            let clear = s.assets.materials.add(bitey.content.Material { kind: opening, surface: .Add })
+            let _ = w.spawn_mesh(
+                window,
+                clear,
+                bitey.Transform.from_translation(turned.rotate(bitey.Vec3 { z: 1.0 })).with_rotation(turned),
+            )
+            let wall = s.assets.materials.add(
+                bitey.content.Material { kind: behind, color: bitey.Color.hex(walls[k]), roughness: 0.9, sides: .Back },
+            )
+            let around = w.spawn_mesh(room, wall, bitey.Transform {})
+            w.within(around)
+            let paint = s.assets.materials.add(
+                bitey.content.Material { kind: behind, color: bitey.Color.hex(paints[k]), roughness: 0.25 },
+            )
+            let shape = w.spawn_mesh(shapes[k], paint, bitey.Transform {})
+            w.within(shape)
+            w.inside.push(shape)
+        }
+        let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(0.22, 24, 48))
+        w.comet = w.spawn_mesh(
+            ball,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xEF4444), roughness: 0.6 }),
+            bitey.Transform {},
+        )
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let time = w.engine.time.elapsed.to_f32()
+        for i in w.inside {
+            w.engine.transforms.insert(i, bitey.Transform.from_rotation(bitey.Quat.from_euler_yxz(time * 0.9, time * 0.6, 0.0)))
+        }
+        w.engine.transforms.insert(w.comet, bitey.Transform.new((time * 1.1).sin() * 1.7, 0.25, (time * 1.1).cos() * 1.7))
+        let around = w.turn + time * 0.35 + 0.6
+        let eye = bitey.Vec3 { x: around.sin() * 5.2, y: 1.5, z: around.cos() * 5.2 }
+        w.engine.transforms.insert(s.eye, bitey.Transform.from_translation(eye).looking_at(bitey.Vec3 { y: -0.1 }, bitey.Vec3.UP))
+        let samples: bitey.render.SampleCount = if w.smooth { .Four } else { .One }
+        w.scene.cameras.edit(s.eye) { mut c => c.samples = samples }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.panel("Four rooms in one box") { s =>
+            s.dial("Walk around", mut w.turn, -3.14, 3.14)
+            s.ui.toggle("Four samples a pixel", mut w.smooth)
+        }
+        s.note("Each side marks its pixels in a stencil, and the kind of its room draws only where that mark is")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } { show.run<World>(show.solid("Rooms behind a stencil")) }

@@ -1,0 +1,128 @@
+namespace bitey.audio
+
+priv const NO_GRANULE: u64 = 0xffffffffffffffff
+
+@derive(Copy) priv struct OggPage { at: u64, body: u64, end: u64, parts: u64, granule: u64, carried: bool, closes: bool }
+@derive(Default) priv struct OggReader { page: u64 = 0, part: u64 = 0, at: u64 = 0, whole: bool = false, packet: Vec<u8> = [] }
+
+priv fn ogg_check_table() -> [u32; 256] {
+    let table: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let crc = i.to_u32() << 24
+        for _ in 0..8 {
+            let tap = if crc >= 0x80000000 { 0x04c11db7u32 } else { 0u32 }
+            crc = (crc << 1) ^ tap
+        }
+        table[i] = crc
+    }
+    table
+}
+priv const OGG_CHECK: [u32; 256] = ogg_check_table()
+
+priv fn ogg_whole(data: [u8], p: OggPage) -> bool {
+    let crc: u32 = 0
+    for i in p.at..p.end {
+        let byte = if i >= p.at + 22 && i < p.at + 26 { 0u8 } else { data[i] }
+        crc = (crc << 8) ^ OGG_CHECK[((crc >> 24) ^ byte.to_u32()).to_u64()]
+    }
+    crc == std.bytes.load_u32_le(data, p.at + 22)
+}
+
+priv fn ogg_pages(data: [u8]) -> Vec<OggPage> fails { Flaw } {
+    let pages: Vec<OggPage> = []
+    let serial: u32 = 0
+    let found = false
+    let closed = false
+    let other = ""
+    let at: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 27 {
+            if closed { break }
+            fail .Broken("the file ends too soon")
+        }
+        if !data[at..at + 4].eq(b"OggS") {
+            if closed { break }
+            fail .Broken("an ogg page is damaged")
+        }
+        if data[at + 4] != 0 { fail .Unsupported("an unknown version of ogg") }
+        let flags = data[at + 5]
+        let parts = data[at + 26].to_u64()
+        let body = at + 27 + parts
+        if body > data.len() { fail .Broken("the file ends too soon") }
+        let end = body
+        for i in 0..parts { end += data[at + 27 + i].to_u64() }
+        if end > data.len() { fail .Broken("the file ends too soon") }
+        let mine = std.bytes.load_u32_le(data, at + 14)
+        if (flags & 2) != 0 {
+            let vorbis = end - body >= 7 && data[body..body + 7].eq(b"\x01vorbis")
+            if vorbis && found && pages.len() > 1 { fail .Unsupported("it holds several songs, one after the other") }
+            if vorbis && !found {
+                found = true
+                serial = mine
+            }
+            if end - body >= 8 && data[body..body + 8].eq(b"OpusHead") { other = "ogg holds opus, not vorbis" }
+            if end - body >= 5 && data[body..body + 5].eq(b"\x7FFLAC") { other = "ogg holds flac, not vorbis" }
+        }
+        if found && mine == serial && !closed {
+            closed = (flags & 4) != 0
+            pages.push(
+                OggPage { at, body, end, parts, granule: std.bytes.load_u64_le(data, at + 6), carried: (flags & 1) != 0, closes: closed },
+            )
+        }
+        at = end
+    }
+    if !found { fail .Unsupported(if other.is_empty() { "ogg holds no vorbis" } else { other }) }
+    pages
+}
+
+priv fn ogg_from(mut r: OggReader, page: u64) {
+    r.page = page
+    r.part = 0
+    r.whole = false
+    r.at = 0
+}
+
+priv fn ogg_packet(mut r: OggReader, data: [u8], pages: Vec<OggPage>) -> bool fails { Flaw } {
+    r.packet.clear()
+    let started = false
+    loop {
+        if r.page >= pages.len() {
+            if started { fail .Broken("the file ends too soon") }
+            return false
+        }
+        let p = pages[r.page]
+        if !r.whole {
+            if !ogg_whole(data, p) { fail .Broken("a checksum doesn't match") }
+            r.whole = true
+            r.at = p.body
+            r.part = 0
+            if started && !p.carried { fail .Broken("an ogg page is missing") }
+            if !started && p.carried {
+                while r.part < p.parts {
+                    let size = data[p.at + 27 + r.part].to_u64()
+                    r.part += 1
+                    r.at += size
+                    if size < 255 { break }
+                }
+            }
+        }
+        while r.part < p.parts {
+            let size = data[p.at + 27 + r.part].to_u64()
+            r.packet.push_bytes(data[r.at..r.at + size])
+            r.part += 1
+            r.at += size
+            started = true
+            if size < 255 { return true }
+        }
+        r.page += 1
+        r.whole = false
+    }
+}
+
+priv fn ogg_more(r: OggReader, data: [u8], p: OggPage) -> bool {
+    let from = if r.whole { r.part } else { 0 }
+    let ends: u64 = 0
+    for i in from..p.parts { if data[p.at + 27 + i] < 255 { ends += 1 } }
+    if !r.whole && p.carried && ends > 0 { ends -= 1 }
+    ends > 0
+}

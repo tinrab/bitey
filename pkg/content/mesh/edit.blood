@@ -1,0 +1,209 @@
+namespace bitey.content
+
+pub fn Mesh.compute_normals(mut m: Mesh) {
+    let sums: Vec<bitey.Vec3> = []
+    for _ in 0..m.vertex_count() { sums.push(bitey.Vec3 {}) }
+    for t in 0..m.triangle_count() {
+        let a = m.indices[t * 3]
+        let b = m.indices[t * 3 + 1]
+        let c = m.indices[t * 3 + 2]
+        let origin = m.position(a.to_u64())
+        let normal = m.position(b.to_u64()).sub(origin).cross(m.position(c.to_u64()).sub(origin))
+        sums[a] = sums[a].add(normal)
+        sums[b] = sums[b].add(normal)
+        sums[c] = sums[c].add(normal)
+    }
+    for i in 0..sums.len() {
+        let n = sums[i].normalized()
+        if n.dot(n) > 0.5 { m.set_normal(i, n) }
+    }
+}
+
+fn Mesh.clear_detail(mut m: Mesh) {
+    m.levels.clear()
+    m.meshlets = Meshlets {}
+}
+
+pub fn Mesh.split_faces(mut m: Mesh) {
+    m.clear_detail()
+    let order = m.indices.clone()
+    mesh_keep_order(mut m, order)
+    for i in 0..order.len() { m.indices[i] = i.to_u32() }
+}
+
+pub fn Mesh.compute_flat_normals(mut m: Mesh) {
+    m.split_faces()
+    m.compute_normals()
+}
+
+pub fn Mesh.compute_tangents(mut m: Mesh) {
+    m.clear_detail()
+    let count = m.vertex_count()
+    let sums: Vec<bitey.Vec3> = []
+    let signs: Vec<f32> = []
+    let copies: Vec<u32> = []
+    let order: Vec<u32> = Vec.from_fn(count) { i => i.to_u32() }
+    for _ in 0..count {
+        sums.push(bitey.Vec3 {})
+        signs.push(0.0)
+        copies.push(std.u32.MAX)
+    }
+    for t in 0..m.triangle_count() {
+        let a = m.indices[t * 3].to_u64()
+        let b = m.indices[t * 3 + 1].to_u64()
+        let c = m.indices[t * 3 + 2].to_u64()
+        let e = m.position(b).sub(m.position(a))
+        let f = m.position(c).sub(m.position(a))
+        let p = m.uv(b).sub(m.uv(a))
+        let q = m.uv(c).sub(m.uv(a))
+        let turn = p.x * q.y - q.x * p.y
+        if turn == 0.0 || !std.f32.is_finite(turn) { continue }
+        let mirrored: f32 = if turn > 0.0 { -1.0 } else { 1.0 }
+        let along = e.scaled(q.y).sub(f.scaled(p.y)).scaled(-mirrored)
+        let area = e.cross(f).length()
+        let push = along.normalized().scaled(area)
+        for corner in 0..3 {
+            let i = m.indices[t * 3 + corner].to_u64()
+            if signs[i] == 0.0 { signs[i] = mirrored }
+            let target = if signs[i] == mirrored { i } else {
+                if copies[i] == std.u32.MAX {
+                    copies[i] = order.len().to_u32()
+                    order.push(i.to_u32())
+                    sums.push(bitey.Vec3 {})
+                    signs.push(mirrored)
+                    copies.push(std.u32.MAX)
+                }
+                copies[i].to_u64()
+            }
+            m.indices[t * 3 + corner] = target.to_u32()
+            sums[target] = sums[target].add(push)
+        }
+    }
+    if order.len() > count { mesh_keep_order(mut m, order) }
+    for i in 0..sums.len() {
+        let n = m.normal(i)
+        let flat = sums[i].sub(n.scaled(n.dot(sums[i]))).normalized()
+        let t = if flat.dot(flat) > 0.5 { flat } else { mesh_any_tangent(n) }
+        m.set_tangent(i, bitey.Vec4 { x: t.x, y: t.y, z: t.z, w: if signs[i] < 0.0 { -1.0 } else { 1.0 } })
+    }
+}
+
+priv fn mesh_any_tangent(n: bitey.Vec3) -> bitey.Vec3 {
+    let side = if n.x.abs() < 0.9 { bitey.Vec3 { x: 1.0 } } else { bitey.Vec3 { z: -1.0 } }
+    side.sub(n.scaled(n.dot(side))).normalized()
+}
+
+pub fn Mesh.append(mut m: Mesh, other: Mesh) {
+    if m.vertices.is_empty() {
+        m.shape = other.shape
+        m.thickness = other.thickness
+    }
+    if m.shape != other.shape { return }
+    m.clear_detail()
+    let base = m.vertex_count()
+    let added = other.vertex_count()
+    let empty = base == 0
+    let bounds = if empty { other.bounds } else if added == 0 { m.bounds } else {
+        bitey.Aabb { min: m.bounds.min.min(other.bounds.min), max: m.bounds.max.max(other.bounds.max) }
+    }
+    for word in other.vertices { m.vertices.push(word) }
+    for index in other.indices { m.indices.push(base.to_u32() + index) }
+    if m.skin.len() > 0 || other.skin.len() > 0 {
+        if m.skin.len() == 0 { m.influences = other.influences }
+        let wide = std.num.max(m.influences, other.influences)
+        let theirs = other.clone()
+        if wide > 0 {
+            m.widen_skin(wide)
+            theirs.widen_skin(wide)
+        }
+        let stride = m.skin_stride()
+        stream_extend(mut m.skin, theirs.skin, 0u32, base * stride, added * stride)
+    }
+    if m.uv2.len() > 0 || other.uv2.len() > 0 {
+        stream_extend(mut m.uv2, other.uv2, 0.0f32, base * 2, added * 2)
+    }
+    for theirs in other.attributes {
+        let known = false
+        for ours in m.attributes { if ours.name == theirs.name && ours.width == theirs.width { known = true } }
+        if !known {
+            let values: Vec<f32> = []
+            for _ in 0..base * theirs.width.to_u64() { values.push(0.0) }
+            m.attributes.push(Attribute { name: theirs.name.clone(), width: theirs.width, values: move values })
+        }
+    }
+    for ours in mut m.attributes {
+        let width = ours.width.to_u64()
+        let values: Vec<f32> = []
+        for theirs in other.attributes {
+            if ours.name == theirs.name && ours.width == theirs.width && values.is_empty() { values = theirs.values.clone() }
+        }
+        stream_extend(mut ours.values, values, 0.0f32, base * width, added * width)
+    }
+    while m.morphs.len() < other.morphs.len() { m.morphs.push(Morph { name: other.morphs[m.morphs.len()].name.clone() }) }
+    for k in 0..m.morphs.len() {
+        let positions: Vec<bitey.Vec3> = if k < other.morphs.len() { other.morphs[k].positions.clone() } else { [] }
+        let normals: Vec<bitey.Vec3> = if k < other.morphs.len() { other.morphs[k].normals.clone() } else { [] }
+        morph_extend(mut m.morphs[k].positions, positions, base, added)
+        morph_extend(mut m.morphs[k].normals, normals, base, added)
+        let tangents: Vec<bitey.Vec3> = if k < other.morphs.len() { other.morphs[k].tangents.clone() } else { [] }
+        morph_extend(mut m.morphs[k].tangents, tangents, base, added)
+    }
+    m.bounds = bounds
+}
+
+priv fn stream_extend<T: std.Copy>(mut ours: Vec<T>, theirs: Vec<T>, blank: T, base: u64, added: u64) {
+    while ours.len() < base { ours.push(blank.clone()) }
+    for v in theirs { ours.push(v.clone()) }
+    while ours.len() < base + added { ours.push(blank.clone()) }
+}
+priv fn morph_extend(mut ours: Vec<bitey.Vec3>, theirs: Vec<bitey.Vec3>, base: u64, added: u64) {
+    if ours.len() > 0 || theirs.len() > 0 { stream_extend(mut ours, theirs, bitey.Vec3 {}, base, added) }
+}
+
+pub fn Mesh.merge(meshes: [Mesh]) -> Mesh {
+    let all = Mesh {}
+    for m in meshes { all.append(m) }
+    all
+}
+
+pub fn Mesh.transformed(m: Mesh, affine: bitey.Affine3) -> Mesh {
+    let out = m.clone()
+    out.clear_detail()
+    let flipped = affine.x.dot(affine.y.cross(affine.z)) < 0.0
+    for i in 0..m.vertex_count() {
+        let v = m.vertex(i)
+        let along = affine.vector(bitey.Vec3 { x: v.tangent.x, y: v.tangent.y, z: v.tangent.z }).normalized()
+        out.set_position(i, affine.point(v.position))
+        out.set_normal(i, affine.normal(v.normal))
+        out.set_tangent(i, bitey.Vec4 { x: along.x, y: along.y, z: along.z, w: if flipped { -v.tangent.w } else { v.tangent.w } })
+    }
+    for k in 0..out.morphs.len() {
+        for p in mut out.morphs[k].positions { p = affine.vector(p) }
+        for n in mut out.morphs[k].normals { n = affine.vector(n) }
+        for t in mut out.morphs[k].tangents { t = affine.vector(t) }
+    }
+    if flipped {
+        for t in 0..out.triangle_count() {
+            let b = out.indices[t * 3 + 1]
+            out.indices[t * 3 + 1] = out.indices[t * 3 + 2]
+            out.indices[t * 3 + 2] = b
+        }
+    }
+    out.finish()
+    out
+}
+
+pub fn Mesh.flip_faces(mut m: Mesh) {
+    m.clear_detail()
+    for t in 0..m.triangle_count() {
+        let b = m.indices[t * 3 + 1]
+        m.indices[t * 3 + 1] = m.indices[t * 3 + 2]
+        m.indices[t * 3 + 2] = b
+    }
+    for i in 0..m.vertex_count() {
+        let v = m.vertex(i)
+        m.set_normal(i, v.normal.neg())
+        m.set_tangent(i, bitey.Vec4 { x: v.tangent.x, y: v.tangent.y, z: v.tangent.z, w: -v.tangent.w })
+    }
+    for one in mut m.morphs { for n in mut one.normals { n = n.neg() } }
+}

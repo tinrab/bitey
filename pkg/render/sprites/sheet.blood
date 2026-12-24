@@ -1,0 +1,93 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum SheetMode { Loop, Once, PingPong }
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct SheetClip {
+    pub first: u32 = 0
+    pub count: u32 = 1
+    pub rate: f32 = 12.0
+    pub mode: SheetMode = .Loop
+}
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct SpritePlayer {
+    pub sheet: bitey.content.Sheet = bitey.content.Sheet {}
+    pub clip: SheetClip = SheetClip {}
+    pub time: f32 = 0.0
+    pub speed: f32 = 1.0
+    pub frame: u32 = 0
+    pub finished: bool = false
+}
+
+pub fn SheetClip.length(c: SheetClip) -> f32 {
+    let frames = match c.mode {
+        .PingPong => if c.count > 1 { c.count * 2 - 2 } else { 1 }
+        _ => std.num.max(c.count, 1)
+    }
+    if c.rate > 0.0 { frames.to_f32() / c.rate } else { 0.0 }
+}
+
+pub fn SheetClip.frame(c: SheetClip, time: f32) -> u32 {
+    let count = std.num.max(c.count, 1)
+    if c.rate <= 0.0 || !(time > 0.0) { return c.first }
+    let step = std.num.min((time * c.rate + 0.0001f32).floor(), 1000000000.0).to_u32()
+    let at = match c.mode {
+        .Loop => step % count
+        .Once => std.num.min(step, count - 1)
+        .PingPong => {
+            if count == 1 { 0 } else {
+                let around = count * 2 - 2
+                let k = step % around
+                if k < count { k } else { around - k }
+            }
+        }
+    }
+    c.first + at
+}
+
+pub fn SpritePlayer.new(sheet: bitey.content.Sheet, clip: SheetClip) -> SpritePlayer { SpritePlayer { sheet, clip, frame: clip.first } }
+
+pub fn SpritePlayer.uv(p: SpritePlayer) -> bitey.Rect { p.sheet.uv(p.frame) }
+
+pub fn SpritePlayer.play(mut p: SpritePlayer, clip: SheetClip) {
+    if p.clip != clip { p.restart(clip) }
+}
+
+pub fn SpritePlayer.restart(mut p: SpritePlayer, clip: SheetClip) {
+    p.clip = clip
+    p.time = if p.speed < 0.0 && clip.mode is .Once { clip.length() } else { 0.0 }
+    p.frame = clip.frame(p.time)
+    p.finished = false
+}
+
+pub fn SpritePlayer.tick(mut p: SpritePlayer, seconds: f32) -> bool {
+    if p.finished { return false }
+    let before = p.frame
+    let length = p.clip.length()
+    p.time += seconds * p.speed
+    if p.clip.mode is .Once {
+        p.finished = if p.speed < 0.0 { p.time <= 0.0 } else { p.time >= length }
+        p.time = std.num.clamp(p.time, 0.0, length)
+    } else if length > 0.0 {
+        p.time -= (p.time / length).floor() * length
+    }
+    p.frame = p.clip.frame(p.time)
+    p.frame != before
+}
+
+priv fn play_sheets(mut scene: World, engine: bitey.engine.World, seconds: f32) {
+    for i in scene.sprite_players.rows().with(scene.sprites).without(engine.asleep) {
+        let player = scene.sprite_players.on(i)
+        if player.len() == 0 { continue }
+        let before = player[0].finished
+        let _ = player[0].tick(seconds)
+        let ended = player[0].finished && !before
+        let uv = player[0].sheet.uv(player[0].frame)
+        if ended { scene.moments.send(Moment { entity: engine.entities.at(i), kind: .Finished }) }
+        let sprite = scene.sprites.on(i)
+        if sprite.len() > 0 && sprite[0].uv != uv { sprite[0].uv = uv }
+    }
+}
+
+pub fn play_flat(mut scene: World, engine: bitey.engine.World, assets: bitey.content.World, seconds: f32) {
+    play_sheets(mut scene, engine, seconds)
+    play_frames(mut scene, engine, assets, seconds)
+}

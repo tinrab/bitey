@@ -1,0 +1,73 @@
+namespace bitey
+
+@derive(Copy) pub struct FieldsAttrs { pub skip: bool = false }
+
+@deriver(bitey.derive_fields, attrs: bitey.FieldsAttrs, uses: [std.Option, bitey.FieldSpot])
+pub trait Fields {
+    fn width() -> u64
+    fn find(path: str) -> Option<bitey.FieldSpot>
+    fn read(t: Self, at: u64) -> f32
+    fn write(mut t: Self, at: u64, value: f32)
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_fields(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { fields_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn fields_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "only a struct has fields to animate; write `impl bitey.Fields` for an enum by hand" }
+    }
+    let me = s.trait_def
+    let spot = std.meta.declared_use(s, "bitey.FieldSpot")?
+    let option = std.meta.declared_use(s, "std.Option")?
+    let b = std.meta.builder(s)
+    let spot_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: spot, args: [] })
+    let found_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option, args: [spot_ty] })
+    let count_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 })
+    let number_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.F32 })
+    let widths: Vec<std.meta.Expr> = []
+    let finds: Vec<std.meta.Expr> = []
+    let reads: Vec<std.meta.Expr> = []
+    let writes: Vec<std.meta.Expr> = []
+    let (p0, p1, p2) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let (first, found, value) = (std.meta.local(mut b, "first"), std.meta.local(mut b, "found"), std.meta.local(mut b, "value"))
+    for f in fields {
+        if std.meta.attr_bool(f.attrs, "skip")? || !std.meta.has_impl(s, f.ty) { continue }
+        let name = f.name.clone()
+        widths.push(quote { $first = $first + $me.width::<$(f.ty)>() })
+        finds.push(quote { if $p0 == $name { $found = bitey.field_spot($first, $me.width::<$(f.ty)>()) } })
+        finds.push(
+            quote {
+                if bitey.leaf_under($p0, $name) {
+                    $found = bitey.Derived.field_inside($me.find::<$(f.ty)>(bitey.leaf_rest($p0, $name)), $first)
+                }
+            },
+        )
+        finds.push(quote { $first = $first + $me.width::<$(f.ty)>() })
+        reads.push(
+            quote { if $p1 >= $first && $p1 - $first < $me.width::<$(f.ty)>() { $value = $me.read::<$(f.ty)>($p0.$(name), $p1 - $first) } },
+        )
+        reads.push(quote { $first = $first + $me.width::<$(f.ty)>() })
+        writes.push(
+            quote {
+                if $p1 >= $first && $p1 - $first < $me.width::<$(f.ty)>() { $me.write::<$(f.ty)>(mut $p0.$(name), $p1 - $first, $p2) }
+            },
+        )
+        writes.push(quote { $first = $first + $me.width::<$(f.ty)>() })
+    }
+    if widths.len() == 0 { fail std.meta.Refused { field: "", reason: "no field of this struct holds numbers" } }
+    let width_body = std.meta.block_tail(mut b, widths, first)
+    let find_body = std.meta.block_tail(mut b, finds, found)
+    let read_body = std.meta.block_tail(mut b, reads, value)
+    let write_body = std.meta.block_stmts(mut b, writes)
+    let find_inner = std.meta.let_expr(mut b, "found", found_ty, quote { bitey.Derived.no_field() }, find_body)
+    let read_inner = std.meta.let_expr(mut b, "value", number_ty, quote { bitey.Derived.field_blank() }, read_body)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "width", overflow: .Default, body: std.meta.let_expr(mut b, "first", count_ty, quote { 0 }, width_body) },
+        std.meta.ImplFn { name: "find", overflow: .Default, body: std.meta.let_expr(mut b, "first", count_ty, quote { 0 }, find_inner) },
+        std.meta.ImplFn { name: "read", overflow: .Default, body: std.meta.let_expr(mut b, "first", count_ty, quote { 0 }, read_inner) },
+        std.meta.ImplFn { name: "write", overflow: .Default, body: std.meta.let_expr(mut b, "first", count_ty, quote { 0 }, write_body) },
+    ])
+}

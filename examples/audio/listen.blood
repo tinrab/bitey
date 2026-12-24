@@ -1,0 +1,77 @@
+namespace audio
+
+pub fn perform<W: bitey.World + bitey.render.Staged + show.Example + std.Default>(
+    options: show.Options,
+    seconds: f32,
+) -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let args = std.os.args()
+    if args.len() < 2 || args[1] != "listen" { return show.run<W>(options) }
+    try {
+        listen<W>(options, seconds)?
+        0
+    } catch { e => {
+        std.sys.Stdio.eprintln(e.kind.message())
+        1
+    } }
+}
+
+fn listen<W: bitey.World + bitey.render.Staged + show.Example + std.Default>(
+    options: show.Options,
+    seconds: f32,
+) needs { std.sys.Host, bitey.app.Kit } fails { std.sys.IoError } {
+    let l = show.Loop.new(std.Default.default<W>(), options)
+    l.listen((seconds * 60.0).to_u64())
+    let meter = Meter {}
+    loop {
+        for e in show.Example.play(mut l.w, mut l.stage, l.run.frame) {
+            if e is .Key { key, down, .. } && down { std.sys.Stdio.write_out("       ${key.name()} pressed\n")? }
+        }
+        if !l.next() { break }
+        let line = meter.take(l.mixed, l.run.frame)
+        if line.len() > 0 { std.sys.Stdio.write_out("$line\n")? }
+    }
+    let args = std.os.args()
+    if args.len() > 2 { std.sys.Fs.write(args[2], audio.kit.wav(meter.heard))? }
+}
+
+pub fn keep(file: str, meter: Meter) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.write(file, audio.kit.wav(meter.heard))?
+        0
+    } catch { e => {
+        std.sys.Stdio.eprintln(e.kind.message())
+        1
+    } }
+}
+
+pub struct Meter {
+    pub heard: bitey.audio.Sound = bitey.audio.Sound { channels: 2 }
+    pub sums: bitey.Vec2 = bitey.Vec2 {}
+    pub waves: u64 = 0
+    pub below: bool = false
+}
+
+pub fn Meter.take(mut m: Meter, mixed: [f32], frame: u64) -> str {
+    for x in mixed { m.heard.samples.push(x) }
+    for k in 0..mixed.len() / 2 {
+        m.sums.x += mixed[k * 2] * mixed[k * 2]
+        m.sums.y += mixed[k * 2 + 1] * mixed[k * 2 + 1]
+        let mono = mixed[k * 2] + mixed[k * 2 + 1]
+        if m.below && mono >= 0.0 { m.waves += 1 }
+        m.below = mono < 0.0
+    }
+    if frame % 30 != 0 { return "" }
+    let halves = frame / 30
+    let line = "${halves / 2}.${halves % 2 * 5} s  left ${bar(m.sums.x)}  right ${bar(m.sums.y)}  ${m.waves * 2} Hz"
+    m.sums = bitey.Vec2 {}
+    m.waves = 0
+    line
+}
+
+fn bar(sum: f32) -> str {
+    let level = (sum / 24000.0).sqrt()
+    let marks = std.num.min((level * 80.0).ceil().to_u64(), 24)
+    let out = ""
+    for k in 0..24 { out.push(if k < marks { "#" } else { "." }) }
+    out
+}

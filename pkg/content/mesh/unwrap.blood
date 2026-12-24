@@ -1,0 +1,318 @@
+namespace bitey.content
+
+@derive(Copy) pub struct Unwrap {
+    pub texels: f32 = 16.0
+    pub gutter: u32 = 2
+    pub angle: f32 = 0.9
+    pub most: u32 = 2048
+}
+@derive(Copy) priv struct UnwrapEdge { triangle: u32, side: u32 }
+@derive(Copy) priv struct UnwrapChart {
+    first: u64
+    count: u64
+    width: f32
+    height: f32
+    low: bitey.Vec2
+    right: bitey.Vec3
+    up: bitey.Vec3
+    at: bitey.UVec2
+    cells: bitey.UVec2
+}
+@derive(Copy) priv struct UnwrapRow { y: u32, height: u32, x: u32 }
+@derive(Copy) priv struct UnwrapGroup { first: u64, count: u64, angle: f32 }
+
+priv struct UnwrapWork {
+    normals: Vec<bitey.Vec3> = []
+    areas: Vec<f32> = []
+    beside: Vec<u32> = []
+    members: Vec<u32> = []
+    charts: Vec<UnwrapChart> = []
+}
+
+priv const UNWRAP_NONE: u32 = 0xFFFF_FFFF
+
+priv fn unwrap_key(p: bitey.Vec3) -> (u32, u32, u32) { ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()) }
+
+priv fn unwrap_neighbors(m: Mesh, triangles: u64) -> Vec<u32> {
+    let known: Map<(u32, u32, u32), u32> = Map.new()
+    let point: Vec<u32> = Vec.with_capacity(m.vertex_count())
+    for i in 0..m.vertex_count() {
+        let key = unwrap_key(m.position(i))
+        if known.lookup(key) is .Some(id) {
+            point.push(id)
+        } else {
+            point.push(i.to_u32())
+            known.insert(key, i.to_u32())
+        }
+    }
+    let beside: Vec<u32> = Vec.filled(triangles * 3, UNWRAP_NONE)
+    let edges: Map<(u32, u32), UnwrapEdge> = Map.new()
+    for t in 0..triangles {
+        for side in 0u64..3 {
+            let a = point[m.indices[t * 3 + side]]
+            let b = point[m.indices[t * 3 + (side + 1) % 3]]
+            if a == b { continue }
+            if edges.lookup((b, a)) is .Some(e) {
+                if beside[e.triangle.to_u64() * 3 + e.side.to_u64()] == UNWRAP_NONE {
+                    beside[e.triangle.to_u64() * 3 + e.side.to_u64()] = t.to_u32()
+                    beside[t * 3 + side] = e.triangle
+                }
+            }
+            if !edges.contains((a, b)) { edges.insert((a, b), UnwrapEdge { triangle: t.to_u32(), side: side.to_u32() }) }
+        }
+    }
+    beside
+}
+
+priv fn unwrap_basis(normal: bitey.Vec3, turn: f32) -> (bitey.Vec3, bitey.Vec3) {
+    let side = normal.any_perpendicular().normalized()
+    let other = normal.cross(side)
+    (side.scaled(turn.cos()).add_scaled(other, turn.sin()), other.scaled(turn.cos()).add_scaled(side, -turn.sin()))
+}
+
+priv fn UnwrapWork.fit(w: UnwrapWork, m: Mesh, first: u64, count: u64) -> UnwrapChart {
+    let sum = bitey.Vec3 {}
+    let longest = bitey.Vec3 {}
+    for k in first..first + count {
+        let t = w.members[k].to_u64()
+        sum = sum.add_scaled(w.normals[t], std.f32.max(w.areas[t], 1.0e-12f32))
+        for side in 0u64..3 {
+            let edge = m.position(m.indices[t * 3 + (side + 1) % 3].to_u64()).sub(m.position(m.indices[t * 3 + side].to_u64()))
+            if edge.length_squared() > longest.length_squared() { longest = edge }
+        }
+    }
+    let normal = sum.normalized_or(bitey.Vec3.Y)
+    let (side, other) = unwrap_basis(normal, 0.0)
+    let start = std.f32.atan2(longest.dot(other), longest.dot(side))
+    let best = UnwrapChart {
+        first
+        count
+        width: 1.0e30
+        height: 1.0e30
+        low: bitey.Vec2 {}
+        right: side
+        up: other
+        at: bitey.UVec2 {}
+        cells: bitey.UVec2 {}
+    }
+    for step in 0..6 {
+        let (right, up) = unwrap_basis(normal, start + step.to_f32() * 0.261799)
+        let low = bitey.Vec2 { x: 1.0e30, y: 1.0e30 }
+        let high = bitey.Vec2 { x: -1.0e30, y: -1.0e30 }
+        for k in first..first + count {
+            for side_of in 0u64..3 {
+                let p = m.position(m.indices[w.members[k].to_u64() * 3 + side_of].to_u64())
+                let (x, y) = (p.dot(right), p.dot(up))
+                low = bitey.Vec2 { x: std.f32.min(low.x, x), y: std.f32.min(low.y, y) }
+                high = bitey.Vec2 { x: std.f32.max(high.x, x), y: std.f32.max(high.y, y) }
+            }
+        }
+        let width = high.x - low.x
+        let height = high.y - low.y
+        if width * height < best.width * best.height * 0.98 { best = UnwrapChart { width, height, low, right, up, ..best } }
+    }
+    best
+}
+
+priv fn UnwrapWork.overlaps(w: UnwrapWork, m: Mesh, chart: UnwrapChart) -> bool {
+    if chart.count < 3 { return false }
+    let side = std.num.clamp(((chart.count.to_f32() * 24.0).sqrt()).to_u64(), 24, 512)
+    let scale = side.to_f32() / std.f32.max(std.f32.max(chart.width, chart.height), 1.0e-12f32)
+    let covered: Vec<bool> = Vec.filled(side * side, false)
+    let twice: u64 = 0
+    for k in chart.first..chart.first + chart.count {
+        let p: [bitey.Vec2; 3] = [bitey.Vec2 {}; 3]
+        for c in 0u64..3 {
+            let at = m.position(m.indices[w.members[k].to_u64() * 3 + c].to_u64())
+            p[c] = bitey.Vec2 { x: (at.dot(chart.right) - chart.low.x) * scale, y: (at.dot(chart.up) - chart.low.y) * scale }
+        }
+        let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x)
+        if area.abs() < 1.0e-9f32 { continue }
+        let x0 = std.f32.max(std.f32.min(std.f32.min(p[0].x, p[1].x), p[2].x), 0.0).to_u64()
+        let y0 = std.f32.max(std.f32.min(std.f32.min(p[0].y, p[1].y), p[2].y), 0.0).to_u64()
+        let x1 = std.num.min(std.f32.max(std.f32.max(std.f32.max(p[0].x, p[1].x), p[2].x), 0.0).to_u64() + 1, side)
+        let y1 = std.num.min(std.f32.max(std.f32.max(std.f32.max(p[0].y, p[1].y), p[2].y), 0.0).to_u64() + 1, side)
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let q = bitey.Vec2 { x: x.to_f32() + 0.5, y: y.to_f32() + 0.5 }
+                let u = ((p[1].x - q.x) * (p[2].y - q.y) - (p[1].y - q.y) * (p[2].x - q.x)) / area
+                let v = ((p[2].x - q.x) * (p[0].y - q.y) - (p[2].y - q.y) * (p[0].x - q.x)) / area
+                if u <= 0.001 || v <= 0.001 || u + v >= 0.999 { continue }
+                if covered[y * side + x] { twice += 1 } else { covered[y * side + x] = true }
+            }
+        }
+    }
+    twice > 0
+}
+
+priv fn UnwrapWork.grow(mut w: UnwrapWork, m: Mesh, all: [u32], angle: f32, mut taken: Vec<bool>, mut groups: Vec<UnwrapGroup>) {
+    let order: Vec<u32> = all.to_vec()
+    let areas = w.areas.clone()
+    order.sort_by { a, b => if areas[a] > areas[b] { Ordering.Less } else if areas[a] < areas[b] { Ordering.Greater } else { a.cmp(b) } }
+    let inside: Set<u32> = Set.new()
+    for t in all { let _ = inside.insert(t) }
+    let least = angle.cos()
+    for seed in order {
+        if taken[seed] { continue }
+        taken[seed] = true
+        let first = w.members.len()
+        w.members.push(seed)
+        let sum = w.normals[seed].scaled(std.f32.max(w.areas[seed], 1.0e-12f32))
+        let k = first
+        while k < w.members.len() {
+            let t = w.members[k].to_u64()
+            k += 1
+            for side in 0u64..3 {
+                let next = w.beside[t * 3 + side]
+                if next == UNWRAP_NONE || taken[next] || !inside.contains(next) { continue }
+                let normal = w.normals[next]
+                let flat = w.areas[next] <= 1.0e-12f32
+                if !flat && (normal.dot(w.normals[seed]) < least || normal.dot(sum.normalized()) < least) { continue }
+                taken[next] = true
+                w.members.push(next)
+                sum = sum.add_scaled(normal, w.areas[next])
+            }
+        }
+        groups.push(UnwrapGroup { first, count: w.members.len() - first, angle })
+    }
+}
+
+priv fn UnwrapWork.build(mut w: UnwrapWork, m: Mesh, triangles: u64, angle: f32) {
+    let taken: Vec<bool> = Vec.filled(triangles, false)
+    let all: Vec<u32> = [t.to_u32() for t in 0..triangles]
+    let groups: Vec<UnwrapGroup> = []
+    w.grow(m, all, angle, mut taken, mut groups)
+    let at: u64 = 0
+    while at < groups.len() {
+        let g = groups[at]
+        at += 1
+        let chart = w.fit(m, g.first, g.count)
+        if !w.overlaps(m, chart) {
+            w.charts.push(chart)
+            continue
+        }
+        let part: Vec<u32> = w.members.view_of()[g.first..g.first + g.count].to_vec()
+        if g.angle < 0.05 {
+            for t in part {
+                let first = w.members.len()
+                w.members.push(t)
+                let one = w.fit(m, first, 1)
+                w.charts.push(one)
+            }
+            continue
+        }
+        for t in part { taken[t] = false }
+        w.grow(m, part, g.angle * 0.5, mut taken, mut groups)
+    }
+}
+
+priv fn UnwrapWork.pack(mut w: UnwrapWork, how: Unwrap) -> (f32, u32) {
+    let texels = how.texels
+    let gutter = how.gutter
+    let order: Vec<u64> = [k for k in 0..w.charts.len()]
+    for _ in 0..40 {
+        let total: f32 = 0.0
+        let widest: u32 = 1
+        for c in mut w.charts {
+            let cells = bitey.UVec2 {
+                x: (std.f32.min(c.width * texels, 1.0e6)).ceil().to_u32() + 1 + gutter * 2
+                y: (std.f32.min(c.height * texels, 1.0e6)).ceil().to_u32() + 1 + gutter * 2
+            }
+            c.cells = cells
+            total += cells.x.to_f32() * cells.y.to_f32()
+            widest = std.num.max(widest, std.num.max(cells.x, cells.y))
+        }
+        let charts = w.charts.clone()
+        order.sort_by { a, b => if charts[a].cells.y == charts[b].cells.y { a.cmp(b) } else { charts[b].cells.y.cmp(charts[a].cells.y) } }
+        let side = std.num.max(widest, total.sqrt().ceil().to_u32())
+        while side <= how.most {
+            if w.place(order, side) { return (texels, side) }
+            side += std.num.max(side / 24, 1)
+        }
+        texels = texels * 0.8
+        if texels * 8.0 < how.texels && gutter > 1 { gutter = 1 }
+    }
+    (texels, how.most)
+}
+
+priv fn UnwrapWork.place(mut w: UnwrapWork, order: [u64], side: u32) -> bool {
+    let rows: Vec<UnwrapRow> = []
+    let top: u32 = 0
+    for k in order {
+        let cells = w.charts[k].cells
+        let best = rows.len()
+        let waste: u32 = std.u32.MAX
+        for r in 0..rows.len() {
+            if rows[r].height < cells.y || side - rows[r].x < cells.x { continue }
+            if rows[r].height - cells.y < waste {
+                best = r
+                waste = rows[r].height - cells.y
+            }
+        }
+        if best == rows.len() {
+            if cells.x > side || top + cells.y > side { return false }
+            rows.push(UnwrapRow { y: top, height: cells.y, x: 0 })
+            top += cells.y
+        }
+        w.charts[k].at = bitey.UVec2 { x: rows[best].x, y: rows[best].y }
+        rows[best].x += cells.x
+    }
+    true
+}
+
+pub fn Mesh.unwrap(mut m: Mesh, how: Unwrap) {
+    let triangles = m.triangle_count()
+    m.uv2.clear()
+    if triangles == 0 { return }
+    let w = UnwrapWork {}
+    w.beside = unwrap_neighbors(m, triangles)
+    for t in 0..triangles {
+        let a = m.position(m.indices[t * 3].to_u64())
+        let cross = m.position(m.indices[t * 3 + 1].to_u64()).sub(a).cross(m.position(m.indices[t * 3 + 2].to_u64()).sub(a))
+        w.areas.push(cross.length() * 0.5)
+        w.normals.push(cross.normalized_or(bitey.Vec3 {}))
+    }
+    w.build(m, triangles, std.f32.clamp(how.angle, 0.1, 1.4))
+    let (texels, side) = w.pack(how)
+    let before = m.vertex_count()
+    let owner: Vec<u32> = Vec.filled(before, UNWRAP_NONE)
+    let order: Vec<u32> = Vec.from_fn(before) { i => i.to_u32() }
+    let second: Vec<bitey.Vec2> = Vec.filled(before, bitey.Vec2 {})
+    for k in 0..w.charts.len() {
+        let c = w.charts[k]
+        let copies: Map<u32, u32> = Map.new()
+        let left = c.at.x.to_f32() + (c.cells.x.to_f32() - c.width * texels) * 0.5
+        let top = c.at.y.to_f32() + (c.cells.y.to_f32() - c.height * texels) * 0.5
+        for j in c.first..c.first + c.count {
+            for corner in 0u64..3 {
+                let at = w.members[j].to_u64() * 3 + corner
+                let old = m.indices[at]
+                let now = old
+                if copies.lookup(old) is .Some(known) {
+                    now = known
+                } else {
+                    if owner[old] != UNWRAP_NONE {
+                        now = order.len().to_u32()
+                        order.push(old)
+                        second.push(bitey.Vec2 {})
+                    } else { owner[old] = k.to_u32() }
+                    copies.insert(old, now)
+                    let p = m.position(old.to_u64())
+                    second[now] = bitey.Vec2 {
+                        x: (left + (p.dot(c.right) - c.low.x) * texels) / side.to_f32()
+                        y: (top + (p.dot(c.up) - c.low.y) * texels) / side.to_f32()
+                    }
+                }
+                m.indices[at] = now
+            }
+        }
+    }
+    if order.len() > before { mesh_keep_order(mut m, order) }
+    for i in 0..second.len() { m.set_second_uv(i, second[i]) }
+}
+
+pub fn Mesh.has_second_uv(m: Mesh) -> bool {
+    if m.uv2.len() < m.vertex_count() * 2 || m.uv2.is_empty() { return false }
+    for value in m.uv2 { if value != 0.0 { return true } }
+    false
+}

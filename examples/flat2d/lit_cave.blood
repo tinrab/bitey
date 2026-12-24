@@ -1,0 +1,225 @@
+namespace flat2d.lit_cave
+
+const WIDE: i32 = 40
+const HIGH: i32 = 23
+const SIDE: f32 = 32.0
+const TORCHES: [bitey.Vec2; 4] = [
+    bitey.Vec2 { x: -468.0, y: 150.0 },
+    bitey.Vec2 { x: -120.0, y: -205.0 },
+    bitey.Vec2 { x: 190.0, y: 215.0 },
+    bitey.Vec2 { x: 500.0, y: -120.0 },
+]
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub torches: Vec<u64> = []
+    pub lamp: u64 = 0
+    pub walker: u64 = 0
+}
+
+fn hash(x: i32, y: i32) -> f32 {
+    let h = ((x + 1000).to_u32().wrapping_mul(374761393)) ^ ((y + 1000).to_u32().wrapping_mul(668265263))
+    let g = (h ^ (h >> 13)).wrapping_mul(1274126177)
+    ((g ^ (g >> 16)) & 0xFFFF).to_f32() / 65535.0
+}
+
+fn noise(x: f32, y: f32) -> f32 { noise_around(x, y, 4096) }
+
+fn noise_around(x: f32, y: f32, cells: i32) -> f32 {
+    let (fx, fy) = (x.floor(), y.floor())
+    let (i, j) = (fx.to_i32(), fy.to_i32())
+    let (u, v) = (bitey.smoothstep(0.0, 1.0, x - fx), bitey.smoothstep(0.0, 1.0, y - fy))
+    let (left, below, right, above) = (i % cells, j % cells, (i + 1) % cells, (j + 1) % cells)
+    let low = hash(left, below) + (hash(right, below) - hash(left, below)) * u
+    let high = hash(left, above) + (hash(right, above) - hash(left, above)) * u
+    low + (high - low) * v
+}
+
+fn is_rock(x: i32, y: i32) -> bool {
+    if x < 1 || y < 1 || x >= WIDE - 1 || y >= HIGH - 1 { return true }
+    let (cx, cy) = (x.to_f32() / WIDE.to_f32() - 0.5, y.to_f32() / HIGH.to_f32() - 0.5)
+    let edge = std.num.max(cx.abs(), cy.abs()) * 2.0
+    for t in TORCHES { if (bitey.Vec2 { x: center(x, WIDE) - t.x, y: center(y, HIGH) - t.y }).length() < 88.0 { return false } }
+    noise(x.to_f32() * 0.29 + 3.0, y.to_f32() * 0.29) + edge * edge * edge * 0.45 > 0.62
+}
+
+fn center(k: i32, count: i32) -> f32 { (k.to_f32() + 0.5 - count.to_f32() * 0.5) * SIDE }
+
+fn stones(x: f32, y: f32) -> f32 {
+    let (i, j) = ((x / 32.0).floor().to_i32(), (y / 32.0).floor().to_i32())
+    let (first, second) = (64.0f32, 64.0f32)
+    for b in -1..2i32 { for a in -1..2i32 {
+        let (cx, cy) = ((i + a + 8) % 8, (j + b + 8) % 8)
+        let at = bitey.Vec2 {
+            x: ((i + a).to_f32() + 0.2 + hash(cx, cy) * 0.6) * 32.0
+            y: ((j + b).to_f32() + 0.2 + hash(cx + 40, cy) * 0.6) * 32.0
+        }
+        let far = bitey.Vec2 { x: at.x - x, y: at.y - y }.length()
+        if far < first {
+            second = first
+            first = far
+        } else if far < second {
+            second = far
+        }
+    } }
+    bitey.smoothstep(0.0, 9.0, second - first)
+}
+
+fn bumps(rough: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for y in 0..256i32 {
+        for x in 0..256i32 {
+            let (u, v) = (x.to_f32(), y.to_f32())
+            out.push((stones(u, v) * 7.0 + noise_around(u / 16.0, v / 16.0, 16) * 3.0 + noise_around(u / 4.0, v / 4.0, 64) * 1.2) * rough)
+        }
+    }
+    out
+}
+
+fn paint(bumps: Vec<f32>, dark: u32, light: u32) -> (bitey.content.Image, bitey.content.Image) {
+    let color = bitey.content.Image.new(256, 256, .Rgba8Srgb)
+    let normals = bitey.content.Image.new(256, 256, .Rgba8)
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let here = bumps[y * 256 + x]
+            let across = bumps[y * 256 + (x + 1) % 256] - here
+            let down = bumps[((y + 1) % 256) * 256 + x] - here
+            let n = bitey.Vec3 { x: -across, y: down, z: 1.0 }.normalized()
+            color.set_pixel(x, y, bitey.Color.hex(dark).mix(bitey.Color.hex(light), bitey.saturate(here / 10.0), .Oklab))
+            normals.set_pixel(x, y, bitey.Color.linear(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5))
+        }
+    }
+    (color, normals)
+}
+
+fn ground(mut w: World, mut s: show.Stage, rock: bool) {
+    let (color, normals) = if rock { paint(bumps(1.0), 0x4A4660, 0xA79BC0) } else { paint(bumps(0.3), 0x7C7278, 0xBFAFA2) }
+    let map = bitey.render.TileMap.new(
+        s.assets.images.add(move color),
+        bitey.content.Sheet.new(bitey.UVec2.splat(256), bitey.UVec2.splat(32)),
+        bitey.Vec2.splat(SIDE),
+    )
+    map.normals = s.assets.images.add(move normals)
+    map.order = if rock { 1.0 } else { 0.0 }
+    let walls: Vec<bitey.Rect> = []
+    for y in 0..HIGH {
+        for x in 0..WIDE {
+            if is_rock(x, y) != rock { continue }
+            map.set(bitey.IVec2 { x, y }, ((7 - y % 8) * 8 + x % 8).to_u32())
+            let last = walls.len()
+            if last > 0 && walls[last - 1].max.x == x.to_f32() * SIDE && walls[last - 1].min.y == y.to_f32() * SIDE {
+                walls[last - 1].max.x += SIDE
+            } else {
+                walls.push(bitey.Rect.sized(bitey.Vec2.new(x.to_f32() * SIDE, y.to_f32() * SIDE), bitey.Vec2.new(SIDE, SIDE)))
+            }
+        }
+    }
+    let i = w.engine.entities.spawn()
+    w.engine.transforms.insert(i, bitey.Transform.new(WIDE.to_f32() * SIDE * -0.5, HIGH.to_f32() * SIDE * -0.5, 0.0))
+    w.scene.tile_maps.insert(i, move map)
+    if rock { w.scene.blockers.insert(i, bitey.render.Blocker { rim: 26.0, ..bitey.render.Blocker.rects(walls) }) }
+}
+
+fn torch(mut w: World, mut s: show.Stage, at: bitey.Vec2, spark: bitey.Handle<bitey.content.Image>) {
+    let i = w.spawn_sprite(
+        bitey.render.Sprite { size: bitey.Vec2 { x: 7.0, y: 26.0 }, color: bitey.Color.hex(0x6B4329) },
+        bitey.Transform.new(at.x, at.y - 12.0, 0.0),
+    )
+    w.scene.sprites.edit(i) { mut stick => stick.order = 2.0 }
+    let flame = w.engine.entities.spawn()
+    w.engine.transforms.insert(flame, bitey.Transform.new(at.x, at.y, 0.0))
+    w.scene.flat_lights.insert(
+        flame,
+        bitey.render.FlatLight {
+            color: bitey.Color.hex(0xFFA552)
+            intensity: 1.9
+            radius: 330.0
+            height: 46.0
+            shadows: true
+            soft: 9.0
+        },
+    )
+    w.scene.emitters.insert(flame, bitey.render.Emitter {
+        rate: 55.0, life: .around(0.75, 0.3), speed: .around(44.0, 0.2), cone: 0.35, gravity: -40.0, size: .over(20.0, 5.0), glow: 1.0, image: spark
+        color: .over(
+            bitey.Color { r: 2.6, g: 1.3, b: 0.4, a: 0.75 },
+            bitey.Color { r: 1.6, g: 0.2, b: 0.05, a: 0.0 },
+        ), shape: .Disc { radius: 5.0, width: 5.0 }, angle: .around(0.0, 3.1), turn: .around(0.0, 4.0)
+    })
+    w.torches.push(flame)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        ground(mut w, mut s, false)
+        ground(mut w, mut s, true)
+        let spark = s.assets.images.add(flat2d.kit.ember(32))
+        for at in TORCHES { torch(mut w, mut s, at, spark) }
+        let night = w.engine.entities.spawn()
+        w.engine.transforms.insert(night, bitey.Transform {})
+        w.scene.flat_lights.insert(night, bitey.render.FlatLight { kind: .Whole, color: bitey.Color.hex(0x5468A8), intensity: 0.22 })
+        for k in 0..14i32 {
+            let (x, y) = ((hash(k, 5) * 34.0).to_i32() + 3, (hash(k, 9) * 18.0).to_i32() + 2)
+            if is_rock(x, y) { continue }
+            let color = bitey.Color.hex(if k % 2 == 0 { 0x67E8D2 } else { 0xB58BFF })
+            let i = w.spawn_sprite(
+                bitey.render.Sprite { size: bitey.Vec2 { x: 9.0, y: 9.0 }, color },
+                bitey.Transform.new(center(x, WIDE), center(y, HIGH), 0.0),
+            )
+            w.scene.sprites.edit(i) { mut gem =>
+                gem.glow = 1.6
+                gem.order = 2.0
+            }
+            w.engine.transforms.insert(
+                i,
+                bitey.Transform.new(center(x, WIDE), center(y, HIGH), 0.0).with_rotation(bitey.Quat.from_rotation_z(0.785)),
+            )
+            w.scene.flat_lights.insert(i, bitey.render.FlatLight { color, intensity: 0.8, radius: 84.0, height: 20.0 })
+        }
+        let image = s.assets.images.add(flat2d.kit.walk_image())
+        w.walker = w.spawn_sprite(
+            bitey.render.Sprite { image, size: bitey.Vec2.splat(56.0), crisp: true, order: 3.0 },
+            bitey.Transform {},
+        )
+        w.scene.sprite_players.insert(w.walker, bitey.render.SpritePlayer.new(flat2d.kit.walk_sheet(), flat2d.kit.WALK))
+        w.lamp = w.engine.entities.spawn()
+        w.engine.transforms.insert(w.lamp, bitey.Transform {})
+        w.scene.flat_lights.insert(
+            w.lamp,
+            bitey.render.FlatLight {
+                kind: .Spot
+                color: bitey.Color.hex(0xDDEBFF)
+                intensity: 1.7
+                radius: 460.0
+                inner: 0.2
+                outer: 0.42
+                height: 60.0
+                falloff: 1.4
+                shadows: true
+                soft: 3.0
+            },
+        )
+        w.scene.settings.look.bloom.strength = 0.12
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let time = w.engine.time.elapsed.to_f32()
+        for k in 0..w.torches.len() {
+            let flicker = noise(time * 7.0, k.to_f32() * 13.0) * 0.5 + noise(time * 17.0 + 5.0, k.to_f32() * 7.0) * 0.25
+            w.scene.flat_lights.edit(w.torches[k]) { mut light => light.intensity = 1.5 + flicker }
+        }
+        let turn = time * 0.5
+        let at = bitey.Vec2 { x: turn.cos() * 90.0 + 20.0, y: turn.sin() * 46.0 + 10.0 }
+        let left = turn.sin() > 0.0
+        w.engine.transforms.edit(w.walker) { mut t => t.translation = at.extend(0.0) }
+        w.scene.sprites.edit(w.walker) { mut p => p.flip_x = left }
+        w.engine.transforms.edit(w.lamp) { mut t =>
+            t.translation = bitey.Vec3 { x: at.x, y: at.y - 6.0 }
+            t.rotation = bitey.Quat.from_rotation_z((if left { 1.5708 } else { -1.5708 }) + (time * 0.9).sin() * 0.25)
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { drawn: std.u64.MAX, clear: bitey.Color.hex(0x000000), ..show.flat("A cave lit by torches") })
+}

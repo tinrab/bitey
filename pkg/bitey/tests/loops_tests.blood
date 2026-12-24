@@ -1,0 +1,208 @@
+namespace bitey.tests.loops
+
+@derive(Copy, std.Eq, Default) pub struct A { pub n: u64 = 3 }
+@derive(Copy, std.Eq, Default) pub struct B { pub n: u64 = 5 }
+@derive(Copy, std.Eq, Default) pub struct C { pub n: u64 = 7 }
+@derive(Copy, std.Eq, Default) pub struct D {}
+@derive(Copy, std.Eq, Default) pub struct S { pub n: u64 = 13 }
+@derive(Copy) pub struct Up {}
+@derive(Copy, Default) pub struct K { pub by: u64 = 11 }
+@derive(Copy, std.Eq, Default) pub struct Total { pub sum: u64 = 0, pub count: u64 = 0 }
+impl bitey.Gather for Total {
+    fn gather(mut into: Total, move part: Total) {
+        into.sum += part.sum
+        into.count += part.count
+    }
+}
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub a: bitey.Column<A>
+    pub b: bitey.Column<B>
+    pub c: bitey.Column<C>
+    pub d: bitey.Column<D>
+    pub s: bitey.Sparse<S>
+    pub up: bitey.Tree<Up>
+    pub found: bitey.Events<u64>
+    pub total: Total
+}
+
+@derive(bitey.Each)
+pub fn plain(mut a: A, b: B, @bitey.Each(is: .Shared) k: K) { a.n = (a.n * 3 + b.n * k.by) % 1000003 }
+@derive(bitey.Each)
+pub fn picky(b: Option<view B>, mut a: A, _c: bitey.With<C>, _d: bitey.Without<D>, @bitey.Each(is: .Row) i: u64) {
+    a.n = (a.n + i * 13 + if b is .Some(x) { x.n } else { 99 }) % 1000003
+}
+@derive(bitey.Each)
+pub fn twice(c: C, mut a: A, mut b: B, _d: bitey.Without<D>, @bitey.Each(is: .Row) i: u64) {
+    a.n = (a.n + c.n * i) % 1000003
+    b.n = (b.n * 7 + a.n) % 1000003
+}
+@derive(bitey.Each)
+pub fn look(
+    @bitey.Each(cost: 40) mut a: A,
+    @bitey.Each(is: .Shared) others: bitey.Column<B>,
+    @bitey.Each(is: .Row) i: u64,
+    @bitey.Each(is: .Out) mut found: Vec<u64>,
+    @bitey.Each(is: .Out) mut total: Total,
+) {
+    if others.get(i ^ 1) is .Some(x) {
+        a.n = (a.n * 5 + x.n) % 1000003
+        if a.n % 7 == 0 { found.push(i) }
+        total.sum += x.n
+        total.count += 1
+    }
+}
+@derive(bitey.Each)
+pub fn rare(@bitey.Each(from: .Sparse) mut s: S, a: A, _b: bitey.With<B>, @bitey.Each(is: .Row) i: u64) {
+    s.n = (s.n * 3 + a.n + i) % 1000003
+}
+@derive(bitey.Each)
+pub fn linked(mut a: A, @bitey.Each(from: .Tree) _up: bitey.With<Up>, @bitey.Each(from: .Sparse) s: Option<view S>, _on: bitey.Alive) {
+    a.n = (a.n * 3 + if s is .Some(x) { x.n } else { 1 }) % 1000003
+}
+@derive(bitey.Each)
+pub fn either(
+    mut a: A,
+    @bitey.Each(any: "x") b: Option<view B>,
+    @bitey.Each(any: "x") _c: bitey.With<C>,
+    @bitey.Each(any: "y") _d: bitey.Without<D>,
+    @bitey.Each(any: "y", from: .Sparse) _s: bitey.With<S>,
+) {
+    a.n = (a.n * 9 + if b is .Some(x) { x.n } else { 2 }) % 1000003
+}
+
+const SLOTS: u64 = 14 * 1024
+
+fn fill(mut r: std.rand.Rng, pages: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for p in 0..pages {
+        let how = r.next() % 6
+        for k in 0..1024 {
+            let on = match how { 0 => false, 1 => true, 2 => r.next() % 2 == 0, 3 => k / 64 % 3 == 1, 4 => k == 517, _ => k != 63 }
+            if on { out.push((p * 1024 + k, r.next() % 1000)) }
+        }
+    }
+    out
+}
+fn made(seed: u64) -> World {
+    let r = std.rand.seeded(seed)
+    let w = World.default()
+    for _ in 0..SLOTS { let _ = w.entities.spawn() }
+    let pages: Vec<u64> = []
+    for _ in 0..5 { pages.push(r.next() % 15) }
+    for (i, n) in fill(mut r, pages[0]) { w.a.insert(i, A { n }) }
+    for (i, n) in fill(mut r, pages[1]) { w.b.insert(i, B { n }) }
+    for (i, n) in fill(mut r, pages[2]) { w.c.insert(i, C { n }) }
+    for (i, _) in fill(mut r, pages[3]) { w.d.insert(i, D {}) }
+    for (i, n) in fill(mut r, pages[4]) { if n % 3 == 0 { w.s.insert(i, S { n }) } }
+    for _ in 0..3000 { w.up.attach(r.next() % SLOTS, r.next() % SLOTS) }
+    for _ in 0..500 { w.entities.despawn(r.next() % SLOTS) }
+    bitey.World.turn(mut w)
+    w
+}
+
+fn naive(mut n: World, w: World, which: u64) {
+    for i in 0..SLOTS {
+        let a: A = if w.a.get(i) is .Some(x) { x.to_owned() } else { A {} }
+        let b: Option<u64> = if w.b.get(i) is .Some(x) { .Some(x.n) } else { .None }
+        let c: Option<u64> = if w.c.get(i) is .Some(x) { .Some(x.n) } else { .None }
+        let s: Option<u64> = if w.s.get(i) is .Some(x) { .Some(x.n) } else { .None }
+        let has = w.a.has(i)
+        match which {
+            0 => if has && b.is_some() { put(mut n.a, i, (a.n * 3 + (b ?? 0) * 11) % 1000003) }
+            1 => if has && c.is_some() && !w.d.has(i) { put(mut n.a, i, (a.n + i * 13 + (b ?? 99)) % 1000003) }
+            2 => if has && b.is_some() && c.is_some() && !w.d.has(i) {
+                let now = (a.n + (c ?? 0) * i) % 1000003
+                put(mut n.a, i, now)
+                let there = n.b.on(i)
+                there[0].n = ((b ?? 0) * 7 + now) % 1000003
+            }
+            3 => if has {
+                put(mut n.a, i, a.n)
+                if w.b.get(i ^ 1) is .Some(x) {
+                    let now = (a.n * 5 + x.n) % 1000003
+                    put(mut n.a, i, now)
+                    if now % 7 == 0 { n.found.now.push(i) }
+                    n.total.sum += x.n
+                    n.total.count += 1
+                }
+            }
+            4 => if s.is_some() && has && b.is_some() {
+                let there = n.s.on(i)
+                there[0].n = ((s ?? 0) * 3 + a.n + i) % 1000003
+            }
+            5 => if has && (b.is_some() || c.is_some()) && (!w.d.has(i) || s.is_some()) { put(mut n.a, i, (a.n * 9 + (b ?? 2)) % 1000003) }
+            _ => if has && w.up.has(i) && w.entities.is_alive(i) { put(mut n.a, i, (a.n * 3 + (s ?? 1)) % 1000003) }
+        }
+    }
+}
+fn put(mut c: bitey.Column<A>, i: u64, n: u64) {
+    let there = c.on(i)
+    there[0].n = n
+}
+
+fn same<T: std.Eq>(x: bitey.Column<T>, y: bitey.Column<T>) -> bool {
+    if x.count() != y.count() || x.pages.len() != y.pages.len() { return false }
+    for i in 0..SLOTS {
+        if x.has(i) != y.has(i) { return false }
+        if x.get(i) is .Some(p) && y.get(i) is .Some(q) && p != q { return false }
+    }
+    for p in 0..x.pages.len() {
+        if x.pages[p].marks.touched != y.pages[p].marks.touched || x.pages[p].marks.live != y.pages[p].marks.live { return false }
+    }
+    true
+}
+fn equal(x: World, y: World) -> bool {
+    for i in 0..SLOTS {
+        if x.s.has(i) != y.s.has(i) { return false }
+        if x.s.get(i) is .Some(p) && y.s.get(i) is .Some(q) && p != q { return false }
+    }
+    for p in 0..x.s.pages.len() { if x.s.pages[p].marks.touched != y.s.pages[p].marks.touched { return false } }
+    same(x.a, y.a) && same(x.b, y.b) && same(x.c, y.c) && same(x.d, y.d) && x.found.now == y.found.now && x.total == y.total
+}
+
+pub fn play(seed: u64) -> str needs { std.tasks.Tasks } {
+    let w = made(seed)
+    for which in 0..7 {
+        let (n, e, p) = (w.clone(), w.clone(), w.clone())
+        naive(mut n, w, which)
+        match which {
+            0 => {
+                plain.each(mut e.a, e.b, K {})
+                plain.par(mut p.a, p.b, K {})
+            }
+            1 => {
+                picky.each(e.b, mut e.a, e.c, e.d)
+                picky.par(p.b, mut p.a, p.c, p.d)
+            }
+            2 => {
+                twice.each(e.c, mut e.a, mut e.b, e.d)
+                twice.par(p.c, mut p.a, mut p.b, p.d)
+            }
+            3 => {
+                look.each(mut e.a, e.b, mut e.found, mut e.total)
+                look.par(mut p.a, p.b, mut p.found, mut p.total)
+            }
+            4 => {
+                rare.each(mut e.s, e.a, e.b)
+                rare.par(mut p.s, p.a, p.b)
+            }
+            5 => {
+                either.each(mut e.a, e.b, e.c, e.d, e.s)
+                either.par(mut p.a, p.b, p.c, p.d, p.s)
+            }
+            _ => {
+                linked.each(mut e.a, e.up, e.s, e.entities)
+                linked.par(mut p.a, p.up, p.s, p.entities)
+            }
+        }
+        if !equal(n, e) { return "seed $seed system $which: one thread differs" }
+        if !equal(n, p) { return "seed $seed system $which: many threads differ" }
+    }
+    ""
+}
+
+test "generated loops do what a plain loop does, on one thread and on many" {
+    provide { std.tasks.PoolTasks } { for seed in 0..10 { assert play(seed) == "" } }
+}

@@ -1,0 +1,139 @@
+namespace bitey.tools
+
+@derive(Copy, std.Eq, std.Json) pub struct PanKeys {
+    pub up: bitey.Key = bitey.Key.W
+    pub down: bitey.Key = bitey.Key.S
+    pub left: bitey.Key = bitey.Key.A
+    pub right: bitey.Key = bitey.Key.D
+    pub closer: bitey.Key = bitey.Key.EQUAL
+    pub farther: bitey.Key = bitey.Key.MINUS
+    pub turn_left: bitey.Key = bitey.Key.Q
+    pub turn_right: bitey.Key = bitey.Key.E
+    pub drag: bitey.Button = bitey.Button.LEFT
+}
+pub struct PanCamera {
+    pub on: bool = true
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub height: f32 = 720.0
+    pub angle: f32 = 0.0
+    pub speed: f32 = 1.0
+    pub turn_speed: f32 = 0.0
+    pub wheel: f32 = 0.15
+    pub momentum: f32 = 7.0
+    pub smooth: f32 = 14.0
+    pub to_pointer: bool = true
+    pub lowest: f32 = 1.0
+    pub highest: f32 = 100000.0
+    pub inside: Option<bitey.Rect> = .None
+    pub keys: PanKeys = PanKeys {}
+    pub held: bool = false
+    priv goal: Option<f32> = .None
+    priv held_at: bitey.Vec2 = bitey.Vec2 {}
+    priv velocity: bitey.Vec2 = bitey.Vec2 {}
+    priv fingers: u32 = 0
+}
+
+pub fn PanCamera.new(at: bitey.Vec2, height: f32) -> PanCamera { PanCamera { at, height } }
+pub fn PanCamera.stop(mut c: PanCamera) {
+    c.velocity = bitey.Vec2 {}
+    c.goal = .None
+}
+pub fn PanCamera.place(mut c: PanCamera, at: bitey.Vec2, height: f32) {
+    c.stop()
+    c.at = at
+    c.height = height
+}
+pub fn PanCamera.world_at(c: PanCamera, pointer: bitey.Vec2, window: bitey.Vec2) -> bitey.Vec2 {
+    c.at.add(pan_offset(c, pointer, window).scaled(c.height))
+}
+priv fn pan_offset(c: PanCamera, pointer: bitey.Vec2, window: bitey.Vec2) -> bitey.Vec2 {
+    let tall = std.num.max(window.y, 1.0)
+    pan_turned(bitey.Vec2 { x: (pointer.x - window.x * 0.5) / tall, y: (window.y * 0.5 - pointer.y) / tall }, c.angle)
+}
+priv fn pan_turned(v: bitey.Vec2, angle: f32) -> bitey.Vec2 {
+    let (s, c) = std.f32.sin_cos(angle)
+    bitey.Vec2 { x: v.x * c - v.y * s, y: v.x * s + v.y * c }
+}
+priv fn PanCamera.keep(mut c: PanCamera) {
+    c.height = std.num.clamp(c.height, c.lowest, std.num.max(c.highest, c.lowest))
+    let .Some(box) = c.inside else { return }
+    c.at = bitey.Vec2 {
+        x: std.num.max(std.num.min(c.at.x, box.max.x), box.min.x)
+        y: std.num.max(std.num.min(c.at.y, box.max.y), box.min.y)
+    }
+}
+pub fn PanCamera.zoom(mut c: PanCamera, steps: f32, pointer: bitey.Vec2) {
+    let now = c.goal ?? c.height
+    c.goal = .Some(std.num.clamp(now * std.f32.exp(-steps * c.wheel), c.lowest, std.num.max(c.highest, c.lowest)))
+    c.held_at = pointer
+}
+
+pub fn PanCamera.holds_pointer(c: PanCamera) -> bool { c.held }
+
+pub fn PanCamera.update(mut c: PanCamera, engine: bitey.engine.World) {
+    let size = engine.window.size
+    c.steer(engine.input, bitey.Vec2 { x: size.x.to_f32(), y: size.y.to_f32() }, engine.time.real_delta)
+}
+pub fn PanCamera.steer(mut c: PanCamera, input: bitey.Input, window: bitey.Vec2, seconds: f32) {
+    c.held = false
+    if !c.on || !(seconds >= 0.0) { return }
+    let span = std.num.clamp(seconds, 0.0001, 0.25)
+    let fingers = input.touch_count()
+    let settled = fingers == c.fingers
+    c.fingers = fingers
+    let dragging = input.button_held(c.keys.drag)
+    c.held = dragging || fingers > 0
+    let way = bitey.Vec2 { x: input.axis(c.keys.left, c.keys.right), y: input.axis(c.keys.down, c.keys.up) }
+    let stick = input.pad(0).left()
+    way = way.add(stick)
+    if way.length() > 1.0 { way = way.normalized() }
+    let tall = std.num.max(window.y, 1.0)
+    let steps = input.fresh.wheel.y + input.axis(c.keys.farther, c.keys.closer) * span * 8.0
+    if steps != 0.0 { c.zoom(steps, if c.to_pointer && input.fresh.wheel.y != 0.0 { input.pointer } else { window.scaled(0.5) }) }
+    c.angle = bitey.wrap_angle(c.angle + input.axis(c.keys.turn_right, c.keys.turn_left) * c.turn_speed * span)
+    let (slid, pinch) = touch_moves(input)
+    let drag = if dragging { input.fresh.pointer_by } else if fingers > 0 && settled { slid } else { bitey.Vec2 {} }
+    if dragging || fingers > 0 {
+        let by = pan_turned(bitey.Vec2 { x: -drag.x, y: drag.y }, c.angle).scaled(c.height / tall)
+        c.at = c.at.add(by)
+        c.velocity = bitey.damp(c.velocity, by.scaled(1.0 / span), 30.0, span)
+    } else if c.momentum > 0.0 {
+        c.at = c.at.add(c.velocity.scaled(span))
+        c.velocity = c.velocity.scaled(std.f32.exp(-c.momentum * span))
+        if c.velocity.length() * 500.0 < c.height { c.velocity = bitey.Vec2 {} }
+    } else { c.velocity = bitey.Vec2 {} }
+    if way.length() > 0.0 { c.at = c.at.add(pan_turned(way, c.angle).scaled(c.height * c.speed * span)) }
+    if fingers >= 2 && settled && pinch != 0.0 {
+        let middle = touch_middle(input)
+        pan_scale(mut c, c.height * std.f32.exp(-pinch), middle, window)
+        c.goal = .None
+    }
+    if c.goal is .Some(goal) {
+        let next = if c.smooth > 0.0 { bitey.damp(c.height, goal, c.smooth, span) } else { goal }
+        if (next - goal).abs() < goal * 0.0005 { next = goal }
+        let pointer = c.held_at
+        pan_scale(mut c, next, pointer, window)
+        if next == goal { c.goal = .None }
+    }
+    c.keep()
+}
+priv fn pan_scale(mut c: PanCamera, height: f32, pointer: bitey.Vec2, window: bitey.Vec2) {
+    let to = std.num.clamp(height, c.lowest, std.num.max(c.highest, c.lowest))
+    let off = pan_offset(c, pointer, window)
+    c.at = c.at.add(off.scaled(c.height - to))
+    c.height = to
+}
+
+pub fn PanCamera.show(c: PanCamera, mut engine: bitey.engine.World, mut scene: bitey.render.World, eye: u64) {
+    let depth: f32 = if engine.transforms.get(eye) is .Some(t) { t.translation.z } else { 1000.0 }
+    engine.transforms.insert(eye, bitey.Transform.new(c.at.x, c.at.y, depth).with_rotation(bitey.Quat.from_rotation_z(c.angle)))
+    let tall = c.height
+    let found = scene.cameras.on(eye)
+    for one in mut found {
+        let (near, far): (f32, f32) = match one.projection {
+            .Orthographic { near, far, .. } => (near, far)
+            _ => (0.0, std.num.max(depth, 1.0) * 2.0)
+        }
+        one.projection = .Orthographic { height: tall, near, far }
+    }
+}

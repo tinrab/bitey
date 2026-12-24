@@ -1,0 +1,379 @@
+namespace bitey.tools
+
+pub fn Desk.serve<W: bitey.World + bitey.Saved>(mut d: Desk, mut w: W) {
+    let due = for i in 0..d.watched.len() { if desk_due(d, i, .World) { break true } } else { false }
+    if !due && !desk_at(d, .World) { return }
+    let leaves = bitey.leaves<W>()
+    for i in 0..d.watched.len() {
+        if !desk_due(d, i, .World) || d.watched[i].request is .Observe { .. } { continue }
+        let request = d.watched[i].request.clone()
+        desk_tell(mut d, i, desk_answer(mut w, leaves, request))
+    }
+    while desk_at(d, .World) {
+        let .Some(one) = desk_next(mut d) else { return }
+        if one.request is .Observe { path } {
+            if desk_events(leaves, path) is .Some(reason) {
+                d.refuse(one.peer, one.id, reason)
+            } else {
+                desk_watch(mut d, one.peer, one.id, .Observe { path: path.clone() }, 1)
+            }
+            continue
+        }
+        let answer = desk_answer(mut w, leaves, one.request)
+        d.answer(one.peer, one.id, answer)
+    }
+}
+
+priv fn desk_events(leaves: [bitey.Leaf], path: str) -> Option<str> {
+    for l in leaves { if l.path == path { return if l.kind is .Events { .None } else { .Some("`$path` holds no events; use `watch`") } } }
+    .Some("there is no `$path`; a game opens events with `@bitey.Saved(send: true)`")
+}
+pub fn Desk.observe<W: bitey.Saved>(mut d: Desk, w: W) {
+    for i in 0..d.watched.len() {
+        let .Observe { path } = d.watched[i].request else { continue }
+        let .Some(text) = bitey.Saved.read(w, path, 0) else { continue }
+        if text == "[]" { continue }
+        d.replies.push(
+            Reply {
+                peer: d.watched[i].peer
+                text: "{\"id\":${d.watched[i].id},\"ok\":true,\"watch\":${d.watched[i].number},\"result\":$text}\n"
+            },
+        )
+    }
+}
+
+fn row_named<W: bitey.World + bitey.Saved>(mut w: W, leaves: [bitey.Leaf], path: str) -> Result<bitey.Entity, str> {
+    let names = name_path(leaves)
+    let above: Option<u64> = .None
+    let first = true
+    let so_far: str = ""
+    for step in path.split("/") {
+        let near: Vec<u64> = []
+        if above is .Some(up) { bitey.World.kids(w, up, mut near) } else { near = [e.index.to_u64() for e in living_entities(mut w, 0)] }
+        let found: Option<u64> = .None
+        for i in near {
+            if name_of(w, names, i) == step {
+                found = .Some(i)
+                break
+            }
+        }
+        let nth = std.num.parse_u64(step) ?? std.u64.MAX
+        if found.is_none() && !first && nth < near.len() { found = .Some(near[nth]) }
+        if found.is_none() { return .Err(if first { "no entity is called `$step`" } else { "`$so_far` has no child `$step`" }) }
+        above = found
+        if !first { so_far.push("/") }
+        so_far.push(step)
+        first = false
+    }
+    let row = above ?? std.u64.MAX
+    if entity_of(mut w, row) is .Some(e) { .Ok(e) } else { .Err("the entity isn't alive") }
+}
+priv fn who_named<W: bitey.World + bitey.Saved>(
+    mut w: W,
+    leaves: [bitey.Leaf],
+    who: Option<bitey.remote.Who>,
+) -> Result<Option<bitey.remote.Who>, str> {
+    let .Some(.Named { path }) = who else { return .Ok(who.clone()) }
+    match row_named(mut w, leaves, path) {
+        .Ok(e) => .Ok(.Some(.Exact(e)))
+        .Err(reason) => .Err(reason.clone())
+    }
+}
+priv fn asked_who(r: bitey.remote.Request) -> Option<bitey.remote.Who> {
+    match r {
+        .List { who } | .Read { who, .. } | .Write { who, .. } => who.clone()
+        .Despawn { who } => .Some(who.clone())
+        .Entities { seek } => seek.under.clone()
+        _ => .None
+    }
+}
+priv fn asked_exact(r: bitey.remote.Request, who: Option<bitey.remote.Who>) -> bitey.remote.Request {
+    match r {
+        .List { .. } => .List { who: who.clone() }
+        .Read { path, .. } => .Read { who: who.clone(), path: path.clone() }
+        .Write { path, value, whole, .. } => .Write { who: who.clone(), path: path.clone(), value: value.clone(), whole }
+        .Despawn { who: old } => .Despawn { who: who.clone() ?? old.clone() }
+        .Entities { seek } => .Entities { seek: bitey.remote.Seek { under: who.clone(), ..seek.clone() } }
+        _ => r.clone()
+    }
+}
+
+fn row_of<W: bitey.World>(mut w: W, who: bitey.remote.Who) -> Option<u64> {
+    let row: Option<u64> = .None
+    bitey.with_entities(mut w) { mut entities =>
+        row = match who {
+            .Exact(e) => entities.row(e)
+            .Row(i) => if entities.is_alive(i.to_u64()) { .Some(i.to_u64()) } else { .None }
+            .Named { .. } => .None
+        }
+    }
+    row
+}
+fn entity_of<W: bitey.World>(mut w: W, row: u64) -> Option<bitey.Entity> {
+    let e: Option<bitey.Entity> = .None
+    bitey.with_entities(mut w) { mut entities => if entities.is_alive(row) { e = .Some(entities.at(row)) } }
+    e
+}
+fn living_entities<W: bitey.World>(mut w: W, from: u64) -> Vec<bitey.Entity> {
+    let out: Vec<bitey.Entity> = []
+    bitey.with_entities(mut w) { mut entities =>
+        for i in entities.rows() { if i >= from && entities.is_alive(i) { out.push(entities.at(i)) } }
+    }
+    out
+}
+fn spawn_empty<W: bitey.World>(mut w: W, group: u64) -> bitey.Entity {
+    let e = bitey.Entity {}
+    bitey.with_entities(mut w) { mut entities =>
+        let i = entities.spawn_in(group)
+        e = entities.at(i)
+    }
+    e
+}
+fn despawn_row<W: bitey.World>(mut w: W, row: u64) -> bool {
+    let gone = false
+    bitey.with_entities(mut w) { mut entities => gone = entities.try_despawn(row) }
+    gone
+}
+
+pub fn name_path(leaves: [bitey.Leaf]) -> str {
+    for l in leaves { if l.component == "bitey.Name" && l.kind.per_entity() { return l.path.clone() } }
+    ""
+}
+fn tree_path(leaves: [bitey.Leaf]) -> str {
+    for l in leaves { if l.component == "bitey.ChildOf" && l.kind is .Tree { return l.path.clone() } }
+    ""
+}
+pub fn name_of<W: bitey.Saved>(w: W, path: str, row: u64) -> str {
+    if path.len() == 0 { return "" }
+    let .Some(text) = bitey.Saved.read(w, path, row) else { return "" }
+    let value = std.json.Value.parse(text) ?? std.json.Value.Null
+    if value.get_view("text") is .Some(inner) { inner.as_str() ?? "" } else { value.as_str() ?? "" }
+}
+
+fn is_sealed(l: bitey.Leaf) -> bool {
+    l.owners.len() > 1 && (l.owners[0] == "bitey.Time" || l.owners[0] == "bitey.Ticker") && l.owners[1] == "bitey.engine.World"
+}
+
+priv fn path_leaf(leaves: [bitey.Leaf], path: str) -> Option<u64> {
+    if bitey.leaf_at(leaves, path) is .Some(at) { return .Some(at) }
+    if bitey.leaf_around(leaves, path) is .Some(found) { .Some(found.0) } else { .None }
+}
+
+fn write_checked<W: bitey.World + bitey.Saved>(
+    mut w: W,
+    leaves: [bitey.Leaf],
+    who: Option<bitey.remote.Who>,
+    path: str,
+    value: str,
+    whole: bool,
+) -> Result<str, str> {
+    let .Some(at) = path_leaf(leaves, path) else { return .Err("there is no `$path`; `list` shows every path") }
+    let kind = leaves[at].kind
+    if kind is .Events { return .Err("`$path` holds events; use `send`") }
+    if kind is .Dated { return .Err("`$path` holds dates, which follow the changes by themselves") }
+    if kind is .Entities { return .Err("`$path` holds the entities; use `spawn` and `despawn`") }
+    if is_sealed(leaves[at]) { return .Err("`$path` belongs to the engine; use `input`, `pause`, `step`, and `speed`") }
+    let row: u64 = 0
+    if kind.per_entity() {
+        let .Some(one) = who else { return .Err("`$path` belongs to entities, so the request needs an `entity`") }
+        let .Some(found) = row_of(mut w, one) else { return .Err("the entity isn't alive") }
+        row = found
+    }
+    if bitey.leaf_at(leaves, path).is_none() {
+        if bitey.read(w, path, .Some(row)).is_none() { return .Err("there is nothing at `$path`") }
+        let done = if whole { bitey.write(mut w, path, .Some(row), value) } else { bitey.patch(mut w, path, .Some(row), value) }
+        if !done { return .Err("the value doesn't fit `$path`") }
+        return .Ok(bitey.read(w, path, .Some(row)) ?? "null")
+    }
+    if value == "null" && kind.per_entity() {
+        return if bitey.Saved.remove(mut w, path, row) { .Ok("null") } else { .Err("the entity has no `$path`") }
+    }
+    if kind is .Tree | .Links {
+        let named = std.json.decode<str>(value) ?? ""
+        let index = std.num.parse_u64(value) ?? std.u64.MAX
+        let found: Option<u64> = if bitey.Entity.parse(named) is .Some(parent) {
+            row_of(mut w, .Exact(parent))
+        } else if index <= 0xFFFF_FFFF {
+            row_of(mut w, .Row(index.to_u32()))
+        } else {
+            .None
+        }
+        let .Some(p) = found else { return .Err("the value of `$path` is a living entity") }
+        if !bitey.Saved.write(mut w, path, row, "$p") { return .Err("that would tie the entity to itself") }
+        return .Ok("$p")
+    }
+    let before = bitey.Saved.read(w, path, row)
+    let given = std.json.Value.parse(value) ?? std.json.Value.Null
+    let text = value.clone()
+    if !whole && before is .Some(old) { text = bitey.json_merged(std.json.Value.parse(old) ?? std.json.Value.Null, given).encode() }
+    if !bitey.Saved.write(mut w, path, row, text) { return .Err(misfit<W>(leaves[at], text)) }
+    let after = bitey.Saved.read(w, path, row) ?? "null"
+    if stray_field(given, std.json.Value.parse(after) ?? std.json.Value.Null, path) is .Some(reason) {
+        let _ = if before is .Some(old) { bitey.Saved.write(mut w, path, row, old) } else { bitey.Saved.remove(mut w, path, row) }
+        return .Err(reason)
+    }
+    if kind.per_entity() { let _ = bitey.add_needed(mut w, leaves, path, row) }
+    .Ok(after)
+}
+
+priv fn stray_field(given: std.json.Value, held: std.json.Value, name: str) -> Option<str> {
+    if given is .Object { keys, values } && held is .Object { keys: known, .. } {
+        for i in 0..keys.len() {
+            if held.get_view(keys[i]) is .Some(inner) {
+                let found = stray_field(values[i], inner, "$name.${keys[i]}")
+                if found.is_some() { return found }
+            } else if !values[i].is_null() {
+                let fields = [known[k].clone() for k in 0..known.len()]
+                return .Some("`$name` has no `${keys[i]}`; it has `${std.text.join(fields, "`, `")}`")
+            }
+        }
+    }
+    if given is .List { items } && held is .List { items: kept } {
+        for i in 0..std.num.min(items.len(), kept.len()) {
+            let found = stray_field(items[i], kept[i], "$name.$i")
+            if found.is_some() { return found }
+        }
+    }
+    .None
+}
+
+priv fn desk_answer<W: bitey.World + bitey.Saved>(mut w: W, leaves: [bitey.Leaf], given: bitey.remote.Request) -> Result<str, str> {
+    let request = given.clone()
+    if asked_who(given) is .Some(.Named { path }) {
+        match who_named(mut w, leaves, .Some(.Named { path: path.clone() })) {
+            .Ok(who) => request = asked_exact(given, who)
+            .Err(reason) => return .Err(reason.clone())
+        }
+    }
+    match request {
+        .List { who } => {
+            let row: Option<u64> = .None
+            if who is .Some(one) {
+                row = row_of(mut w, one)
+                if row.is_none() { return .Err("the entity isn't alive") }
+            }
+            .Ok(desk_list(w, leaves, row))
+        }
+        .Entities { seek } => desk_entities(mut w, leaves, seek)
+        .Read { who, path } => {
+            let .Some(at) = path_leaf(leaves, path) else { return .Err("there is no `$path`; `list` shows every path") }
+            let row: u64 = 0
+            if leaves[at].kind.per_entity() || leaves[at].kind is .Dated {
+                let .Some(one) = who else { return .Err("`$path` belongs to entities, so the request needs an `entity`") }
+                let .Some(found) = row_of(mut w, one) else { return .Err("the entity isn't alive") }
+                row = found
+            }
+            if bitey.leaf_at(leaves, path).is_some() { return .Ok(bitey.Saved.read(w, path, row) ?? "null") }
+            if bitey.read(w, path, .Some(row)) is .Some(text) { .Ok(text) } else { .Err("there is nothing at `$path`") }
+        }
+        .Write { who, path, value, whole } => write_checked(mut w, leaves, who, path, value, whole)
+        .Spawn { group, parts } => {
+            let e = spawn_empty(mut w, group)
+            for part in parts {
+                let written = write_checked(mut w, leaves, .Some(.Exact(e)), part.path, part.value, false)
+                if written is .Err(reason) {
+                    let _ = despawn_row(mut w, e.index.to_u64())
+                    return .Err("`${part.path}`: $reason")
+                }
+            }
+            .Ok(std.json.encode<bitey.Entity>(e))
+        }
+        .Schema { path } => {
+            let schema = bitey.remote.Schema { types: bitey.types<W>().json() }
+            for l in leaves {
+                if path.len() > 0 && l.path != path && !bitey.leaf_under(l.path, path) { continue }
+                schema.paths.push(bitey.remote.SchemaLine {
+                    path: l.path.clone()
+                    kind: l.kind
+                    component: l.component.clone()
+                    label: l.label.clone()
+                    tip: l.tip.clone()
+                    fixed: l.fixed || is_sealed(l)
+                })
+            }
+            if schema.paths.len() == 0 && path.len() > 0 { return .Err("there is no `$path`; `list` shows every path") }
+            .Ok(std.json.encode<bitey.remote.Schema>(schema))
+        }
+        .Send { path, value } => {
+            let at = for i in 0..leaves.len() {
+                if leaves[i].path == path { break i }
+            } else {
+                return .Err("there is no `$path`; a game opens events with `@bitey.Saved(send: true)`")
+            }
+            if !(leaves[at].kind is .Events) { return .Err("`$path` holds no events; use `write`") }
+            if !bitey.send(mut w, path, value) { return .Err(misfit<W>(leaves[at], value)) }
+            .Ok("true")
+        }
+        .Despawn { who } => {
+            let .Some(row) = row_of(mut w, who) else { return .Err("the entity isn't alive") }
+            if despawn_row(mut w, row) { .Ok("true") } else { .Err("the entity isn't alive") }
+        }
+        _ => .Err("the world can't answer that")
+    }
+}
+priv fn misfit<W: bitey.Saved>(leaf: bitey.Leaf, text: str) -> str {
+    let plain = "the value doesn't fit `${leaf.component}`"
+    let .Ok(value) = (try std.json.Value.parse(text)) else { return plain }
+    if bitey.types<W>().misfit(leaf.component, value) is .Some(reason) { "$plain: $reason" } else { plain }
+}
+priv fn desk_list<W: bitey.Saved>(w: W, leaves: [bitey.Leaf], row: Option<u64>) -> str {
+    let out: Vec<bitey.remote.PathLine> = []
+    for l in leaves {
+        if row is .Some(i) { if !l.kind.per_entity() || bitey.Saved.read(w, l.path, i).is_none() { continue } }
+        out.push(bitey.remote.PathLine { path: l.path.clone(), kind: l.kind, component: l.component.clone() })
+    }
+    std.json.encode<Vec<bitey.remote.PathLine>>(out)
+}
+priv fn desk_entities<W: bitey.World + bitey.Saved>(mut w: W, leaves: [bitey.Leaf], seek: bitey.remote.Seek) -> Result<str, str> {
+    for list in [seek.with.clone(), seek.without.clone(), seek.parts.clone()] {
+        for path in list { if !leaves.any({ l => l.path == path && l.kind.per_entity() }) { return .Err("no entity can have `$path`") } }
+    }
+    let names = bitey.tools.name_path(leaves)
+    let near: Vec<bitey.Entity> = []
+    if seek.under is .Some(who) {
+        let .Some(up) = row_of(mut w, who) else { return .Err("the entity isn't alive") }
+        let kids: Vec<u64> = []
+        bitey.World.kids(w, up, mut kids)
+        for k in kids { if k >= seek.from { if entity_of(mut w, k) is .Some(e) { near.push(e) } } }
+        near.sort_by { a, b => std.Ord.cmp(a.index, b.index) }
+    } else { near = living_entities(mut w, seek.from) }
+    let page = bitey.remote.EntityPage {}
+    for e in near {
+        let i = e.index.to_u64()
+        if !seek.with.all({ path => bitey.Saved.read(w, path, i).is_some() }) { continue }
+        if seek.without.any({ path => bitey.Saved.read(w, path, i).is_some() }) { continue }
+        let name = bitey.tools.name_of(w, names, i)
+        if seek.name.len() > 0 && name != seek.name { continue }
+        if page.entities.len() == seek.most {
+            page.next = .Some(i)
+            break
+        }
+        let parts = ""
+        if seek.parts.len() > 0 {
+            let fields = [part_field(w, path, i) for path in seek.parts]
+            parts.push("{${std.text.join(fields, ",")}}")
+        }
+        page.entities.push(bitey.remote.EntityLine { entity: e, name, parts })
+    }
+    .Ok(std.json.encode<bitey.remote.EntityPage>(page))
+}
+priv fn part_field<W: bitey.Saved>(w: W, path: str, row: u64) -> str {
+    "${std.json.encode<str>(path)}:${bitey.Saved.read(w, path, row) ?? "null"}"
+}
+
+pub fn Desk.serve_calls<W>(mut d: Desk, mut w: W, list: [bitey.Callable], run: (mut W, move str, move str) -> Result<str, str>) {
+    while desk_at(d, .Calls) {
+        let .Some(one) = desk_next(mut d) else { return }
+        match one.request {
+            .Calls => {
+                let all: Vec<bitey.Callable> = [list[k].clone() for k in 0..list.len()]
+                d.done(one.peer, one.id, std.json.encode<Vec<bitey.Callable>>(all))
+            }
+            .Call { name, args } => {
+                let answer = run(mut w, name.clone(), args.clone())
+                d.answer(one.peer, one.id, answer)
+            }
+            _ => {}
+        }
+    }
+}

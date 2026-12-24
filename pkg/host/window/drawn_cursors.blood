@@ -1,0 +1,147 @@
+namespace bitey.host
+
+@derive(Copy) priv struct Stroke { from: bitey.Vec2, to: bitey.Vec2, wide: f32 = 0.9, line: bool = false }
+
+priv const DRAWN_SIDE: u32 = 24
+priv const DRAWN_ARROW: [bitey.Vec2; 7] = [
+    bitey.Vec2 { x: 1.8, y: 1.8 },
+    bitey.Vec2 { x: 1.8, y: 17.8 },
+    bitey.Vec2 { x: 5.8, y: 14.3 },
+    bitey.Vec2 { x: 8.3, y: 19.8 },
+    bitey.Vec2 { x: 10.8, y: 18.8 },
+    bitey.Vec2 { x: 8.4, y: 13.3 },
+    bitey.Vec2 { x: 13.8, y: 13.3 },
+]
+
+priv fn stroke(x0: f32, y0: f32, x1: f32, y1: f32) -> Stroke {
+    Stroke { from: bitey.Vec2 { x: x0, y: y0 }, to: bitey.Vec2 { x: x1, y: y1 } }
+}
+priv fn strokes(points: [(f32, f32)], wide: f32) -> Vec<Stroke> {
+    let out: Vec<Stroke> = []
+    for i in 1..points.len() {
+        let (x0, y0) = points[i - 1]
+        let (x1, y1) = points[i]
+        out.push(Stroke { wide, ..stroke(x0, y0, x1, y1) })
+    }
+    out
+}
+priv fn stroke_distance(p: bitey.Vec2, s: Stroke) -> f32 {
+    let along = s.to.sub(s.from)
+    let size = along.dot(along)
+    let k = if size > 0.0 { std.num.clamp(p.sub(s.from).dot(along) / size, 0.0, 1.0) } else { 0.0 }
+    p.sub(s.from.add(along.scaled(k))).length() - s.wide
+}
+priv fn arrow_distance(p: bitey.Vec2) -> f32 {
+    let inside = false
+    let nearest = std.f32.INFINITY
+    for i in 0u64..7 {
+        let a = DRAWN_ARROW[i]
+        let b = DRAWN_ARROW[(i + 1) % 7]
+        nearest = std.num.min(nearest, stroke_distance(p, Stroke { from: a, to: b, wide: 0.0 }))
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = !inside }
+    }
+    if inside { -nearest } else { nearest }
+}
+
+priv struct Drawing {
+    strokes: Vec<Stroke> = []
+    arrow: bool = false
+    ring: Option<(bitey.Vec2, f32)> = .None
+    bright: bool = false
+    hotspot: bitey.UVec2 = bitey.UVec2 { x: 12, y: 12 }
+}
+
+priv fn drawing_of(shape: bitey.CursorShape) -> Drawing {
+    let d = Drawing {}
+    match shape {
+        .Help => {
+            d.arrow = true
+            d.strokes = strokes([(14.5, 10.0), (15.8, 8.5), (18.2, 8.5), (19.5, 10.0), (19.5, 11.3), (17.0, 13.3), (17.0, 14.6)], 0.9)
+            d.strokes.push(stroke(17.0, 17.6, 17.0, 17.7))
+        }
+        .Menu => {
+            d.arrow = true
+            for y in [10.0f32, 13.2, 16.4] { d.strokes.push(stroke(15.0, y, 21.0, y)) }
+        }
+        .Link => {
+            d.arrow = true
+            d.strokes = strokes([(14.0, 21.0), (14.0, 16.5), (20.0, 16.5)], 0.9)
+            d.strokes.append_move(strokes([(17.6, 14.0), (20.2, 16.5), (17.6, 19.0)], 0.9))
+        }
+        .Copy => {
+            d.arrow = true
+            d.strokes = [stroke(14.5, 16.0, 20.5, 16.0), stroke(17.5, 13.0, 17.5, 19.0)]
+        }
+        .NoDrop => {
+            d.arrow = true
+            d.ring = .Some((bitey.Vec2 { x: 17.5, y: 16.5 }, 3.8))
+            d.strokes = [stroke(14.9, 13.9, 20.1, 19.1)]
+        }
+        .Cell => d.strokes = [Stroke { wide: 1.7, ..stroke(5.0, 12.0, 19.0, 12.0) }, Stroke { wide: 1.7, ..stroke(12.0, 5.0, 12.0, 19.0) }]
+        .UprightText => d.strokes = [stroke(4.0, 12.0, 20.0, 12.0), stroke(4.0, 9.0, 4.0, 15.0), stroke(20.0, 9.0, 20.0, 15.0)]
+        .ResizeColumn | .ResizeRow => {
+            d.strokes = [stroke(12.0, 4.0, 12.0, 20.0), stroke(3.0, 12.0, 8.6, 12.0), stroke(15.4, 12.0, 21.0, 12.0)]
+            d.strokes.append_move(strokes([(5.6, 9.4), (3.0, 12.0), (5.6, 14.6)], 0.9))
+            d.strokes.append_move(strokes([(18.4, 9.4), (21.0, 12.0), (18.4, 14.6)], 0.9))
+            if shape == .ResizeRow { for s in mut d.strokes { s = Stroke { wide: s.wide, ..stroke(s.from.y, s.from.x, s.to.y, s.to.x) } } }
+        }
+        .Scroll => {
+            d.strokes = [Stroke { wide: 1.9, ..stroke(12.0, 12.0, 12.0, 12.0) }]
+            for (x, y) in [(0.0f32, 1.0f32), (0.0f32, -1.0f32), (1.0f32, 0.0f32), (-1.0f32, 0.0f32)] {
+                let tip = (12.0 + x * 9.0, 12.0 + y * 9.0)
+                let back = (12.0 + x * 6.2, 12.0 + y * 6.2)
+                d.strokes.append_move(strokes([(back.0 + y * 2.8, back.1 + x * 2.8), tip, (back.0 - y * 2.8, back.1 - x * 2.8)], 0.9))
+            }
+        }
+        .ZoomIn | .ZoomOut => {
+            d.hotspot = bitey.UVec2 { x: 10, y: 10 }
+            d.ring = .Some((bitey.Vec2 { x: 10.0, y: 10.0 }, 6.4))
+            d.strokes = [Stroke { wide: 1.5, ..stroke(15.4, 15.4, 20.2, 20.2) }, stroke(7.4, 10.0, 12.6, 10.0)]
+            if shape == .ZoomIn { d.strokes.push(stroke(10.0, 7.4, 10.0, 12.6)) }
+        }
+        _ => {
+            let shut = shape == .Grabbing
+            let up = if shut { 9.6 } else { 5.0 }
+            d.bright = true
+            d.strokes = [
+                Stroke { wide: 4.4, ..stroke(10.6, 16.0, 14.4, 16.0) },
+                Stroke { wide: 1.6, ..stroke(8.2, 13.0, 7.6, up + 1.6) },
+                Stroke { wide: 1.6, ..stroke(11.0, 12.0, 11.0, up) },
+                Stroke { wide: 1.6, ..stroke(14.0, 12.0, 14.4, up + 0.4) },
+                Stroke { wide: 1.6, ..stroke(17.0, 14.0, 17.8, up + 2.6) },
+            ]
+            d.strokes.push(Stroke { wide: 1.6, ..if shut { stroke(8.0, 16.5, 6.2, 14.0) } else { stroke(8.0, 17.0, 4.4, 13.0) } })
+            for (x, top) in [(9.5f32, 1.8f32), (12.6f32, 1.4f32), (15.7f32, 2.8f32)] {
+                d.strokes.push(Stroke { wide: 0.35, line: true, ..stroke(x, up + top, x, 13.4) })
+            }
+        }
+    }
+    if d.arrow { d.hotspot = bitey.UVec2 { x: 1, y: 1 } }
+    d
+}
+
+fn drawn_cursor(shape: bitey.CursorShape, scale: u32) -> bitey.CursorPicture {
+    let d = drawing_of(shape)
+    let side = DRAWN_SIDE * scale
+    let pixels: Vec<u8> = Vec.with_capacity((side * side * 4).to_u64())
+    let zoom = scale.to_f32()
+    for y in 0..side { for x in 0..side {
+        let p = bitey.Vec2 { x: (x.to_f32() + 0.5) / zoom, y: (y.to_f32() + 0.5) / zoom }
+        let near = if d.arrow { arrow_distance(p) } else { std.f32.INFINITY }
+        let line = std.f32.INFINITY
+        for s in d.strokes {
+            if s.line { line = std.num.min(line, stroke_distance(p, s)) } else { near = std.num.min(near, stroke_distance(p, s)) }
+        }
+        if d.ring is .Some(r) { near = std.num.min(near, std.f32.abs(p.sub(r.0).length() - r.1) - 0.9) }
+        let core = std.num.min(bitey.saturate(0.5 - near * zoom), bitey.saturate(0.5 + line * zoom))
+        let ink = if d.bright { core } else { 1.0 - core }
+        let shade = (ink * 255.0).round().to_u8()
+        for _ in 0..3 { pixels.push(shade) }
+        pixels.push((bitey.saturate(0.5 - (near - 1.1) * zoom) * 255.0).round().to_u8())
+    } }
+    bitey.CursorPicture {
+        size: bitey.UVec2.splat(side)
+        hotspot: bitey.UVec2 { x: d.hotspot.x * scale, y: d.hotspot.y * scale }
+        pixels
+    }
+}

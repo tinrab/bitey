@@ -1,0 +1,141 @@
+namespace models
+
+struct Stance { lift: bitey.Vec3, turns: Vec<bitey.Quat> }
+@derive(Copy) struct Foot { z: f32 = 0.0, y: f32 = 0.0, tip: f32 = 0.0 }
+
+fn still() -> Stance { Stance { lift: bitey.Vec3 {}, turns: Vec.filled(JOINTS.to_u64(), bitey.Quat {}) } }
+
+fn slope(y: f32, z: f32) -> f32 { std.f32.atan2(z, y) }
+
+fn place_leg(mut s: Stance, leg: u32, foot: Foot) {
+    let rest = leg_rest(leg)
+    let (thigh, shin) = (rest[1].sub(rest[0]), rest[2].sub(rest[1]))
+    let (a, b) = (thigh.length(), shin.length())
+    let hip = rest[0].add(s.lift)
+    let goal = rest[2].add(bitey.Vec3.new(0.0, foot.y, foot.z)).sub(hip)
+    let far = std.f32.clamp(std.f32.hypot(goal.y, goal.z), 0.2, a + b - 0.002)
+    let open = std.f32.acos(std.f32.clamp((a * a + far * far - b * b) / (2.0 * a * far), -1.0, 1.0))
+    let way = slope(goal.y, goal.z)
+    let first = way + if leg < 2 { open } else { -open }
+    let knee = bitey.Vec3.new(0.0, a * first.cos(), a * first.sin())
+    let end = bitey.Vec3.new(0.0, far * way.cos(), far * way.sin())
+    let second = slope(end.y - knee.y, end.z - knee.z)
+    let upper = first - slope(thigh.y, thigh.z)
+    let lower = second - slope(shin.y, shin.z)
+    let at = (LEGS + leg * 3).to_u64()
+    s.turns[at] = bitey.Quat.from_rotation_x(bitey.wrap_angle(upper))
+    s.turns[at + 1] = bitey.Quat.from_rotation_x(bitey.wrap_angle(lower - upper))
+    s.turns[at + 2] = bitey.Quat.from_rotation_x(bitey.wrap_angle(foot.tip - lower))
+}
+
+fn step_of(phase: f32, ground: f32, stride: f32, height: f32) -> Foot {
+    let p = phase - std.f32.floor(phase)
+    if p < ground { return Foot { z: stride * (0.5 - p / ground) } }
+    let q = (p - ground) / (1.0 - ground)
+    let arc = (q * std.f32.PI).sin()
+    Foot { z: stride * (bitey.Ease.InOutSine.at(q) - 0.5), y: height * arc, tip: 0.9 * arc * (1.0 - q) }
+}
+
+fn record(name: str, length: f32, keys: u64, looped: bool, pose: (f32) -> Stance) -> bitey.content.Clip {
+    let lift = bitey.content.Track { node: HIPS + 1, channel: .Translation }
+    let turns: Vec<bitey.content.Track> = []
+    for j in 0..JOINTS { turns.push(bitey.content.Track { node: j + 1, channel: .Rotation }) }
+    let rest = bitey.Vec3.new(0.0, 1.04, -0.42)
+    for k in 0..keys + 1 {
+        let part = k.to_f32() / keys.to_f32()
+        let s = pose(if looped && k == keys { 0.0 } else { part })
+        lift.times.push(part * length)
+        let at = rest.add(s.lift)
+        for x in [at.x, at.y, at.z] { lift.values.push(x) }
+        for j in 0..turns.len() {
+            let q = s.turns[j]
+            turns[j].times.push(part * length)
+            for x in [q.x, q.y, q.z, q.w] { turns[j].values.push(x) }
+        }
+    }
+    let tracks: Vec<bitey.content.Track> = [move lift]
+    for t in move turns {
+        let moves = false
+        for k in 0..t.values.len() / 4 { if t.values[k * 4 + 3] < 0.9999999 { moves = true } }
+        if moves { tracks.push(move t) }
+    }
+    bitey.content.Clip { name: name.clone(), length, tracks: move tracks }
+}
+
+fn wave(phase: f32, shift: f32) -> f32 { ((phase + shift) * std.f32.TAU).sin() }
+
+fn swing_tail(mut s: Stance, phase: f32, wide: f32, up: f32) {
+    for k in 0..3 { s.turns[TAIL.to_u64() + k] = bitey.Quat.from_euler_yxz(wave(phase, -0.12 * k.to_f32()) * wide, up, 0.0) }
+}
+
+fn idle_clip() -> bitey.content.Clip {
+    record("idle", 3.0, 24, true) { p =>
+        let s = still()
+        s.lift = bitey.Vec3.new(0.0, -0.022 - 0.012 * wave(p, 0.0), 0.0)
+        for leg in 0..4 { place_leg(mut s, leg.to_u32(), Foot {}) }
+        s.turns[NECK] = bitey.Quat.from_rotation_x(0.05 * wave(p, 0.1))
+        s.turns[HEAD] = bitey.Quat.from_euler_yxz(0.12 * wave(p, 0.3), -0.04 * wave(p, 0.1), 0.0)
+        s.turns[EAR_LEFT] = bitey.Quat.from_rotation_z(0.18 * std.f32.max(wave(p * 2.0, 0.2), 0.0))
+        s.turns[EAR_RIGHT] = bitey.Quat.from_rotation_z(-0.18 * std.f32.max(wave(p, 0.7), 0.0))
+        swing_tail(mut s, p, 0.16, -0.05)
+        s
+    }
+}
+
+fn walk_clip() -> bitey.content.Clip {
+    record("walk", 1.0, 32, true) { p =>
+        let s = still()
+        s.lift = bitey.Vec3.new(0.018 * wave(p, 0.0), -0.045 + 0.014 * wave(p * 2.0, 0.0), 0.0)
+        let shifts: [f32; 4] = [0.25, 0.75, 0.0, 0.5]
+        for leg in 0..4 { place_leg(mut s, leg.to_u32(), step_of(p + shifts[leg], 0.62, 0.59, 0.13)) }
+        s.turns[SPINE] = bitey.Quat.from_euler_yxz(0.05 * wave(p, 0.1), 0.0, 0.03 * wave(p, 0.2))
+        s.turns[NECK] = bitey.Quat.from_rotation_x(0.06 + 0.07 * wave(p * 2.0, 0.15))
+        s.turns[HEAD] = bitey.Quat.from_euler_yxz(-0.05 * wave(p, 0.1), -0.05 - 0.06 * wave(p * 2.0, 0.1), 0.0)
+        for ear in [EAR_LEFT, EAR_RIGHT] { s.turns[ear] = bitey.Quat.from_rotation_x(-0.12 + 0.1 * wave(p * 2.0, 0.0)) }
+        swing_tail(mut s, p, 0.22, -0.02)
+        s
+    }
+}
+
+fn run_clip() -> bitey.content.Clip {
+    record("run", 0.5, 24, true) { p =>
+        let s = still()
+        s.lift = bitey.Vec3.new(0.0, -0.09 + 0.05 * wave(p * 2.0, -0.05), 0.0)
+        let shifts: [f32; 4] = [0.0, 0.5, 0.5, 0.0]
+        for leg in 0..4 { place_leg(mut s, leg.to_u32(), step_of(p + shifts[leg], 0.42, 0.84, 0.26)) }
+        s.turns[NECK] = bitey.Quat.from_rotation_x(0.42 + 0.06 * wave(p * 2.0, 0.2))
+        s.turns[HEAD] = bitey.Quat.from_rotation_x(-0.34 - 0.05 * wave(p * 2.0, 0.2))
+        for ear in [EAR_LEFT, EAR_RIGHT] { s.turns[ear] = bitey.Quat.from_rotation_x(-0.7 + 0.15 * wave(p * 2.0, 0.0)) }
+        swing_tail(mut s, p, 0.08, 0.12)
+        s
+    }
+}
+
+fn look_clip() -> bitey.content.Clip {
+    record("look", 2.4, 24, true) { p =>
+        let s = still()
+        let side = std.f32.clamp(1.6 * wave(p, 0.0), -1.0, 1.0)
+        s.turns[NECK] = bitey.Quat.from_euler_yxz(0.4 * side, 0.0, 0.0)
+        s.turns[HEAD] = bitey.Quat.from_euler_yxz(0.55 * side, -0.1, 0.12 * side)
+        for (ear, way) in [(EAR_LEFT, 1.0f32), (EAR_RIGHT, -1.0f32)] {
+            s.turns[ear] = bitey.Quat.from_rotation_z(-0.15 * way + 0.1 * side)
+        }
+        s
+    }
+}
+
+fn hop_clip() -> bitey.content.Clip {
+    record("hop", 0.9, 27, false) { p =>
+        let s = still()
+        let crouch = -0.2 * (bitey.saturate(p / 0.3) * std.f32.PI).sin() - 0.16 * (bitey.saturate((p - 0.75) / 0.25) * std.f32.PI).sin()
+        let air = std.f32.max((bitey.saturate((p - 0.27) / 0.5) * std.f32.PI).sin(), 0.0)
+        s.lift = bitey.Vec3.new(0.0, -0.022 + crouch + 0.62 * air, 0.0)
+        for leg in 0..4 {
+            place_leg(mut s, leg.to_u32(), Foot { y: 0.8 * air, z: if leg < 2 { 0.12 * air } else { -0.16 * air }, tip: 0.6 * air })
+        }
+        s.turns[NECK] = bitey.Quat.from_rotation_x(0.25 * air - crouch * 0.8)
+        for ear in [EAR_LEFT, EAR_RIGHT] { s.turns[ear] = bitey.Quat.from_rotation_x(-0.6 * air) }
+        swing_tail(mut s, p, 0.0, 0.3 * air + crouch * 0.5)
+        s
+    }
+}

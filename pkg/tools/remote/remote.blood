@@ -1,0 +1,290 @@
+namespace bitey.tools
+
+pub struct RemoteOptions {
+    pub port: u16 = 4747
+    pub token: str = ""
+    pub name: str = ""
+    pub origins: Vec<str> = []
+    pub pictures: str = ""
+    pub most_peers: u64 = 8
+}
+priv linear struct Peer {
+    id: u64
+    socket: std.os.Fd
+    heard: bitey.remote.Lines
+    said: std.bytes.Bytes
+    sent: u64
+    known: bool
+    closing: bool
+    ended: bool
+    gone: bool
+    quiet: u64
+    way: PeerWay
+    origin: str
+    served: bool
+}
+pub linear struct Remote {
+    pub desk: Desk
+    pub port: u16
+    pub options: RemoteOptions
+    priv listener: Option<std.os.Fd>
+    priv peers: Vec<Peer>
+    priv next: u64
+}
+
+pub const LONGEST_LINE: u64 = 4_194_304
+priv const READ_AT_ONCE: u64 = 65_536
+priv const READS_A_FRAME: u64 = 16
+priv const MOST_WAITING: u64 = 1024
+priv const MOST_UNREAD: u64 = 134_217_728
+priv const ASK_AGAIN: u64 = 30
+priv const GOODBYE_FRAMES: u64 = 240
+priv const GOODBYE_TRIES: u64 = 512
+
+pub fn Remote.off() -> Remote {
+    Remote { desk: Desk {}, port: 0, options: RemoteOptions {}, listener: .None, peers: Vec.new_linear<Peer>(), next: 1 }
+}
+pub fn Remote.open(options: RemoteOptions) -> Remote needs { std.sys.Net } fails { ListenError } {
+    let listener = listen_locally(options.port, 8)?
+    let Listener { socket, port } = move listener
+    Remote {
+        desk: Desk { name: options.name.clone() }
+        port
+        options: options.clone()
+        listener: .Some(move socket)
+        peers: Vec.new_linear<Peer>()
+        next: 1
+    }
+}
+pub fn Remote.open_from(name: str, options: RemoteOptions = RemoteOptions {}) -> Remote needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let .Some(text) = std.sys.Env.var(name) else { return Remote.off() }
+    let port = std.num.min(std.num.parse_u64(text) ?? 0, 65535).to_u16()
+    let r = Remote.open(RemoteOptions { port, ..options.clone() }) catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        return Remote.off()
+    } }
+    std.sys.Stdio.eprintln("listening on 127.0.0.1:${r.port}")
+    r
+}
+pub fn Remote.is_on(r: Remote) -> bool { r.listener is .Some(_) }
+pub fn Remote.peer_count(r: Remote) -> u64 { r.peers.len_linear() }
+pub fn Remote.close(move r: Remote) needs { std.sys.Net } {
+    r.desk.finish()
+    for i in 0..r.peers.len_linear() { r.peers[i].closing = true }
+    for _ in 0..GOODBYE_TRIES {
+        remote_say(mut r)
+        if r.peers.len_linear() == 0 { break }
+    }
+    let Remote { desk: _, port: _, options: _, listener, peers, next: _ } = move r
+    match move listener {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+    (move peers).drain_with { move p => peer_close(move p) }
+}
+priv fn peer_close(move p: Peer) needs { std.sys.Net } {
+    let Peer {
+        id: _
+        socket
+        heard: _
+        said: _
+        sent: _
+        known: _
+        closing: _
+        ended: _
+        gone: _
+        quiet: _
+        way: _
+        origin: _
+        served: _
+    } = move p
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn Remote.poll(mut r: Remote) needs { std.sys.Net } {
+    if !r.is_on() { return }
+    remote_say(mut r)
+    remote_accept(mut r)
+    for i in 0..r.peers.len_linear() { peer_hear(mut r.peers[i], mut r.desk, r.options) }
+    remote_say(mut r)
+}
+pub fn Remote.steer(mut r: Remote, mut e: bitey.engine.World, mut events: Vec<bitey.Event>) {
+    if r.desk.holder() is .Some(peer) {
+        let here = false
+        for i in 0..r.peers.len_linear() { if r.peers[i].id == peer { here = true } }
+        if !here && !r.desk.wants_picture() { r.desk.abandon(mut e, mut events) }
+    }
+    r.desk.steer(mut e, mut events)
+}
+pub fn Remote.trade(mut r: Remote, mut desk: Desk) { std.mem.swap(mut r.desk, mut desk) }
+
+priv fn remote_accept(mut r: Remote) needs { std.sys.Net } {
+    for _ in 0u64..4 {
+        let socket = match r.listener {
+            .Some(listener) => std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => return }
+            .None => return
+        }
+        if r.peers.len_linear() >= r.options.most_peers {
+            std.sys.Net.send(socket, "{\"id\":null,\"ok\":false,\"error\":\"too many connections\"}\n") catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Net.close_quiet(move socket)
+                    continue
+                }
+            }
+            std.sys.Net.close_quiet(move socket)
+            continue
+        }
+        r.peers.push_linear(
+            Peer {
+                id: r.next
+                socket: move socket
+                heard: bitey.remote.Lines.new()
+                said: std.bytes.Bytes.new()
+                sent: 0
+                known: r.options.token.len() == 0
+                closing: false
+                ended: false
+                gone: false
+                quiet: 0
+                way: .Lines
+                origin: ""
+                served: false
+            },
+        )
+        r.next += 1
+    }
+}
+
+priv fn peer_hear(mut p: Peer, mut d: Desk, options: RemoteOptions) needs { std.sys.Net } {
+    if p.closing || p.ended || p.gone { return }
+    for _ in 0..READS_A_FRAME {
+        if d.waiting() >= MOST_WAITING { return }
+        let count = std.sys.Net.recv_upto(p.socket, mut p.heard.bytes, READ_AT_ONCE) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => return
+            std.sys.IoError { .. } => {
+                p.gone = true
+                return
+            }
+        }
+        if count == 0 {
+            p.ended = true
+            p.heard.bytes.push_byte('\n')
+        }
+        if p.served {
+            p.heard.clear()
+        } else if web_starts(p.heard.bytes) {
+            peer_web(mut p, mut d, options)
+        } else {
+            peer_lines(mut p, mut d, options.token)
+        }
+        if p.closing || p.ended { return }
+    }
+}
+priv fn peer_lines(mut p: Peer, mut d: Desk, token: str) {
+    while !p.closing {
+        let .Some((from, to)) = p.heard.next() else { break }
+        peer_line(mut p, mut d, token, from, to)
+    }
+    if p.closing {
+        p.heard.clear()
+        return
+    }
+    if p.heard.unfinished() > LONGEST_LINE {
+        d.refuse(p.id, "null", "the line is longer than $LONGEST_LINE bytes")
+        p.closing = true
+        p.heard.clear()
+    }
+}
+priv fn peer_line(mut p: Peer, mut d: Desk, token: str, from: u64, to: u64) {
+    let at = from
+    while at < to && peer_blank(p.heard.bytes.byte(at)) { at += 1 }
+    if at == to { return }
+    if p.heard.bytes.byte(at) != '{' {
+        d.refuse(p.id, "null", "every line is a JSON object")
+        p.closing = true
+        return
+    }
+    if !p.known {
+        let heard = bitey.remote.Request.parse(p.heard.bytes.view_range(at, to))
+        if heard.request is .Ok(.Hello { token: given }) && peer_same(given, token) {
+            p.known = true
+        } else {
+            d.refuse(p.id, heard.id, "the first request is `hello` with the right `token`")
+            p.closing = true
+            return
+        }
+    }
+    d.ask(p.id, p.heard.bytes.view_range(at, to))
+}
+priv fn peer_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+priv fn peer_same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let off: u8 = 0
+    for i in 0..a.len() { off |= a.byte(i) ^ b.byte(i) }
+    off == 0
+}
+
+priv fn remote_say(mut r: Remote) needs { std.sys.Net } {
+    let replies = std.mem.take(mut r.desk.replies)
+    for reply in replies {
+        for i in 0..r.peers.len_linear() {
+            if r.peers[i].id != reply.peer { continue }
+            if r.peers[i].said.len() - r.peers[i].sent + reply.text.len() > MOST_UNREAD {
+                r.peers[i].gone = true
+            } else {
+                peer_reply(mut r.peers[i], reply.text)
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < r.peers.len_linear() {
+        if r.peers[i].ended
+            && r.peers[i].way is .Lines
+            && r.peers[i].said.len() == 0
+            && r.desk.holder() == Option<u64>.Some(r.peers[i].id) {
+            r.peers[i].quiet += 1
+            if r.peers[i].quiet % ASK_AGAIN == 0 { r.peers[i].said.push_byte(' ') }
+        }
+        peer_say(mut r.peers[i])
+        if r.peers[i].ended && r.peers[i].said.len() == 0 && !r.desk.owes(r.peers[i].id) && !r.desk.watches(r.peers[i].id) {
+            r.peers[i].gone = true
+        }
+        if !r.peers[i].gone {
+            i += 1
+            continue
+        }
+        match move r.peers.try_remove(i) {
+            .Some(p) => {
+                r.desk.forget(p.id)
+                peer_close(move p)
+            }
+            .None => {}
+        }
+    }
+}
+priv fn peer_say(mut p: Peer) needs { std.sys.Net } {
+    while !p.gone && p.sent < p.said.len() {
+        let count = std.sys.Net.send_from(p.socket, p.said, p.sent) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => 0
+            std.sys.IoError { .. } => {
+                p.gone = true
+                0
+            }
+        }
+        if count == 0 { break }
+        p.sent += count
+    }
+    if p.sent >= p.said.len() {
+        p.said.clear()
+        p.sent = 0
+        if p.closing && !p.gone {
+            if p.quiet == 0 { std.sys.Net.shutdown_write(p.socket) catch { std.sys.IoError { .. } => p.gone = true } }
+            p.quiet += 1
+            p.heard.clear()
+            let left = std.sys.Net.recv_upto(p.socket, mut p.heard.bytes, READ_AT_ONCE) catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { 1 } else { 0 }
+            }
+            if left == 0 || p.quiet > GOODBYE_FRAMES { p.gone = true }
+        }
+    }
+}

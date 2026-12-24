@@ -1,0 +1,125 @@
+namespace bitey.host
+
+@derive(Copy, std.Eq, std.Show) pub enum GpuKind { Own, Shared, Software, Unknown }
+@derive(Copy, std.Eq, std.Show) pub enum GpuBackend { Best, Vulkan, Dx12, Metal }
+
+pub struct GpuInfo { pub name: str, pub maker: u32, pub driver: str, pub backend: GpuBackend, pub kind: GpuKind }
+
+pub struct GpuChoice { pub name: str = "", pub backend: GpuBackend = .Best, pub low_power: bool = false }
+
+pub fn GpuBackend.name(b: GpuBackend) -> str {
+    match b {
+        .Best => ""
+        .Vulkan => "vulkan"
+        .Dx12 => "dx12"
+        .Metal => "metal"
+    }
+}
+
+priv fn hint_put(name: std.ffi.CStr, value: str) needs { sdl.Api } {
+    provide { std.mem.Arena } {
+        let word = std.ffi.CStr.from_str(value) catch { std.Malformed { .. } => return }
+        let _ = sdl.Api.set_hint(name, word)
+    }
+}
+
+pub fn choose_gpu(choice: GpuChoice) needs { sdl.Api } {
+    hint_put(c"BITEY_GPU_NAME", choice.name)
+    hint_put(c"BITEY_GPU_BACKEND", choice.backend.name())
+    hint_put(c"BITEY_GPU_POWER", if choice.low_power { "low" } else { "high" })
+}
+
+priv fn hint_text(name: std.ffi.CStr) -> str needs { sdl.Api } {
+    let .Some(word) = sdl.Api.get_hint(name) else { return "" }
+    word.to_str() ?? ""
+}
+
+priv fn gpu_wished(o: GpuOptions) -> GpuOptions needs { sdl.Api } {
+    let power = hint_text(c"BITEY_GPU_POWER")
+    GpuOptions { level: wanted_level() ?? o.level, low_power: if power.is_empty() { o.low_power } else { power == "low" }, ..o }
+}
+
+priv fn gpu_backends() -> webgpu.InstanceBackend needs { sdl.Api } {
+    let both = webgpu.InstanceBackend.Vulkan.bits | webgpu.InstanceBackend.DX12.bits
+    let there = match bitey.host.system() {
+        .Windows => both
+        .MacOs | .Ios => webgpu.InstanceBackend.Metal.bits
+        _ => webgpu.InstanceBackend.Vulkan.bits
+    }
+    let wished = match hint_text(c"BITEY_GPU_BACKEND") {
+        "vulkan" => webgpu.InstanceBackend.Vulkan.bits
+        "dx12" => webgpu.InstanceBackend.DX12.bits
+        "metal" => webgpu.InstanceBackend.Metal.bits
+        _ => there
+    }
+    webgpu.InstanceBackend { bits: if there & wished != 0 { there & wished } else { there } }
+}
+
+priv fn gpu_info(adapter: webgpu.Adapter) -> GpuInfo needs { webgpu.Live } {
+    let info = webgpu.AdapterInfo {}
+    let _ = webgpu.Api.adapter_get_info(adapter, mut info)
+    let out = GpuInfo {
+        name: info.device.to_text()
+        maker: info.vendor_id
+        driver: info.description.to_text()
+        backend: if info.backend_type == webgpu.BackendType.D3D12 { .Dx12 } else if info.backend_type == webgpu.BackendType.Metal { .Metal } else {
+            .Vulkan
+        }
+        kind: if info.adapter_type == webgpu.AdapterType.DiscreteGPU { .Own } else if info.adapter_type == webgpu.AdapterType.IntegratedGPU { .Shared } else if info.adapter_type == webgpu.AdapterType.CPU { .Software } else {
+            .Unknown
+        }
+    }
+    webgpu.Api.adapter_info_free_members(move info)
+    out
+}
+
+priv fn gpu_adapters(instance: webgpu.Instance) -> Vec<webgpu.Adapter> needs { webgpu.Live, sdl.Api } {
+    let all: [u64; 16] = [0; 16]
+    let n = std.num.min(
+        webgpu.Api.instance_enumerate_adapters(
+            instance,
+            .Some(webgpu.InstanceEnumerateAdapterOptions { backends: gpu_backends() }),
+            mut all,
+        ).to_u64(),
+        16,
+    )
+    [webgpu.Adapter.from_raw(all[i]) for i in 0..n]
+}
+
+pub fn gpus() -> Vec<GpuInfo> needs { webgpu.Live, sdl.Api } fails { webgpu.Error } {
+    let s = bitey.host.c.Scratch.new(1024)
+    defer bitey.host.c.Scratch.drop(move s)
+    let instance = gpu_instance(mut s)?
+    let out: Vec<GpuInfo> = []
+    for a in gpu_adapters(instance) {
+        out.push(gpu_info(a))
+        webgpu.Api.adapter_release(a)
+    }
+    webgpu.Api.instance_release(instance)
+    out
+}
+
+priv fn gpu_shows(adapter: webgpu.Adapter, surface: webgpu.Surface) -> bool needs { webgpu.Live } {
+    if surface.is_null() { return true }
+    let caps = webgpu.SurfaceCapabilities {}
+    let _ = webgpu.Api.surface_get_capabilities(surface, adapter, mut caps)
+    let any = caps.format_count > 0
+    webgpu.Api.surface_capabilities_free_members(move caps)
+    any
+}
+
+priv fn gpu_pick(
+    instance: webgpu.Instance,
+    name: str,
+    software: bool,
+    surface: webgpu.Surface,
+) -> Option<webgpu.Adapter> needs { webgpu.Live, sdl.Api } {
+    let wanted = std.text.lower(name)
+    let chosen: Option<webgpu.Adapter> = .None
+    for adapter in gpu_adapters(instance) {
+        let info = gpu_info(adapter)
+        let fits = if software { info.kind == .Software } else { std.text.lower(info.name).contains(wanted) }
+        if chosen.is_none() && fits && gpu_shows(adapter, surface) { chosen = .Some(adapter) } else { webgpu.Api.adapter_release(adapter) }
+    }
+    chosen
+}

@@ -1,0 +1,460 @@
+namespace bitey.render
+
+
+pub fn bake(
+    mut r: Renderer,
+    engine: bitey.engine.World,
+    mut scene: World,
+    mut assets: bitey.content.World,
+    options: BakeOptions,
+) -> BakeBook needs { bitey.gpu.Gpu } fails { Bake.Error } {
+    let b = Bake.start(mut r, engine, mut scene, mut assets, options)?
+    while b.step(mut r) {}
+    b.finish(mut scene, mut assets)
+}
+
+pub fn Bake.progress(b: Bake) -> f32 {
+    let all: f64 = 0.0
+    let done: f64 = 0.0
+    for k in 0..b.sheets.len() {
+        let one = b.sheets[k].count.to_f64()
+        all += one
+        if k < b.at { done += one }
+        if k == b.at {
+            done += one * (
+                (b.sample.to_f64() + b.point.to_f64() / std.f64.max(one, 1.0) * b.batch(k).to_f64()) / b.options.samples.to_f64()
+            )
+        }
+    }
+    if all <= 0.0 { 1.0 } else { (done / all).to_f32() }
+}
+
+priv fn bake_blocks(scene: World, assets: bitey.content.World, i: u64) -> bool {
+    let .Some(item) = scene.meshes.get(i) else { return false }
+    if scene.bakings.get(i) is .Some(k) { if !k.blocks { return false } }
+    if scene.visibility.get(i) is .Some(v) { if !v.shadows { return false } }
+    if scene.skinned.has(i) || !assets.meshes.has(item.mesh) { return false }
+    if assets.materials.get(item.material) is .Some(m) {
+        if !(m.surface is .Opaque) && !(m.surface is .Mask) { return false }
+        if m.transmission > 0.0 { return false }
+    }
+    true
+}
+
+priv fn bake_wants_map(scene: World, assets: bitey.content.World, i: u64, options: BakeOptions) -> bool {
+    let .Some(item) = scene.meshes.get(i) else { return false }
+    if scene.bakings.get(i) is .Some(k) { if !k.map { return false } } else if options.only_marked { return false }
+    if scene.skinned.has(i) || !assets.meshes.has(item.mesh) { return false }
+    if item.baked.is_some() && !options.replace { return false }
+    if assets.materials.get(item.material) is .Some(m) { if m.unlit { return false } }
+    true
+}
+
+priv fn bake_unwrap(mut b: Bake, engine: bitey.engine.World, scene: World, mut assets: bitey.content.World, mapped: Vec<u64>) {
+    let options = b.options
+    let wanted: Map<u32, f32> = Map.new()
+    for i in mapped {
+        let .Some(item) = scene.meshes.get(i) else { continue }
+        let handle = item.mesh
+        let there = if assets.meshes.get(handle) is .Some(mesh) { mesh.has_second_uv() } else { true }
+        if there { continue }
+        let density = options.density * (
+            if scene.bakings.get(i) is .Some(k) { k.density } else { 1.0 }
+        ) * shown_at(engine, i, 1.0).max_scale()
+        let old = wanted.lookup(handle.index) ?? 0.0
+        if density > old { wanted.insert(handle.index, density) }
+    }
+    for index in wanted.keys_view() {
+        let handle = assets.meshes.handle_at(index.to_u64())
+        let texels = wanted.lookup(index) ?? 8.0
+        let most = std.num.max(options.side, 64) - options.gutter * 2 - 2
+        let _ = assets.meshes.edit(handle) { mesh => mesh.unwrap(bitey.content.Unwrap { texels, gutter: options.gutter, most }) }
+        b.meshes.push(BakedMesh { mesh: index, texels, gutter: options.gutter, most })
+    }
+}
+
+priv const BAKE_STORAGE: u32 = 10
+
+@derive(Copy, bitey.gpu.Row) pub struct BakeLightWords {
+    pub at: bitey.Vec3
+    pub range: f32
+    pub color: bitey.Vec3
+    pub kind: u32
+    pub direction: bitey.Vec3
+    pub cone_scale: f32
+    pub right: bitey.Vec3
+    pub cone_offset: f32
+    pub up: bitey.Vec3
+    pub size: f32
+    pub baked: bool
+    pub picture: u32
+    pub lens: f32
+    pub layers: u32
+}
+
+priv fn bake_light_words(row: LightRow, picture: u32) -> BakeLightWords {
+    let l = row.light
+    let facts = light_facts(l)
+    let strength = facts.strength
+    let (right, up) = (row.now.right(), row.now.up())
+    if l.is_rect() && l.shape is .Rect { width, height } {
+        strength *= (width * height).abs()
+        right = right.scaled(width.abs())
+        up = up.scaled(height.abs())
+    } else if l.kind is .Directional {
+        right = right.scaled(1.0 / std.num.max(row.now.x.length(), 0.0001))
+        up = up.scaled(1.0 / std.num.max(row.now.y.length(), 0.0001))
+    }
+    BakeLightWords {
+        at: row.at
+        range: l.range
+        color: bitey.Vec3 { x: l.color.r * strength, y: l.color.g * strength, z: l.color.b * strength }
+        kind: light_kind_word(l) & 3
+        direction: row.direction
+        cone_scale: facts.cone_scale
+        right
+        cone_offset: facts.cone_offset
+        up
+        size: facts.size
+        baked: l.baked
+        picture
+        lens: facts.lens
+        layers: l.layers
+    }
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct BakeJobRow {
+    pub first: u32
+    pub count: u32
+    pub samples: u32
+    pub start: u32
+    pub bounces: u32
+    pub lights: u32
+    pub sky: bool
+    pub brightest: f32
+    pub ambient: bitey.Vec3
+    pub strength: f32
+    pub turn: bitey.Quat
+    pub spare: f32 = 0.0
+    pub seed: u32
+    pub box_turn: bitey.Quat
+}
+
+pub fn Bake.start(
+    mut r: Renderer,
+    engine: bitey.engine.World,
+    mut scene: World,
+    mut assets: bitey.content.World,
+    options: BakeOptions,
+) -> Bake needs { bitey.gpu.Gpu } fails { Bake.Error } {
+    if r.core.limits.storage_buffers < BAKE_STORAGE {
+        fail .TooFewBuffers { needed: BAKE_STORAGE, allowed: r.core.limits.storage_buffers }
+    }
+    let b = Bake { options }
+    let mapped: Vec<u64> = []
+    if options.maps {
+        for i in scene.meshes.rows().with(engine.globals) { if bake_wants_map(scene, assets, i, options) { mapped.push(i) } }
+    }
+    bake_unwrap(mut b, engine, scene, mut assets, mapped)
+    let target = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "bake target"
+            width: 16
+            height: 16
+            format: r.core.format
+            usage: bitey.gpu.TextureUsage { sampled: true, target: true, copied: true }
+        },
+    )
+    r.draw_to(
+        bitey.gpu.Surface { texture: target, format: r.core.format, width: 16, height: 16, ready: true },
+        engine,
+        scene,
+        assets,
+        Overlay {},
+    )
+    target.release()
+    bake_plant(mut b, r.core, r.frame, scene, assets)
+    if mapped.len() > 0 { bake_lay_maps(mut b, engine, scene, assets, mapped, r.frame) }
+    if options.volumes {
+        for i in scene.volumes.rows().with(engine.globals) {
+            let .Some(v) = scene.volumes.get(i) else { continue }
+            if v.image.is_none() || options.replace { bake_lay_volume(mut b, i, v, shown_at(engine, i, 1.0)) }
+        }
+    }
+    if options.probes {
+        for i in scene.probes.rows().with(engine.globals) {
+            let .Some(p) = scene.probes.get(i) else { continue }
+            if p.image.is_none() || options.replace { bake_lay_probe(mut b, i, p, shown_at(engine, i, 1.0)) }
+        }
+    }
+    let words: Vec<u32> = []
+    for row in r.frame.lights {
+        if !(row.light.intensity > 0.0) { continue }
+        let picture = if row.light.image.is_none() { 0u32 } else { r.core.texture_slot_or(row.light.image, WHITE_SLOT) }
+        bitey.gpu.Row.push_words(bake_light_words(row, picture), mut words)
+    }
+    b.lights = (words.len() / bitey.gpu.stride_words<BakeLightWords>()).to_u32()
+    if words.is_empty() { for _ in 0..bitey.gpu.stride_words<BakeLightWords>() { words.push(0) } }
+    let _ = b.light_rows.write(0, words)
+    if r.core.cameras == 0 {
+        b.release()
+        fail .NoCamera
+    }
+    let look = r.core.look(0)
+    b.ambient = look.ambient
+    b.strength = look.environment.strength
+    b.turn = look.environment.turn.inverse()
+    b
+}
+
+priv fn bake_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Storage { writable: false }
+        bitey.gpu.Slot.Uniform
+        bitey.gpu.Slot.Storage { writable: false }
+        bitey.gpu.Slot.Storage { writable: true }
+        bitey.gpu.Slot.Storage { writable: false }
+        bitey.gpu.Slot.FLOAT
+        bitey.gpu.Slot.SAMPLER
+    ]
+}
+
+priv fn Bake.batch(b: Bake, sheet: u64) -> u32 {
+    let left = b.options.samples - std.num.min(b.sample, b.options.samples)
+    std.num.max(
+        std.num.min(
+            std.num.min(b.options.paths_per_step / std.num.max(std.num.min(b.sheets[sheet].count, b.options.paths_per_step / 4), 1), 32),
+            left,
+        ),
+        1,
+    )
+}
+
+priv fn bake_sky(r: Renderer) -> Option<bitey.gpu.TextureId> {
+    if r.environment.of_view.is_empty() { return .None }
+    let k = r.environment.of_view[0]
+    if r.environment.all[k].built.is_none() { return .None }
+    .Some(r.environment.all[k].source)
+}
+
+priv fn Bake.open_sheet(mut b: Bake) needs { bitey.gpu.Gpu } {
+    let work = b.sheets[b.at].work
+    let _ = b.points.replace(b.sheets[b.at].points)
+    let size = b.sheets[b.at].count.to_u64() * work.stride().to_u64() * 4
+    let _ = b.sums.reserve(size)
+    bitey.gpu.Gpu.submit([bitey.gpu.Command.ClearBuffer { id: b.sums.id, offset: 0, size: size * 4 }])
+    b.open = true
+    b.sample = 0
+    b.point = 0
+}
+
+priv fn Bake.job_words(b: Bake, part: u32, samples: u32, sky: bool) -> Vec<u32> {
+    let job = BakeJobRow {
+        first: b.point
+        count: part
+        samples
+        start: b.sample
+        bounces: b.options.bounces
+        lights: b.lights
+        sky
+        brightest: b.options.brightest
+        ambient: bitey.Vec3 { x: b.ambient.r, y: b.ambient.g, z: b.ambient.b }
+        strength: b.strength
+        turn: b.turn
+        seed: b.options.seed
+        box_turn: b.sheets[b.at].turn
+    }
+    bitey.gpu.words_of(job)
+}
+
+priv fn Bake.send(b: Bake, mut r: Renderer, sky: Option<bitey.gpu.TextureId>, part: u32) needs { bitey.gpu.Gpu } {
+    let work = b.sheets[b.at].work
+    let entry = match work { .Map => "bake_map", .Volume => "bake_volume", .Probe => "bake_probe" }
+    let pipeline = r.core.compute(
+        "bitey::bake",
+        [],
+        move bitey.gpu.ComputeDesc { label: "bake", entry: entry.clone(), groups: [r.core.slots(), bake_slots()] },
+    )
+    let bindings: Vec<bitey.gpu.Binding> = [
+        b.tree.binding()
+        bitey.gpu.Binding.buffer(b.job.id, bitey.gpu.stride_bytes<BakeJobRow>())
+        b.points.binding()
+        b.sums.binding()
+        b.light_rows.binding()
+        bitey.gpu.Binding.texture(sky ?? r.core.black)
+        bitey.gpu.Binding.sampler(r.core.repeat)
+    ]
+    let group = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc { label: "bake", slots: bake_slots(), bindings: move bindings })
+    let out: Vec<bitey.gpu.Command> = [
+        bitey.gpu.Command.BeginCompute { label: "bake" }
+        bitey.gpu.Command.SetPipeline { id: pipeline }
+        r.core.set_group(0, r.core.group(0))
+        bitey.gpu.Command.SetGroup { index: 1, id: group }
+        bitey.gpu.Command.Dispatch { x: (part + 63) / 64, y: 1, z: 1 }
+        bitey.gpu.Command.EndCompute
+    ]
+    bitey.gpu.Gpu.submit(out)
+    group.release()
+}
+
+pub fn Bake.step(mut b: Bake, mut r: Renderer) -> bool needs { bitey.gpu.Gpu } {
+    while b.at < b.sheets.len() && b.sheets[b.at].count == 0 { b.at += 1 }
+    if b.at >= b.sheets.len() || r.core.cameras == 0 { return false }
+    let sky = bake_sky(r)
+    let count = b.sheets[b.at].count
+    if !b.open { b.open_sheet() }
+    let samples = b.batch(b.at)
+    let part = std.num.min(
+        count - b.point,
+        std.num.max(bitey.gpu.round_up((b.options.paths_per_step / samples).to_u64(), 64).to_u32(), 64),
+    )
+    part = std.num.min(part, 64 * 65535)
+    let words = b.job_words(part, samples, sky.is_some())
+    let _ = b.job.write(0, words)
+    b.send(mut r, sky, part)
+    b.steps += 1
+    if b.steps % 8 == 0 { let _ = bitey.gpu.Gpu.read_buffer(b.sums.id, 0, 4) }
+    b.point += part
+    if b.point < count { return true }
+    b.point = 0
+    b.sample += samples
+    if b.sample < b.options.samples { return true }
+    b.close(mut r)
+    b.open = false
+    b.sample = 0
+    b.at += 1
+    b.at < b.sheets.len()
+}
+
+priv fn bake_finish_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform
+        bitey.gpu.Slot.Storage { writable: false }
+        bitey.gpu.Slot.Storage { writable: false }
+        bitey.gpu.Slot.Storage { writable: false }
+        bitey.gpu.Slot.Storage { writable: false }
+        bitey.gpu.Slot.Storage { writable: true }
+        bitey.gpu.Slot.Storage { writable: true }
+    ]
+}
+
+priv fn finish_jobs(work: BakeWork, passes: u64, count: u32, width: u32, height: u32, deep: u32, edge: f32) -> Vec<u32> {
+    let job_words: Vec<u32> = []
+    for k in 0..passes {
+        let line = work is .Probe || (work is .Map && k == 0)
+        job_words.push(if line { count } else { width })
+        job_words.push(height)
+        job_words.push(deep)
+        job_words.push(if k > 0 { 1u32 << (k - 1).to_u32() } else { 1 })
+        job_words.push(if work is .Map { 4 } else { 3 })
+        job_words.push(edge.to_bits())
+        for _ in 6u64..64 { job_words.push(0) }
+    }
+    job_words
+}
+
+priv fn finish_entry(work: BakeWork, k: u64, passes: u64) -> str {
+    match work {
+        .Map => if k == 0 { "finish_mean" } else if k + 1 == passes { "finish_map" } else { "finish_smooth" }
+        .Volume => "finish_volume"
+        .Probe => "finish_probe"
+    }
+}
+
+priv fn finish_groups(work: BakeWork, k: u64, count: u32, width: u32, height: u32, deep: u32) -> (u32, u32, u32) {
+    match work {
+        .Map => if k == 0 { ((count + 63) / 64, 1u32, 1u32) } else { ((width + 7) / 8, (height + 7) / 8, 1u32) }
+        .Volume => ((width + 3) / 4, (height + 3) / 4, (deep + 3) / 4)
+        .Probe => ((count + 63) / 64, 1u32, 1u32)
+    }
+}
+
+priv fn Bake.close(mut b: Bake, mut r: Renderer) needs { bitey.gpu.Gpu } {
+    let work = b.sheets[b.at].work
+    let count = b.sheets[b.at].count.to_u64()
+    let (width, height, deep) = (b.sheets[b.at].width, b.sheets[b.at].height, b.sheets[b.at].deep)
+    let layers: u32 = if work is .Volume { deep * 6 } else { 1 }
+    let texels = width.to_u64() * height.to_u64() * layers.to_u64()
+    let storage = bitey.gpu.BufferUsage.STORAGE
+    let cells = bitey.gpu.Pool.new("bake cells", storage)
+    if b.sheets[b.at].cells.is_empty() { let _ = cells.reserve(4) } else { let _ = cells.replace(b.sheets[b.at].cells) }
+    let first = bitey.gpu.Pool.new("bake light", storage)
+    let second = bitey.gpu.Pool.new("bake light", storage)
+    let _ = first.reserve(if work is .Map { count * 4 } else { 4 })
+    let _ = second.reserve(if work is .Map { count * 4 } else { 4 })
+    let words = bitey.gpu.Pool.new("bake words", storage)
+    let _ = words.reserve(texels * 2)
+    let passes: u64 = if work is .Map { 2 + b.options.smooth_steps.to_u64() } else { 1 }
+    let jobs = bitey.gpu.Pool.new("bake finish", bitey.gpu.BufferUsage.UNIFORM)
+    let job_words = finish_jobs(work, passes, count.to_u32(), width, height, deep, b.options.edge)
+    let _ = jobs.write(0, job_words)
+    let out: Vec<bitey.gpu.Command> = [bitey.gpu.Command.BeginCompute { label: "bake finish" }]
+    let groups: Vec<bitey.gpu.GroupId> = []
+    for k in 0..passes {
+        let even = k % 2 == 0
+        let bindings: Vec<bitey.gpu.Binding> = [
+            jobs.row(k, 256, 32)
+            b.points.binding()
+            cells.binding()
+            b.sums.binding()
+            if even { second.binding() } else { first.binding() }
+            if even { first.binding() } else { second.binding() }
+            words.binding()
+        ]
+        let group = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc { label: "bake finish", slots: bake_finish_slots(), bindings: move bindings },
+        )
+        groups.push(group)
+        let entry = finish_entry(work, k, passes)
+        let pipeline = r.core.kernel("bitey::bake_finish", entry, bake_finish_slots(), [])
+        let (x, y, z) = finish_groups(work, k, count.to_u32(), width, height, deep)
+        effect_dispatch(mut out, pipeline, group, x, y, z)
+    }
+    out.push(.EndCompute)
+    bitey.gpu.Gpu.submit(out)
+    bitey.gpu.release_groups(mut groups)
+    let bytes = bitey.gpu.Gpu.read_buffer(words.id, 0, texels * 8)
+    let image = bitey.content.Image { width, height, layers, format: .Rgba16Float, wrap: .Clamp, bytes: move bytes }
+    if work is .Probe { image.wrap = .Repeat }
+    b.sheets[b.at].image = .Some(move image)
+    b.sheets[b.at].points.clear()
+    b.sheets[b.at].cells.clear()
+    cells.release()
+    first.release()
+    second.release()
+    words.release()
+    jobs.release()
+}
+
+pub fn Bake.finish(mut b: Bake, mut scene: World, mut assets: bitey.content.World) -> BakeBook needs { bitey.gpu.Gpu } {
+    let book = BakeBook { plan: BakePlan { meshes: b.meshes.clone(), places: b.places.clone() } }
+    for one in mut b.sheets {
+        let made = std.mem.take(mut one.image)
+        let file: Option<u32> = .None
+        if made is .Some(image) {
+            if image.is_valid() {
+                file = .Some(book.images.len().to_u32())
+                book.images.push(assets.images.add(image.clone()))
+            }
+        }
+        match one.work {
+            .Map => book.plan.maps.push(file)
+            .Volume => book.plan.volumes.push(BakedFile { entity: one.entity, file })
+            .Probe => book.plan.probes.push(BakedFile { entity: one.entity, file })
+        }
+    }
+    book.plan.files = book.images.len().to_u32()
+    book.apply(mut scene, mut assets)
+    b.release()
+    book
+}
+
+pub fn Bake.release(mut b: Bake) needs { bitey.gpu.Gpu } {
+    b.tree.release()
+    b.light_rows.release()
+    b.job.release()
+    b.points.release()
+    b.sums.release()
+    b.sheets.clear()
+    b.places.clear()
+}

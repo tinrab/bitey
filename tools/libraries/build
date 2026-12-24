@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ $# -ne 2 ]; then
+	echo "usage: build RUST_TARGET OUT_FOLDER, such as build x86_64-pc-windows-msvc build/libraries/windows-x64" >&2
+	exit 2
+fi
+source "$(dirname "$0")/../shared"
+version=$(cat "$tools/libraries/wgpu.txt")
+major=${version%%.*}
+target=$1
+mkdir -p "$2"
+out=$(cd "$2" && pwd)
+read -ra cargo <<<"${CARGO:-cargo}"
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+
+git -c advice.detachedHead=false clone -q --depth 1 --branch "v$version" --recurse-submodules --shallow-submodules https://github.com/gfx-rs/wgpu-native "$work/source"
+cd "$work/source"
+mkdir -p .cargo
+"${cargo[@]}" vendor --locked --versioned-dirs vendor >"$work/vendored.toml"
+cat "$work/vendored.toml" >>.cargo/config.toml
+
+patched=(vendor/wgpu-core-"$major".* vendor/wgpu-hal-"$major".*)
+if [ ${#patched[@]} -ne 2 ] || [ ! -d "${patched[0]}" ] || [ ! -d "${patched[1]}" ]; then
+	echo "expected one wgpu-core $major and one wgpu-hal $major and found ${patched[*]}" >&2
+	exit 1
+fi
+bash "$tools/wgpu/patch" . "${patched[@]}"
+for crate in "${patched[@]}"; do
+	sum=$crate/.cargo-checksum.json
+	sed 's/"files":{[^}]*}/"files":{}/' "$sum" >"$work/sum.json"
+	cat "$work/sum.json" >"$sum"
+done
+
+"${cargo[@]}" build --release --locked --target "$target"
+built=target/$target/release
+found=
+for file in "$built"/libwgpu_native.{so,dylib,a} "$built"/wgpu_native.{dll,dll.lib,lib}; do
+	if [ -e "$file" ]; then
+		cp "$file" "$out/"
+		found=1
+	fi
+done
+if [ -z "$found" ]; then
+	echo "the build left no library in $built" >&2
+	exit 1
+fi
+cp ffi/webgpu-headers/webgpu.h ffi/wgpu.h ffi/wgpu_bitey.h "$out/"

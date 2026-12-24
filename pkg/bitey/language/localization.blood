@@ -1,0 +1,247 @@
+namespace bitey
+
+pub struct Phrase { pub text: str = "", pub forms: Vec<(Plural, str)> = [] }
+pub struct Phrases { pub language: str, pub name: str = "", priv by_key: Map<str, Phrase> = Map.new() }
+pub struct Localization {
+    pub reference: str = "en"
+    pub chosen: str = "en"
+    priv tables: Vec<Phrases> = []
+    priv chain: Vec<u64> = []
+    priv wanted: Vec<str> = []
+}
+impl std.Default for Localization { fn default() -> Localization { bitey.Localization.new("en") } }
+
+pub fn Localization.new(reference: str) -> Localization {
+    Localization { reference: reference.clone(), chosen: reference.clone(), wanted: [reference.clone()] }
+}
+
+pub fn Localization.add(mut l: Localization, language: str, text: str, path: str) fails { FileError } {
+    let parsed = try std.json.Value.parse(text)
+    if parsed is .Err(bad) { fail bitey.malformed(path, text, bad) }
+    let root = (move parsed).unwrap_or(.Null)
+    if !root.is_object() {
+        fail FileError.Malformed { path: path.clone(), line: 1, column: 1, reason: "a language is an object of phrases" }
+    }
+    let at = l.table_of(language)
+    let slot = if at is .Some(i) {
+        i
+    } else {
+        l.tables.push(Phrases { language: language.clone() })
+        l.tables.len() - 1
+    }
+    read_phrases(mut l.tables[slot], "", root, path)?
+    let _ = l.pick()
+}
+priv fn read_phrases(mut into: Phrases, prefix: str, from: std.json.Value, path: str) fails { FileError } {
+    let .Object { keys, values } = from else { return }
+    for i in 0..keys.len() {
+        let key = if prefix.len() == 0 { keys[i].clone() } else { "$prefix.${keys[i]}" }
+        if values[i].as_str() is .Some(text) {
+            if key == "language.name" { into.name = text.clone() }
+            into.by_key.insert(key, Phrase { text: text.clone() })
+        } else if values[i].is_object() {
+            if read_forms(values[i]) is .Some(phrase) {
+                into.by_key.insert(key, phrase.clone())
+            } else {
+                read_phrases(mut into, key, values[i], path)?
+            }
+        } else { fail FileError.Malformed { path: path.clone(), line: 1, column: 1, reason: "`$key` is neither text nor an object" } }
+    }
+}
+priv fn read_forms(from: std.json.Value) -> Option<Phrase> {
+    let .Object { keys, values } = from else { return .None }
+    let phrase = Phrase {}
+    for i in 0..keys.len() {
+        let .Some(plural) = Plural.from_name(keys[i]) else { return .None }
+        let .Some(text) = values[i].as_str() else { return .None }
+        if plural == Plural.Other { phrase.text = text.clone() } else { phrase.forms.push((plural, text.clone())) }
+    }
+    if from.get_view("other") is .Some(_) { .Some(move phrase) } else { .None }
+}
+
+priv fn Localization.table_of(l: Localization, language: str) -> Option<u64> {
+    for i in 0..l.tables.len() { if l.tables[i].language == language { return .Some(i) } }
+    .None
+}
+priv fn Localization.closest(l: Localization, wanted: str) -> Option<u64> {
+    if l.table_of(wanted) is .Some(i) { return .Some(i) }
+    let root = bitey.language_root(wanted)
+    if l.table_of(root) is .Some(i) { return .Some(i) }
+    for i in 0..l.tables.len() { if bitey.language_root(l.tables[i].language) == root { return .Some(i) } }
+    .None
+}
+
+pub fn Localization.choose(mut l: Localization, wanted: Vec<str>) -> bool {
+    l.wanted = wanted.clone()
+    l.pick()
+}
+priv fn Localization.pick(mut l: Localization) -> bool {
+    let found: Option<u64> = .None
+    for w in l.wanted { if found.is_none() { found = l.closest(w) } }
+    l.chain = []
+    if found is .Some(i) {
+        l.chosen = l.tables[i].language.clone()
+        l.chain.push(i)
+        if l.table_of(bitey.language_root(l.chosen)) is .Some(up) && up != i { l.chain.push(up) }
+    } else { l.chosen = if l.tables.len() == 0 && l.wanted.len() > 0 { l.wanted[0].clone() } else { l.reference.clone() } }
+    if l.table_of(l.reference) is .Some(r) && !l.chain.contains(r) { l.chain.push(r) }
+    found.is_some()
+}
+
+pub fn Localization.languages(l: Localization) -> Vec<(str, str)> {
+    [(t.language.clone(), if t.name.len() > 0 { t.name.clone() } else { t.language.clone() }) for t in l.tables]
+}
+
+pub fn Localization.find(l: Localization, key: str) -> Option<view Phrase> {
+    for i in l.chain { if l.tables[i].by_key.contains(key) { return l.tables[i].by_key.get_view(key) } }
+    .None
+}
+pub fn Localization.has(l: Localization, key: str) -> bool { l.find(key).is_some() }
+
+pub fn Localization.text(l: Localization, key: str) -> view str {
+    match l.find(key) {
+        .Some(phrase) => phrase.text
+        .None => key
+    }
+}
+pub fn Localization.say(l: Localization, key: str, values: Vec<(str, str)>) -> str { bitey.filled(l.text(key), values) }
+pub fn Localization.count(l: Localization, key: str, n: i64, values: Vec<(str, str)>) -> str {
+    let all = values.clone()
+    all.push(("count", bitey.write_integer(l.chosen, n)))
+    let .Some(phrase) = l.find(key) else { return key.clone() }
+    let from = for i in l.chain { if l.tables[i].by_key.contains(key) { break l.tables[i].language.clone() } } else { l.chosen.clone() }
+    let plural = bitey.plural_of(from, n)
+    for form in phrase.forms { if form.0 == plural { return bitey.filled(form.1, all) } }
+    bitey.filled(phrase.text, all)
+}
+pub fn Localization.integer(l: Localization, value: i64) -> str { bitey.write_integer(l.chosen, value) }
+pub fn Localization.number(l: Localization, value: f64, digits: u32) -> str { bitey.write_number(l.chosen, value, digits) }
+pub fn Localization.right_to_left(l: Localization) -> bool { bitey.is_right_to_left(l.chosen) }
+pub fn is_right_to_left(language: str) -> bool {
+    let root = bitey.language_root(language)
+    root == "ar"
+        || root == "he"
+        || root == "fa"
+        || root == "ur"
+        || root == "ps"
+        || root == "yi"
+        || root == "ckb"
+        || root == "sd"
+        || root == "ug"
+}
+
+pub fn filled(pattern: str, values: Vec<(str, str)>) -> str {
+    let out = ""
+    let (at, from): (u64, u64) = (0, 0)
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        if c != '{' && c != '}' {
+            at += 1
+            continue
+        }
+        out.push(pattern[from..at])
+        if at + 1 < pattern.len() && pattern.byte(at + 1) == c {
+            out.push(pattern[at..at + 1])
+            at += 2
+            from = at
+            continue
+        }
+        let close = at + 1
+        while close < pattern.len() && pattern.byte(close) != '}' { close += 1 }
+        if c == '}' || close >= pattern.len() {
+            from = at
+            at += 1
+            continue
+        }
+        let name: view str = pattern[at + 1..close]
+        let hit = for k in 0..values.len() { if values[k].0 == name { break Option.Some(k) } } else { Option<u64>.None }
+        if hit is .Some(k) { out.push(values[k].1) } else { out.push(pattern[at..close + 1]) }
+        at = close + 1
+        from = at
+    }
+    out.push(pattern[from..pattern.len()])
+    out
+}
+pub fn placeholders(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < pattern.len() {
+        if pattern.byte(at) != '{' {
+            at += 1
+            continue
+        }
+        if at + 1 < pattern.len() && pattern.byte(at + 1) == '{' {
+            at += 2
+            continue
+        }
+        let close = at + 1
+        while close < pattern.len() && pattern.byte(close) != '}' { close += 1 }
+        if close >= pattern.len() { break }
+        let name = pattern[at + 1..close].clone()
+        if !out.contains(name) { out.push(name) }
+        at = close + 1
+    }
+    out.sort()
+    out
+}
+
+pub fn Localization.faults(l: Localization, language: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(r) = l.table_of(l.reference) else { return ["the reference language `${l.reference}` isn't loaded"] }
+    let .Some(t) = l.table_of(language) else { return ["the language `$language` isn't loaded"] }
+    for key in l.tables[r].by_key.keys_view() {
+        let .Some(there) = l.tables[r].by_key.get_view(key) else { continue }
+        let .Some(here) = l.tables[t].by_key.get_view(key) else {
+            out.push("`$key` has no translation")
+            continue
+        }
+        let wanted = bitey.placeholders(there.text)
+        if bitey.placeholders(here.text) != wanted { out.push("`$key` should use the values ${std.text.join(wanted, ", ")}") }
+        if there.forms.len() > 0 && here.forms.len() == 0 && bitey.plural_of(language, 1) != Plural.Other {
+            out.push("`$key` has no plural forms")
+        }
+    }
+    for key in l.tables[t].by_key.keys_view() {
+        if !l.tables[r].by_key.contains(key) { out.push("`$key` isn't in the reference language") }
+    }
+    out
+}
+
+pub fn system_languages() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        let .Some(value) = std.sys.Env.var(name) else { continue }
+        for part in value.split(":") {
+            let end = part.len()
+            for i in 0..part.len() {
+                if part.byte(i) == '.' || part.byte(i) == '@' {
+                    end = i
+                    break
+                }
+            }
+            let cut: str = part[0..end].clone()
+            let tag = cut.replace("_", "-")
+            if tag.len() > 0 && tag != "C" && tag != "POSIX" && !out.contains(tag) { out.push(tag) }
+        }
+    }
+    out
+}
+
+pub fn Localization.load_folder(mut l: Localization, folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let problems: Vec<str> = []
+    let listed = try std.sys.Fs.list(folder)
+    if listed is .Err(e) { return ["can't read $folder: ${e.kind.message()}"] }
+    let names: Vec<str> = [e.name.clone() for e in (move listed).unwrap_or([])]
+    names.sort()
+    for name in names {
+        if !name.ends_with(".json") { continue }
+        let path = std.path.join(folder, name)
+        let language = name[0..name.len() - 5].clone()
+        let read = try bitey.read_file(path)
+        if read is .Err(e) { problems.push(e.message()) }
+        let .Some(text) = (move read).unwrap_or(.None) else { continue }
+        let added = try l.add(language, text, path)
+        if added is .Err(e) { problems.push(e.message()) }
+    }
+    problems
+}

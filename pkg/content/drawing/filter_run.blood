@@ -1,0 +1,628 @@
+namespace bitey.content
+
+@derive(Default) priv struct FilterPicture { sheet: Sheet2 = Sheet2 {}, linear: bool = false, area: bitey.Rect = bitey.Rect {} }
+
+priv fn filter_space(mut p: FilterPicture, linear: bool) {
+    if p.linear == linear { return }
+    for i in 0..p.sheet.pixels.len() / 4 {
+        let a = p.sheet.pixels[i * 4 + 3]
+        if a <= 0.0 { continue }
+        for k in 0u64..3 {
+            let c = bitey.saturate(p.sheet.pixels[i * 4 + k] / a)
+            p.sheet.pixels[i * 4 + k] = (if linear { bitey.srgb_to_linear(c) } else { bitey.linear_to_srgb(c) }) * a
+        }
+    }
+    p.linear = linear
+}
+
+priv fn filter_input(made: [FilterPicture], source: FilterPicture, how: FilterInput, linear: bool) -> FilterPicture {
+    let out = match how {
+        .Before => if made.len() > 0 { made[made.len() - 1].clone() } else { source.clone() }
+        .Source => source.clone()
+        .Step { index } => if index.to_u64() < made.len() { made[index].clone() } else { source.clone() }
+        .Nothing => FilterPicture {
+            sheet: sheet_new(source.sheet.x, source.sheet.y, source.sheet.width, source.sheet.height)
+            area: source.area
+        }
+        .SourceAlpha => {
+            let own = source.clone()
+            for i in 0..own.sheet.pixels.len() / 4 { for k in 0u64..3 { own.sheet.pixels[i * 4 + k] = 0.0 } }
+            own
+        }
+    }
+    filter_space(mut out, linear)
+    out
+}
+
+priv fn filter_shade(c: bitey.Color, linear: bool) -> bitey.Vec4 {
+    if linear { bitey.Vec4 { x: c.r, y: c.g, z: c.b, w: c.a } } else { c.to_srgb() }
+}
+
+priv fn filter_box(from: [f32], width: u64, height: u64, across: bool, left: u64, right: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(from.len(), 0.0)
+    let long = if across { width } else { height }
+    let count = if across { height } else { width }
+    let step = if across { 4u64 } else { width * 4 }
+    let next = if across { width * 4 } else { 4u64 }
+    let part = 1.0 / (left + right + 1).to_f32()
+    for line in 0..count {
+        let base = line * next
+        for c in 0u64..4 {
+            let sum: f64 = 0.0
+            for k in 0..std.num.min(right, long) { sum += from[base + k * step + c].to_f64() }
+            for k in 0..long {
+                if k + right < long { sum += from[base + (k + right) * step + c].to_f64() }
+                if k > left { sum -= from[base + (k - left - 1) * step + c].to_f64() }
+                out[base + k * step + c] = std.f32.max(sum.to_f32() * part, 0.0)
+            }
+        }
+    }
+    out
+}
+
+priv fn filter_bell(from: [f32], width: u64, height: u64, across: bool, size: f32) -> Vec<f32> {
+    let reach = (size * 3.0).ceil().to_u64()
+    let bell: Vec<f32> = []
+    let total: f32 = 0.0
+    for k in 0..=reach {
+        let x = k.to_f32() / size
+        let v = std.f32.exp(x * x * -0.5)
+        bell.push(v)
+        total += if k == 0 { v } else { v * 2.0 }
+    }
+    let out: Vec<f32> = Vec.filled(from.len(), 0.0)
+    let long = if across { width } else { height }
+    let count = if across { height } else { width }
+    let step = if across { 4u64 } else { width * 4 }
+    let next = if across { width * 4 } else { 4u64 }
+    for line in 0..count {
+        for k in 0..long {
+            let to = line * next + k * step
+            for j in 0..bell.len() {
+                let share = bell[j] / total
+                for c in 0u64..4 {
+                    if k + j < long { out[to + c] += from[to + j * step + c] * share }
+                    if j > 0 && k >= j { out[to + c] += from[to - j * step + c] * share }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn filter_blur_way(move pixels: Vec<f32>, width: u64, height: u64, across: bool, size: f32) -> Vec<f32> {
+    if !(size > 0.05) { return pixels }
+    if size < 2.0 { return filter_bell(pixels, width, height, across, size) }
+    let long = if across { width } else { height }
+    let d = std.num.min<u64>((std.f32.min(size, 1.0e6) * 1.8799712 + 0.5).floor().to_u64(), long * 2 + 1)
+    let half = d / 2
+    if d % 2 == 1 {
+        let one = filter_box(pixels, width, height, across, half, half)
+        let two = filter_box(one, width, height, across, half, half)
+        return filter_box(two, width, height, across, half, half)
+    }
+    let one = filter_box(pixels, width, height, across, half, half - 1)
+    let two = filter_box(one, width, height, across, half - 1, half)
+    filter_box(two, width, height, across, half, half)
+}
+
+priv fn filter_blur(mut s: Sheet2, size: bitey.Vec2) {
+    let wide = s.width.to_u64()
+    let tall = s.height.to_u64()
+    let one = filter_blur_way(std.mem.take(mut s.pixels), wide, tall, true, size.x)
+    s.pixels = filter_blur_way(move one, wide, tall, false, size.y)
+}
+
+priv fn filter_at(s: Sheet2, x: i64, y: i64) -> bitey.Vec4 {
+    if x < 0 || y < 0 || x >= s.width.to_i64() || y >= s.height.to_i64() { return bitey.Vec4 {} }
+    let at = (y.to_u64() * s.width.to_u64() + x.to_u64()) * 4
+    bitey.Vec4 { x: s.pixels[at], y: s.pixels[at + 1], z: s.pixels[at + 2], w: s.pixels[at + 3] }
+}
+
+priv fn filter_whole(v: f32) -> i64 { if v.is_finite() { std.f32.clamp(v, -1.0e7, 1.0e7).to_i64() } else { 0 } }
+
+priv fn filter_each(mut s: Sheet2, pick: (i64, i64) -> bitey.Vec4) {
+    let at: u64 = 0
+    for y in 0..s.height.to_i64() {
+        for x in 0..s.width.to_i64() {
+            let c = pick(x, y)
+            s.pixels[at] = c.x
+            s.pixels[at + 1] = c.y
+            s.pixels[at + 2] = c.z
+            s.pixels[at + 3] = c.w
+            at += 4
+        }
+    }
+}
+
+priv fn filter_between(s: Sheet2, x: i64, y: i64, by: bitey.Vec2) -> bitey.Vec4 {
+    let bx = by.x.floor()
+    let top = by.y.floor()
+    let left = x - filter_whole(bx)
+    let row = y - filter_whole(top)
+    let a = filter_at(s, left, row).lerp(filter_at(s, left - 1, row), by.x - bx)
+    let b = filter_at(s, left, row - 1).lerp(filter_at(s, left - 1, row - 1), by.x - bx)
+    a.lerp(b, by.y - top)
+}
+
+priv fn filter_moved(s: Sheet2, by: bitey.Vec2) -> Sheet2 {
+    let out = sheet_new(s.x, s.y, s.width, s.height)
+    let whole = bitey.Vec2 { x: by.x.round(), y: by.y.round() }
+    let near = by.distance(whole) < 0.02
+    let left = filter_whole(whole.x)
+    let top = filter_whole(whole.y)
+    filter_each(mut out) { x, y => if near { filter_at(s, x - left, y - top) } else { filter_between(s, x, y, by) } }
+    out
+}
+
+priv fn filter_curve(c: Curve2, v: f32) -> f32 {
+    match c {
+        .Same => v
+        .Line { slope, start } => v * slope + start
+        .Power { scale, power, start } => scale * std.f32.pow(v, power) + start
+        .Steps { values } => values[std.num.min((v * values.len().to_f32()).to_u64(), values.len() - 1)]
+        .Table { values } => {
+            let last = values.len() - 1
+            let at = v * last.to_f32()
+            let k = std.num.min(at.to_u64(), last)
+            if k >= last { values[last] } else { values[k] + (values[k + 1] - values[k]) * (at - k.to_f32()) }
+        }
+    }
+}
+
+priv fn filter_table(c: Curve2) -> Vec<f32> { Vec.from_fn(1025) { i => bitey.saturate(filter_curve(c, i.to_f32() / 1024.0)) } }
+
+priv fn filter_look(table: [f32], v: f32) -> f32 { table[(bitey.saturate(v) * 1024.0 + 0.5).to_u64()] }
+
+priv fn filter_bare(c: bitey.Vec4) -> bitey.Vec4 {
+    if c.w > 0.0 {
+        bitey.Vec4 { x: bitey.saturate(c.x / c.w), y: bitey.saturate(c.y / c.w), z: bitey.saturate(c.z / c.w), w: c.w }
+    } else {
+        bitey.Vec4 {}
+    }
+}
+
+priv fn filter_held(c: bitey.Vec4) -> bitey.Vec4 {
+    let a = bitey.saturate(c.w)
+    bitey.Vec4 {
+        x: std.f32.max(std.f32.min(c.x, a), 0.0)
+        y: std.f32.max(std.f32.min(c.y, a), 0.0)
+        z: std.f32.max(std.f32.min(c.z, a), 0.0)
+        w: a
+    }
+}
+
+priv fn filter_joined(how: Joining, a: bitey.Vec4, b: bitey.Vec4) -> bitey.Vec4 {
+    match how {
+        .Over => a.add(b.scaled(1.0 - a.w))
+        .In => a.scaled(b.w)
+        .Out => a.scaled(1.0 - b.w)
+        .Atop => a.scaled(b.w).add(b.scaled(1.0 - a.w))
+        .Xor => a.scaled(1.0 - b.w).add(b.scaled(1.0 - a.w))
+        .Lighter => filter_held(a.add(b))
+        .Arithmetic { k1, k2, k3, k4 } => filter_held(a.mul(b).scaled(k1).add(a.scaled(k2)).add(b.scaled(k3)).add(bitey.Vec4.splat(k4)))
+    }
+}
+
+priv fn filter_grown(s: Sheet2, by: bitey.Vec2, grow: bool) -> Sheet2 {
+    let rx = std.num.min<i64>(filter_whole(by.x.round()), s.width.to_i64())
+    let ry = std.num.min<i64>(filter_whole(by.y.round()), s.height.to_i64())
+    let out = s.clone()
+    if rx <= 0 && ry <= 0 { return if grow { out } else { sheet_new(s.x, s.y, s.width, s.height) } }
+    for across in [true, false] {
+        let reach = if across { rx } else { ry }
+        if reach == 0 { continue }
+        let old = out.clone()
+        filter_each(mut out) { x, y =>
+            let best = filter_at(old, x, y)
+            for k in -reach..=reach {
+                let c = if across { filter_at(old, x + k, y) } else { filter_at(old, x, y + k) }
+                best = if grow { best.max(c) } else { best.min(c) }
+            }
+            best
+        }
+    }
+    out
+}
+
+priv fn filter_side(v: i64, long: i64, edge: Edge) -> i64 {
+    match edge {
+        .Hold => std.num.clamp<i64>(v, 0, long - 1)
+        .Wrap => (v % long + long) % long
+        .Empty => v
+    }
+}
+
+priv fn filter_kernel(s: Sheet2, work: FilterWork) -> Sheet2 {
+    let .Kernel { wide, high, values, divisor, bias, x: tx, y: ty, edge, keep_alpha } = work else { return s.clone() }
+    let out = sheet_new(s.x, s.y, s.width, s.height)
+    filter_each(mut out) { x, y =>
+        let sum = bitey.Vec4 {}
+        let own = filter_at(s, x, y)
+        for i in 0..high {
+            for j in 0..wide {
+                let px = filter_side(x - tx.to_i64() + j.to_i64(), s.width.to_i64(), edge)
+                let py = filter_side(y - ty.to_i64() + i.to_i64(), s.height.to_i64(), edge)
+                let c = filter_at(s, px, py)
+                if keep_alpha { c = filter_bare(c) }
+                sum = sum.add(c.scaled(values[(high - 1 - i).to_u64() * wide.to_u64() + (wide - 1 - j).to_u64()]))
+            }
+        }
+        sum = sum.scaled(1.0 / divisor)
+        let shift = bias * own.w
+        if keep_alpha {
+            color_laid(
+                bitey.Vec4 {
+                    x: bitey.saturate(sum.x + bias)
+                    y: bitey.saturate(sum.y + bias)
+                    z: bitey.saturate(sum.z + bias)
+                    w: own.w
+                },
+            )
+        } else {
+            filter_held(sum.add(bitey.Vec4.splat(shift)))
+        }
+    }
+    out
+}
+
+priv struct NoiseTable { order: Vec<u64> = [], ways: Vec<bitey.Vec2> = [] }
+
+priv fn noise_next(mut seed: i64) -> i64 {
+    seed = seed * 16807 % 2147483647
+    seed
+}
+
+priv fn noise_table(given: f32) -> NoiseTable {
+    let first = filter_whole(given.round())
+    let seed: i64 = if first <= 0 { -(first % 2147483646) + 1 } else { std.num.min<i64>(first, 2147483646) }
+    let out = NoiseTable { ways: Vec.filled(4 * 514, bitey.Vec2 {}) }
+    for i in 0u64..256 { out.order.push(i) }
+    for channel in 0u64..4 {
+        for i in 0u64..256 {
+            let x = ((noise_next(mut seed) % 512) - 256).to_f32() / 256.0
+            let y = ((noise_next(mut seed) % 512) - 256).to_f32() / 256.0
+            out.ways[channel * 514 + i] = bitey.Vec2 { x, y }.normalized()
+        }
+    }
+    for back in 0u64..255 {
+        let i = 255 - back
+        let j = (noise_next(mut seed) % 256).to_u64()
+        let held = out.order[i]
+        out.order[i] = out.order[j]
+        out.order[j] = held
+    }
+    for i in 0u64..258 {
+        let same = out.order[i]
+        out.order.push(same)
+        for channel in 0u64..4 { out.ways[channel * 514 + 256 + i] = out.ways[channel * 514 + i] }
+    }
+    out
+}
+
+@derive(Copy) priv struct NoiseSeam { wide: i64 = 0, high: i64 = 0, x: i64 = 0, y: i64 = 0 }
+
+priv fn noise_cell(v: i64, wrap: i64, span: i64) -> i64 { if span > 0 && v >= wrap { v - span } else { v } }
+
+priv fn noise_at(t: NoiseTable, channel: u64, p: bitey.Vec2, seam: Option<NoiseSeam>) -> f32 {
+    let x = p.x + 4096.0
+    let y = p.y + 4096.0
+    let x0 = filter_whole(x.floor())
+    let y0 = filter_whole(y.floor())
+    let x1 = x0 + 1
+    let y1 = y0 + 1
+    if seam is .Some(s) {
+        x0 = noise_cell(x0, s.x, s.wide)
+        x1 = noise_cell(x1, s.x, s.wide)
+        y0 = noise_cell(y0, s.y, s.high)
+        y1 = noise_cell(y1, s.y, s.high)
+    }
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    let left = t.order[(x0 & 255).to_u64()]
+    let right = t.order[(x1 & 255).to_u64()]
+    let low = (y0 & 255).to_u64()
+    let high = (y1 & 255).to_u64()
+    let base = channel * 514
+    let sx = fx * fx * (3.0 - fx * 2.0)
+    let sy = fy * fy * (3.0 - fy * 2.0)
+    let a = t.ways[base + t.order[left + low]].dot(bitey.Vec2 { x: fx, y: fy })
+    let b = t.ways[base + t.order[right + low]].dot(bitey.Vec2 { x: fx - 1.0, y: fy })
+    let c = t.ways[base + t.order[left + high]].dot(bitey.Vec2 { x: fx, y: fy - 1.0 })
+    let d = t.ways[base + t.order[right + high]].dot(bitey.Vec2 { x: fx - 1.0, y: fy - 1.0 })
+    let top = a + (b - a) * sx
+    let under = c + (d - c) * sx
+    top + (under - top) * sy
+}
+
+priv fn noise_rate(rate: f32, long: f32) -> f32 {
+    if !(rate > 0.0) || !(long > 0.0) { return rate }
+    let low = (long * rate).floor() / long
+    let high = (long * rate).ceil() / long
+    if low > 0.0 && rate / low < high / rate { low } else { high }
+}
+
+priv fn noise_sum(
+    t: NoiseTable,
+    channel: u64,
+    p: bitey.Vec2,
+    rate: bitey.Vec2,
+    octaves: u32,
+    fractal: bool,
+    stitched: Option<bitey.Rect>,
+) -> f32 {
+    let seam: Option<NoiseSeam> = .None
+    let own = rate
+    if stitched is .Some(r) {
+        own = bitey.Vec2 { x: noise_rate(rate.x, r.width()), y: noise_rate(rate.y, r.height()) }
+        let wide = filter_whole((r.width() * own.x + 0.5).floor())
+        let high = filter_whole((r.height() * own.y + 0.5).floor())
+        seam = .Some(
+            NoiseSeam { wide, high, x: filter_whole(r.min.x * own.x) + 4096 + wide, y: filter_whole(r.min.y * own.y) + 4096 + high },
+        )
+    }
+    let at = p.mul(own)
+    let sum: f32 = 0.0
+    let ratio: f32 = 1.0
+    for _ in 0..octaves {
+        let v = noise_at(t, channel, at, seam)
+        sum += (if fractal { v } else { v.abs() }) / ratio
+        at = at.scaled(2.0)
+        ratio *= 2.0
+        if seam is .Some(s) { seam = .Some(NoiseSeam { wide: s.wide * 2, high: s.high * 2, x: s.x * 2 - 4096, y: s.y * 2 - 4096 }) }
+    }
+    bitey.saturate(if fractal { (sum + 1.0) * 0.5 } else { sum })
+}
+
+priv fn filter_height(s: Sheet2, x: i64, y: i64) -> f32 { s.pixels[(y.to_u64() * s.width.to_u64() + x.to_u64()) * 4 + 3] }
+
+priv fn filter_normal(s: Sheet2, x: i64, y: i64, height: f32) -> bitey.Vec3 {
+    let left = std.num.max<i64>(x - 1, 0)
+    let right = std.num.min<i64>(x + 1, s.width.to_i64() - 1)
+    let top = std.num.max<i64>(y - 1, 0)
+    let low = std.num.min<i64>(y + 1, s.height.to_i64() - 1)
+    let across: f32 = 0.0
+    let down: f32 = 0.0
+    let wx: f32 = 0.0
+    let wy: f32 = 0.0
+    for k in top..=low {
+        let share: f32 = if k == y { 2.0 } else { 1.0 }
+        across += (filter_height(s, right, k) - filter_height(s, left, k)) * share
+        wx += share
+    }
+    for k in left..=right {
+        let share: f32 = if k == x { 2.0 } else { 1.0 }
+        down += (filter_height(s, k, low) - filter_height(s, k, top)) * share
+        wy += share
+    }
+    let nx = if right > left { across * -2.0 * height / (wx * (right - left).to_f32()) } else { 0.0f32 }
+    let ny = if low > top { down * -2.0 * height / (wy * (low - top).to_f32()) } else { 0.0f32 }
+    bitey.Vec3 { x: nx, y: ny, z: 1.0 }.normalized()
+}
+
+priv fn filter_seen(here: bitey.Affine2, p: bitey.Vec3, deep: f32) -> bitey.Vec3 {
+    here.point(bitey.Vec2 { x: p.x, y: p.y }).extend(p.z * deep)
+}
+
+priv fn filter_row(values: [f32], k: u64, c: bitey.Vec4) -> f32 {
+    bitey.saturate(values[k] * c.x + values[k + 1] * c.y + values[k + 2] * c.z + values[k + 3] * c.w + values[k + 4])
+}
+
+priv fn filter_beam(lamp: LampKind, way: bitey.Vec3, aim: bitey.Vec3) -> f32 {
+    let .Spot { focus, cone, .. } = lamp else { return 1.0 }
+    let facing = -way.dot(aim)
+    if facing <= 0.0 { return 0.0 }
+    if cone is .Some(angle) { if facing < angle.cos() { return 0.0 } }
+    std.f32.pow(facing, focus)
+}
+
+priv fn filter_lit(s: Sheet2, work: FilterWork, here: bitey.Affine2, linear: bool) -> Sheet2 {
+    let .Light { lamp, color, height, strength, shine } = work else { return s.clone() }
+    let out = sheet_new(s.x, s.y, s.width, s.height)
+    let deep = here.area().abs().sqrt()
+    let shade = filter_shade(color, linear)
+    let at = bitey.Vec3 {}
+    let aim = bitey.Vec3 {}
+    let far = false
+    match lamp {
+        .Distant { turn, height: up } => {
+            at = bitey.Vec3 { x: turn.cos() * up.cos(), y: turn.sin() * up.cos(), z: up.sin() }
+            far = true
+        }
+        .Point { at: spot } => at = filter_seen(here, spot, deep)
+        .Spot { at: spot, to, .. } => {
+            at = filter_seen(here, spot, deep)
+            aim = filter_seen(here, to, deep).sub(at).normalized()
+        }
+    }
+    filter_each(mut out) { x, y =>
+        let n = filter_normal(s, x, y, height)
+        let way = if far {
+            at
+        } else {
+            at.sub(
+                bitey.Vec3 { x: (s.x.to_i64() + x).to_f32(), y: (s.y.to_i64() + y).to_f32(), z: filter_height(s, x, y) * height },
+            ).normalized()
+        }
+        let k = strength * filter_beam(lamp, way, aim)
+        let glossy = false
+        if shine is .Some(power) {
+            glossy = true
+            k *= std.f32.pow(std.f32.max(n.dot(way.add(bitey.Vec3 { z: 1.0 }).normalized()), 0.0), power)
+        } else { k *= std.f32.max(n.dot(way), 0.0) }
+        let r = bitey.saturate(shade.x * k)
+        let g = bitey.saturate(shade.y * k)
+        let b = bitey.saturate(shade.z * k)
+        bitey.Vec4 { x: r, y: g, z: b, w: if glossy { std.f32.max(r, std.f32.max(g, b)) } else { 1.0 } }
+    }
+    out
+}
+
+priv fn filter_crop(mut p: FilterPicture) {
+    let whole = sheet_rect(p.sheet)
+    let r = p.area
+    if r.min.x <= whole.min.x && r.min.y <= whole.min.y && r.max.x >= whole.max.x && r.max.y >= whole.max.y { return }
+    let edge = bitey.Path {}
+    edge.rect(
+        bitey.Rect {
+            min: bitey.Vec2 { x: r.min.x.round() - whole.min.x, y: r.min.y.round() - whole.min.y }
+            max: bitey.Vec2 { x: r.max.x.round() - whole.min.x, y: r.max.y.round() - whole.min.y }
+        },
+    )
+    let c = edge.cover(.Winding, p.sheet.width, p.sheet.height)
+    sheet_cut(mut p.sheet, c)
+}
+
+priv fn filter_channel(c: bitey.Vec4, k: u32) -> f32 { match k { 0 => c.x, 1 => c.y, 2 => c.z, _ => c.w } }
+
+priv fn filter_shadow(a: Sheet2, by: bitey.Vec2, size: bitey.Vec2, c: bitey.Vec4) -> Sheet2 {
+    let under = a.clone()
+    for i in 0..under.pixels.len() / 4 {
+        let k = under.pixels[i * 4 + 3]
+        under.pixels[i * 4] = c.x * k
+        under.pixels[i * 4 + 1] = c.y * k
+        under.pixels[i * 4 + 2] = c.z * k
+        under.pixels[i * 4 + 3] = c.w * k
+    }
+    filter_blur(mut under, size)
+    let moved = filter_moved(under, by)
+    sheet_join(mut moved, a, 1.0, .Normal)
+    moved
+}
+
+priv fn filter_tiled(old: Sheet2, r: bitey.Rect) -> Sheet2 {
+    let out = old.clone()
+    let wide = filter_whole(r.width().round())
+    let tall = filter_whole(r.height().round())
+    if wide <= 0 || tall <= 0 { return out }
+    let left = filter_whole(r.min.x.round()) - old.x.to_i64()
+    let top = filter_whole(r.min.y.round()) - old.y.to_i64()
+    filter_each(mut out) { x, y => filter_at(old, left + ((x - left) % wide + wide) % wide, top + ((y - top) % tall + tall) % tall) }
+    out
+}
+
+priv fn filter_done(
+    step: FilterStep,
+    move one: FilterPicture,
+    made: [FilterPicture],
+    source: FilterPicture,
+    here: bitey.Affine2,
+    whole: bitey.Rect,
+) -> Sheet2 {
+    let own = move one
+    let old = std.mem.take(mut own.sheet)
+    let scale = bitey.Vec2 { x: here.x.length(), y: here.y.length() }
+    let a = sheet_new(old.x, old.y, old.width, old.height)
+    match step.work {
+        .Copy => return old
+        .Fill { color } => {
+            let c = color_laid(filter_shade(color, step.linear))
+            filter_each(mut a) { _, _ => c }
+        }
+        .Blur { size } => {
+            a = move old
+            filter_blur(mut a, size.mul(scale))
+        }
+        .Move { by } => return filter_moved(old, here.vector(by))
+        .Shadow { by, size, color } => return filter_shadow(
+            old,
+            here.vector(by),
+            size.mul(scale),
+            color_laid(filter_shade(color, step.linear)),
+        )
+        .Matrix { values } => {
+            if values.len() < 20 { return old }
+            filter_each(mut a) { x, y =>
+                let c = filter_bare(filter_at(old, x, y))
+                color_laid(
+                    bitey.Vec4 {
+                        x: filter_row(values, 0, c)
+                        y: filter_row(values, 5, c)
+                        z: filter_row(values, 10, c)
+                        w: filter_row(values, 15, c)
+                    },
+                )
+            }
+        }
+        .Curves { red, green, blue, alpha } => {
+            let tables: Vec<Vec<f32>> = [filter_table(red), filter_table(green), filter_table(blue), filter_table(alpha)]
+            filter_each(mut a) { x, y =>
+                let c = filter_bare(filter_at(old, x, y))
+                color_laid(
+                    bitey.Vec4 {
+                        x: filter_look(tables[0], c.x)
+                        y: filter_look(tables[1], c.y)
+                        z: filter_look(tables[2], c.z)
+                        w: filter_look(tables[3], c.w)
+                    },
+                )
+            }
+        }
+        .Join { how } => {
+            let b = filter_input(made, source, step.other, step.linear)
+            filter_each(mut a) { x, y => filter_joined(how, filter_at(old, x, y), filter_at(b.sheet, x, y)) }
+        }
+        .Mix { how } => {
+            let b = filter_input(made, source, step.other, step.linear)
+            filter_each(mut a) { x, y => how.laid(filter_at(b.sheet, x, y), filter_at(old, x, y)) }
+        }
+        .Stack { inputs } => for input in inputs {
+            let next = filter_input(made, source, input, step.linear)
+            sheet_join(mut a, next.sheet, 1.0, .Normal)
+        }
+        .Grow { by } => return filter_grown(old, by.mul(scale), true)
+        .Shrink { by } => return filter_grown(old, by.mul(scale), false)
+        .Tile => return filter_tiled(old, own.area)
+        .Noise { step: rate, octaves, seed, stitch, fractal } => {
+            let table = noise_table(seed)
+            let back = here.inverse()
+            let left = old.x.to_i64()
+            let top = old.y.to_i64()
+            let seam: Option<bitey.Rect> = .None
+            if stitch { seam = .Some(whole) }
+            filter_each(mut a) { x, y =>
+                let p = back.point(bitey.Vec2 { x: (left + x).to_f32(), y: (top + y).to_f32() })
+                color_laid(
+                    bitey.Vec4 {
+                        x: noise_sum(table, 0, p, rate, octaves, fractal, seam)
+                        y: noise_sum(table, 1, p, rate, octaves, fractal, seam)
+                        z: noise_sum(table, 2, p, rate, octaves, fractal, seam)
+                        w: noise_sum(table, 3, p, rate, octaves, fractal, seam)
+                    },
+                )
+            }
+        }
+        .Shift { scale: far, x: across, y: down } => {
+            let map = filter_input(made, source, step.other, step.linear)
+            filter_each(mut a) { x, y =>
+                let c = filter_bare(filter_at(map.sheet, x, y))
+                let by = here.vector(bitey.Vec2 { x: filter_channel(c, across) - 0.5, y: filter_channel(c, down) - 0.5 }.scaled(far))
+                filter_at(old, filter_whole((x.to_f32() + by.x).round()), filter_whole((y.to_f32() + by.y).round()))
+            }
+        }
+        .Kernel { .. } => return filter_kernel(old, step.work)
+        .Light { .. } => return filter_lit(old, step.work, here, step.linear)
+    }
+    a
+}
+
+priv fn filter_run(f: DrawnFilter, here: bitey.Affine2, move given: Sheet2) -> Sheet2 {
+    let whole = here.bounds(f.area)
+    let source = FilterPicture { sheet: move given, area: whole }
+    filter_crop(mut source)
+    let made: Vec<FilterPicture> = []
+    for step in f.steps {
+        let one = filter_input(made, source, step.input, step.linear)
+        let area = whole
+        if step.area is .Some(r) { area = here.bounds(r) }
+        let sheet = filter_done(step, move one, made, source, here, f.area)
+        let next = FilterPicture { sheet: move sheet, linear: step.linear, area }
+        filter_crop(mut next)
+        made.push(move next)
+    }
+    let last = made.len()
+    if last == 0 { return sheet_new(source.sheet.x, source.sheet.y, source.sheet.width, source.sheet.height) }
+    let out = std.mem.take(mut made[last - 1])
+    filter_space(mut out, false)
+    out.sheet
+}

@@ -1,0 +1,229 @@
+namespace bitey.render
+
+@derive(Copy, bitey.gpu.Row) pub struct TemporalRow {
+    pub last_from_now: bitey.Mat4
+    pub jitter: bitey.Vec2
+    pub source_size: bitey.Vec2
+    pub shown_size: bitey.Vec2
+    pub spare: f32 = 0.0
+    pub fresh: f32
+    pub longest: f32
+    pub narrow: f32
+    pub spare_a: f32 = 0.0
+    pub spare_b: f32 = 0.0
+}
+@derive(Copy, std.Eq, Default) pub struct TemporalSource {
+    pub target: EffectView = EffectView {}
+    pub motion: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub uniforms: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+}
+@derive(Copy, Default) pub struct TemporalMade {
+    pub entity: Option<u64> = .None
+    pub source: TemporalSource = TemporalSource {}
+    pub kept: [bitey.gpu.TextureId; 2] = [bitey.gpu.TextureId {}; 2]
+    pub smooth: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub turn: u64 = 0
+}
+pub struct Temporal {
+    pub rows: bitey.gpu.Arena = bitey.gpu.Arena.new("temporal", bitey.gpu.BufferUsage.UNIFORM)
+    pub views: Vec<ViewKept<bitey.UVec2, TemporalMade>> = []
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub count: u64 = 0
+}
+
+fn Temporal.new(mut core: Core) -> Temporal { Temporal {} }
+
+priv fn temporal_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.DEPTH,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.SAMPLER,
+    ]
+}
+
+fn halton(index: u64, base: u64) -> f32 {
+    let out: f32 = 0.0
+    let part: f32 = 1.0
+    let left = index
+    while left > 0 {
+        part /= base.to_f32()
+        out += part * (left % base).to_f32()
+        left = left / base
+    }
+    out
+}
+
+fn shifted_clip(m: bitey.Mat4, by: bitey.Vec2) -> bitey.Mat4 {
+    let out = m
+    out.x.x += by.x * m.x.w
+    out.x.y += by.y * m.x.w
+    out.y.x += by.x * m.y.w
+    out.y.y += by.y * m.y.w
+    out.z.x += by.x * m.z.w
+    out.z.y += by.y * m.z.w
+    out.w.x += by.x * m.w.w
+    out.w.y += by.y * m.w.w
+    out
+}
+
+const NO_MOTION: f32 = 8.0
+pub fn View.post_size(v: View) -> (u32, u32) {
+    if v.sharpness == .Upscaled { (v.shown_width, v.shown_height) } else { (v.width, v.height) }
+}
+pub fn View.mip_bias(v: View) -> f32 {
+    if v.art > 0.0 || v.width >= v.shown_width { return 0.0 }
+    (v.width.to_f32() / v.shown_width.to_f32()).log2()
+}
+pub fn View.smooths_in_time(v: View) -> bool { v.sharpness is (.Temporal | .Upscaled) }
+
+priv fn same_place(a: View, b: View) -> bool {
+    a.image == b.image
+        && a.window == b.window
+        && a.x == b.x
+        && a.y == b.y
+        && a.shown_width == b.shown_width
+        && a.shown_height == b.shown_height
+}
+
+priv fn final_view(views: [View], v: u64) -> View {
+    let last = v
+    for k in (v + 1)..views.len() {
+        if !same_place(views[k], views[v]) { continue }
+        if views[k].clear.is_some() { break }
+        last = k
+    }
+    views[last]
+}
+
+fn Temporal.place_views(mut t: Temporal, mut views: Vec<View>) {
+    t.count += 1
+    for v in 0..views.len() {
+        if views[v].art > 0.0 { continue }
+        views[v].shown_width = views[v].width
+        views[v].shown_height = views[v].height
+    }
+    for v in 0..views.len() {
+        if views[v].art > 0.0 {
+            views[v].scale = 1.0
+            views[v].sharpness = .None
+            views[v].wobble = 0
+            continue
+        }
+        let end = final_view(views, v)
+        let scale = std.num.clamp(end.scale, 0.1, 2.0)
+        views[v].scale = scale
+        views[v].sharpness = end.sharpness
+        if end.tone_map == .Light && end.sharpness == .Upscaled { views[v].sharpness = .Temporal }
+        views[v].width = std.num.max((views[v].shown_width.to_f32() * scale + 0.5).to_u32(), 1)
+        views[v].height = std.num.max((views[v].shown_height.to_f32() * scale + 0.5).to_u32(), 1)
+        views[v].wobble = 0
+        if !end.smooths_in_time() { continue }
+        let wide = views[v].width.to_f32()
+        let high = views[v].height.to_f32()
+        let part = views[v].shown_width.to_f32() * views[v].shown_height.to_f32() / (wide * high)
+        let length: u64 = if end.sharpness == .Upscaled { (std.num.clamp(part, 1.0, 8.0) * 8.0).ceil().to_u64() } else { 8 }
+        let index = t.count % length + 1
+        let jitter = bitey.Vec2 { x: (halton(index, 2) - 0.5) * 2.0 / wide, y: (0.5 - halton(index, 3)) * 2.0 / high }
+        views[v].jitter = jitter
+        views[v].wobble = (t.count % 16).to_u32()
+        views[v].view_to_clip = shifted_clip(views[v].view_to_clip, jitter)
+        views[v].world_to_clip = shifted_clip(views[v].world_to_clip, jitter)
+        views[v].clip_to_world = views[v].world_to_clip.inverse()
+    }
+}
+
+priv fn temporal_made(size: bitey.UVec2, mut parts: ViewParts) -> TemporalMade needs { bitey.gpu.Gpu } {
+    TemporalMade {
+        kept: [parts.image(lens_image("smooth a", size.x, size.y, HDR)), parts.image(lens_image("smooth b", size.x, size.y, HDR))]
+        smooth: parts.image(lens_image("smooth", size.x, size.y, HDR))
+    }
+}
+
+priv fn Temporal.bind(mut t: Temporal, core: Core, v: u64, source: TemporalSource) needs { bitey.gpu.Gpu } {
+    if t.views[v].made.source == source { return }
+    t.views[v].made.source = source
+    t.views[v].parts.keep_groups(0)
+    for kept in t.views[v].made.kept {
+        let _ = t.views[v].parts.group(bitey.gpu.GroupDesc {
+            label: "temporal"
+            slots: temporal_slots()
+            bindings: [
+                core.effects.uniform(source.target)
+                t.rows.row<TemporalRow>(v)
+                bitey.gpu.Binding.texture(source.target.color)
+                bitey.gpu.Binding.texture(source.target.depth)
+                bitey.gpu.Binding.texture(source.motion)
+                bitey.gpu.Binding.texture(kept)
+                bitey.gpu.Binding.sampler(core.clamp)
+            ]
+        })
+    }
+}
+
+priv fn temporal_row(view: View, fresh: bool) -> TemporalRow {
+    let last = shifted_clip(view.previous_world_to_clip, view.previous_jitter.scaled(-1.0))
+    let (from_wide, from_high) = (view.width.to_f32(), view.height.to_f32())
+    let (wide, high) = view.post_size()
+    let upscaled = view.sharpness == .Upscaled
+    TemporalRow {
+        last_from_now: last.mul(view.clip_to_world)
+        jitter: bitey.Vec2 { x: view.jitter.x * 0.5 * from_wide, y: view.jitter.y * -0.5 * from_high }
+        source_size: bitey.Vec2 { x: from_wide, y: from_high }
+        shown_size: bitey.Vec2 { x: wide.to_f32(), y: high.to_f32() }
+        fresh: if fresh { 1.0 } else { 0.0 }
+        longest: if upscaled { 24.0 } else { 14.0 }
+        narrow: if upscaled { 3.0 } else { 2.3 }
+    }
+}
+
+priv fn Core.smooths_in_time(c: Core, v: u64) -> bool { c.views[v].smooths_in_time() && c.targets[v].finishes }
+
+fn Temporal.prepare(mut t: Temporal, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.smooths_in_time(v) { any = true } }
+    fit_views(mut t.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    t.pipeline = core.pipeline("bitey::temporal", [], move bitey.gpu.RenderDesc {
+        label: "temporal"
+        vertex: "screen_vertex"
+        fragment: .Some("temporal_fragment")
+        groups: [temporal_slots()]
+        colors: [bitey.gpu.ColorDesc { format: HDR }, bitey.gpu.ColorDesc { format: HDR }]
+        cull: .None
+    })
+    t.rows.clear()
+    for v in 0..core.cameras {
+        let view = core.views[v]
+        if core.smooths_in_time(v) {
+            let (x, y) = view.post_size()
+            let size = bitey.UVec2 { x, y }
+            if t.views[v].renews(size) { t.views[v].made = temporal_made(size, mut t.views[v].parts) }
+        } else {
+            t.views[v].release()
+        }
+        let fresh = t.views[v].made.entity != view.entity || view.fresh
+        t.views[v].made.entity = view.entity
+        t.views[v].made.turn += 1
+        let _ = t.rows.push_row(temporal_row(view, fresh))
+    }
+    let _ = t.rows.upload()
+    for v in 0..core.cameras {
+        if !t.views[v].on() { continue }
+        t.bind(core, v, TemporalSource { target: core.effects.rows[v].view, motion: core.targets[v].motion, uniforms: t.rows.id() })
+        core.effects.rows[v].shown.color = t.views[v].made.smooth
+        core.targets[v].history = t.views[v].made.kept[1 - t.views[v].made.turn % 2]
+    }
+}
+
+fn Temporal.record(t: Temporal, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= t.views.len() || !t.views[view].on() { return }
+    let made = t.views[view].made
+    let from = made.turn % 2
+    let colors: Vec<bitey.gpu.Target> = [bitey.gpu.Target { texture: made.smooth }, bitey.gpu.Target { texture: made.kept[1 - from] }]
+    out.push(.BeginRender { label: "temporal", colors: move colors, depth: .None })
+    effect_draw(mut out, t.pipeline, t.views[view].parts.groups[from])
+}

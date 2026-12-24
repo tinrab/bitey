@@ -1,0 +1,367 @@
+namespace bitey.render
+
+const PICTURE_PLACES: u64 = 5
+pub const PICTURE_ROOM: u32 = 5
+const PICTURE_SETS: u64 = 4096
+const ROOMY_STORAGE: u32 = 10
+priv const FIRST_PICTURE: u64 = 11
+priv const PICTURE_STRIDE: u64 = 128
+priv const PICTURE_BYTES: u64 = 288
+
+@derive(Default) pub struct PictureSets {
+    pub slots: Vec<Vec<u32>> = [[]]
+    pub rooms: Vec<u32> = [PICTURE_ROOM]
+    pub known: Map<Vec<u32>, u32> = Map.new()
+}
+
+fn pictures_in(words: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for word in words {
+        if !is_picture(word) { continue }
+        let slot = picture_slot(word)
+        if !out.contains(slot) { out.push(slot) }
+    }
+    out
+}
+
+priv fn missing_from(have: Vec<u32>, wanted: Vec<u32>) -> u64 {
+    let n: u64 = 0
+    for slot in wanted { if !have.contains(slot) { n += 1 } }
+    n
+}
+
+fn PictureSets.room(p: PictureSets, set: u64) -> u32 { if set < p.rooms.len() { p.rooms[set] } else { PICTURE_ROOM } }
+
+fn PictureSets.fit(mut p: PictureSets, near: u32, wanted: Vec<u32>, room: u32) -> Option<(u32, bool)> {
+    let places = room.to_u64()
+    let name = wanted.clone()
+    if places < PICTURE_PLACES { name.push(std.u32.MAX - room) }
+    if near.to_u64() < p.slots.len() && p.rooms[near] == room {
+        let more = missing_from(p.slots[near], wanted)
+        if more == 0 { return .Some((near, false)) }
+        if near != 0 && p.slots[near].len() + more <= places {
+            p.put(near, wanted)
+            return .Some((near, true))
+        }
+    }
+    if p.known.lookup(name) is .Some(set) { return .Some((set, false)) }
+    let best: Option<u32> = .None
+    let least = PICTURE_PLACES + 1
+    for k in 1..p.slots.len() {
+        if p.rooms[k] != room { continue }
+        let more = missing_from(p.slots[k], wanted)
+        if more < least && p.slots[k].len() + more <= places {
+            least = more
+            best = .Some(k.to_u32())
+        }
+    }
+    let set = best ?? p.slots.len().to_u32()
+    if best.is_none() {
+        if p.slots.len() >= PICTURE_SETS { return .None }
+        p.slots.push([])
+        p.rooms.push(room)
+    }
+    if least > 0 { p.put(set, wanted) }
+    p.known.insert(move name, set)
+    .Some((set, best.is_none() || least > 0))
+}
+
+priv fn PictureSets.put(mut p: PictureSets, set: u32, wanted: Vec<u32>) {
+    for slot in wanted { if !p.slots[set].contains(slot) { p.slots[set].push(slot) } }
+}
+
+fn PictureSets.drop(mut p: PictureSets, slot: u32) {
+    for one in mut p.slots { if one.contains(slot) { one = [k for k in one if k != slot] } }
+    p.known = Map.new()
+}
+
+pub fn Core.picture_set(mut c: Core, words: [u32]) -> u32 { c.picture_set_in(0, words, PICTURE_ROOM) }
+
+pub fn Core.picture_set_near(mut c: Core, near: u32, words: [u32]) -> u32 { c.picture_set_in(near, words, PICTURE_ROOM) }
+
+pub fn Core.picture_set_in(mut c: Core, near: u32, words: [u32], room: u32) -> u32 {
+    if !c.binds_pictures { return 0 }
+    let wanted = pictures_in(words)
+    let places = room.to_u64()
+    if wanted.is_empty() && places == PICTURE_PLACES { return near }
+    if wanted.len() > places {
+        for k in places..wanted.len() { c.stack_picture(picture_word(wanted[k], 0), true) }
+        wanted.truncate(places)
+    }
+    wanted.sort()
+    let .Some((set, changed)) = c.pictures.sets.fit(near, wanted, room) else {
+        c.problem("more groups of images are drawn than this gpu's build keeps; some are white")
+        for k in 0..c.pictures.sets.rooms.len() { if c.pictures.sets.rooms[k] == room { return k.to_u32() } }
+        return 0
+    }
+    if changed { c.stale = true }
+    set
+}
+
+pub fn Core.hidden_in(c: Core, view: u64) -> u32 {
+    if view < c.cameras && c.views[view].image is .Some(image) { image + 1 } else { 0 }
+}
+
+pub fn Core.group(c: Core, view: u64) -> bitey.gpu.GroupId {
+    if !c.binds_pictures { return if view < c.pictures.groups.len() { c.pictures.groups[view] } else { bitey.gpu.GroupId {} } }
+    if c.pictures.groups.is_empty() { return bitey.gpu.GroupId {} }
+    let hidden = c.hidden_in(view)
+    if hidden != 0 && c.pictures.hiding.lookup((0, hidden)) is .Some(other) { other } else { c.pictures.groups[0] }
+}
+
+pub fn Core.group_with(
+    c: Core,
+    view: u64,
+    set: u32,
+    slots: Vec<bitey.gpu.Slot>,
+    more: Vec<bitey.gpu.Binding>,
+) -> bitey.gpu.GroupId needs { bitey.gpu.Gpu } {
+    c.build_group(if c.binds_pictures { set.to_u64() } else { view }, c.hidden_in(view), slots, more)
+}
+
+pub fn Core.groups_of(c: Core, view: u64) -> Vec<bitey.gpu.GroupId> {
+    if !c.binds_pictures { return [c.group(view)] }
+    [c.group_of(view, set.to_u32(), c.hidden_in(view)) for set in 0..c.pictures.groups.len()]
+}
+
+fn view_offset(view: u64) -> u32 { (view * VIEW_STRIDE).to_u32() }
+
+pub fn Core.set_group(c: Core, view: u64, id: bitey.gpu.GroupId) -> bitey.gpu.Command {
+    if c.binds_pictures {
+        bitey.gpu.Command.SetGroupAt { index: 0, id, offset: view_offset(view) }
+    } else {
+        bitey.gpu.Command.SetGroup { index: 0, id }
+    }
+}
+
+pub fn Core.use_view(c: Core, view: u64, mut out: Vec<bitey.gpu.Command>) { c.use_pictures(view, 0, mut out) }
+
+pub fn Core.use_pictures(c: Core, view: u64, set: u32, mut out: Vec<bitey.gpu.Command>) {
+    c.use_pictures_hiding(view, set, c.hidden_in(view), mut out)
+}
+
+pub fn Core.use_pictures_hiding(c: Core, view: u64, set: u32, hidden: u32, mut out: Vec<bitey.gpu.Command>) {
+    out.push(c.set_group(view, c.group_of(view, set, hidden)))
+}
+
+priv fn Core.group_of(c: Core, view: u64, set: u32, hidden: u32) -> bitey.gpu.GroupId {
+    let own = if c.binds_pictures { set.to_u64() } else { view }
+    if hidden != 0
+        && (c.binds_pictures || hidden != c.hidden_in(view))
+        && c.pictures.hiding.lookup((own.to_u32(), hidden)) is .Some(other) {
+        return other
+    }
+    if own < c.pictures.groups.len() { c.pictures.groups[own] } else { bitey.gpu.GroupId {} }
+}
+
+priv fn Core.slot_of_hidden(c: Core, hidden: u32) -> Option<u32> {
+    if hidden == 0 || hidden.to_u64() > c.images.len() { .None } else { c.images[hidden - 1].slot }
+}
+
+pub fn Core.bind(mut c: Core, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    for k in 0..c.slots.len() {
+        if !c.slots[k].used || c.slots[k].image == 0 || c.slots[k].texture.is_some() { continue }
+        let _ = c.load_image(assets, c.slots[k].image - 1, false)
+    }
+    if !c.binds_pictures {
+        c.bind_views()
+        return
+    }
+    c.prepare_stack()
+    let hides: Vec<(u32, u32)> = []
+    for v in 0..c.cameras { c.add_hidden(c.hidden_in(v), mut hides) }
+    for hidden in c.pictures.canvas_images { c.add_hidden(hidden, mut hides) }
+    if hides != c.pictures.hides { c.stale = true }
+    if !c.stale && c.pictures.groups.len() == c.pictures.sets.slots.len() { return }
+    c.pictures.hides = move hides
+    c.drop_groups()
+    let words: Vec<u32> = []
+    for set in c.pictures.sets.slots {
+        for k in 0u64..8 {
+            words.push(if k < set.len() { set[k] } else if k == PICTURE_PLACES { c.pictures.stack.whole } else { std.u32.MAX })
+        }
+        for k in 0..STACK_LAYERS {
+            words.push(
+                if k < c.pictures.stack.places.len() && c.pictures.stack.places[k].slot != 0 {
+                    c.pictures.stack.places[k].slot
+                } else {
+                    std.u32.MAX
+                },
+            )
+        }
+        words.append_copy(c.pictures.stack.sizes)
+        for _ in (8 + 2 * STACK_LAYERS)..PICTURE_STRIDE { words.push(0) }
+    }
+    let _ = c.pictures.places.write(0, words)
+    for set in 0..c.pictures.sets.slots.len() {
+        let id = c.make_group(set, 0)
+        c.pictures.groups.push(id)
+        for (hidden, slot) in c.pictures.hides.clone() {
+            if !c.pictures.sets.slots[set].contains(slot) { continue }
+            let other = c.make_group(set, hidden)
+            c.pictures.hiding.insert((set.to_u32(), hidden), other)
+        }
+    }
+    c.pictures.binds += 1
+    c.stale = false
+}
+
+priv fn Core.bind_views(mut c: Core) needs { bitey.gpu.Gpu } {
+    if c.stale {
+        c.drop_groups()
+        c.pictures.group_images.clear()
+        c.pictures.binds += 1
+    }
+    for v in c.views.len()..c.pictures.groups.len() { c.pictures.groups[v].release() }
+    c.pictures.groups.truncate(c.views.len())
+    c.pictures.group_images.truncate(c.views.len())
+    for v in 0..c.views.len() {
+        let hidden = c.hidden_in(v)
+        if v < c.pictures.groups.len() && c.pictures.group_images[v] == hidden { continue }
+        let id = c.make_group(v, hidden)
+        if v < c.pictures.groups.len() {
+            c.pictures.groups[v].release()
+            c.pictures.groups[v] = id
+            c.pictures.group_images[v] = hidden
+        } else {
+            c.pictures.groups.push(id)
+            c.pictures.group_images.push(hidden)
+        }
+    }
+    for hidden in c.pictures.canvas_images.clone() {
+        if hidden == 0 || c.pictures.hiding.contains((0, hidden)) { continue }
+        let id = c.make_group(0, hidden)
+        c.pictures.hiding.insert((0, hidden), id)
+    }
+    c.stale = false
+}
+
+priv fn Core.add_hidden(c: Core, hidden: u32, mut hides: Vec<(u32, u32)>) {
+    let .Some(slot) = c.slot_of_hidden(hidden) else { return }
+    if !hides.contains((hidden, slot)) { hides.push((hidden, slot)) }
+}
+
+priv fn Core.drop_groups(mut c: Core) needs { bitey.gpu.Gpu } {
+    for id in c.pictures.groups { id.release() }
+    for key in c.pictures.hiding.keys_view() { if c.pictures.hiding.lookup(key) is .Some(id) { id.release() } }
+    c.pictures.groups.clear()
+    c.pictures.hiding = Map.new()
+}
+
+priv fn Core.shown_texture(c: Core, slot: u64, hidden: u32) -> bitey.gpu.TextureId {
+    if slot >= c.slots.len() { return c.white }
+    let s = c.slots[slot]
+    if hidden != 0 && s.image == hidden { return c.white }
+    if s.texture is .Some(id) { id } else if s.fallback == FLAT_SLOT { c.flat } else { c.white }
+}
+
+priv fn Core.make_group(c: Core, own: u64, hidden: u32) -> bitey.gpu.GroupId needs { bitey.gpu.Gpu } {
+    c.build_group(own, hidden, c.slots_in(c.pictures.sets.room(own)), [])
+}
+
+priv fn Core.build_group(
+    c: Core,
+    own: u64,
+    hidden: u32,
+    slots: Vec<bitey.gpu.Slot>,
+    more: Vec<bitey.gpu.Binding>,
+) -> bitey.gpu.GroupId needs { bitey.gpu.Gpu } {
+    let bindings: Vec<bitey.gpu.Binding> = [
+        c.uniforms.row(if c.binds_pictures { 0 } else { own }, VIEW_STRIDE, VIEW_WORDS * 4)
+        c.instances.pool.binding()
+        c.geometry.meshes.pool.binding()
+        c.materials.pool.binding()
+        c.material_words.pool.binding()
+        c.geometry.vertices.binding()
+        c.batches.visible.binding()
+    ]
+    if c.binds_pictures {
+        bindings.push(c.pictures.places.row(own, PICTURE_STRIDE * 4, PICTURE_BYTES))
+    } else {
+        bindings.push(.Textures { ids: [c.shown_texture(k, hidden) for k in 0..c.limits.textures.to_u64()] })
+    }
+    bindings.push(.Sampler { id: c.repeat })
+    bindings.push(.Sampler { id: c.clamp })
+    bindings.push(.Sampler { id: c.nearest })
+    if c.binds_pictures {
+        let mine = c.pictures.sets.slots[own].clone()
+        let room = c.pictures.sets.room(own).to_u64()
+        for k in 0..PICTURE_PLACES {
+            bindings.push(
+                if k >= room {
+                    c.materials.pool.binding()
+                } else {
+                    bitey.gpu.Binding.texture(if k < mine.len() { c.shown_texture(mine[k].to_u64(), hidden) } else { c.white })
+                },
+            )
+        }
+        for k in 0..PICTURE_PLACES {
+            bindings.push(
+                if k >= room {
+                    c.materials.pool.binding()
+                } else {
+                    .Sampler { id: c.samplers[if k < mine.len() { c.slot_mode(mine[k]) } else { 0 }] }
+                },
+            )
+        }
+        bindings.push(bitey.gpu.Binding.texture(c.pictures.stack.texture))
+    } else {
+        bindings.push(.Samplers { ids: c.samplers.clone() })
+    }
+    for one in more { bindings.push(one.clone()) }
+    bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc { label: "core", slots: slots.clone(), bindings })
+}
+
+pub fn Core.slot_mode(c: Core, slot: u32) -> u32 {
+    if slot.to_u64() >= c.slots.len() || c.slots[slot].image == 0 { return 0 }
+    let image = c.slots[slot].image.to_u64() - 1
+    if image < c.image_modes.len() { c.image_modes[image] } else { 0 }
+}
+
+fn core_slots(limits: bitey.gpu.Limits, bound: bool) -> Vec<bitey.gpu.Slot> {
+    let all = bitey.gpu.Stages.ALL
+    let early = if bound && limits.storage_buffers < ROOMY_STORAGE { bitey.gpu.Stages.VERTEX } else { all }
+    let out: Vec<bitey.gpu.Slot> = [
+        if bound { bitey.gpu.Slot.UniformAt } else { bitey.gpu.Slot.Read { stages: all } }
+        .Read { stages: all }
+        .Read { stages: all }
+        .Read { stages: all }
+        .Read { stages: all }
+        .Read { stages: early }
+        .Read { stages: early }
+    ]
+    out.push(if bound { .Uniform } else { .Textures { count: limits.textures } })
+    for _ in 0..3 { out.push(.Sampler { compare: false }) }
+    if bound {
+        for _ in 0..PICTURE_PLACES { out.push(.Texture { shape: .D2, depth: false, filterable: true }) }
+        for _ in 0..PICTURE_PLACES { out.push(.Sampler { compare: false }) }
+        out.push(.Texture { shape: .D2Array, depth: false, filterable: true })
+    } else {
+        out.push(.Samplers { count: PICTURE_MODES })
+    }
+    out
+}
+
+pub fn Core.slots(c: Core) -> Vec<bitey.gpu.Slot> { core_slots(c.limits, c.binds_pictures) }
+
+pub fn Core.slots_in(c: Core, room: u32) -> Vec<bitey.gpu.Slot> {
+    let out = c.slots()
+    if !c.binds_pictures { return out }
+    for k in room.to_u64()..PICTURE_PLACES {
+        out[FIRST_PICTURE + k] = .Read { stages: bitey.gpu.Stages {} }
+        out[FIRST_PICTURE + PICTURE_PLACES + k] = .Read { stages: bitey.gpu.Stages {} }
+    }
+    out
+}
+
+pub fn Core.room_beside(c: Core, own: Vec<bitey.gpu.Slot>) -> u32 {
+    let all = PICTURE_ROOM
+    if !c.binds_pictures || own.is_empty() { return all }
+    let used = stage_use([c.slots(), light_slots(), Environment.slots(c), own.clone()], bitey.gpu.Stages.FRAGMENT)
+    let most = stage_room(c.limits)
+    let over = std.num.max(
+        std.num.max(used.textures, most.textures) - most.textures,
+        std.num.max(used.samplers, most.samplers) - most.samplers,
+    )
+    all - std.num.min(over, all)
+}

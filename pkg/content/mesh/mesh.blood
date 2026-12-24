@@ -1,0 +1,131 @@
+namespace bitey.content
+
+pub const VERTEX_WORDS: u64 = 8
+pub const SKIN_WORDS: u64 = 2
+@derive(bitey.content.Packed) pub struct Attribute { pub name: str, pub width: u32, pub values: Vec<f32> }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum MeshShape { Triangles, Lines, Points }
+@derive(Default, bitey.content.Packed) pub struct Mesh {
+    pub shape: MeshShape = .Triangles
+    pub thickness: f32 = 2.0
+    pub vertices: Vec<u32> = []
+    pub indices: Vec<u32> = []
+    pub skin: Vec<u32> = []
+    pub influences: u32 = 0
+    pub uv2: Vec<f32> = []
+    pub morphs: Vec<Morph> = []
+    pub attributes: Vec<Attribute> = []
+    pub bounds: bitey.Aabb = bitey.Aabb {}
+    pub levels: Vec<MeshLevel> = []
+    pub meshlets: Meshlets = Meshlets {}
+}
+@derive(Copy) pub struct Vertex {
+    pub position: bitey.Vec3 = bitey.Vec3 {}
+    pub normal: bitey.Vec3 = bitey.Vec3 { y: 1.0 }
+    pub uv: bitey.Vec2 = bitey.Vec2 {}
+    pub tangent: bitey.Vec4 = bitey.Vec4 { x: 1.0, w: 1.0 }
+    pub color: bitey.Color = bitey.Color {}
+}
+
+pub fn Mesh.vertex_count(m: Mesh) -> u64 { m.vertices.len() / VERTEX_WORDS }
+pub fn Mesh.triangle_count(m: Mesh) -> u64 { if m.shape == .Triangles { m.indices.len() / 3 } else { 0 } }
+
+pub fn Mesh.piece_count(m: Mesh) -> u64 {
+    let ends = if m.indices.len() > 0 { m.indices.len() } else { m.vertex_count() }
+    if m.shape == .Points { ends } else { ends / 2 }
+}
+
+pub fn Mesh.piece(m: Mesh, k: u64) -> Option<(u64, u64)> {
+    let listed = m.indices.len() > 0
+    let dots = m.shape == .Points
+    let at = if dots { k } else { k * 2 }
+    let a = if listed { m.indices[at].to_u64() } else { at }
+    let b = if dots { a } else if listed { m.indices[at + 1].to_u64() } else { a + 1 }
+    let count = m.vertex_count()
+    if a >= count || b >= count { return .None }
+    .Some((a, b))
+}
+
+pub fn Mesh.push(mut m: Mesh, v: Vertex) -> u32 {
+    let index = (m.vertices.len() / VERTEX_WORDS).to_u32()
+    m.vertices.push(v.position.x.to_bits())
+    m.vertices.push(v.position.y.to_bits())
+    m.vertices.push(v.position.z.to_bits())
+    m.vertices.push(pack_normal(v.normal))
+    m.vertices.push(v.uv.x.to_bits())
+    m.vertices.push(v.uv.y.to_bits())
+    m.vertices.push(pack_tangent(v.tangent))
+    m.vertices.push(pack_color(v.color))
+    index
+}
+
+pub fn Mesh.triangle(mut m: Mesh, a: u32, b: u32, c: u32) {
+    m.indices.push(a)
+    m.indices.push(b)
+    m.indices.push(c)
+}
+
+pub fn Mesh.position(m: Mesh, i: u64) -> bitey.Vec3 {
+    let at = i * VERTEX_WORDS
+    bitey.Vec3 { x: std.f32.from_bits(m.vertices[at]), y: std.f32.from_bits(m.vertices[at + 1]), z: std.f32.from_bits(m.vertices[at + 2]) }
+}
+
+pub fn Mesh.normal(m: Mesh, i: u64) -> bitey.Vec3 { unpack_normal(m.vertices[i * VERTEX_WORDS + 3]) }
+
+pub fn Mesh.uv(m: Mesh, i: u64) -> bitey.Vec2 {
+    let at = i * VERTEX_WORDS
+    bitey.Vec2 { x: std.f32.from_bits(m.vertices[at + 4]), y: std.f32.from_bits(m.vertices[at + 5]) }
+}
+
+pub fn Mesh.second_uv(m: Mesh, i: u64) -> bitey.Vec2 {
+    if i * 2 + 1 >= m.uv2.len() { return bitey.Vec2 {} }
+    bitey.Vec2 { x: m.uv2[i * 2], y: m.uv2[i * 2 + 1] }
+}
+
+pub fn Mesh.set_second_uv(mut m: Mesh, i: u64, uv: bitey.Vec2) {
+    while m.uv2.len() < i * 2 + 2 { m.uv2.push(0.0) }
+    m.uv2[i * 2] = uv.x
+    m.uv2[i * 2 + 1] = uv.y
+}
+
+pub fn Mesh.vertex(m: Mesh, i: u64) -> Vertex {
+    let at = i * VERTEX_WORDS
+    Vertex {
+        position: m.position(i)
+        normal: m.normal(i)
+        uv: m.uv(i)
+        tangent: unpack_tangent(m.vertices[at + 6])
+        color: unpack_color(m.vertices[at + 7])
+    }
+}
+
+pub fn Mesh.set_position(mut m: Mesh, i: u64, p: bitey.Vec3) {
+    let at = i * VERTEX_WORDS
+    m.vertices[at] = p.x.to_bits()
+    m.vertices[at + 1] = p.y.to_bits()
+    m.vertices[at + 2] = p.z.to_bits()
+}
+
+pub fn Mesh.set_normal(mut m: Mesh, i: u64, n: bitey.Vec3) { m.vertices[i * VERTEX_WORDS + 3] = pack_normal(n) }
+pub fn Mesh.set_tangent(mut m: Mesh, i: u64, t: bitey.Vec4) { m.vertices[i * VERTEX_WORDS + 6] = pack_tangent(t) }
+
+pub fn Mesh.set_color(mut m: Mesh, i: u64, c: bitey.Color) { m.vertices[i * VERTEX_WORDS + 7] = pack_color(c) }
+
+pub fn Mesh.finish(mut m: Mesh) {
+    let count = m.vertices.len() / VERTEX_WORDS
+    if count == 0 {
+        m.bounds = bitey.Aabb {}
+        return
+    }
+    let low = m.position(0)
+    let high = low
+    for i in 1..count {
+        let p = m.position(i)
+        low.x = std.f32.min(low.x, p.x)
+        low.y = std.f32.min(low.y, p.y)
+        low.z = std.f32.min(low.z, p.z)
+        high.x = std.f32.max(high.x, p.x)
+        high.y = std.f32.max(high.y, p.y)
+        high.z = std.f32.max(high.z, p.z)
+    }
+    m.bounds = bitey.Aabb { min: low, max: high }
+}

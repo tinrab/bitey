@@ -1,0 +1,94 @@
+namespace gltf.gltf_extension_blend_graph
+
+@derive(std.Json) struct Point { clip: str, at: f32 }
+@derive(std.Json) struct Extra { clip: str, joints: Vec<str> = [] }
+@derive(std.Json) struct Marks { clip: str, name: str, times: Vec<f32> = [] }
+@derive(std.Json) struct Motion { parameter: str, start: f32 = 0.0, blend: Vec<Point> = [], extra: Extra, marks: Vec<Marks> = [] }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub model: bitey.Handle<bitey.content.Model>
+    pub strider: Option<u64> = .None
+    pub speed: f32 = 2.6
+    pub steps: u64 = 0
+}
+
+fn graph_of(
+    mut assets: bitey.content.World,
+    handle: bitey.Handle<bitey.content.Model>,
+    model: bitey.content.Model,
+    motion: Motion,
+) -> bitey.content.Graph {
+    for m in motion.marks {
+        let marked = assets.clip_named(handle, m.clip) ?? bitey.Handle {}
+        let _ = assets.clips.edit(marked) { mut clip =>
+            for time in m.times { clip.events.push(bitey.content.ClipEvent { time, name: m.name.clone() }) }
+        }
+    }
+    let points: Vec<bitey.content.BlendPoint> = []
+    for p in motion.blend {
+        points.push(bitey.content.BlendPoint { clip: assets.clip_named(handle, p.clip) ?? bitey.Handle {}, at: p.at })
+    }
+    let blend = bitey.content.Blend.line(bitey.content.Parameter.Id {}, points)
+    let mask: Vec<f32> = []
+    for node in model.nodes { mask.push(if motion.extra.joints.contains(node.name) { 1.0 } else { 0.0 }) }
+    let base = blend.root
+    let extra = blend.push(bitey.content.BlendNode { clip: assets.clip_named(handle, motion.extra.clip) ?? bitey.Handle {} })
+    let _ = blend.mix(base, extra, .None, 0.6, move mask)
+    bitey.content.Graph {
+        parameters: [bitey.content.Parameter { name: motion.parameter.clone(), value: motion.start }]
+        layers: [bitey.content.GraphLayer { states: [bitey.content.GraphState { name: "move", blend: move blend }] }]
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        gltf.kit.air(mut w.scene)
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(90.0, 1))
+        let sand = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xD8C29A), roughness: 0.6 })
+        let _ = w.spawn_mesh(ground, sand, bitey.Transform {})
+        w.model = s.assets.load_model("motion.glb", extensions: ["GAME_motion"])
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        for m in w.scene.moments.now { if m.name == "step" { w.steps += 1 } }
+        if w.strider is .Some(_) || !s.assets.models.ready(w.model) { return }
+        let model = bitey.content.Model {}
+        if s.assets.models.get(w.model) is .Some(from) { model = from.to_owned() }
+        let .Some(raw) = model.extension("GAME_motion") else { return }
+        let motion = try { std.json.decode<Motion>(raw)? } catch { e => {
+            w.engine.logs.once(.Error, "gltf", "the motion of the model is broken: ${e.format()}")
+            return
+        } }
+        let graph = graph_of(mut s.assets, w.model, model, motion)
+        let .Some(root) = bitey.render.spawn_model(mut w.engine, mut w.scene, s.assets, w.model, bitey.Transform {}) else { return }
+        w.scene.players.insert(root, bitey.render.Player.with_graph(s.assets.graphs.add(move graph)))
+        w.strider = .Some(root)
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let speed = w.speed
+        if w.strider is .Some(root) {
+            w.scene.players.edit(root) { mut player => player.set(bitey.content.Parameter.Id {}, speed) }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        show.corner(mut s.ui, "motion", 300.0) { u =>
+            u.heading("GAME_motion")
+            u.label("Speed")
+            u.slider(1, mut w.speed, bitey.ui.Range.new(0.0, models.RUN_SPEED.to_f64()), readout: true)
+            u.caption("Steps heard: ${w.steps}")
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let view = show.View.Solid { eye: bitey.Vec3 { x: 3.4, y: 2.1, z: 4.2 }, target: bitey.Vec3 { y: 0.95 } }
+    show.run<World>(
+        show.Options {
+            help: "The file says how its clips blend and when feet land"
+            view
+            assets: models.folder()
+            ..gltf.kit.island("An extension for animation")
+        },
+    )
+}

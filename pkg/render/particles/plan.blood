@@ -1,0 +1,355 @@
+namespace bitey.render
+
+const PARTICLE_EMITTERS: u64 = 65_536
+const PARTICLE_SLOTS: u32 = 4_000_000
+
+@derive(Default) pub struct ParticleSource {
+    pub used: bool = false
+    pub attached: bool = false
+    pub entity: u32 = 0
+    pub emitter: Emitter = Emitter {}
+    pub at: bitey.Affine3 = bitey.Affine3 {}
+    pub before: bitey.Vec3 = bitey.Vec3 {}
+    pub layers: u32 = 1
+    pub range: bitey.gpu.Span = bitey.gpu.Span {}
+    pub head: u32 = 0
+    pub owed: f32 = 0.0
+    pub until: f64 = 0.0
+    pub turned: f64 = 0.0
+    pub trail: bitey.Aabb = bitey.Aabb {}
+    pub older: bitey.Aabb = bitey.Aabb {}
+    pub reach: f32 = 0.0
+    pub older_reach: f32 = 0.0
+    pub slot: u32 = 0
+    pub mark: u64 = 0
+    pub rides: bool = false
+    pub shift: bitey.Vec3 = bitey.Vec3 {}
+}
+
+@derive(Default) pub struct ParticlePlan {
+    pub sources: Vec<ParticleSource> = []
+    pub vacant: Vec<u32> = []
+    pub by_entity: Map<u32, u32> = Map.new()
+    pub slots: bitey.gpu.Ranges = bitey.gpu.Ranges {}
+    pub clock: f64 = 0.0
+    pub mark: u64 = 0
+    pub births: u32 = 0
+    pub spawned: u32 = 0
+    pub jobs: u32 = 0
+    pub active: u32 = 0
+    pub emitter_words: Vec<u32> = []
+    pub job_words: Vec<u32> = []
+}
+
+priv fn particle_positive(value: f32, most: f32) -> f32 {
+    if value > 0.0 { std.num.min(value, most) } else { 0.0 }
+}
+
+fn particle_capacity(emitter: Emitter) -> u32 {
+    let rate = particle_positive(emitter.rate, 1_000_000.0)
+    let life = particle_positive(emitter.life.center, 3600.0)
+    let burst = std.num.min(emitter.burst, 1_000_000)
+    let steady = std.num.min(rate.to_f64() * life.to_f64(), 1_000_000.0)
+    let wanted = steady.to_u32() + burst + 2
+    let size: u32 = 16
+    while size < wanted {
+        let middle = size + size / 2
+        if middle >= wanted { return middle }
+        size = size * 2
+    }
+    size
+}
+
+priv fn ParticlePlan.open(mut p: ParticlePlan, row: EmitterRow, capacity: u32) -> Option<u32> {
+    if p.vacant.is_empty() && p.sources.len() >= PARTICLE_EMITTERS { return .None }
+    if !p.slots.fits(capacity, PARTICLE_SLOTS.to_u64()) { return .None }
+    let at = p.slots.alloc(capacity)
+    let source = ParticleSource {
+        used: true
+        entity: row.entity
+        rides: row.rides
+        at: row.at
+        before: row.at.at
+        range: bitey.gpu.Span { at, count: capacity }
+        trail: bitey.Aabb { min: row.at.at, max: row.at.at }
+        older: bitey.Aabb { min: row.at.at, max: row.at.at }
+        turned: p.clock
+    }
+    let index = (try p.vacant.pop()).ok() ?? p.sources.len().to_u32()
+    if index.to_u64() == p.sources.len() { p.sources.push(source) } else { p.sources[index] = source }
+    p.by_entity.insert(row.entity, index)
+    .Some(index)
+}
+
+priv fn ParticlePlan.spawn(mut p: ParticlePlan, index: u32, count: u32, interval: f32, phase: f32) {
+    let source = p.sources[index].clone()
+    let amount = std.num.min(count, source.range.count)
+    if amount == 0 { return }
+    let job = ParticleJobRow {
+        start: p.spawned
+        first: source.range.at
+        capacity: source.range.count
+        head: source.head
+        emitter: index
+        seed: p.births
+        interval
+        phase
+    }
+    bitey.gpu.Row.push_words(job, mut p.job_words)
+    p.jobs += 1
+    p.spawned += amount
+    p.births = p.births.wrapping_add(amount)
+    p.sources[index].head = (source.head + amount) % source.range.count
+    p.sources[index].until = std.num.max(source.until, p.clock + source.emitter.life.center.to_f64() * 1.01 + 0.1)
+}
+
+fn ParticlePlan.shift(mut p: ParticlePlan, by: bitey.Vec3) {
+    for s in mut p.sources {
+        s.shift = if s.rides { bitey.Vec3 {} } else { by }
+        s.at.at = s.at.at.add(s.shift)
+        s.before = s.before.add(s.shift)
+        s.trail = bitey.Aabb { min: s.trail.min.add(s.shift), max: s.trail.max.add(s.shift) }
+        s.older = bitey.Aabb { min: s.older.min.add(s.shift), max: s.older.max.add(s.shift) }
+    }
+}
+
+priv fn ParticlePlan.follow(mut p: ParticlePlan, row: EmitterRow, slot: u32, delta: f32) {
+    let capacity = particle_capacity(row.emitter)
+    let found = p.by_entity.lookup(row.entity)
+    let burst = row.emitter.burst
+    let owed: f32 = 0.0
+    if found is .Some(old) {
+        let source = p.sources[old].clone()
+        if source.emitter.bursts == row.emitter.bursts { burst = 0 }
+        if source.range.count < capacity {
+            owed = source.owed
+            p.sources[old].attached = false
+            found = .None
+        }
+    }
+    if found is .None {
+        found = p.open(row, capacity)
+    }
+    let .Some(index) = found else { return }
+    let emitter = row.emitter.clone()
+    emitter.life.center = particle_positive(emitter.life.center, 3600.0)
+    emitter.rate = particle_positive(emitter.rate, 1_000_000.0)
+    let source = p.sources[index].clone()
+    source.owed += owed
+    source.before = if source.mark == 0 { row.at.at } else { source.at.at }
+    source.at = row.at
+    source.emitter = emitter.clone()
+    source.slot = slot
+    source.layers = row.layers
+    source.rides = row.rides
+    source.attached = true
+    source.mark = p.mark
+    if p.clock - source.turned > emitter.life.center.to_f64() {
+        source.turned = p.clock
+        source.older = source.trail
+        source.trail = bitey.Aabb { min: source.before, max: source.before }
+        source.older_reach = source.reach
+        source.reach = 0.0
+    }
+    source.reach = std.num.max(source.reach, source.travel())
+    source.trail.min = source.trail.min.min(row.at.at)
+    source.trail.max = source.trail.max.max(row.at.at)
+    let count: u32 = 0
+    if delta > 0.0 && emitter.rate > 0.0 {
+        source.owed += emitter.rate * delta
+        let whole = std.num.min(source.owed, 16_000_000.0).to_u32()
+        source.owed = std.num.min(source.owed - whole.to_f32(), 1.0)
+        count = whole
+    }
+    let lag = source.owed
+    p.sources[index] = source
+    if burst > 0 { p.spawn(index, burst, 0.0, 0.0) }
+    if count > 0 { p.spawn(index, count, 1.0 / emitter.rate, lag) }
+}
+
+priv fn ParticlePlan.close_ended(mut p: ParticlePlan, last: f64) {
+    for i in 0..p.sources.len() {
+        let source = p.sources[i].clone()
+        if !source.used { continue }
+        if source.mark != p.mark && source.attached {
+            p.sources[i].attached = false
+            p.by_entity.remove(source.entity)
+        }
+        if p.sources[i].attached || source.until > last {
+            if source.until > last { p.active += 1 }
+        } else {
+            p.sources[i] = ParticleSource {}
+            p.vacant.push(i.to_u32())
+            let _ = p.slots.release(source.range.at, source.range.count)
+        }
+    }
+}
+
+fn ParticlePlan.advance(mut p: ParticlePlan, delta: f32, rows: [EmitterRow], slots: [u32]) {
+    p.mark += 1
+    let last = p.clock
+    p.clock += delta.to_f64()
+    p.spawned = 0
+    p.jobs = 0
+    p.active = 0
+    p.job_words.clear()
+    p.emitter_words.clear()
+    for k in 0..rows.len() {
+        p.follow(rows[k].clone(), slots[k], delta)
+    }
+    p.close_ended(last)
+    for source in p.sources { bitey.gpu.Row.push_words(source.row(), mut p.emitter_words) }
+}
+
+fn ParticleSource.travel(s: ParticleSource) -> f32 {
+    let scale = s.at.max_scale()
+    let e = s.emitter
+    let speed = e.speed.center.abs() * scale * (1.0 + e.speed.by.abs())
+    let wide = std.num.max(e.size.from.abs(), e.size.to.abs()) * scale * (1.0 + e.stretch.abs() * (speed + e.gravity.abs() * e.life.center))
+    speed * e.life.center + 0.5 * e.gravity.abs() * e.life.center * e.life.center + wide + e.shape.radius() * scale
+}
+
+fn ParticleSource.bounds(s: ParticleSource) -> bitey.Sphere {
+    let low = s.trail.min.min(s.older.min)
+    let high = s.trail.max.max(s.older.max)
+    bitey.Sphere { center: low.lerp(high, 0.5), radius: low.distance(high) * 0.5 + std.num.max(s.reach, s.older_reach) }
+}
+
+pub fn EmitterShape.radius(s: EmitterShape) -> f32 {
+    match s {
+        .Point => 0.0
+        .Ball { radius } => radius
+        .Shell { radius } => radius
+        .Box { size } => size.length() * 0.5
+        .Ring { radius, .. } => radius
+        .Disc { radius, .. } => radius
+        .Line { length } => length * 0.5
+    }
+}
+
+priv fn emitter_shape(s: EmitterShape) -> (u32, bitey.Vec3) {
+    match s {
+        .Point => (0, bitey.Vec3 {})
+        .Ball { radius } => (1, bitey.Vec3 { x: radius })
+        .Shell { radius } => (2, bitey.Vec3 { x: radius })
+        .Box { size } => (3, size)
+        .Ring { radius, width } => (4, bitey.Vec3 { x: radius, y: width })
+        .Disc { radius, width } => (5, bitey.Vec3 { x: radius, y: width })
+        .Line { length } => (6, bitey.Vec3 { x: length })
+    }
+}
+
+fn ParticlePlan.push_runs(p: ParticlePlan, mut core: Core, v: u64) {
+    let view = core.views[v]
+    for source in p.sources {
+        if !source.used || source.until <= p.clock || (source.layers & view.layers) == 0 { continue }
+        if !view.frustum.sees_sphere(source.bounds()) { continue }
+        core.push_run(
+            v,
+            Run {
+                order: source.emitter.order
+                depth: flat_depth(view, source.at.at)
+                kind: .Particles
+                first: source.range.at
+                count: source.range.count
+            },
+        )
+    }
+}
+
+@derive(bitey.gpu.Row) pub struct ParticleEmitterRow {
+    pub before: bitey.Vec3
+    pub speed: f32
+    pub at: bitey.Vec3
+    pub spread: f32
+    pub up: bitey.Vec3
+    pub gravity: f32
+    pub right: bitey.Vec3
+    pub drag: f32
+    pub shape_size: bitey.Vec3
+    pub shape: u32
+    pub life: f32
+    pub size: f32
+    pub size_end: f32
+    pub glow: f32
+    pub color: bitey.Color
+    pub color_end: bitey.Color
+    pub angle: f32
+    pub angle_spread: f32
+    pub turn: f32
+    pub turn_spread: f32
+    pub stretch: f32
+    pub life_spread: f32
+    pub speed_spread: f32
+    pub flags: u32
+    pub sheet: bitey.Vec4
+    pub steps: bitey.Vec4
+    pub image: u32
+    pub first_frame: u32
+    pub frames: u32
+    pub frame_mode: u32
+    pub shift: bitey.Vec3
+    pub shift_unused: f32
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct ParticleJobRow {
+    pub start: u32
+    pub first: u32
+    pub capacity: u32
+    pub head: u32
+    pub emitter: u32
+    pub seed: u32
+    pub interval: f32
+    pub phase: f32
+}
+
+fn ParticleSource.row(s: ParticleSource) -> ParticleEmitterRow {
+    let e = s.emitter
+    let scale = s.at.max_scale()
+    let up = s.at.y.normalized()
+    if up.length_squared() < 0.5 { up = bitey.Vec3 { y: 1.0 } }
+    let right = s.at.x.sub(up.scaled(up.dot(s.at.x))).normalized()
+    if right.length_squared() < 0.5 { right = bitey.Vec3 { x: 1.0 } }
+    let (shape, shape_size) = emitter_shape(e.shape)
+    let flags: u32 = 0
+    if e.along { flags |= 1 }
+    if e.outward { flags |= 2 }
+    if e.crisp { flags |= 4 }
+    if e.any_frame { flags |= 8 }
+    if e.lit { flags |= 16 }
+    let sheet = e.sheet
+    ParticleEmitterRow {
+        before: s.before
+        speed: e.speed.center * scale
+        at: s.at.at
+        spread: e.cone
+        up
+        gravity: e.gravity
+        life: e.life.center
+        size: e.size.from * scale
+        size_end: e.size.to * scale
+        glow: e.glow
+        color: e.color.from
+        color_end: e.color.to
+        right
+        drag: e.drag
+        shape_size: shape_size.scaled(scale)
+        shape
+        angle: e.angle.center
+        angle_spread: e.angle.by
+        turn: e.turn.center
+        turn_spread: e.turn.by
+        stretch: e.stretch
+        life_spread: e.life.by
+        speed_spread: e.speed.by
+        flags
+        sheet: bitey.Vec4 { x: sheet.image.x.to_f32(), y: sheet.image.y.to_f32(), z: sheet.tile.x.to_f32(), w: sheet.tile.y.to_f32() }
+        steps: bitey.Vec4 { x: sheet.margin.to_f32(), y: sheet.gap.to_f32(), z: sheet.columns().to_f32(), w: e.frames.rate }
+        image: s.slot
+        first_frame: e.frames.first
+        frames: std.num.max(e.frames.count, 1)
+        frame_mode: match e.frames.mode { .Loop => 0, .Once => 1, .PingPong => 2 }
+        shift: s.shift
+        shift_unused: 0.0
+    }
+}

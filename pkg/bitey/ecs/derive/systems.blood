@@ -1,0 +1,988 @@
+namespace bitey
+
+pub trait add {}
+pub trait include {}
+pub trait reaps {}
+
+@deriver(bitey.derive_systems, outputs: ["fn {T}.plan", "fn {T}.step", "fn {T}.run", "fn {T}.lent", "fn {T}.entries"],
+    uses: [
+        bitey.Mut, bitey.See, bitey.Alone, bitey.Entry, std.Vec, bitey.add, bitey.include, bitey.reaps,
+        bitey.reap, bitey.Events,
+    ])
+pub trait Systems {}
+@deriver(bitey.derive_waves, outputs: ["struct {T}.Loan", "fn {T}.wave_plan", "fn {T}.wave_run", "fn {T}.lent", "impl bitey.Loan for {T}.Loan", "fn {T}.step", "fn {T}.waves", "fn {T}.entries"],
+    uses: [
+        bitey.Mut, bitey.See, bitey.Alone, bitey.Entry, std.Vec, bitey.add, bitey.include, bitey.reaps,
+        bitey.reap, bitey.Events, bitey.World, bitey.Loan, bitey.Waving, std.Default,
+    ])
+pub trait Waves {}
+
+pub const MOST_SYSTEMS: u64 = 500
+@derive(Copy, std.Eq) priv enum Mode { Serial, Waved }
+
+@budget(max_steps: 200000000)
+pub fn derive_systems(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { systems_plan(s, Mode.Serial)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+@budget(max_steps: 200000000)
+pub fn derive_waves(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { systems_plan(s, Mode.Waved)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv struct Site { root: u64, steps: Vec<str>, key: str, lo: u64, hi: u64 }
+priv struct Want { name: str, ty: std.meta.Ty, write: bool }
+struct Asked { wants: Vec<Want>, alone: bool }
+@derive(Copy) struct Claims { writes: std.meta.Def, reads: std.meta.Def, alone: std.meta.Def }
+
+priv fn search(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    ty: std.meta.Ty,
+    root: u64,
+    steps: Vec<str>,
+    at: u64,
+    mut out: Vec<Site>,
+) -> u64 {
+    let slot = out.len()
+    out.push(Site { root, steps: steps.clone(), key: type_key(b, ty), lo: at, hi: at })
+    let next = at + 1
+    for f in open_fields(s, mut b, ty) {
+        let deeper = steps.clone()
+        deeper.push(f.name.clone())
+        next = search(s, mut b, f.ty, root, deeper, next, mut out)
+    }
+    out[slot].hi = next
+    next
+}
+
+priv fn wants(s: std.meta.Schema, params: Vec<std.meta.ParamSig>, marks: Claims) -> Asked {
+    if params.len() == 1 && std.meta.ty_node(s, params[0].ty) is std.meta.TyNode.Named { def, .. } {
+        let info = std.meta.def_info(s, def)
+        if (info.path.ends_with(".Inputs") || info.path.ends_with(".Asks")) && info.shape is std.meta.DefShape.Struct { fields, .. } {
+            let out = Asked { wants: [], alone: false }
+            for f in fields {
+                let std.meta.TyNode.Named { def: mark, args } = std.meta.ty_node(s, f.ty) else { continue }
+                if mark.id == marks.alone.id { out.alone = true }
+                if args.len() == 1 && (mark.id == marks.writes.id || mark.id == marks.reads.id) {
+                    out.wants.push(Want { name: f.name.clone(), ty: args[0], write: mark.id == marks.writes.id })
+                }
+            }
+            return out
+        }
+    }
+    Asked { wants: [Want { name: p.name.clone(), ty: p.ty, write: std.meta.is_inout(p.convention) } for p in params], alone: false }
+}
+
+priv fn is_condition(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    std.meta.ty_node(s, ty) is std.meta.TyNode.Named { def, .. } && std.meta.def_info(s, def).path.ends_with(".Asks")
+}
+
+priv fn view_fields(s: std.meta.Schema, ty: std.meta.Ty) -> Vec<std.meta.Field> {
+    let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, ty) else { return [] }
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, def).shape else { return [] }
+    for f in fields { if !(std.meta.ty_node(s, f.ty) is std.meta.TyNode.View { .. }) { return [] } }
+    fields.clone()
+}
+
+priv fn index(places: Vec<Site>) -> Map<str, Vec<u64>> {
+    let out = Map.new<str, Vec<u64>>()
+    for i in 0..places.len() {
+        let all = out.remove(places[i].key) ?? []
+        all.push(i)
+        out.insert(places[i].key.clone(), move all)
+    }
+    out
+}
+
+priv struct Ground { places: Vec<Site>, by_type: Map<str, Vec<u64>>, roots: Vec<std.meta.ParamSig> }
+priv fn place_path(all: Ground, p: Site) -> str {
+    std.text.join([all.roots[p.root].name.concat(if p.steps.len() > 0 { "." } else { "" }), std.text.join(p.steps, ".")], "")
+}
+priv fn beneath(path: str, near: str) -> bool { path == near || path.starts_with(near.concat(".")) }
+priv fn is_near(all: Ground, p: Site, near: Vec<str>) -> bool {
+    let (long, short) = (place_path(all, p), std.text.join(p.steps, "."))
+    for n in near { if beneath(long, n) || beneath(short, n) { return true } }
+    false
+}
+
+fn find(s: std.meta.Schema, b: std.meta.Builder, all: Ground, want: Want, system: str, near: Vec<str>) -> Site fails { std.meta.Refused } {
+    let hits: Vec<Site> = [all.places[i].clone() for i in all.by_type.lookup(type_key(b, want.ty)) ?? []]
+    let ask = "`".concat(system).concat("` wants `").concat(want.name).concat(": ").concat(type_shown(s, b, want.ty)).concat("`")
+    if hits.len() == 0 { fail std.meta.Refused { field: system.clone(), reason: ask.concat(", and no field of the world has that type") } }
+    if hits.len() > 1 && near.len() > 0 {
+        let close: Vec<Site> = [h.clone() for h in hits if is_near(all, h, near)]
+        if close.len() > 0 { hits = move close }
+    }
+    if hits.len() > 1 {
+        let both = std.text.join([place_path(all, h) for h in hits], "` and `")
+        fail std.meta.Refused {
+            field: system.clone()
+            reason: ask.concat(
+                ", and more than one field has that type: `",
+            ).concat(both).concat("`; name the one it means with `at: \"").concat(std.text.join(hits[0].steps, ".")).concat("\"`")
+        }
+    }
+    let root = all.roots[hits[0].root]
+    if want.write && !std.meta.is_inout(root.convention) {
+        fail std.meta.Refused {
+            field: system.clone()
+            reason: ask.concat(" to write, but `").concat(root.name).concat("` is read-only here")
+        }
+    }
+    hits[0].clone()
+}
+
+priv fn check_order(names: Vec<str>, asks: Vec<Vec<str>>) fails { std.meta.Refused } {
+    let links: Vec<Vec<u64>> = []
+    for i in 0..names.len() {
+        let mine: Vec<u64> = []
+        for name in asks[i] {
+            let head = name.split("/")[0]
+            let at = for k in 0..names.len() { if names[k] == head { break Option.Some(k) } } else { Option<u64>.None }
+            let .Some(k) = at else {
+                fail std.meta.Refused {
+                    field: names[i].clone()
+                    reason: "`after` or `before` names `".concat(name).concat("`, which this list does not hold")
+                }
+            }
+            if head == name { mine.push(k) }
+        }
+        links.push(mine)
+    }
+    let done: Vec<bool> = [false for _ in names]
+    let left = names.len()
+    while left > 0 {
+        let before = left
+        for i in 0..names.len() {
+            if done[i] { continue }
+            let ready = for k in links[i] { if !done[k] { break false } } else { true }
+            if ready {
+                done[i] = true
+                left -= 1
+            }
+        }
+        if before == left {
+            for i in 0..names.len() {
+                if !done[i] { fail std.meta.Refused { field: names[i].clone(), reason: "the `after` and `before` order has a cycle" } }
+            }
+        }
+    }
+}
+priv fn list_order(names: Vec<str>, orders: Vec<Vec<str>>, befores: Vec<Vec<str>>, lists: Vec<bool>) -> Option<Vec<u64>> {
+    for i in 0..names.len() {
+        for name in orders[i] { if name.contains("/") { return .None } }
+        for name in befores[i] { if name.contains("/") { return .None } }
+        for j in i + 1..names.len() { if lists[j] && orders[i].contains(names[j]) { return .None } }
+    }
+    let queue: Vec<u64> = [i for i in 0..names.len()]
+    for i in 0..names.len() {
+        if befores[i].len() == 0 { continue }
+        let target = for k in 0..queue.len() { if queue[k] != i && orders[queue[k]].contains(names[i]) { break k } } else { queue.len() }
+        let from = for k in 0..queue.len() { if queue[k] == i { break k } } else { queue.len() }
+        if target >= from { continue }
+        let next: Vec<u64> = []
+        for k in 0..queue.len() {
+            if k == target { next.push(i) }
+            if k != from { next.push(queue[k]) }
+        }
+        queue = move next
+    }
+    let out: Vec<u64> = []
+    let done: Vec<bool> = [false for _ in names]
+    while out.len() < names.len() {
+        let next = for i in queue {
+            if done[i] { continue }
+            let ready = for j in 0..names.len() { if !done[j] && i != j && orders[i].contains(names[j]) { break false } } else { true }
+            if ready { break i }
+        } else { return .None }
+        done[next] = true
+        out.push(next)
+    }
+    .Some(move out)
+}
+priv fn typed_call(mut b: std.meta.Builder, callee: std.meta.Def, types: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.Call { callee, has_member: false, member: "", type_args: types.clone(), args: args.clone() },
+    )
+}
+priv fn split_names(text: str) -> Vec<str> {
+    if text.len() == 0 { return [] }
+    [part.trim() for part in text.split(",")]
+}
+priv fn slot_width(systems: u64) -> u64 {
+    let w: u64 = 1
+    while (1u64 << w) < systems { w += 1 }
+    w
+}
+
+priv struct ListRows {
+    calls: Vec<std.meta.Expr> = []
+    lists: Vec<bool> = []
+    arms: Vec<std.meta.MatchArm> = []
+    turn_arms: Vec<std.meta.MatchArm> = []
+    lent_arms: Vec<std.meta.MatchArm> = []
+    rows: Vec<std.meta.Expr> = []
+    names: Vec<str> = []
+    befores: Vec<Vec<str>> = []
+    orders: Vec<Vec<str>> = []
+}
+priv struct Taken {
+    args: Vec<std.meta.CallArg> = []
+    lent: Vec<std.meta.CallArg> = []
+    stepped: Vec<std.meta.CallArg> = []
+    found: Vec<Site> = []
+    asked: Vec<Want> = []
+}
+priv struct Operation {
+    name: str
+    attr: std.meta.Attr
+    slot: u64
+    after: str
+    before: str
+    near: Vec<str>
+    cost: u64
+    params: Vec<std.meta.ParamSig>
+    wants: Vec<Want>
+    gates: Vec<Site>
+    alone: bool
+}
+priv struct Listing {
+    all: Ground
+    marks: Claims
+    part: Mode
+    owns: Vec<u64>
+    width: u64
+    id: std.meta.Expr
+    prefix: std.meta.Expr
+    base: std.meta.Expr
+    bits: std.meta.Expr
+    inherited: std.meta.Expr
+    sooner: std.meta.Expr
+    out: std.meta.Expr
+    turn_id: std.meta.Expr
+    made: std.meta.Expr
+    turn: std.meta.Expr
+    listed: std.meta.Expr
+}
+@derive(Copy) priv struct Shapes {
+    entry: std.meta.Ty
+    entries: std.meta.Ty
+    str: std.meta.Ty
+    strs: std.meta.Ty
+    number: std.meta.Ty
+    unit: std.meta.Ty
+}
+
+priv fn take_views(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    at: Listing,
+    op: Operation,
+    w: Want,
+    mut t: Taken,
+) fails { std.meta.Refused } {
+    let (name, parts) = (op.name.clone(), view_fields(s, w.ty))
+    let std.meta.TyNode.Named { def: whole, .. } = std.meta.ty_node(s, w.ty) else { return }
+    let (inits, step_inits): (Vec<std.meta.FieldInit>, Vec<std.meta.FieldInit>) = ([], [])
+    for f in parts {
+        let std.meta.TyNode.View { elem } = std.meta.ty_node(s, f.ty) else { continue }
+        let one = Want { name: w.name.concat(".").concat(f.name), ty: elem, write: false }
+        let p = find(s, b, at.all, one, name, op.near)?
+        for i in 0..t.found.len() {
+            let q = t.found[i]
+            if q.root == p.root && t.asked[i].write && p.lo < q.hi && q.lo < p.hi {
+                fail std.meta.Refused {
+                    field: name.clone()
+                    reason: "`".concat(name).concat("` writes `").concat(t.asked[i].name).concat(
+                        "` and reads it again through `",
+                    ).concat(one.name).concat("`")
+                }
+            }
+        }
+        let root = std.meta.param(mut b, (p.root + 1).to_u32())
+        let place = place_of(mut b, root, p.steps)
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: place })
+        let step_root = std.meta.param(mut b, p.root.to_u32())
+        step_inits.push(std.meta.FieldInit { name: f.name.clone(), value: place_of(mut b, step_root, p.steps) })
+        t.found.push(p)
+        t.asked.push(one)
+    }
+    let made = std.meta.quote_record(mut b, whole, inits)
+    t.args.push(std.meta.read_arg(made))
+    let lent_made = std.meta.quote_record(mut b, whole, inits)
+    t.lent.push(std.meta.read_arg(lent_made))
+    let step_made = std.meta.quote_record(mut b, whole, step_inits)
+    t.stepped.push(std.meta.read_arg(step_made))
+}
+
+priv fn take_place(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    at: Listing,
+    op: Operation,
+    w: Want,
+    mut t: Taken,
+) fails { std.meta.Refused } {
+    let name = op.name.clone()
+    let p = find(s, b, at.all, w, name, op.near)?
+    for i in 0..t.found.len() {
+        let q = t.found[i]
+        if q.root == p.root && (w.write || t.asked[i].write) && p.lo < q.hi && q.lo < p.hi {
+            fail std.meta.Refused {
+                field: name.clone()
+                reason: "`".concat(name).concat("` takes `").concat(t.asked[i].name).concat("` and `").concat(w.name).concat(
+                    "` from the same place, `",
+                ).concat(type_shown(s, b, w.ty)).concat(
+                    "`, and one of them writes it",
+                )
+            }
+        }
+    }
+    let root = std.meta.param(mut b, (p.root + 1).to_u32())
+    t.args.push(pass(place_of(mut b, root, p.steps), w.write))
+    let side = std.meta.param(mut b, (if w.write { at.owns[p.root] } else { p.root + 1 }).to_u32())
+    t.lent.push(pass(place_of(mut b, side, p.steps), w.write))
+    let step_root = std.meta.param(mut b, p.root.to_u32())
+    t.stepped.push(pass(place_of(mut b, step_root, p.steps), w.write))
+    t.found.push(p)
+    t.asked.push(w.clone())
+}
+
+priv fn read_operation(
+    s: std.meta.Schema,
+    b: std.meta.Builder,
+    at: Listing,
+    sig: std.meta.OpSig,
+    slot: u64,
+) -> Operation fails { std.meta.Refused } {
+    let add = std.meta.declared_use(s, "bitey.add")?
+    let include = std.meta.declared_use(s, "bitey.include")?
+    let reaps = std.meta.declared_use(s, "bitey.reaps")?
+    let name = sig.sig.name.clone()
+    let mine: Option<std.meta.Attr> = for a in sig.attrs {
+        if a.by.id == add.id || a.by.id == include.id || a.by.id == reaps.id { break Option.Some(a.clone()) }
+    } else {
+        Option<std.meta.Attr>.None
+    }
+    let .Some(a) = mine else {
+        fail std.meta.Refused {
+            field: name
+            reason: "needs `@bitey.add(call: ..)`, `@bitey.include(run: .., plan: .., lent: ..)`, or `@bitey.reaps`"
+        }
+    }
+    let after = std.meta.attr_str(a.args, "after", "")?
+    let before = std.meta.attr_str(a.args, "before", "")?
+    let near = split_names(std.meta.attr_str(a.args, "at", "")?)
+    let cost_set = std.meta.attr_int(a.args, "cost", USUAL_COST.to_i64())?
+    let cost: u64 = if cost_set > 0 { cost_set.to_u64() } else { 0 }
+    let params: Vec<std.meta.ParamSig> = [q.clone() for q in sig.sig.params if !is_condition(s, q.ty)]
+    let gates: Vec<Site> = []
+    for q in sig.sig.params {
+        if !is_condition(s, q.ty) { continue }
+        let asks = wants(s, [q.clone()], at.marks)
+        for w in asks.wants { gates.push(find(s, b, at.all, w, name, near)?) }
+    }
+    let wanted = wants(s, params, at.marks)
+    let callee = std.meta.attr_fn(a.args, "call")?
+    let on_threads = callee is .Some(f) && std.meta.def_info(s, f).path.ends_with(".par")
+    let alone = wanted.alone || on_threads || sig.sig.needs.len() > 0 || std.meta.attr_bool(a.args, "alone")?
+    Operation {
+        name
+        attr: a.clone()
+        slot
+        after
+        before
+        near
+        cost
+        params
+        wants: wanted.wants.clone()
+        gates
+        alone
+    }
+}
+
+priv fn add_list(
+    mut b: std.meta.Builder,
+    at: Listing,
+    op: Operation,
+    t: Taken,
+    mut r: ListRows,
+) fails { std.meta.Refused } {
+    list_runs(mut b, at, op, t, mut r)?
+    let is_lent = list_lent(mut b, at, op, t, mut r)?
+    list_rows(mut b, at, op, t, is_lent, mut r)?
+}
+
+priv fn list_runs(
+    mut b: std.meta.Builder,
+    at: Listing,
+    op: Operation,
+    t: Taken,
+    mut r: ListRows,
+) fails { std.meta.Refused } {
+    let (id, width, turn_id) = (at.id, at.width, at.turn_id)
+    let pat = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: op.slot })
+    let turn_pat = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: op.slot })
+    let .Some(runner) = std.meta.attr_fn(op.attr.args, "run")? else {
+        fail std.meta.Refused { field: op.name.clone(), reason: "`@bitey.include` needs `run:`" }
+    }
+    let rest = quote { $id >> $width }
+    let every: Vec<std.meta.CallArg> = [std.meta.read_arg(rest)]
+    for x in t.args { every.push(x) }
+    let call = std.meta.fn_call(mut b, runner, every)
+    let body = gated(mut b, op.attr, op.gates, 1, call, op.name)?
+    r.arms.push(std.meta.arm(mut b, pat, body))
+    let whole_list = quote { 18446744073709551615 }
+    let once: Vec<std.meta.CallArg> = [std.meta.read_arg(whole_list)]
+    for x in t.stepped { once.push(x) }
+    let once_call = std.meta.fn_call(mut b, runner, once)
+    r.calls.push(gated(mut b, op.attr, op.gates, 0, once_call, op.name)?)
+    let turn_rest = quote { $turn_id >> $width }
+    let turned: Vec<std.meta.CallArg> = [std.meta.read_arg(turn_rest)]
+    for x in t.stepped { turned.push(x) }
+    let turn_call = std.meta.fn_call(mut b, runner, turned)
+    let turn_body = gated(mut b, op.attr, op.gates, 0, turn_call, op.name)?
+    r.turn_arms.push(std.meta.arm(mut b, turn_pat, turn_body))
+}
+
+priv fn list_lent(
+    mut b: std.meta.Builder,
+    at: Listing,
+    op: Operation,
+    t: Taken,
+    mut r: ListRows,
+) -> bool fails { std.meta.Refused } {
+    let (id, width) = (at.id, at.width)
+    let lent_pat = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: op.slot })
+    let lender = std.meta.attr_fn(op.attr.args, "lent")?
+    if at.part == Mode.Waved && lender.is_none() {
+        fail std.meta.Refused {
+            field: op.name.clone()
+            reason: "a list that runs systems side by side needs `lent:` here, the `lent` of the included list"
+        }
+    }
+    if lender is .Some(lent_callee) {
+        let lent_rest = quote { $id >> $width }
+        let lent_all: Vec<std.meta.CallArg> = [std.meta.read_arg(lent_rest)]
+        for p in t.found {
+            let root = std.meta.param(mut b, (p.root + 1).to_u32())
+            lent_all.push(std.meta.read_arg(place_of(mut b, root, p.steps)))
+        }
+        for k in 0..t.found.len() {
+            if t.asked[k].write {
+                let root = std.meta.param(mut b, at.owns[t.found[k].root].to_u32())
+                lent_all.push(std.meta.inout_arg(place_of(mut b, root, t.found[k].steps)))
+            }
+        }
+        let lent_call = std.meta.fn_call(mut b, lent_callee, lent_all)
+        let lent_body = gated(mut b, op.attr, op.gates, 1, lent_call, op.name)?
+        r.lent_arms.push(std.meta.arm(mut b, lent_pat, lent_body))
+    }
+    lender.is_some()
+}
+
+priv fn list_rows(
+    mut b: std.meta.Builder,
+    at: Listing,
+    op: Operation,
+    t: Taken,
+    is_lent: bool,
+    mut r: ListRows,
+) fails { std.meta.Refused } {
+    let (prefix, base, bits, inherited, sooner, out) = (at.prefix, at.base, at.bits, at.inherited, at.sooner, at.out)
+    let (slot, name, after, before) = (op.slot, op.name.clone(), op.after.clone(), op.before.clone())
+    let width = at.width
+    let .Some(plan) = std.meta.attr_fn(op.attr.args, "plan")? else {
+        fail std.meta.Refused { field: op.name.clone(), reason: "`@bitey.include` needs `plan:`" }
+    }
+    let (p1, p2, p3, p4, p5) = (
+        quote { bitey.Derived.group($prefix, $name) },
+        quote { $base + ($slot << $bits) },
+        quote { bitey.Derived.deeper($bits, $width) },
+        quote { bitey.Derived.joined($inherited, $prefix, $after) },
+        quote { bitey.Derived.joined($sooner, $prefix, $before) },
+    )
+    let more: Vec<std.meta.CallArg> = [
+        std.meta.read_arg(p1),
+        std.meta.read_arg(p2),
+        std.meta.read_arg(p3),
+        std.meta.read_arg(p4),
+        std.meta.read_arg(p5),
+        std.meta.inout_arg(out),
+    ]
+    for p in t.found {
+        let from = std.meta.param(mut b, (6 + p.root).to_u32())
+        let lo = p.lo
+        let e = quote { $from + $lo }
+        more.push(std.meta.read_arg(e))
+    }
+    r.rows.push(std.meta.fn_call(mut b, plan, more))
+    if op.alone || !is_lent {
+        r.rows.push(quote { bitey.Derived.reach_all(mut $out, $base + ($slot << $bits), $bits + $width, 0, 0, true, "") })
+    }
+    for g in op.gates {
+        let from = std.meta.param(mut b, (6 + g.root).to_u32())
+        let (lo, hi, over) = (g.lo, g.hi, place_path(at.all, g))
+        r.rows.push(
+            quote {
+                bitey.Derived.reach_all(mut $out, $base + ($slot << $bits), $bits + $width, $from + $lo, $from + $hi, false, $over)
+            },
+        )
+    }
+}
+
+priv fn add_call(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    at: Listing,
+    op: Operation,
+    t: Taken,
+    mut r: ListRows,
+) fails { std.meta.Refused } {
+    let callee = std.meta.attr_fn(op.attr.args, "call")?
+    let pat = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: op.slot })
+    let lent_pat = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: op.slot })
+    let turn_pat = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: op.slot })
+    let types: Vec<std.meta.Ty> = []
+    if op.attr.by.id == std.meta.declared_use(s, "bitey.reaps")?.id {
+        if op.params.len() != 1 || !std.meta.is_inout(op.params[0].convention) {
+            fail std.meta.Refused { field: op.name.clone(), reason: "`@bitey.reaps` takes the world, `fn reap(mut w: World)`" }
+        }
+        callee = .Some(std.meta.declared_use(s, "bitey.reap")?)
+        types.push(op.params[0].ty)
+    }
+    let .Some(system) = callee else { fail std.meta.Refused { field: op.name.clone(), reason: "`@bitey.add` needs `call:`" } }
+    let call = typed_call(mut b, system, types, t.args)
+    let body = gated(mut b, op.attr, op.gates, 1, call, op.name)?
+    r.arms.push(std.meta.arm(mut b, pat, body))
+    let once_call = typed_call(mut b, system, types, t.stepped)
+    r.calls.push(gated(mut b, op.attr, op.gates, 0, once_call, op.name)?)
+    let turn_call = typed_call(mut b, system, types, t.stepped)
+    let turn_body = gated(mut b, op.attr, op.gates, 0, turn_call, op.name)?
+    r.turn_arms.push(std.meta.arm(mut b, turn_pat, turn_body))
+    if !op.alone {
+        let lent_call = typed_call(mut b, system, types, t.lent)
+        let lent_body = gated(mut b, op.attr, op.gates, 1, lent_call, op.name)?
+        r.lent_arms.push(std.meta.arm(mut b, lent_pat, lent_body))
+    }
+    call_rows(s, mut b, at, op, t, mut r)?
+}
+
+priv fn call_rows(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    at: Listing,
+    op: Operation,
+    t: Taken,
+    mut r: ListRows,
+) fails { std.meta.Refused } {
+    let (prefix, base, bits, inherited, sooner, out) = (at.prefix, at.base, at.bits, at.inherited, at.sooner, at.out)
+    let (slot, name, after, before) = (op.slot, op.name.clone(), op.after.clone(), op.before.clone())
+    let (alone, cost) = (op.alone, op.cost)
+    let events = std.meta.declared_use(s, "bitey.Events")?
+    r.rows.push(
+        quote {
+            bitey.Derived.entry(
+                mut $out,
+                $base + ($slot << $bits),
+                $prefix,
+                $name,
+                $inherited,
+                $after,
+                $sooner,
+                $before,
+                $alone,
+                $cost,
+            )
+        },
+    )
+    for i in 0..t.found.len() {
+        let from = std.meta.param(mut b, (6 + t.found[i].root).to_u32())
+        let (lo, hi, write, over) = (t.found[i].lo, t.found[i].hi, t.asked[i].write, type_shown(s, b, t.asked[i].ty))
+        let event = std.meta.ty_node(s, t.asked[i].ty) is std.meta.TyNode.Named { def: d, .. } && d.id == events.id
+        r.rows.push(quote { bitey.Derived.reach(mut $out, $from + $lo, $from + $hi, $write, $event, $over) })
+    }
+    for g in op.gates {
+        let from = std.meta.param(mut b, (6 + g.root).to_u32())
+        let (lo, hi, over) = (g.lo, g.hi, place_path(at.all, g))
+        r.rows.push(quote { bitey.Derived.reach(mut $out, $from + $lo, $from + $hi, false, false, $over) })
+    }
+}
+
+priv fn order_rows(mut r: ListRows) fails { std.meta.Refused } {
+    for i in 0..r.names.len() { for name in r.befores[i] {
+        let head = name.split("/")[0]
+        let at = for k in 0..r.names.len() { if r.names[k] == head { break k } } else { r.names.len() }
+        if at == r.names.len() {
+            fail std.meta.Refused {
+                field: r.names[i].clone()
+                reason: "`before` names `".concat(name).concat("`, which this list does not hold")
+            }
+        }
+        if head == name { r.orders[at].push(r.names[i].clone()) }
+    } }
+    check_order(r.names, r.orders)?
+}
+
+priv struct Ends {
+    name: str
+    roots: Vec<std.meta.ParamSig>
+    shapes: Shapes
+    run_params: Vec<std.meta.ParamSig>
+    plan_params: Vec<std.meta.ParamSig>
+    lent_params: Vec<std.meta.ParamSig>
+    plan: std.meta.Expr
+    run: std.meta.Expr
+    lent_run: std.meta.Expr
+    call: std.meta.Expr
+    fresh: std.meta.Expr
+}
+
+priv fn read_shapes(s: std.meta.Schema, mut b: std.meta.Builder) -> Shapes fails { std.meta.Refused } {
+    let vec = std.meta.declared_use(s, "std.Vec")?
+    let entry = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "bitey.Entry")?, args: [] })
+    let text = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    Shapes {
+        entry
+        entries: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec, args: [entry] })
+        str: text
+        strs: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec, args: [text] })
+        number: std.meta.u64_ty(mut b)
+        unit: std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    }
+}
+
+priv fn read_listing(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    part: Mode,
+    all: Ground,
+    width: u64,
+) -> Listing fails { std.meta.Refused } {
+    let owns: Vec<u64> = []
+    let next_own: u64 = 1 + all.roots.len()
+    for r in all.roots {
+        owns.push(next_own)
+        if std.meta.is_inout(r.convention) { next_own += 1 }
+    }
+    let (turn, listed) = (std.meta.local(mut b, "k"), std.meta.local(mut b, "listed"))
+    Listing {
+        all: all.clone()
+        marks: Claims {
+            writes: std.meta.declared_use(s, "bitey.Mut")?
+            reads: std.meta.declared_use(s, "bitey.See")?
+            alone: std.meta.declared_use(s, "bitey.Alone")?
+        }
+        part
+        owns
+        width
+        id: std.meta.param(mut b, 0)
+        prefix: std.meta.param(mut b, 0)
+        base: std.meta.param(mut b, 1)
+        bits: std.meta.param(mut b, 2)
+        inherited: std.meta.param(mut b, 3)
+        sooner: std.meta.param(mut b, 4)
+        out: std.meta.param(mut b, 5)
+        turn_id: quote { $listed[$turn].id }
+        made: std.meta.local(mut b, "made")
+        turn
+        listed
+    }
+}
+
+priv fn read_ends(
+    mut b: std.meta.Builder,
+    name: str,
+    at: Listing,
+    shapes: Shapes,
+    starts: Vec<u64>,
+    mut r: ListRows,
+) -> Ends {
+    let (id, width, made, roots) = (at.id, at.width, at.made, at.all.roots.clone())
+    let (entry_ty, str_ty) = (shapes.entry, shapes.str)
+    let key = quote { $id & ((1u64 << $width) - 1) }
+    let any = std.meta.push_pat(mut b, std.meta.PatNode.Wildcard)
+    let nothing = std.meta.unit(mut b)
+    let lent_params: Vec<std.meta.ParamSig> = [plan_arg("id", shapes.number, .Read)]
+    for root in roots { lent_params.push(plan_arg(root.name.clone(), root.ty, .Read)) }
+    for root in roots { if std.meta.is_inout(root.convention) { lent_params.push(plan_arg("own_".concat(root.name), root.ty, .Inout)) } }
+    r.lent_arms.push(std.meta.arm(mut b, any, nothing))
+    let lent_run = std.meta.match_expr(mut b, key, r.lent_arms)
+
+    r.arms.push(std.meta.arm(mut b, any, nothing))
+    let run = std.meta.match_expr(mut b, key, r.arms)
+    let plan = std.meta.block_stmts(mut b, r.rows)
+    let plan_def = std.meta.emitted_def(if at.part == Mode.Waved { 1 } else { 0 })
+    let (c0, c1, c2) = (quote { "" }, quote { 0 }, quote { std.Vec.new::<$(str_ty)>() })
+    let first: Vec<std.meta.CallArg> = [
+        std.meta.read_arg(c0),
+        std.meta.read_arg(c1),
+        std.meta.read_arg(c1),
+        std.meta.read_arg(c2),
+        std.meta.read_arg(c2),
+        std.meta.inout_arg(made),
+    ]
+    for n in starts {
+        let e = quote { $n }
+        first.push(std.meta.read_arg(e))
+    }
+    let call = std.meta.fn_call(mut b, plan_def, first)
+    let fresh = quote { std.Vec.new::<$(entry_ty)>() }
+    let run_params: Vec<std.meta.ParamSig> = [plan_arg("id", shapes.number, .Read)]
+    let plan_params: Vec<std.meta.ParamSig> = [
+        plan_arg("prefix", str_ty, .Read),
+        plan_arg("base", shapes.number, .Read),
+        plan_arg("bits", shapes.number, .Read),
+        plan_arg("inherited", shapes.strs, .Read),
+        plan_arg("sooner", shapes.strs, .Read),
+        plan_arg("out", shapes.entries, .Inout),
+    ]
+    for root in roots {
+        run_params.push(plan_arg(root.name.clone(), root.ty, root.convention))
+        plan_params.push(plan_arg("at_".concat(root.name), shapes.number, .Read))
+    }
+    Ends { name: name.clone(), roots, shapes, run_params, plan_params, lent_params, plan, run, lent_run, call, fresh }
+}
+
+priv fn waved_items(s: std.meta.Schema, mut b: std.meta.Builder, at: Listing, e: Ends) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let made = at.made
+    let tail = std.meta.block_tail(mut b, [e.call], quote { bitey.Derived.ordered($made) })
+    let entries = std.meta.let_expr(mut b, "made", e.shapes.entries, e.fresh, tail)
+    let ty = e.roots[0].ty
+    let (loan_def, run_def, lent_def) = (std.meta.emitted_def(0), std.meta.emitted_def(2), std.meta.emitted_def(3))
+    let loan_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: loan_def, args: [] })
+    let waving_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "bitey.Waving")?, args: [loan_ty] })
+    let world_trait = std.meta.declared_use(s, "bitey.World")?
+    let default = std.meta.declared_use(s, "std.Default")?
+    let init = quote { $default.default::<$(ty)>() }
+    let fresh_loan = std.meta.quote_record(mut b, loan_def, [std.meta.FieldInit { name: "world", value: init }])
+    let (p0, p1, p2) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let swap = quote { $world_trait.lend::<$(ty)>(mut $p0.world, mut $p1.world, 0, $p2) }
+    let (all_world, own_world) = (quote { $p1.world }, quote { $p2.world })
+    let lent_call = std.meta.fn_call(
+        mut b,
+        lent_def,
+        [std.meta.read_arg(p0), std.meta.read_arg(all_world), std.meta.inout_arg(own_world)],
+    )
+    let (k, j) = (std.meta.local(mut b, "k"), std.meta.local(mut b, "j"))
+    let (job_id, base_world) = (quote { $p1.waves[$k].jobs[$j].id }, quote { $p1.base.world })
+    let run_one = std.meta.fn_call(mut b, run_def, [std.meta.read_arg(job_id), std.meta.inout_arg(base_world)])
+    let one_by_one = count_up(mut b, "j", quote { bitey.Waving.jobs::<$(loan_ty)>($p1, $k) }, run_one)
+    let loop_waves = count_up(
+        mut b,
+        "k",
+        quote { bitey.Waving.size::<$(loan_ty)>($p1) },
+        quote { if $p1.waves[$k].inline { $one_by_one } else { bitey.Derived.run_wave::<$(loan_ty)>(mut $p1.base, mut $p1.waves[$k]) } },
+    )
+    let step = std.meta.block_stmts(
+        mut b,
+        [
+            quote { std.mem.swap::<$(ty)>(mut $p0, mut $p1.base.world) },
+            loop_waves,
+            quote { std.mem.swap::<$(ty)>(mut $p0, mut $p1.base.world) },
+        ],
+    )
+    let waves_tail = std.meta.block_tail(mut b, [e.call], quote { bitey.Derived.stage::<$(loan_ty)>(bitey.Derived.ordered($made)) })
+    let waves = std.meta.let_expr(mut b, "made", e.shapes.entries, e.fresh, waves_tail)
+    std.meta.items(b, [
+        std.meta.Item.Struct { name: e.name.concat(".Loan"), fields: [std.meta.StructField { name: "world", ty }] },
+        std.meta.Item.Fn {
+            name: e.name.concat(".wave_plan")
+            params: e.plan_params.clone()
+            return_type: e.shapes.unit
+            needs: []
+            overflow: .Default
+            body: e.plan
+        },
+        std.meta.Item.Fn {
+            name: e.name.concat(".wave_run")
+            params: e.run_params.clone()
+            return_type: e.shapes.unit
+            needs: []
+            overflow: .Default
+            body: e.run
+        },
+        std.meta.Item.Fn {
+            name: e.name.concat(".lent")
+            params: e.lent_params.clone()
+            return_type: e.shapes.unit
+            needs: []
+            overflow: .Default
+            body: e.lent_run
+        },
+        std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "bitey.Loan")?, self_type: loan_ty, fns: [
+            std.meta.ImplFn { name: "fresh", overflow: .Default, body: fresh_loan },
+            std.meta.ImplFn { name: "swap", overflow: .Default, body: swap },
+            std.meta.ImplFn { name: "lent", overflow: .Default, body: lent_call },
+        ] },
+        std.meta.Item.Fn {
+            name: e.name.concat(".step")
+            params: [plan_arg("w", ty, .Inout), plan_arg("plan", waving_ty, .Inout)]
+            return_type: e.shapes.unit
+            needs: []
+            overflow: .Default
+            body: step
+        },
+        std.meta.Item.Fn { name: e.name.concat(".waves"), params: [], return_type: waving_ty, needs: [], overflow: .Default, body: waves },
+        std.meta.Item.Fn {
+            name: e.name.concat(".entries")
+            params: []
+            return_type: e.shapes.entries
+            needs: []
+            overflow: .Default
+            body: entries
+        },
+    ])
+}
+
+priv fn plain_items(mut b: std.meta.Builder, at: Listing, e: Ends, mut r: ListRows) -> std.meta.DerivePlan {
+    let (id, width, made, listed, turn_id, run) = (at.id, at.width, at.made, at.listed, at.turn_id, e.run)
+    let tail = std.meta.block_tail(mut b, [e.call], quote { bitey.Derived.ordered($made) })
+    let entries = std.meta.let_expr(mut b, "made", e.shapes.entries, e.fresh, tail)
+    let once = if list_order(r.names, r.orders, r.befores, r.lists) is .Some(order) {
+        std.meta.block_stmts(mut b, [r.calls[k] for k in order])
+    } else {
+        r.turn_arms.push(std.meta.arm(mut b, std.meta.push_pat(mut b, std.meta.PatNode.Wildcard), std.meta.unit(mut b)))
+        let turn_key = quote { $turn_id & ((1u64 << $width) - 1) }
+        let turn_one = std.meta.match_expr(mut b, turn_key, r.turn_arms)
+        let loop_all = count_up(mut b, "k", quote { bitey.Derived.entry_count($listed) }, turn_one)
+        std.meta.let_expr(mut b, "listed", e.shapes.entries, entries, loop_all)
+    }
+    let step_params: Vec<std.meta.ParamSig> = [plan_arg(root.name.clone(), root.ty, root.convention) for root in e.roots]
+    let step_args: Vec<std.meta.CallArg> = []
+    for i in 0..e.roots.len() { step_args.push(pass(std.meta.param(mut b, (i + 1).to_u32()), std.meta.is_inout(e.roots[i].convention))) }
+    let step_call = std.meta.fn_call(mut b, std.meta.emitted_def(1), step_args)
+    let run_all = quote { if $id == 18446744073709551615 { $step_call } else { $run } }
+    std.meta.items(b, [
+        std.meta.Item.Fn {
+            name: e.name.concat(".plan")
+            params: e.plan_params.clone()
+            return_type: e.shapes.unit
+            needs: []
+            overflow: .Default
+            body: e.plan
+        },
+        std.meta.Item.Fn {
+            name: e.name.concat(".step")
+            params: step_params
+            return_type: e.shapes.unit
+            needs: []
+            overflow: .Default
+            body: once
+        },
+        std.meta.Item.Fn {
+            name: e.name.concat(".run")
+            params: e.run_params.clone()
+            return_type: e.shapes.unit
+            needs: []
+            overflow: .Default
+            body: run_all
+        },
+        std.meta.Item.Fn {
+            name: e.name.concat(".lent")
+            params: e.lent_params.clone()
+            return_type: e.shapes.unit
+            needs: []
+            overflow: .Default
+            body: e.lent_run
+        },
+        std.meta.Item.Fn {
+            name: e.name.concat(".entries")
+            params: []
+            return_type: e.shapes.entries
+            needs: []
+            overflow: .Default
+            body: entries
+        },
+    ])
+}
+
+priv fn systems_plan(s: std.meta.Schema, part: Mode) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else {
+        fail std.meta.Refused {
+            field: ""
+            reason: "a system list is a service: `world` names the world, and each other operation a system"
+        }
+    }
+    if ops.len() == 0 || ops[0].sig.name != "world" {
+        fail std.meta.Refused { field: "", reason: "the first operation must be `fn world(mut w: Game)`" }
+    }
+    if ops.len() > MOST_SYSTEMS + 1 {
+        fail std.meta.Refused {
+            field: ""
+            reason: "a list holds at most ${MOST_SYSTEMS} systems and this one has ${ops.len() - 1}; move some to a list of their own and `@bitey.include` it"
+        }
+    }
+    let roots = ops[0].sig.params.clone()
+    let include = std.meta.declared_use(s, "bitey.include")?
+    let b = std.meta.builder(s)
+    if part == Mode.Waved && (roots.len() != 1 || !std.meta.is_inout(roots[0].convention) || !is_open(s, b, roots[0].ty)) {
+        fail std.meta.Refused {
+            field: "world"
+            reason: "a list that runs systems side by side has one root, `mut w: World`; include the other lists in it"
+        }
+    }
+    let places: Vec<Site> = []
+    let starts: Vec<u64> = []
+    let total: u64 = 0
+    for r in 0..roots.len() {
+        starts.push(total)
+        total += search(s, mut b, roots[r].ty, r, [], 0, mut places)
+    }
+    let by_type = index(places)
+    let all = Ground { places, by_type, roots: roots.clone() }
+    let at = read_listing(s, mut b, part, all, slot_width(ops.len() - 1))?
+    let r = ListRows {}
+    for k in 1..ops.len() {
+        let op = read_operation(s, b, at, ops[k], k - 1)?
+        let is_list = op.attr.by.id == include.id
+        r.names.push(op.name.clone())
+        r.lists.push(is_list)
+        r.orders.push(split_names(op.after))
+        r.befores.push(split_names(op.before))
+        let t = Taken {}
+        for w in op.wants {
+            if view_fields(s, w.ty).len() > 0 { take_views(s, mut b, at, op, w, mut t)? } else { take_place(s, mut b, at, op, w, mut t)? }
+        }
+        if is_list { add_list(mut b, at, op, t, mut r)? } else { add_call(s, mut b, at, op, t, mut r)? }
+    }
+    order_rows(mut r)?
+    let ends = read_ends(mut b, info.name, at, read_shapes(s, mut b)?, starts, mut r)
+    if part == Mode.Waved { waved_items(s, mut b, at, ends)? } else { plain_items(mut b, at, ends, mut r) }
+}
+
+priv fn gated(
+    mut b: std.meta.Builder,
+    a: std.meta.Attr,
+    gates: Vec<Site>,
+    first: u64,
+    call: std.meta.Expr,
+    name: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let ask = std.meta.attr_fn(a.args, "when")?
+    if gates.len() == 0 {
+        if ask.is_some() {
+            fail std.meta.Refused {
+                field: name.clone()
+                reason: "`when: some_condition` needs a parameter `when: some_condition.Asks`, from `@derive(bitey.Condition)` on the condition"
+            }
+        }
+        return call
+    }
+    let .Some(condition) = ask else {
+        fail std.meta.Refused {
+            field: name.clone()
+            reason: "a parameter `some_condition.Asks` needs `when: some_condition` in the attribute"
+        }
+    }
+    let args: Vec<std.meta.CallArg> = []
+    for g in gates {
+        let root = std.meta.param(mut b, (g.root + first).to_u32())
+        args.push(std.meta.read_arg(place_of(mut b, root, g.steps)))
+    }
+    let cond = std.meta.fn_call(mut b, condition, args)
+    let nothing = std.meta.unit(mut b)
+    std.meta.if_expr(mut b, cond, call, nothing)
+}

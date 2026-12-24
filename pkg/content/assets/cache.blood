@@ -1,0 +1,83 @@
+namespace bitey.content
+
+priv const CACHE_MAGIC: u32 = 0x4459_4C42
+priv const CACHE_VERSION: u32 = 13
+priv const PREPARED_LAYOUT: u32 = CACHE_VERSION
+priv const CACHE_SEED: u64 = 0x426C_6F6F_6479
+
+priv enum CacheLook { Here(Unpacker), Later, Nothing }
+
+priv fn asset_hash(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in std.hash.blake3(bytes) { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+priv fn cache_name(r: Request, settings: str, format: str, bytes: [u8]) -> str {
+    let kind = r.kind
+    let file = file_of(r.path)
+    let label = label_of(r.path)
+    let extension = std.path.extension_in(.Posix, file) ?? ""
+    let source = asset_hash(bytes)
+    let chosen = if settings.len() == 0 { "" } else { asset_hash(std.bytes.of_str(settings)) }
+    let place = if kind is .Model { "$file|${model_shaping(r.options)}" } else if kind is .Custom { file.clone() } else { "" }
+    let look = if kind is .Image | .Model { "${r.reads} ${r.pack}" } else { "" }
+    let key = "$CACHE_VERSION $kind $format $label $extension $source $chosen $place $look"
+    "${asset_hash(std.bytes.of_str(key))}.bin"
+}
+
+priv fn cache_read(mut j: Job, folder: str, name: str) -> CacheLook needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(std.path.join(folder, name))? } catch { std.sys.IoError { .. } => { return .Nothing } }
+    let p = Unpacker.new(move bytes)
+    if p.u32() != CACHE_MAGIC || p.u32() != CACHE_VERSION { return .Nothing }
+    let sum = p.u64()
+    if p.broken || std.hash.xxh64(p.bytes.view_of()[p.at..], CACHE_SEED) != sum { return .Nothing }
+    let files = p.count(16)
+    for _ in 0..files {
+        let part = p.text()
+        let hash = p.text()
+        if !job_find(mut j, part, .Text, false) { return .Later }
+        let k = job_place(j, part)
+        if !j.found[k].there || asset_hash(j.found[k].bytes) != hash { return .Nothing }
+    }
+    if p.broken { .Nothing } else { .Here(move p) }
+}
+priv fn cache_write(folder: str, name: str, files: Vec<(str, str)>, body: Packer) -> bool needs { std.sys.Fs } {
+    let inner = Packer {}
+    inner.u64(files.len())
+    for f in files {
+        inner.text(f.0)
+        inner.text(f.1)
+    }
+    inner.bytes.push_bytes(body.bytes)
+    let out = Packer {}
+    out.u32(CACHE_MAGIC)
+    out.u32(CACHE_VERSION)
+    out.u64(std.hash.xxh64(inner.bytes, CACHE_SEED))
+    out.bytes.push_bytes(inner.bytes)
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(std.path.join(folder, name), out.bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+pub fn trim_cache(folder: str, most: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? { return 0 }
+    let files: Vec<Stamp> = []
+    let total: u64 = 0
+    for entry in std.sys.Fs.list(folder)? {
+        if !entry.name.ends_with(".bin") { continue }
+        let file = std.path.join(folder, entry.name)
+        let stat = std.sys.Fs.stat(file)?
+        total += stat.len
+        files.push(Stamp { file, modified: stat.modified.ns, len: stat.len })
+    }
+    files.sort_by { a, b => a.modified.cmp(b.modified) }
+    let gone: u64 = 0
+    for f in files {
+        if total <= most { break }
+        std.sys.Fs.remove(f.file)?
+        total -= f.len
+        gone += 1
+    }
+    gone
+}

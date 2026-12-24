@@ -1,0 +1,177 @@
+namespace bitey
+
+pub fn Path.reach(p: Path) -> Rect {
+    let out = Rect.EMPTY
+    for step in p.steps {
+        let parts: [Vec2; 3] = match step {
+            .Move { to } => [to, to, to]
+            .Line { to } => [to, to, to]
+            .Quad { via, to } => [via, to, to]
+            .Cubic { a, b, to } => [a, b, to]
+            .Close => continue
+        }
+        for q in parts { out = out.with_point(q) }
+    }
+    out
+}
+
+pub fn Path.fine(p: Path) -> f32 { math_max(p.reach().size().max_element(), 0.0) * 0.0005 }
+
+priv fn path_spread(size: f32, tolerance: f32) -> u32 {
+    let n = (size / std.f32.max(tolerance, 0.000001f32)).sqrt().ceil()
+    if n.is_finite() { std.num.clamp(n, 1.0, 512.0).to_u32() } else { 1 }
+}
+
+priv fn path_drop(mut out: Vec<Outline>, mut now: Outline, closed: bool) {
+    let done = std.mem.take(mut now)
+    if done.points.is_empty() { return }
+    if closed && done.points.len() > 1 && done.points[0] == done.points[done.points.len() - 1] { let _ = done.points.pop() ?? Vec2 {} }
+    done.closed = closed
+    out.push(move done)
+}
+
+priv fn path_reach(mut now: Outline, p: Vec2) {
+    if !p.is_finite() { return }
+    if now.points.len() > 0 && now.points[now.points.len() - 1] == p { return }
+    now.points.push(p)
+}
+
+pub fn Path.outlines(p: Path, tolerance: f32) -> Vec<Outline> {
+    let out: Vec<Outline> = []
+    let now = Outline {}
+    let at = Vec2 {}
+    let first = Vec2 {}
+    for step in p.steps {
+        if now.points.is_empty() && !(step is .Move { .. }) && step != .Close { path_reach(mut now, at) }
+        match step {
+            .Move { to } => {
+                path_drop(mut out, mut now, false)
+                path_reach(mut now, to)
+                at = to
+                first = to
+            }
+            .Line { to } => {
+                path_reach(mut now, to)
+                at = to
+            }
+            .Quad { via, to } => {
+                let bow = at.sub(via.scaled(2.0)).add(to).length()
+                let n = path_spread(bow * 0.25, tolerance)
+                for i in 1..=n {
+                    let t = i.to_f32() / n.to_f32()
+                    let u = 1.0 - t
+                    path_reach(mut now, if i == n { to } else { at.scaled(u * u).add_scaled(via, 2.0 * u * t).add_scaled(to, t * t) })
+                }
+                at = to
+            }
+            .Cubic { a, b, to } => {
+                let bow = std.f32.max(at.sub(a.scaled(2.0)).add(b).length(), a.sub(b.scaled(2.0)).add(to).length())
+                let n = path_spread(bow * 0.75, tolerance)
+                for i in 1..=n {
+                    let t = i.to_f32() / n.to_f32()
+                    let u = 1.0 - t
+                    path_reach(
+                        mut now,
+                        if i == n {
+                            to
+                        } else {
+                            at.scaled(u * u * u).add_scaled(a, 3.0 * u * u * t).add_scaled(b, 3.0 * u * t * t).add_scaled(to, t * t * t)
+                        },
+                    )
+                }
+                at = to
+            }
+            .Close => {
+                path_drop(mut out, mut now, true)
+                at = first
+            }
+        }
+    }
+    path_drop(mut out, mut now, false)
+    out
+}
+
+pub fn Path.bounds(p: Path) -> Rect {
+    let out = Rect.EMPTY
+    for line in p.outlines(p.fine()) { for q in line.points { out = out.with_point(q) } }
+    out
+}
+
+pub fn Path.contains(p: Path, at: Vec2, rule: FillRule) -> bool {
+    let turns: i32 = 0
+    for line in p.outlines(p.fine()) {
+        let n = line.points.len()
+        for i in 0..n {
+            let a = line.points[i]
+            let b = line.points[(i + 1) % n]
+            if (a.y > at.y) == (b.y > at.y) { continue }
+            if at.x < a.x + (b.x - a.x) * (at.y - a.y) / (b.y - a.y) { turns += if b.y > a.y { 1 } else { -1 } }
+        }
+    }
+    if rule == .EvenOdd { turns & 1 != 0 } else { turns != 0 }
+}
+
+pub fn Path.distance(p: Path, at: Vec2) -> f32 {
+    let best = std.f32.INFINITY
+    for line in p.outlines(p.fine()) {
+        let n = line.points.len()
+        if n == 1 { best = std.f32.min(best, line.points[0].distance(at)) }
+        for i in 0..edge_count(n, line.closed) {
+            let near = closest_on_line2(line.points[i], line.points[(i + 1) % n], at)
+            best = std.f32.min(best, near.distance(at))
+        }
+    }
+    best
+}
+
+priv fn edge_count(points: u64, closed: bool) -> u64 { if closed || points == 0 { points } else { points - 1 } }
+
+priv fn points_length(points: [Vec2], closed: bool) -> f32 {
+    let sum: f32 = 0.0
+    let n = points.len()
+    for i in 0..edge_count(n, closed) { sum += points[i].distance(points[(i + 1) % n]) }
+    sum
+}
+
+priv fn points_along(points: [Vec2], closed: bool, far: f32) -> PathPoint {
+    let n = points.len()
+    if n == 0 { return PathPoint {} }
+    let left = std.f32.max(far, 0.0)
+    let spans = edge_count(n, closed)
+    for i in 0..spans {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        let l = a.distance(b)
+        if (left <= l || i + 1 == spans) && l > 0.0 {
+            return PathPoint { at: a.lerp(b, std.f32.min(left / l, 1.0)), way: b.sub(a).scaled(1.0 / l) }
+        }
+        left -= l
+    }
+    PathPoint { at: points[n - 1] }
+}
+
+pub fn Outline.length(o: Outline) -> f32 { points_length(o.points, o.closed) }
+
+pub fn Outline.area(o: Outline) -> f32 { polygon_area(o.points) }
+
+pub fn Path.length(p: Path) -> f32 {
+    let sum: f32 = 0.0
+    for line in p.outlines(p.fine()) { sum += line.length() }
+    sum
+}
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct PathPoint { pub at: Vec2 = Vec2 {}, pub way: Vec2 = Vec2 { x: 1.0 } }
+
+pub fn Outline.along(o: Outline, far: f32) -> PathPoint { points_along(o.points, o.closed, far) }
+
+pub fn Path.along(p: Path, far: f32) -> PathPoint {
+    let left = std.f32.max(far, 0.0)
+    let last = PathPoint {}
+    for line in p.outlines(p.fine()) {
+        let l = line.length()
+        last = line.along(left)
+        if left <= l { return last }
+        left -= l
+    }
+    last
+}

@@ -1,0 +1,119 @@
+namespace ui_widgets.viewport
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub turned: bitey.Column<bitey.Vec2>
+    pub names: bitey.Column<Label>
+    pub room: Room = Room {}
+    pub hover: bitey.Hover
+}
+@derive(std.Default) pub struct Label { pub text: str = "" }
+pub struct Room {
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub eye: u64 = 0
+    pub at: bitey.Vec2 = bitey.Vec2 { x: 90.0, y: 90.0 }
+}
+
+const PANEL: bitey.PointerId = bitey.PointerId.Custom { id: 1 }
+priv const WIDE: f32 = 760.0
+priv const TALL: f32 = 470.0
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.room.image = s.assets.images.add(bitey.content.Image.new(1520, 940, .Rgba8Srgb))
+        w.room.eye = w.spawn_camera(
+            bitey.render.Camera {},
+            bitey.Transform.from_translation(bitey.Vec3 { y: 2.2, z: 7.0 }).looking_at(bitey.Vec3 {}, bitey.Vec3.UP),
+        )
+        let image = w.room.image
+        w.scene.cameras.edit(w.room.eye) { mut c =>
+            c.output = .Image(image)
+            c.layers = 2
+            c.order = -1
+            c.clear = .Some(bitey.Color.hex(0x2C3E50))
+        }
+        let sun = show.sunlight(mut w, bitey.Vec3 { x: 4.0, y: 8.0, z: 6.0 })
+        w.scene.visibility.insert(sun, bitey.render.Visibility { layers: 2 })
+        let cube = s.assets.meshes.add(bitey.content.Mesh.cube(1.6))
+        for (name, color, x) in [
+            ("the red box", 0xE4572Eu32, -2.6f32),
+            ("the yellow box", 0xF3A712, 0.0),
+            ("the green box", 0x7FB069, 2.6),
+        ] {
+            let paint = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(color), roughness: 0.6 })
+            let i = w.spawn_mesh(cube, paint, bitey.Transform.new(x, 0.0, 0.0))
+            w.scene.visibility.insert(i, bitey.render.Visibility { layers: 2 })
+            w.turned.insert(i, bitey.Vec2 { x: 0.4 + x * 0.1, y: 0.0 })
+            w.names.insert(i, Label { text: name.clone() })
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        s.point(mut w.hover, mut w.engine, w.scene)
+        for e in w.hover.events {
+            let .Some(i) = e.on else { continue }
+            if e.kind != .Drag || e.pointer != PANEL || !w.turned.has(i) { continue }
+            w.turned.edit(i) { mut by => by = bitey.Vec2 { x: by.x + e.by.x * 0.005, y: by.y + e.by.y * 0.005 } }
+        }
+        for i in w.turned.rows() {
+            let .Some(by) = w.turned.get(i) else { continue }
+            let turn = bitey.Quat.from_rotation_x(by.y).mul(bitey.Quat.from_rotation_y(by.x))
+            w.engine.transforms.edit(i) { mut t => t.rotation = turn }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let theme = s.ui.theme
+        let slot = s.slot(w.room.image)
+        let at = w.room.at
+        s.ui.float(1, at) { u =>
+            u.panel(1, .Col, bitey.ui.Box { gap: 8.0, ..theme.panel() }) { u =>
+                let _ = u.press(
+                    1,
+                    .Row,
+                    bitey.ui.Box {
+                        w: bitey.ui.FILL
+                        h: .Fixed(30.0)
+                        look: theme.skin.row(false).with_rest(theme.skin.card)
+                        align: .Center
+                    }.pad(10.0, 0.0),
+                ) { u, bar =>
+                    if bar.held { w.room.at = w.room.at.add(bar.drag) }
+                    u.text("Drag here to move the panel, or a box to turn it", theme.muted(), bitey.ui.FILL)
+                }
+                let v = u.press(2, .Stack, bitey.ui.Box {}) { u, _ => u.picture(.Fixed(WIDE), .Fixed(TALL), slot: slot) }
+                let eye = w.room.eye
+                let at = v.at.scaled(2.0)
+                w.hover.add(
+                    bitey.PointerStep {
+                        mark: bitey.PointerMark { pointer: PANEL, does: if v.hot || v.held { .Moved } else { .Away }, at }
+                        camera: .Some(eye)
+                    },
+                )
+                if v.pressed {
+                    w.hover.add(bitey.PointerStep { mark: bitey.PointerMark { pointer: PANEL, does: .Down, at }, camera: .Some(eye) })
+                }
+                if v.released {
+                    w.hover.add(bitey.PointerStep { mark: bitey.PointerMark { pointer: PANEL, does: .Up, at }, camera: .Some(eye) })
+                }
+                let shown: Option<u64> = .None
+                if w.hover.pointer(PANEL) is .Some(p) { if p.over.len() > 0 { shown = .Some(p.over[0].entity.index.to_u64()) } }
+                let name = if shown is .Some(i) { if w.names.get(i) is .Some(n) { n.text.clone() } else { "" } } else { "nothing" }
+                u.text("Under the pointer: $name", theme.body())
+            }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let script = """
+        5 move 300 118
+        8 button Left down
+        14 move 460 130
+        16 button Left up
+        22 move 640 400
+        26 button Left down
+        32 move 700 420
+        40 move 740 440
+        """
+    show.run<World>(show.Options { pointer: true, script, ..show.screen("A 3D view in a panel") })
+}

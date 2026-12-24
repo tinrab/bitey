@@ -1,0 +1,152 @@
+namespace bitey
+
+pub struct Page<T> { pub marks: Marks = Marks {}, pub at: Vec<T> = [] }
+pub struct Column<T> { pub pages: Vec<Page<T>> = [], pub none: Page<T>, pub clock: u64 = 1, pub notes: bitey.Notes<T> }
+
+pub fn Column.new<T>() -> Column<T> { Column<T> { none: Page<T> {}, notes: bitey.Notes.new() } }
+impl<T> Default for Column<T> { fn default() -> Column<T> { Column.new() } }
+pub fn Column.insert<T: Default + std.Storable>(mut c: Column<T>, i: u64, move value: T) {
+    let (p, k) = (i / PAGE, i % PAGE)
+    while c.pages.len() <= p { c.pages.push(Page<T> {}) }
+    while c.pages[p].at.len() <= k { for _ in 0..64 { c.pages[p].at.push(Default.default()) } }
+    let fresh = !c.pages[p].marks.has(k)
+    if fresh { c.pages[p].marks.set(k) } else { c.pages[p].marks.touch(k) }
+    if c.notes.on { if fresh { c.notes.came.push(i.to_u32()) } else { c.notes.swapped.push(i.to_u32()) } }
+    c.pages[p].at[k] = move value
+}
+pub fn Column.remove<T: Default + std.Storable>(mut c: Column<T>, i: u64) {
+    let old = c.pull(i)
+    if c.notes.on && old.is_some() {
+        c.notes.went.push(i.to_u32())
+        c.notes.lost.push(move old)
+    }
+}
+pub fn Column.take<T: Default + std.Storable>(mut c: Column<T>, i: u64) -> Option<T> {
+    let old = c.pull(i)
+    if c.notes.on && old.is_some() {
+        c.notes.went.push(i.to_u32())
+        c.notes.lost.push(.None)
+    }
+    move old
+}
+fn Column.pull<T: Default + std.Storable>(mut c: Column<T>, i: u64) -> Option<T> {
+    let (p, k) = (i / PAGE, i % PAGE)
+    if p >= c.pages.len() || !c.pages[p].marks.has(k) { return .None }
+    c.pages[p].marks.unset(k)
+    let old = std.mem.take(mut c.pages[p].at[k])
+    if c.pages[p].marks.live == 0 { c.pages[p].at = [] }
+    .Some(move old)
+}
+@inline pub fn Page.has<T>(p: Page<T>, k: u64) -> bool { p.marks.has(k) }
+@inline pub fn Page.peek<T>(p: Page<T>, i: u64) -> Option<view T> {
+    let k = i % PAGE
+    if p.marks.has(k) { p.at.get_view(k) } else { .None }
+}
+@inline pub fn Column.page<T>(c: Column<T>, p: u64) -> view Page<T> { if p < c.pages.len() { c.pages[p] } else { c.none } }
+pub fn Column.get<T>(c: Column<T>, i: u64) -> Option<view T> { c.page(i / PAGE).peek(i) }
+pub fn Column.owned<T: std.Clone + std.Storable>(c: Column<T>, i: u64) -> Option<T> {
+    if c.has(i) { .Some(c.pages[i / PAGE].at[i % PAGE].clone()) } else { .None }
+}
+pub fn Column.on<T>(mut c: Column<T>, i: u64) -> [T] {
+    let (p, k) = (i / PAGE, i % PAGE)
+    if p >= c.pages.len() || !c.pages[p].marks.has(k) { return c.none.at.slice_mut(0, 0) }
+    c.pages[p].marks.touch(k)
+    c.pages[p].at.slice_mut(k, k + 1)
+}
+pub fn Column.edit<T>(mut c: Column<T>, i: u64, change: (mut T) -> ()) {
+    let row = c.on(i)
+    if row.len() > 0 { change(mut row[0]) }
+}
+pub fn Column.size<T>(c: Column<T>) -> u64 { c.pages.len() }
+pub fn Column.lift<T: std.Storable>(mut c: Column<T>, p: u64) -> Page<T> {
+    if p < c.pages.len() { std.mem.replace(mut c.pages[p], Page<T> {}) } else { Page<T> {} }
+}
+pub fn Column.swap<T: std.Storable>(mut c: Column<T>, p: u64, mut page: Page<T>) {
+    if p < c.pages.len() { std.mem.swap(mut c.pages[p], mut page) }
+}
+pub fn Column.has<T>(c: Column<T>, i: u64) -> bool {
+    let p = i / PAGE
+    p < c.pages.len() && c.pages[p].marks.has(i % PAGE)
+}
+pub fn Column.count<T>(c: Column<T>) -> u64 {
+    let n: u64 = 0
+    for p in c.pages { n += p.marks.live }
+    n
+}
+pub fn Column.rows<T>(c: Column<T>) -> bitey.Rows {
+    let (words, at): (Vec<u64>, Vec<u32>) = ([], [])
+    for p in 0..c.pages.len() { c.pages[p].marks.rows_into(p, mut words, mut at) }
+    bitey.Rows.of(move words, move at)
+}
+pub fn Column.clear<T: Default + std.Storable>(mut c: Column<T>) {
+    if c.notes.on { for i in c.rows() { c.remove(i) } }
+    for p in mut c.pages {
+        for w in 0..WORDS {
+            if p.marks.bits[w] != 0 {
+                p.marks.touched |= 1u64 << w
+                p.marks.bits[w] = 0
+            }
+        }
+        p.marks.live = 0
+        p.at = []
+    }
+}
+
+impl<T> bitey.News for Column<T> {
+    fn clock(c: Self) -> u64 { c.clock }
+    fn since(c: Self, clock: u64) -> Vec<u32> {
+        let out: Vec<u32> = []
+        for p in 0..c.pages.len() { c.pages[p].marks.news_into(p, clock, mut out) }
+        out
+    }
+}
+impl<T: Default + std.Storable + std.Clone> bitey.Components<T> for Column<T> {
+    fn get(c: Self, i: u64) -> Option<view T> { c.get(i) }
+    fn repeat(mut c: Self, i: u64, to: u64) -> bool {
+        let .Some(value) = c.owned(i) else { return false }
+        c.insert(to, move value)
+        true
+    }
+    fn remove(mut c: Self, i: u64) { c.remove(i) }
+    fn rows(c: Self) -> bitey.Rows { c.rows() }
+    fn heed(mut c: Self) -> bitey.Heard<T> {
+        if c.notes.on && c.notes.is_empty() { return bitey.Heard<T> {} }
+        let (rows, still) = (c.rows(), mask_words(c))
+        heard_from(mut c.notes, move rows, still)
+    }
+}
+impl<T: Default + std.Storable + std.Clone> bitey.World for Column<T> {
+    fn wipe(mut c: Self, dead: [u64]) { for i in dead { c.remove(i) } }
+    fn sweep(mut c: Self, alive: [u64], name: str, mut out: Vec<bitey.Stray>) {
+        let gone: Vec<u64> = []
+        for p in 0..c.pages.len() { c.pages[p].marks.strays_into(p, alive, mut gone) }
+        for i in gone {
+            c.remove(i)
+            bitey.stray(mut out, i, name)
+        }
+    }
+    fn turn(mut c: Self) {
+        let clock = c.clock
+        for page in mut c.pages { page.marks.turn(clock) }
+        c.clock += 1
+    }
+    fn clear(mut c: Self) { c.clear() }
+    fn twin(mut c: Self, mut all: bitey.Copies, component: str) { twin_rows<T, Column<T>>(mut c, mut all, component) }
+}
+
+pub fn Column.is_empty<T>(c: bitey.Column<T>) -> bool { c.count() == 0 }
+pub fn Column.first<T>(c: bitey.Column<T>) -> Option<u64> { c.rows().first() }
+pub fn Column.only<T>(c: bitey.Column<T>) -> Option<u64> { if c.count() == 1 { c.rows().first() } else { .None } }
+pub fn Column.pair<T: Default + std.Storable>(mut c: bitey.Column<T>, i: u64, j: u64, f: (mut T, mut T) -> ()) -> bool {
+    if i == j || !c.has(i) || !c.has(j) { return false }
+    let a = c.on(i)
+    let one = std.mem.take(mut a[0])
+    let b = c.on(j)
+    let two = std.mem.take(mut b[0])
+    f(mut one, mut two)
+    let back = c.on(i)
+    back[0] = move one
+    let other = c.on(j)
+    other[0] = move two
+    true
+}

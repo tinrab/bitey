@@ -1,0 +1,108 @@
+namespace shaders.deferred_raymarch
+
+const MARCH: str = """
+#import bitey::core
+#import bitey::screen
+#import bitey::gbuffer
+
+fn softly(a: f32, b: f32, k: f32) -> f32 {
+    let h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+fn blobs(p: vec3f) -> f32 {
+    var near = p.y + 0.02 * sin(p.x * 9.0 + view.time) * sin(p.z * 9.0);
+    for (var i = 0u; i < 7u; i += 1u) {
+        let t = view.time * 0.8 + f32(i) * 1.7;
+        let center = vec3f(sin(t * 0.7 + f32(i)) * 1.9, 0.75 + 0.65 * sin(t), cos(t * 0.5 + f32(i) * 2.0) * 1.9);
+        near = softly(near, length(p - center) - 0.42, 0.7);
+    }
+    return near;
+}
+
+fn slope(p: vec3f) -> vec3f {
+    let e = vec2f(0.002, -0.002);
+    return normalize(e.xyy * blobs(p + e.xyy) + e.yyx * blobs(p + e.yyx) + e.yxy * blobs(p + e.yxy) + e.xxx * blobs(p + e.xxx));
+}
+
+@fragment
+fn fs(in: ScreenOut) -> GBufferDepthOut {
+    let start = world_at(in.uv, 1.0);
+    let way = normalize(world_at(in.uv, 0.5) - start);
+    var far = 0.0;
+    var close = 1.0;
+    for (var i = 0u; i < 120u && far < 30.0 && close > 0.0008 * (1.0 + far); i += 1u) {
+        close = blobs(start + way * far);
+        far += close * 0.9;
+    }
+    let p = start + way * far;
+    if far >= 30.0 || max(abs(p.x), abs(p.z)) > 4.0 {
+        discard;
+    }
+    let normal = slope(p);
+    var surface = blank_surface();
+    surface.position = p;
+    surface.normal = normal;
+    surface.face_normal = normal;
+    surface.color = mix(vec3f(0.05, 0.16, 0.3), vec3f(0.95, 0.35, 0.16), smoothstep(0.05, 0.9, p.y));
+    surface.roughness = mix(0.55, 0.16, smoothstep(0.1, 0.5, p.y));
+    surface.metallic = 0.0;
+    surface.reflectance = 0.5;
+    surface.occlusion = saturate(0.35 + blobs(p + normal * 0.35) / 0.35 * 0.65);
+    return held_by_material(surface, view.world_to_clip * vec4f(p, 1.0));
+}
+"""
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub cubes: Vec<u64> = []
+    pub lamps: Vec<u64> = []
+}
+
+fn cube_place(k: u64, time: f32) -> bitey.Transform {
+    let turn = time * 0.4 + k.to_f32() * std.f32.TAU / 5.0
+    bitey.Transform.new(turn.cos() * 1.9, 0.55 + 0.25 * (time + k.to_f32()).sin(), turn.sin() * 1.9).with_rotation(
+        bitey.Quat.from_euler_yxz(turn * 1.5, turn, 0.0),
+    )
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        s.surround(mut w.scene, show.Sky {})
+        w.scene.settings.look.environment.strength = 0.5
+        let cube = s.assets.meshes.add(bitey.content.Mesh.cube(0.7))
+        let steel = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xD9DEE6), metallic: 1.0, roughness: 0.25 })
+        for k in 0..5u64 { w.cubes.push(w.spawn_mesh(cube, steel, cube_place(k, 0.0))) }
+        for k in 0..3u64 {
+            let i = w.engine.entities.spawn()
+            w.engine.transforms.insert(i, bitey.Transform.IDENTITY)
+            w.scene.lights.insert(
+                i,
+                bitey.render.Light { color: bitey.Color.oklch(0.8, 0.16, k.to_f32() * 120.0 + 30.0), intensity: 260.0, range: 9.0 },
+            )
+            w.lamps.push(i)
+        }
+        w.scene.cameras.edit(s.eye) { mut c => c.path = .Deferred }
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let _ = r.add_pass(bitey.render.GamePass { shader: MARCH, scene: true, ..bitey.render.GamePass.new("march", .Surfaces, .Screen) })
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let time = w.engine.time.elapsed.to_f32()
+        for k in 0..w.cubes.len() { w.engine.transforms.insert(w.cubes[k], cube_place(k, time)) }
+        for k in 0..w.lamps.len() {
+            let turn = -time * 0.6 + k.to_f32() * 2.1
+            w.engine.transforms.insert(w.lamps[k], bitey.Transform.new(turn.cos() * 3.0, 2.4, turn.sin() * 3.0))
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options {
+        view: .Solid { eye: bitey.Vec3 { x: 3.6, y: 3.4, z: 5.4 }, target: bitey.Vec3 { y: 0.35 } }
+        fly: true
+        help: "The blobs have no triangles: a pass finds them along each ray and writes them where the meshes are kept, so the same lights and shadows fall on both"
+        ..show.solid("Marched shapes among meshes")
+    })
+}

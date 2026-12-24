@@ -1,0 +1,223 @@
+namespace bitey.content
+
+priv struct GltfPiece {
+    priv mesh: Mesh = Mesh {}
+    priv top_joint: Option<u32> = .None
+}
+
+priv fn gltf_same_count(name: str, found: u64, count: u64) fails { Model.Error } {
+    if found != count { fail .Malformed { text: "$name has $found elements for $count vertices" } }
+}
+
+priv fn gltf_attribute(n: std.json.DocNode, name: str) -> Option<u64> fails { Model.Error } {
+    if json_get(n, "attributes") is .Some(all) { gltf_index(all, name)? } else { .None }
+}
+
+priv fn gltf_triangles(mode: u64, corners: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let count = corners.len()
+    if mode == 4 {
+        for i in 0..count - count % 3 { out.push(corners[i]) }
+        return out
+    }
+    if count < 3 { return out }
+    for i in 0..count - 2 {
+        let a = if mode == 6 { corners[0] } else if i % 2 == 0 { corners[i] } else { corners[i + 1] }
+        let b = if mode == 6 { corners[i + 1] } else if i % 2 == 0 { corners[i + 1] } else { corners[i] }
+        let c = corners[i + 2]
+        if a == b || b == c || a == c { continue }
+        out.push(a)
+        out.push(b)
+        out.push(c)
+    }
+    out
+}
+
+priv fn gltf_segments(mode: u64, corners: Vec<u32>) -> Vec<u32> {
+    let count = corners.len()
+    if mode == 0 { return corners.clone() }
+    let out: Vec<u32> = []
+    if mode == 1 {
+        for i in 0..count - count % 2 { out.push(corners[i]) }
+        return out
+    }
+    for i in 1..count { for k in [i - 1, i] { out.push(corners[k]) } }
+    if mode == 2 && count > 2 { for k in [count - 1, 0] { out.push(corners[k]) } }
+    out
+}
+
+priv fn gltf_skin(n: std.json.DocNode, mut data: GltfData, count: u64, mut piece: GltfPiece) fails { Model.Error } {
+    let joints: Vec<Vec<u32>> = []
+    let weights: Vec<Vec<f32>> = []
+    loop {
+        let set = joints.len()
+        let j = gltf_attribute(n, "JOINTS_$set")?
+        let w = gltf_attribute(n, "WEIGHTS_$set")?
+        let .Some(ji) = j else { break }
+        let .Some(wi) = w else { fail .Malformed { text: "JOINTS_$set has no weights" } }
+        joints.push(gltf_wholes(mut data, ji, 4)?)
+        weights.push(gltf_floats(mut data, wi, 4)?)
+        gltf_same_count("JOINTS_$set", joints[set].len() / 4, count)?
+        gltf_same_count("WEIGHTS_$set", weights[set].len() / 4, count)?
+    }
+    if joints.len() == 0 { return }
+    let top: u32 = 0
+    let most: u64 = 0
+    let all: Vec<SkinShare> = []
+    let firsts: Vec<u64> = [0]
+    for i in 0..count {
+        let own: Vec<SkinShare> = []
+        for set in 0..joints.len() {
+            for c in 0..4 {
+                let weight = weights[set][i * 4 + c]
+                if !(weight > 0.0) || !std.f32.is_finite(weight) { continue }
+                let joint = joints[set][i * 4 + c]
+                let known = own.find_index { s => s.joint == joint }
+                if known is .Some(k) { own[k].weight += weight } else { own.push(SkinShare { joint, weight }) }
+                if joint > top { top = joint }
+            }
+        }
+        if own.len() == 0 { own.push(SkinShare { joint: joints[0][i * 4], weight: 1.0 }) }
+        most = std.num.max(most, own.len())
+        for share in own { all.push(share) }
+        firsts.push(all.len())
+    }
+    if top > MOST_JOINT { fail .Unsupported { text: "a mesh uses joint $top, and $MOST_JOINT is the last one it can use" } }
+    piece.mesh.influences = if top > 255 || most > 4 { std.num.min(most, MOST_INFLUENCES).to_u32() } else { 0 }
+    for i in 0..count {
+        let own = all.view_of()[firsts[i]..firsts[i + 1]]
+        piece.mesh.push_skin(own)
+    }
+    piece.top_joint = .Some(top)
+}
+
+priv fn gltf_morphs(n: std.json.DocNode, mut data: GltfData, count: u64, names: Vec<str>, mut m: Mesh) fails { Model.Error } {
+    let .Some(targets) = gltf_list(n, "targets")? else { return }
+    let it = targets.elems()
+    while it.next(targets) is .Some(target) {
+        let morph = Morph {}
+        if m.morphs.len() < names.len() { morph.name = names[m.morphs.len()].clone() }
+        if gltf_index(target, "POSITION")? is .Some(index) {
+            morph.positions = gltf_vec3s(mut data, index)?
+            gltf_same_count("a morph target", morph.positions.len(), count)?
+        }
+        if gltf_index(target, "NORMAL")? is .Some(index) {
+            morph.normals = gltf_vec3s(mut data, index)?
+            gltf_same_count("a morph target", morph.normals.len(), count)?
+        }
+        if gltf_index(target, "TANGENT")? is .Some(index) {
+            morph.tangents = gltf_vec3s(mut data, index)?
+            gltf_same_count("a morph target", morph.tangents.len(), count)?
+        }
+        m.morphs.push(move morph)
+    }
+}
+
+priv fn gltf_standard(name: str, second: str) -> bool {
+    name == "POSITION"
+        || name == "NORMAL"
+        || name == "TANGENT"
+        || name == "COLOR_0"
+        || name == "TEXCOORD_0"
+        || name == second
+        || name.starts_with("JOINTS_")
+        || name.starts_with("WEIGHTS_")
+}
+
+priv fn gltf_optional(n: std.json.DocNode, name: str, width: u64, count: u64, mut data: GltfData, mut warnings: Vec<str>) -> Vec<f32> {
+    try {
+        let found = gltf_attribute(n, name)?
+        let .Some(index) = found else { return [] }
+        let values = gltf_floats(mut data, index, width)?
+        gltf_same_count(name, values.len() / width, count)?
+        values
+    } catch {
+        e => {
+            warnings.push("'$name' of a part was left out: ${e.message()}")
+            let none: Vec<f32> = []
+            none
+        }
+    }
+}
+
+priv fn gltf_color_width(n: std.json.DocNode, data: GltfData) -> u64 fails { Model.Error } {
+    let found = gltf_attribute(n, "COLOR_0")?
+    let .Some(index) = found else { return 4 }
+    if index < data.accessors.len() && data.accessors[index].width == 3 { 3 } else { 4 }
+}
+
+priv fn gltf_primitive(
+    n: std.json.DocNode,
+    mut data: GltfData,
+    coat: GltfCoat,
+    names: Vec<str>,
+    mut warnings: Vec<str>,
+) -> Option<GltfPiece> fails { Model.Error } {
+    let mode = gltf_count(n, "mode", 4)?
+    if mode > 6 { fail .Malformed { text: "no primitive mode $mode" } }
+    let place = gltf_attribute(n, "POSITION")?
+    let .Some(position) = place else {
+        warnings.push("a part without positions was left out")
+        return .None
+    }
+    let positions = gltf_vec3s(mut data, position)?
+    let count = positions.len()
+    let second = "TEXCOORD_${coat.second}"
+    let normals = gltf_optional(n, "NORMAL", 3, count, mut data, mut warnings)
+    let uvs = gltf_optional(n, "TEXCOORD_0", 2, count, mut data, mut warnings)
+    let uvs2 = gltf_optional(n, second, 2, count, mut data, mut warnings)
+    let tangents = gltf_optional(n, "TANGENT", 4, count, mut data, mut warnings)
+    let color_width = gltf_color_width(n, data)?
+    let colors = gltf_optional(n, "COLOR_0", color_width, count, mut data, mut warnings)
+    let piece = GltfPiece {}
+    piece.mesh.vertices = Vec.with_capacity(count * VERTEX_WORDS)
+    for i in 0..count {
+        let v = Vertex { position: positions[i] }
+        if normals.len() > 0 { v.normal = bitey.Vec3 { x: normals[i * 3], y: normals[i * 3 + 1], z: normals[i * 3 + 2] } }
+        if uvs.len() > 0 { v.uv = bitey.Vec2 { x: uvs[i * 2], y: uvs[i * 2 + 1] } }
+        if tangents.len() > 0 {
+            v.tangent = bitey.Vec4 { x: tangents[i * 4], y: tangents[i * 4 + 1], z: tangents[i * 4 + 2], w: tangents[i * 4 + 3] }
+        }
+        if colors.len() > 0 {
+            let at = i * color_width
+            v.color = bitey.Color {
+                r: colors[at]
+                g: colors[at + 1]
+                b: colors[at + 2]
+                a: if color_width == 4 { colors[at + 3] } else { 1.0 }
+            }
+        }
+        piece.mesh.push(v)
+    }
+    let mapped = uvs.len() > 0 || uvs2.len() > 0
+    piece.mesh.uv2 = move uvs2
+    let corners: Vec<u32> = []
+    if gltf_index(n, "indices")? is .Some(index) {
+        corners = gltf_wholes(mut data, index, 1)?
+        for corner in corners { if corner >= count { fail .Malformed { text: "an index names vertex $corner of $count" } } }
+    } else {
+        for i in 0..count { corners.push(i.to_u32()) }
+    }
+    if mode < 4 {
+        piece.mesh.shape = if mode == 0 { .Points } else { .Lines }
+        piece.mesh.indices = gltf_segments(mode, corners)
+    } else { piece.mesh.indices = gltf_triangles(mode, corners) }
+    if json_get(n, "attributes") is .Some(all) {
+        let it = all.fields()
+        while it.next(all) is .Some(field) {
+            let name = field.key_str()
+            if gltf_standard(name, second) { continue }
+            let index = gltf_whole(field.value, name)?
+            if index >= data.accessors.len() { fail .Malformed { text: "there is no accessor $index" } }
+            let width = data.accessors[index].width
+            let values = gltf_optional(n, name, width, count, mut data, mut warnings)
+            if values.len() > 0 { piece.mesh.attributes.push(Attribute { name, width: width.to_u32(), values: move values }) }
+        }
+    }
+    gltf_skin(n, mut data, count, mut piece)?
+    gltf_morphs(n, mut data, count, names, mut piece.mesh)?
+    if normals.len() == 0 && mode > 3 { piece.mesh.compute_flat_normals() }
+    if mode > 3 && (coat.bumpy || mapped) && (tangents.len() == 0 || normals.len() == 0) { piece.mesh.compute_tangents() }
+    piece.mesh.finish()
+    .Some(move piece)
+}

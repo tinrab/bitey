@@ -1,0 +1,212 @@
+namespace skirmish.view
+
+const SUN: bitey.Vec3 = bitey.Vec3 { x: 0.72, y: -1.0, z: -0.42 }
+
+@derive(bitey.System)
+pub fn dress(
+    mut dressed: bitey.Column<Dressed>,
+    looks: bitey.Column<skirmish.units.Look>,
+    scenery: bitey.Column<Scenery>,
+    units: bitey.Column<skirmish.units.Unit>,
+    children: bitey.Tree<bitey.ChildOf>,
+    ground: skirmish.land.Ground,
+    kit: Kit,
+    mut scene: bitey.render.World,
+) {
+    for i in looks.rows().without(dressed) {
+        dressed.insert(i, Dressed {})
+        let .Some(look) = looks.get(i) else { continue }
+        match look {
+            .Body => if units.get(i) is .Some(unit) {
+                scene.meshes.insert(i, bitey.render.MeshInstance { mesh: kit.bodies[body_slot(unit.kind)], material: kit.paint })
+            }
+            .Mast => {
+                let side: u64 = if children.parent(i) is .Some(p) && units.get(p) is .Some(unit) && unit.side is .Red { 1 } else { 0 }
+                scene.meshes.insert(i, bitey.render.MeshInstance { mesh: kit.masts[side], material: kit.paint })
+            }
+            .Shot => {
+                scene.meshes.insert(i, bitey.render.MeshInstance { mesh: kit.shot, material: kit.glow })
+                scene.visibility.insert(i, bitey.render.Visibility { shadows: false })
+            }
+            .Blast => {
+                let crowded = std.num.max(scene.lights.count().to_f32() / 6.0, 1.0)
+                scene.emitters.insert(
+                    i,
+                    bitey.render.Emitter {
+                        burst: 46
+                        rate: 0.0
+                        life: .around(0.7, 0.3)
+                        speed: .around(4.6, 0.2)
+                        cone: 3.1
+                        gravity: 6.0
+                        size: .over(0.34, 0.05)
+                        color: .over(bitey.Color.hex(0xFFB347), bitey.Color.hex(0x5A2A1A).with_alpha(0.0))
+                        glow: 4.0
+                    },
+                )
+                scene.lights.insert(
+                    i,
+                    bitey.render.Light { kind: .Point, color: bitey.Color.hex(0xFF9A3C), intensity: 700.0 / crowded, range: 8.0 },
+                )
+            }
+            .Scorch => scene.decals.insert(i, bitey.render.Decal { material: kit.scorch, angle: 1.3 })
+            .Dust => scene.emitters.insert(
+                i,
+                bitey.render.Emitter {
+                    burst: 10
+                    rate: 0.0
+                    life: .around(0.6, 0.3)
+                    speed: .around(1.6, 0.2)
+                    cone: 1.2
+                    gravity: 3.0
+                    size: .over(0.16, 0.3)
+                    color: .over(bitey.Color.hex(0x8A6B49).with_alpha(0.8), bitey.Color.hex(0x8A6B49).with_alpha(0.0))
+                },
+            )
+            .Nothing => {}
+        }
+    }
+    for i in scenery.rows().without(dressed) {
+        dressed.insert(i, Dressed {})
+        let .Some(kind) = scenery.get(i) else { continue }
+        match kind {
+            .Eye => scene.cameras.insert(
+                i,
+                bitey.render.Camera { clear: .Some(bitey.Color.hex(0x9FC4D6)), projection: .Perspective { fov_y: 0.7, near: 0.5 } },
+            )
+            .Sun => scene.lights.insert(
+                i,
+                bitey.render.Light { kind: .Directional, color: bitey.Color.linear(1.0, 0.9, 0.74), intensity: 4.3, shadows: true },
+            )
+            .Water => {
+                scene.meshes.insert(i, bitey.render.MeshInstance { mesh: kit.water, material: kit.sea })
+                scene.visibility.insert(i, bitey.render.Visibility { shadows: false })
+            }
+            .Fire => {
+                scene.emitters.insert(
+                    i,
+                    bitey.render.Emitter {
+                        rate: 34.0
+                        life: .around(0.8, 0.3)
+                        speed: .around(1.3, 0.2)
+                        cone: 0.3
+                        gravity: -0.6
+                        size: .over(0.26, 0.02)
+                        color: .over(bitey.Color.hex(0xFFA437), bitey.Color.hex(0xB02A10).with_alpha(0.0))
+                        glow: 3.5
+                    },
+                )
+                scene.lights.insert(
+                    i,
+                    bitey.render.Light { kind: .Point, color: bitey.Color.hex(0xFF8A34), intensity: 260.0, range: 7.0 },
+                )
+            }
+            .Chunk(k) => scene.meshes.insert(i, bitey.render.MeshInstance { mesh: kit.chunks[k], material: kit.soil })
+            .Lawn(k) => {
+                scene.meshes.insert(i, bitey.render.MeshInstance { mesh: kit.lawns[k], material: kit.lawn })
+                scene.visibility.insert(i, bitey.render.Visibility { shadows: false })
+            }
+            .Prop(k) => if k.to_u64() < ground.props.len() {
+                let prop = ground.props[k]
+                scene.meshes.insert(i, prop_look(prop, kit))
+            }
+        }
+    }
+}
+priv fn body_slot(kind: skirmish.units.Kind) -> u64 { match kind { .Digger => 0, .Trooper => 1, .Raider => 2, .Base => 3, .Camp => 4 } }
+priv fn prop_look(prop: skirmish.land.Prop, kit: Kit) -> bitey.render.MeshInstance {
+    let k = prop.variant
+    match prop.kind {
+        .Pine => bitey.render.MeshInstance { mesh: kit.pines[k], material: kit.leaf }
+        .Oak => bitey.render.MeshInstance { mesh: kit.oaks[k], material: kit.leaf }
+        .Bush => bitey.render.MeshInstance { mesh: kit.bushes[k], material: kit.leaf }
+        .Rock => bitey.render.MeshInstance { mesh: kit.rocks[k], material: kit.paint }
+        .Crystal => bitey.render.MeshInstance { mesh: kit.crystals[k], material: kit.gem }
+    }
+}
+
+@derive(bitey.System)
+pub fn remesh(
+    mut ground: skirmish.land.Ground,
+    kit: Kit,
+    scenery: bitey.Column<Scenery>,
+    mut transforms: bitey.Column<bitey.Transform>,
+    mut assets: bitey.content.World,
+) {
+    if !ground.ready() || kit.chunks.len() == 0 { return }
+    let dug = false
+    for k in 0..ground.stale.len() {
+        if ground.stale[k] {
+            ground.stale[k] = false
+            dug = true
+            let _ = assets.meshes.set(kit.chunks[k], ground.mesh(k))
+        }
+        if ground.shorn[k] {
+            ground.shorn[k] = false
+            let _ = assets.meshes.set(kit.lawns[k], ground.grass(k))
+            let _ = assets.images.set(kit.map, ground.map(MAP_SIDE))
+        }
+    }
+    if !dug { return }
+    if !ground.redrawn {
+        ground.redrawn = true
+        let _ = assets.meshes.set(kit.water, ground.sea())
+    }
+    for i in scenery.rows() {
+        let .Some(piece) = scenery.get(i) else { continue }
+        let .Prop(k) = piece else { continue }
+        if k.to_u64() >= ground.props.len() { continue }
+        let prop = ground.props[k]
+        if prop.kind is .Crystal { transforms.insert(i, prop_place(ground, prop)) }
+    }
+}
+priv fn prop_place(ground: skirmish.land.Ground, prop: skirmish.land.Prop) -> bitey.Transform {
+    let left = if prop.kind is .Crystal { bitey.smoothstep(0.9, 0.05, ground.dug_at(prop.at)) } else { 1.0f32 }
+    let place = ground.on(prop.at)
+    place.y -= if prop.kind is .Rock { 0.08 } else { 0.05 }
+    let size = prop.size * left
+    bitey.Transform.from_translation(place).with_rotation(bitey.Quat.from_rotation_y(prop.turn)).with_scale(
+        bitey.Vec3 { x: size, y: size, z: size },
+    )
+}
+
+pub fn spawn_scenery(mut view: World, mut engine: bitey.engine.World, ground: skirmish.land.Ground) {
+    spawn_piece(mut view, mut engine, .Eye, bitey.Transform {})
+    spawn_piece(mut view, mut engine, .Sun, bitey.Transform {}.looking_to(SUN, bitey.Vec3.UP))
+    spawn_piece(mut view, mut engine, .Water, bitey.Transform.new(0.0, skirmish.land.WATER, 0.0))
+    if ground.homes.len() > 1 {
+        spawn_piece(
+            mut view,
+            mut engine,
+            .Fire,
+            bitey.Transform.from_translation(ground.on(ground.homes[1]).add(bitey.Vec3 { x: 0.0, y: 0.4, z: 1.75 })),
+        )
+    }
+    for k in 0..skirmish.land.CHUNKS * skirmish.land.CHUNKS {
+        spawn_piece(mut view, mut engine, .Chunk(k.to_u32()), bitey.Transform {})
+        spawn_piece(mut view, mut engine, .Lawn(k.to_u32()), bitey.Transform {})
+    }
+    for k in 0..ground.props.len() { spawn_piece(mut view, mut engine, .Prop(k.to_u32()), prop_place(ground, ground.props[k])) }
+}
+priv fn spawn_piece(mut view: World, mut engine: bitey.engine.World, kind: Scenery, at: bitey.Transform) {
+    let i = engine.entities.spawn_in(GROUP_SCENERY)
+    engine.transforms.insert(i, at)
+    view.scenery.insert(i, kind)
+}
+
+@derive(bitey.System)
+pub fn fade(lives: bitey.Column<skirmish.units.Life>, mut decals: bitey.Column<bitey.render.Decal>) {
+    for i in decals.rows().with(lives) {
+        let .Some(life) = lives.get(i) else { continue }
+        let left = life.left
+        decals.edit(i) { mut decal => decal.color.a = bitey.saturate(left * 0.25) }
+    }
+}
+
+pub fn light_up(mut settings: bitey.render.Settings) {
+    settings.look.ambient = bitey.Color.linear(0.24, 0.29, 0.38)
+    settings.look.fog = bitey.render.Fog { color: bitey.Color.hex(0x9FC4D6), density: 0.004, start: 34.0 }
+    settings.look.occlusion.strength = 0.7
+    settings.look.bloom.strength = 0.1
+    settings.cascades.distance = 75.0
+}

@@ -1,0 +1,330 @@
+namespace bitey.audio
+
+@derive(Copy, Default) priv struct FlacHead {
+    least: u64 = 16
+    most: u64 = 16
+    rate: u32 = 0
+    channels: u64 = 1
+    depth: u64 = 16
+    frames: u64 = 0
+    first: u64 = 0
+}
+@derive(Copy) priv struct FlacBlock { count: u64, layout: u64, start: u64, depth: u64, body: u64 }
+@derive(Default) priv struct FlacReader { at: u64 = 0, frame: u64 = 0, lines: Vec<i64> = [], heard: Vec<f32> = [] }
+
+priv fn flac_check_table() -> [u16; 256] {
+    let table: [u16; 256] = [0; 256]
+    for i in 0..256 {
+        let crc = i.to_u16() << 8
+        for _ in 0..8 {
+            let tap = if crc >= 0x8000 { 0x8005u16 } else { 0u16 }
+            crc = (crc << 1) ^ tap
+        }
+        table[i] = crc
+    }
+    table
+}
+priv const FLAC_CHECK: [u16; 256] = flac_check_table()
+
+priv fn flac_check(data: [u8]) -> u16 {
+    let crc = 0u16
+    for byte in data { crc = (crc << 8) ^ FLAC_CHECK[((crc >> 8) ^ byte.to_u16()).to_u64()] }
+    crc
+}
+
+priv fn flac_head_check(data: [u8]) -> u8 {
+    let crc = 0u8
+    for byte in data {
+        crc ^= byte
+        for _ in 0..8 {
+            let tap = if crc >= 128 { 7u8 } else { 0u8 }
+            crc = (crc << 1) ^ tap
+        }
+    }
+    crc
+}
+
+priv fn flac_open(data: [u8], start: u64) -> FlacHead fails { Flaw } {
+    if data.len() - start < 42 { fail .Broken("the file ends too soon") }
+    if (data[start + 4] & 127) != 0 || std.bytes.load_u24_be(data, start + 5) != 34 { fail .Broken("the flac stream has no description") }
+    let word = std.bytes.load_u64_be(data, start + 18)
+    let h = FlacHead {
+        least: std.bytes.load_u16_be(data, start + 8).to_u64()
+        most: std.bytes.load_u16_be(data, start + 10).to_u64()
+        rate: (word >> 44).to_u32()
+        channels: ((word >> 41) & 7) + 1
+        depth: ((word >> 36) & 31) + 1
+        frames: word & ((1u64 << 36) - 1)
+        first: start + 42
+    }
+    if h.least < 16 || h.least > h.most || h.depth < 4 { fail .Broken("the flac description is malformed") }
+    let last = (data[start + 4] & 128) != 0
+    while !last {
+        if data.len() - h.first < 4 { fail .Broken("the file ends too soon") }
+        last = (data[h.first] & 128) != 0
+        let size = std.bytes.load_u24_be(data, h.first + 1).to_u64()
+        h.first += 4
+        if size > data.len() - h.first { fail .Broken("the file ends too soon") }
+        h.first += size
+    }
+    h
+}
+
+priv fn flac_block(data: [u8], from: u64, h: FlacHead) -> FlacBlock fails { Flaw } {
+    if from + 6 > data.len() { fail .Broken("the file ends too soon") }
+    let at = from * 8
+    let sync = bitey.high_bits(data, mut at, 15)
+    let variable = bitey.high_flag(data, mut at)
+    let size = bitey.high_bits(data, mut at, 4)
+    let rate = bitey.high_bits(data, mut at, 4)
+    let layout = bitey.high_bits(data, mut at, 4)
+    let depth = bitey.high_bits(data, mut at, 3)
+    if sync != 0x7ffc || size == 0 || rate == 15 || layout > 10 || depth == 3 || bitey.high_flag(data, mut at) {
+        fail .Broken("a flac block is malformed")
+    }
+    let first = bitey.high_bits(data, mut at, 8)
+    let number = first
+    if first >= 128 {
+        let ones = (255u64 ^ first).leading_zeros() - 56
+        if ones < 2 || ones > 7 { fail .Broken("a flac block has a malformed number") }
+        number = first & ((1u64 << (7 - ones)) - 1)
+        for _ in 1..ones {
+            let more = bitey.high_bits(data, mut at, 8)
+            if (more & 192) != 128 { fail .Broken("a flac block has a malformed number") }
+            number = (number << 6) | (more & 63)
+        }
+    }
+    let count = match size {
+        1 => 192
+        2 => 576
+        3 => 1152
+        4 => 2304
+        5 => 4608
+        6 => bitey.high_bits(data, mut at, 8) + 1
+        7 => bitey.high_bits(data, mut at, 16) + 1
+        _ => 1u64 << size
+    }
+    if rate == 12 { at += 8 } else if rate > 12 { at += 16 }
+    let end = at / 8
+    if end >= data.len() { fail .Broken("the file ends too soon") }
+    if flac_head_check(data[from..end]) != data[end] { fail .Broken("a checksum doesn't match") }
+    if count > h.most { fail .Broken("a flac block is too long") }
+    let bits = match depth {
+        0 => h.depth
+        1 => 8
+        2 => 12
+        4 => 16
+        5 => 20
+        6 => 24
+        _ => 32
+    }
+    let channels = if layout < 8 { layout + 1 } else { 2 }
+    if channels != h.channels || bits != h.depth { fail .Unsupported("the flac format changes within the file") }
+    let start = if variable || h.least != h.most { number } else { number * h.most }
+    FlacBlock { count, layout, start, depth: bits, body: end + 1 }
+}
+
+priv fn flac_unary(data: [u8], mut at: u64) -> u64 fails { Flaw } {
+    let zeros: u64 = 0
+    let end = data.len() * 8
+    loop {
+        if at >= end { fail .Broken("the file ends too soon") }
+        let run = std.num.min(bitey.high_word(data, at).leading_zeros(), 57)
+        if run < 57 {
+            at += run + 1
+            return zeros + run
+        }
+        at += 57
+        zeros += 57
+    }
+}
+
+priv fn flac_rests(data: [u8], mut at: u64, order: u64, mut line: [i64]) fails { Flaw } {
+    let wide = bitey.high_bits(data, mut at, 2)
+    if wide > 1 { fail .Broken("a flac block is malformed") }
+    let power = bitey.high_bits(data, mut at, 4)
+    let count = line.len() >> power
+    if count < order || count << power != line.len() { fail .Broken("a flac block is malformed") }
+    for part in 0..1u64 << power {
+        let start = if part == 0 { order } else { part * count }
+        let end = (part + 1) * count
+        let k = bitey.high_bits(data, mut at, 4 + wide)
+        if k == (if wide == 0 { 15u64 } else { 31u64 }) {
+            let width = bitey.high_bits(data, mut at, 5)
+            for i in start..end { line[i] = bitey.high_signed(data, mut at, width) }
+            continue
+        }
+        for i in start..end {
+            let word = bitey.high_word(data, at)
+            let zeros = word.leading_zeros()
+            let value: u64 = 0
+            if zeros + 1 + k <= 57 {
+                let tail = if k == 0 { 0 } else { (word << (zeros + 1)) >> (64 - k) }
+                value = (zeros << k) | tail
+                at += zeros + 1 + k
+            } else {
+                let high = flac_unary(data, mut at)?
+                if high > (0xffffffffu64 >> k) { fail .Broken("a flac block is malformed") }
+                value = (high << k) | bitey.high_bits(data, mut at, k)
+            }
+            line[i] = if (value & 1) == 0 { (value >> 1).to_i64() } else { -(value >> 1).to_i64() - 1 }
+        }
+        if at > data.len() * 8 { fail .Broken("the file ends too soon") }
+    }
+}
+
+priv fn flac_line(data: [u8], mut at: u64, depth: u64, mut line: [i64]) fails { Flaw } {
+    let count = line.len()
+    if bitey.high_flag(data, mut at) { fail .Broken("a flac block is malformed") }
+    let kind = bitey.high_bits(data, mut at, 6)
+    let wasted: u64 = 0
+    if bitey.high_flag(data, mut at) { wasted = flac_unary(data, mut at)? + 1 }
+    if wasted >= depth { fail .Broken("a flac block is malformed") }
+    let width = depth - wasted
+    if kind == 0 {
+        let value = bitey.high_signed(data, mut at, width)
+        for x in mut line { x = value }
+    } else if kind == 1 {
+        for x in mut line { x = bitey.high_signed(data, mut at, width) }
+    } else {
+        let fixed = kind >= 8 && kind <= 12
+        if !fixed && kind < 32 { fail .Broken("a flac block is malformed") }
+        let order = if fixed { kind - 8 } else { kind - 31 }
+        if order > count { fail .Broken("a flac block is malformed") }
+        for i in 0..order { line[i] = bitey.high_signed(data, mut at, width) }
+        let weights: [i64; 32] = [0; 32]
+        let shift: i64 = 0
+        if fixed {
+            match order {
+                1 => weights[0] = 1
+                2 => {
+                    weights[0] = 2
+                    weights[1] = -1
+                }
+                3 => {
+                    weights[0] = 3
+                    weights[1] = -3
+                    weights[2] = 1
+                }
+                4 => {
+                    weights[0] = 4
+                    weights[1] = -6
+                    weights[2] = 4
+                    weights[3] = -1
+                }
+                _ => {}
+            }
+        } else {
+            let precision = bitey.high_bits(data, mut at, 4) + 1
+            shift = bitey.high_signed(data, mut at, 5)
+            if precision > 15 || shift < 0 { fail .Broken("a flac block is malformed") }
+            for i in 0..order { weights[i] = bitey.high_signed(data, mut at, precision) }
+        }
+        flac_rests(data, mut at, order, mut line)?
+        let limit = 1i64 << 33
+        for i in order..count {
+            let sum: i64 = 0
+            for k in 0..order { sum += weights[k] * line[i - 1 - k] }
+            let value = (sum >> shift) + line[i]
+            if value > limit || value < -limit { fail .Broken("a flac block is malformed") }
+            line[i] = value
+        }
+    }
+    if at > data.len() * 8 { fail .Broken("the file ends too soon") }
+    if wasted > 0 {
+        let room = (1i64 << 33) >> wasted.to_i64()
+        for x in mut line {
+            if x > room || x < -room { fail .Broken("a flac block is malformed") }
+            x = x << wasted.to_i64()
+        }
+    }
+}
+
+priv fn flac_next(mut r: FlacReader, data: [u8], h: FlacHead, fold: Fold, mut out: Vec<f32>) -> u64 fails { Flaw } {
+    if h.frames != 0 && r.frame >= h.frames { return 0 }
+    if r.at >= data.len() {
+        if h.frames != 0 { fail .Broken("the file ends too soon") }
+        return 0
+    }
+    let b = flac_block(data, r.at, h)?
+    if b.start != r.frame { fail .Broken("a flac block is missing") }
+    let n = b.count
+    if r.lines.len() < h.most * h.channels {
+        r.lines = Vec.filled(h.most * h.channels, 0i64)
+        r.heard = Vec.filled(h.most * h.channels, 0.0f32)
+    }
+    let at = b.body * 8
+    for c in 0..h.channels {
+        let side = (b.layout == 8 && c == 1) || (b.layout == 9 && c == 0) || (b.layout == 10 && c == 1)
+        flac_line(data, mut at, if side { b.depth + 1 } else { b.depth }, mut r.lines[c * n..(c + 1) * n])?
+    }
+    let end = (at + 7) / 8
+    if end + 2 > data.len() { fail .Broken("the file ends too soon") }
+    if flac_check(data[r.at..end]) != std.bytes.load_u16_be(data, end) { fail .Broken("a checksum doesn't match") }
+    if b.layout > 7 {
+        for i in 0..n {
+            let x = r.lines[i]
+            let y = r.lines[n + i]
+            if b.layout == 8 {
+                r.lines[n + i] = x - y
+            } else if b.layout == 9 {
+                r.lines[i] = x + y
+            } else {
+                let right = x - (y >> 1)
+                r.lines[n + i] = right
+                r.lines[i] = right + y
+            }
+        }
+    }
+    let scale = 1.0f32 / (1u64 << (b.depth - 1)).to_f32()
+    for i in 0..n * h.channels { r.heard[i] = r.lines[i].to_f32() * scale }
+    let heard = if h.frames != 0 { std.num.min(n, h.frames - r.frame) } else { n }
+    fold_lines(fold, r.heard, n, 0, heard, mut out)
+    r.at = end + 2
+    r.frame += n
+    heard
+}
+
+priv fn flac_seek(mut r: FlacReader, data: [u8], h: FlacHead, fold: Fold, frame: u64) -> u64 {
+    if frame == 0 {
+        r.at = h.first
+        r.frame = 0
+        return 0
+    }
+    let low = h.first
+    let high = data.len()
+    r.at = h.first
+    r.frame = 0
+    let trial = FlacReader {}
+    let unheard: Vec<f32> = []
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        let found: Option<FlacBlock> = .None
+        let at = middle
+        while at + 1 < high {
+            if data[at] == 0xff && (data[at + 1] & 0xfe) == 0xf8 {
+                if (try flac_block(data, at, h)) is .Ok(b) {
+                    trial.at = at
+                    trial.frame = b.start
+                    unheard.clear()
+                    if (try flac_next(mut trial, data, h, fold, mut unheard)).is_ok() {
+                        found = .Some(b)
+                        break
+                    }
+                }
+            }
+            at += 1
+        }
+        if found is .Some(b) {
+            if b.start <= frame {
+                r.at = at
+                r.frame = b.start
+                low = at
+                if frame < b.start + b.count { return r.frame }
+                continue
+            }
+        }
+        high = middle
+    }
+    r.frame
+}

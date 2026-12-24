@@ -1,0 +1,240 @@
+namespace bitey
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Affine3 {
+    pub x: Vec3 = Vec3 { x: 1.0 }
+    pub y: Vec3 = Vec3 { y: 1.0 }
+    pub z: Vec3 = Vec3 { z: 1.0 }
+    pub at: Vec3 = Vec3 {}
+}
+
+pub const Affine3.IDENTITY: Affine3 = Affine3 {
+    x: Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    y: Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    z: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    at: Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline
+pub fn Affine3.from_transform(t: Transform) -> Affine3 { Affine3.from_parts(t.scale, t.rotation, t.translation) }
+
+@inline
+pub fn Affine3.from_parts(s: Vec3, r: Quat, t: Vec3) -> Affine3 {
+    let xx = r.x * (r.x + r.x)
+    let xy = r.x * (r.y + r.y)
+    let xz = r.x * (r.z + r.z)
+    let yy = r.y * (r.y + r.y)
+    let yz = r.y * (r.z + r.z)
+    let zz = r.z * (r.z + r.z)
+    let wx = r.w * (r.x + r.x)
+    let wy = r.w * (r.y + r.y)
+    let wz = r.w * (r.z + r.z)
+    Affine3 {
+        x: Vec3 { x: (1.0 - yy - zz) * s.x, y: (xy + wz) * s.x, z: (xz - wy) * s.x }
+        y: Vec3 { x: (xy - wz) * s.y, y: (1.0 - xx - zz) * s.y, z: (yz + wx) * s.y }
+        z: Vec3 { x: (xz + wy) * s.z, y: (yz - wx) * s.z, z: (1.0 - xx - yy) * s.z }
+        at: t
+    }
+}
+
+@inline
+pub fn Affine3.from_translation(t: Vec3) -> Affine3 { Affine3 { at: t, ..Affine3.IDENTITY } }
+
+@inline
+pub fn Affine3.from_scale(s: Vec3) -> Affine3 { Affine3.from_parts(s, Quat.IDENTITY, Vec3.ZERO) }
+
+@inline
+pub fn Affine3.from_rotation(r: Quat) -> Affine3 { Affine3.from_parts(Vec3.ONE, r, Vec3.ZERO) }
+
+@inline
+pub fn Affine3.mul(a: Affine3, b: Affine3) -> Affine3 {
+    let x = math_load3(a.x, 0.0)
+    let y = math_load3(a.y, 0.0)
+    let z = math_load3(a.z, 0.0)
+    let w = math_load3(a.at, 0.0)
+    Affine3 {
+        x: math_store3(x * std.simd.f32x4.splat(b.x.x) + y * std.simd.f32x4.splat(b.x.y) + z * std.simd.f32x4.splat(b.x.z))
+        y: math_store3(x * std.simd.f32x4.splat(b.y.x) + y * std.simd.f32x4.splat(b.y.y) + z * std.simd.f32x4.splat(b.y.z))
+        z: math_store3(x * std.simd.f32x4.splat(b.z.x) + y * std.simd.f32x4.splat(b.z.y) + z * std.simd.f32x4.splat(b.z.z))
+        at: math_store3(x * std.simd.f32x4.splat(b.at.x) + y * std.simd.f32x4.splat(b.at.y) + z * std.simd.f32x4.splat(b.at.z) + w)
+    }
+}
+
+@inline
+pub fn Affine3.point(a: Affine3, p: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.x.x * p.x + a.y.x * p.y + a.z.x * p.z + a.at.x
+        y: a.x.y * p.x + a.y.y * p.y + a.z.y * p.z + a.at.y
+        z: a.x.z * p.x + a.y.z * p.y + a.z.z * p.z + a.at.z
+    }
+}
+
+@inline
+pub fn Affine3.vector(a: Affine3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.x.x * v.x + a.y.x * v.y + a.z.x * v.z
+        y: a.x.y * v.x + a.y.y * v.y + a.z.y * v.z
+        z: a.x.z * v.x + a.y.z * v.y + a.z.z * v.z
+    }
+}
+
+@inline
+pub fn Affine3.normal(a: Affine3, n: Vec3) -> Vec3 {
+    let yz = a.y.cross(a.z)
+    let v = yz.scaled(n.x).add_scaled(a.z.cross(a.x), n.y).add_scaled(a.x.cross(a.y), n.z)
+    if a.x.dot(yz) < 0.0 { v.neg().normalized() } else { v.normalized() }
+}
+
+@inline
+pub fn Affine3.determinant(a: Affine3) -> f32 { a.x.dot(a.y.cross(a.z)) }
+
+pub fn Affine3.inverse(a: Affine3) -> Affine3 {
+    let r0 = a.y.cross(a.z)
+    let r1 = a.z.cross(a.x)
+    let r2 = a.x.cross(a.y)
+    let det = a.x.dot(r0)
+    if !(det.abs() > 0.000000000000000000000000000001f32 && det.abs() < 1000000000000000000000000000000.0f32) { return math_inverse_far(a) }
+    let s = 1.0 / det
+    Affine3 {
+        x: Vec3 { x: r0.x * s, y: r1.x * s, z: r2.x * s }
+        y: Vec3 { x: r0.y * s, y: r1.y * s, z: r2.y * s }
+        z: Vec3 { x: r0.z * s, y: r1.z * s, z: r2.z * s }
+        at: Vec3 { x: -r0.dot(a.at) * s, y: -r1.dot(a.at) * s, z: -r2.dot(a.at) * s }
+    }
+}
+
+@inline(never)
+priv fn math_inverse_far(a: Affine3) -> Affine3 {
+    let (sx, sy, sz) = (a.x.abs().max_element(), a.y.abs().max_element(), a.z.abs().max_element())
+    if !(sx > 0.0 && sy > 0.0 && sz > 0.0) || !a.is_finite() { return Affine3 { x: Vec3.ZERO, y: Vec3.ZERO, z: Vec3.ZERO, at: Vec3.ZERO } }
+    let (x, y, z) = (math_shrunk(a.x, sx), math_shrunk(a.y, sy), math_shrunk(a.z, sz))
+    let (r0, r1, r2) = (y.cross(z), z.cross(x), x.cross(y))
+    let det = x.dot(r0)
+    if det == 0.0 { return Affine3 { x: Vec3.ZERO, y: Vec3.ZERO, z: Vec3.ZERO, at: Vec3.ZERO } }
+    let s = 1.0 / det
+    let (p, q, r) = (math_shrunk(r0.scaled(s), sx), math_shrunk(r1.scaled(s), sy), math_shrunk(r2.scaled(s), sz))
+    Affine3 {
+        x: Vec3 { x: p.x, y: q.x, z: r.x }
+        y: Vec3 { x: p.y, y: q.y, z: r.y }
+        z: Vec3 { x: p.z, y: q.z, z: r.z }
+        at: Vec3 { x: -p.dot(a.at), y: -q.dot(a.at), z: -r.dot(a.at) }
+    }
+}
+
+priv fn math_shrunk(v: Vec3, by: f32) -> Vec3 { Vec3 { x: v.x / by, y: v.y / by, z: v.z / by } }
+
+pub fn Affine3.parts(a: Affine3) -> Transform {
+    let flip = if a.determinant() < 0.0 { -1.0f32 } else { 1.0f32 }
+    let scale = Vec3 { x: a.x.length() * flip, y: a.y.length(), z: a.z.length() }
+    let x = a.x.scaled(flip).normalized()
+    let y = a.y.normalized()
+    let z = a.z.normalized()
+    if x == Vec3.ZERO || y == Vec3.ZERO || z == Vec3.ZERO {
+        return Transform { translation: a.at, rotation: math_flat_rotation(x, y, z), scale }
+    }
+    Transform { translation: a.at, rotation: Quat.from_axes(x, y, z).normalized(), scale }
+}
+
+priv fn math_flat_rotation(x: Vec3, y: Vec3, z: Vec3) -> Quat {
+    if y != Vec3.ZERO && z != Vec3.ZERO {
+        let side = y.cross(z).normalized_or(y.any_perpendicular())
+        return Quat.from_axes(side, y, side.cross(y)).normalized()
+    }
+    if x != Vec3.ZERO && z != Vec3.ZERO {
+        let above = z.cross(x).normalized_or(x.any_perpendicular())
+        return Quat.from_axes(x, above, x.cross(above)).normalized()
+    }
+    if x != Vec3.ZERO && y != Vec3.ZERO {
+        let back = x.cross(y).normalized_or(x.any_perpendicular())
+        return Quat.from_axes(x, back.cross(x), back).normalized()
+    }
+    if x != Vec3.ZERO { return Quat.from_rotation_arc(Vec3.X, x) }
+    if y != Vec3.ZERO { return Quat.from_rotation_arc(Vec3.Y, y) }
+    if z != Vec3.ZERO { return Quat.from_rotation_arc(Vec3.Z, z) }
+    Quat.IDENTITY
+}
+
+@inline
+pub fn Affine3.lerp(a: Affine3, b: Affine3, t: f32) -> Affine3 {
+    let at = a.at.lerp(b.at, t)
+    if a.x == b.x && a.y == b.y && a.z == b.z { return Affine3 { at, ..b } }
+    math_lerp_axes(a, b, at, t)
+}
+
+priv fn math_sheared(a: Affine3) -> bool {
+    let xy = a.x.dot(a.y)
+    let yz = a.y.dot(a.z)
+    let zx = a.z.dot(a.x)
+    let x = a.x.length_squared()
+    let y = a.y.length_squared()
+    let z = a.z.length_squared()
+    xy * xy > x * y * 0.000001f32 || yz * yz > y * z * 0.000001f32 || zx * zx > z * x * 0.000001f32
+}
+
+priv fn math_flipped_near(t: Transform, goal: Quat) -> Transform {
+    let best = t
+    let most = t.rotation.dot(goal).abs()
+    let turns: [Quat; 3] = [
+        Quat { x: 1.0, y: 0.0, z: 0.0, w: 0.0 },
+        Quat { x: 0.0, y: 1.0, z: 0.0, w: 0.0 },
+        Quat { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+    ]
+    let signs: [Vec3; 3] = [Vec3 { x: 1.0, y: -1.0, z: -1.0 }, Vec3 { x: -1.0, y: 1.0, z: -1.0 }, Vec3 { x: -1.0, y: -1.0, z: 1.0 }]
+    for i in 0u64..3 {
+        let rotation = t.rotation.mul(turns[i])
+        let near = rotation.dot(goal).abs()
+        if near > most + 0.0001 {
+            most = near
+            best = Transform { rotation, scale: t.scale.mul(signs[i]), ..t }
+        }
+    }
+    best
+}
+
+@inline(never)
+priv fn math_lerp_axes(a: Affine3, b: Affine3, at: Vec3, t: f32) -> Affine3 {
+    if t <= 0.0 { return Affine3 { at, ..a } }
+    if t >= 1.0 { return Affine3 { at, ..b } }
+    if math_sheared(a) || math_sheared(b) {
+        return Affine3 { x: a.x.lerp(b.x, t), y: a.y.lerp(b.y, t), z: a.z.lerp(b.z, t), at }
+    }
+    let p = a.parts()
+    let q = b.parts()
+    if p.scale == Vec3.ZERO { return Affine3.from_parts(q.scale.scaled(t), q.rotation, at) }
+    if q.scale == Vec3.ZERO { return Affine3.from_parts(p.scale.scaled(1.0 - t), p.rotation, at) }
+    if p.scale.x < 0.0 && q.scale.x > 0.0 { p = math_flipped_near(p, q.rotation) }
+    if q.scale.x < 0.0 && p.scale.x > 0.0 { q = math_flipped_near(q, p.rotation) }
+    Affine3.from_parts(p.scale.lerp(q.scale, t), p.rotation.nlerp(q.rotation, t), at)
+}
+
+@inline
+pub fn Affine3.max_scale(a: Affine3) -> f32 {
+    std.f32.sqrt(math_max(math_max(a.x.length_squared(), a.y.length_squared()), a.z.length_squared()))
+}
+
+@inline
+pub fn Affine3.forward(a: Affine3) -> Vec3 { a.z.neg().normalized() }
+
+@inline
+pub fn Affine3.right(a: Affine3) -> Vec3 { a.x.normalized() }
+
+@inline
+pub fn Affine3.up(a: Affine3) -> Vec3 { a.y.normalized() }
+
+@inline
+pub fn Affine3.is_finite(a: Affine3) -> bool { a.x.is_finite() && a.y.is_finite() && a.z.is_finite() && a.at.is_finite() }
+
+@inline
+pub fn Affine3.near(a: Affine3, b: Affine3, tolerance: f32) -> bool {
+    a.x.near(b.x, tolerance) && a.y.near(b.y, tolerance) && a.z.near(b.z, tolerance) && a.at.near(b.at, tolerance)
+}
+
+pub fn Affine3.reflection(p: Plane) -> Affine3 { Mat3.reflection(p.normal).to_affine(p.normal.scaled(2.0 * p.distance)) }
+
+@inline(always)
+priv fn math_load3(v: Vec3, w: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, w]) }
+
+@inline(always)
+priv fn math_store3(v: simd<f32, 4>) -> Vec3 {
+    let a = std.simd.f32x4.to_array(v)
+    Vec3 { x: a[0], y: a[1], z: a[2] }
+}

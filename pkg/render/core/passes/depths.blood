@@ -1,0 +1,74 @@
+namespace bitey.render
+
+@derive(Copy, Default) pub struct PassDepth {
+    pub id: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub wanted: bool = false
+    pub fresh: bool = false
+    pub kinds: bool = false
+}
+
+pub fn GamePass.marks(p: GamePass) -> bool {
+    let .Some(d) = p.depth else { return false }
+    d.stencil.is_some() && (p.work == .Draw || p.work == .Screen || p.work is .Mesh { .. })
+}
+
+priv fn PassDepth.release(mut d: PassDepth) needs { bitey.gpu.Gpu } {
+    d.id.release()
+    d = PassDepth {}
+}
+
+fn PassDepth.fit(
+    mut d: PassDepth,
+    label: str,
+    width: u32,
+    height: u32,
+    format: bitey.gpu.Format,
+    usage: bitey.gpu.TextureUsage,
+) needs { bitey.gpu.Gpu } {
+    if d.id.is_some() && d.width == width && d.height == height { return }
+    d.id.release()
+    d.id = bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc { label: label.clone(), width, height, format, usage })
+    d.width = width
+    d.height = height
+}
+
+pub fn Renderer.prepare_pass_depths(mut r: Renderer) needs { bitey.gpu.Gpu } {
+    for d in mut r.core.marks { d.wanted = d.kinds }
+    for d in mut r.core.depths_before { d.wanted = false }
+    for _ in r.core.marks.len()..r.core.cameras { r.core.marks.push(PassDepth {}) }
+    for _ in r.core.depths_before.len()..r.core.cameras { r.core.depths_before.push(PassDepth {}) }
+    for p in r.passes {
+        if !p.made.active { continue }
+        let before = false
+        for b in p.binds { if b is .DepthBefore { before = true } }
+        for v in 0..r.core.cameras {
+            if p.camera is .Some(camera) { if r.core.views[v].entity != .Some(camera) { continue } }
+            let t = r.core.targets[v]
+            if p.marks() {
+                r.core.marks[v].wanted = true
+                r.core.marks[v].fresh = true
+                r.core.marks[v].fit("marks", t.width, t.height, MARKS, bitey.gpu.TextureUsage { target: true, sampled: true })
+            }
+            if before {
+                r.core.depths_before[v].wanted = true
+                r.core.depths_before[v].fit(
+                    "depth before",
+                    t.width,
+                    t.height,
+                    DEPTH,
+                    bitey.gpu.TextureUsage { sampled: true, target: true, copied: true },
+                )
+            }
+        }
+    }
+    for d in mut r.core.marks { if !d.wanted { d.release() } }
+    for d in mut r.core.depths_before { if !d.wanted { d.release() } }
+}
+
+pub fn Core.keep_depth(c: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= c.depths_before.len() || !c.depths_before[view].wanted { return }
+    let kept = c.depths_before[view]
+    out.push(.CopyTexture { from: c.targets[view].depth, to: kept.id, width: kept.width, height: kept.height })
+}

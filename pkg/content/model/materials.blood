@@ -1,0 +1,339 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq) priv struct GltfSampler {
+    priv wrap: Wrap = .Repeat
+    priv wrap_y: Option<Wrap> = .None
+    priv filter: Filter = .Smooth
+}
+@derive(Copy) priv struct GltfTexture { priv source: Option<u64> = .None, priv sampler: GltfSampler = GltfSampler {} }
+priv struct GltfPictures {
+    priv textures: Vec<GltfTexture> = []
+    priv known: Map<str, u32> = Map.new()
+    priv images: Vec<LoadedImage> = []
+    priv places: Vec<GltfPlace> = []
+}
+
+@derive(Copy) priv struct GltfPlace { priv role: TextureRole, priv set: u64 = 0, priv uv: bitey.Affine2 = bitey.Affine2 {} }
+
+@derive(Copy) priv struct GltfCoat {
+    priv second: u64 = 1
+    priv bumpy: bool = false
+}
+
+priv fn gltf_wrap(n: std.json.DocNode, key: str) -> Wrap fails { Model.Error } {
+    let code = gltf_count(n, key, 10497)?
+    match code {
+        33071 => .Clamp
+        33648 => .Mirror
+        _ => .Repeat
+    }
+}
+
+priv fn gltf_samplers(doc: std.json.DocNode, options: ModelOptions) -> Vec<GltfSampler> fails { Model.Error } {
+    let out: Vec<GltfSampler> = []
+    let .Some(list) = gltf_list(doc, "samplers")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let across = gltf_wrap(item, "wrapS")?
+        let down = gltf_wrap(item, "wrapT")?
+        let less = gltf_count(item, "minFilter", 0)?
+        let more = gltf_count(item, "magFilter", if less == 9728 || less == 9984 || less == 9986 { 9728 } else { 9729 })?
+        out.push(
+            gltf_forced(
+                GltfSampler {
+                    wrap: across
+                    wrap_y: if down == across { .None } else { .Some(down) }
+                    filter: if more != 9728 { .Smooth } else if less == 9729 || less == 9985 || less == 9987 { .CrispNear } else { .Crisp }
+                },
+                options,
+            ),
+        )
+    }
+    out
+}
+
+priv fn gltf_forced(s: GltfSampler, options: ModelOptions) -> GltfSampler {
+    let out = s
+    if options.wrap is .Some(wrap) {
+        out.wrap = wrap
+        out.wrap_y = .None
+    }
+    if options.filter is .Some(filter) { out.filter = filter }
+    out
+}
+
+priv fn gltf_textures(doc: std.json.DocNode, options: ModelOptions) -> Vec<GltfTexture> fails { Model.Error } {
+    let out: Vec<GltfTexture> = []
+    let samplers = gltf_samplers(doc, options)?
+    let .Some(list) = gltf_list(doc, "textures")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let source = gltf_index(item, "source")?
+        for name in ["KHR_texture_basisu", "EXT_texture_webp", "MSFT_texture_dds"] {
+            if source is .Some(_) { break }
+            let item_all = gltf_extensions(item)
+            if json_get(item_all, name) is .Some(other) { source = gltf_index(other, "source")? }
+        }
+        let texture = GltfTexture { source, sampler: gltf_forced(GltfSampler {}, options) }
+        if gltf_index(item, "sampler")? is .Some(at) {
+            if at >= samplers.len() { fail .Malformed { text: "texture ${out.len()} names sampler $at of ${samplers.len()}" } }
+            texture.sampler = samplers[at]
+        }
+        out.push(texture)
+    }
+    out
+}
+
+fn GltfWork.decoded(mut w: GltfWork, move made: Result<Image, Image.Error>, linear: bool, sampler: GltfSampler) -> Image {
+    let image = match move made {
+        .Ok(found) => move found
+        .Err(e) => {
+            w.warnings.push(e.message())
+            if linear { Image.solid(bitey.Color {}) } else { Image.missing(64) }
+        }
+    }
+    if image.mips == 1 { image.build_mips() }
+    image.wrap = sampler.wrap
+    image.wrap_y = sampler.wrap_y
+    image.filter = sampler.filter
+    image
+}
+
+fn GltfWork.picture(
+    mut w: GltfWork,
+    doc: std.json.DocNode,
+    source: u64,
+    linear: bool,
+    sampler: GltfSampler,
+) -> LoadedImage fails { Model.Error } {
+    let found = gltf_list(doc, "images")?
+    let .Some(list) = found else { fail .Malformed { text: "a texture names image $source, and there are none" } }
+    let .Some(item) = list.at(source) else { fail .Malformed { text: "a texture names image $source of ${list.len()}" } }
+    let uri = gltf_text(item, "uri")
+    let name = "${w.path}#image/$source"
+    let out = LoadedImage {
+        linear
+        wrap: sampler.wrap
+        wrap_y: sampler.wrap_y
+        filter: sampler.filter
+    }
+    let inline = gltf_inline(uri)?
+    if inline is .Some(bytes) {
+        let made = try decode_texture(bytes, name, !linear, w.data.reads)
+        out.image = .Some(w.decoded(move made, linear, sampler))
+        return out
+    }
+    if uri.len() > 0 {
+        out.path = gltf_beside(w.path, uri)?
+        return out
+    }
+    let index = gltf_need(item, "bufferView")?
+    if index >= w.data.views.len() { fail .Malformed { text: "image $source names no buffer view" } }
+    let view = w.data.views[index]
+    let made = try decode_texture(
+        w.data.buffers[view.buffer].view_of()[view.offset..view.offset + view.length],
+        name,
+        !linear,
+        w.data.reads,
+    )
+    out.image = .Some(w.decoded(move made, linear, sampler))
+    out
+}
+
+priv fn gltf_moved(t: std.json.DocNode) -> bitey.Affine2 fails { Model.Error } {
+    let offset = gltf_numbers(t, "offset", [0.0, 0.0])?
+    let scale = gltf_numbers(t, "scale", [1.0, 1.0])?
+    let turn = std.f32.sin_cos(gltf_number(t, "rotation", 0.0)?)
+    bitey.Affine2 {
+        x: bitey.Vec2 { x: turn.1 * scale[0], y: -turn.0 * scale[0] }
+        y: bitey.Vec2 { x: turn.0 * scale[1], y: turn.1 * scale[1] }
+        at: bitey.Vec2 { x: offset[0], y: offset[1] }
+    }
+}
+
+fn GltfWork.texture(
+    mut w: GltfWork,
+    doc: std.json.DocNode,
+    holder: std.json.DocNode,
+    key: str,
+    role: TextureRole,
+    mut m: Material,
+) fails { Model.Error } {
+    let .Some(info) = json_get(holder, key) else { return }
+    let index = gltf_need(info, "index")?
+    if index >= w.pictures.textures.len() { fail .Malformed { text: "'$key' names texture $index of ${w.pictures.textures.len()}" } }
+    let place = GltfPlace { role, set: gltf_count(info, "texCoord", 0)? }
+    let info_all = gltf_extensions(info)
+    if json_get(info_all, "KHR_texture_transform") is .Some(t) {
+        place.set = gltf_count(t, "texCoord", place.set)?
+        place.uv = gltf_moved(t)?
+    }
+    let texture = w.pictures.textures[index]
+    let .Some(source) = texture.source else {
+        w.warnings.push("texture $index has no image")
+        return
+    }
+    let sampler = texture.sampler
+    let linear = !role.is_color()
+    let code = "$source $linear ${sampler.wrap} ${sampler.wrap_y ?? sampler.wrap} ${sampler.filter}"
+    w.pictures.places.push(place)
+    if w.pictures.known.lookup(code) is .Some(found) {
+        m.set_image(role, bitey.Handle { index: found, generation: 1 })
+        return
+    }
+    let picture = w.picture(doc, source, linear, sampler)?
+    let slot = w.pictures.images.len().to_u32()
+    w.pictures.images.push(move picture)
+    w.pictures.known.insert(code, slot)
+    m.set_image(role, bitey.Handle { index: slot, generation: 1 })
+}
+
+priv fn gltf_tint(n: std.json.DocNode, key: str) -> bitey.Color fails { Model.Error } {
+    let c = gltf_numbers(n, key, [1.0, 1.0, 1.0])?
+    bitey.Color.linear(c[0], c[1], c[2])
+}
+
+fn GltfWork.layers(mut w: GltfWork, doc: std.json.DocNode, n: std.json.DocNode, mut m: Material) fails { Model.Error } {
+    let n_all = gltf_extensions(n)
+    m.unlit = json_get(n_all, "KHR_materials_unlit") is .Some(_)
+    if json_get(n_all, "KHR_materials_emissive_strength") is .Some(e) {
+        m.emissive = m.emissive.scaled(gltf_number(e, "emissiveStrength", 1.0)?)
+    }
+    if json_get(n_all, "KHR_materials_transmission") is .Some(e) {
+        m.transmission = gltf_number(e, "transmissionFactor", 0.0)?
+        if m.transmission > 0.0 { m.thickness = .Some(0.0) }
+        w.texture(doc, e, "transmissionTexture", .Transmission, mut m)?
+    }
+    if json_get(n_all, "KHR_materials_volume") is .Some(e) {
+        m.thickness = .Some(gltf_number(e, "thicknessFactor", 0.0)?)
+        m.glass_tint = gltf_tint(e, "attenuationColor")?
+        m.glass_depth = gltf_number(e, "attenuationDistance", 0.0)?
+        w.texture(doc, e, "thicknessTexture", .Thickness, mut m)?
+    }
+    if json_get(n_all, "KHR_materials_dispersion") is .Some(e) { m.dispersion = gltf_number(e, "dispersion", 0.0)? }
+    if json_get(n_all, "KHR_materials_clearcoat") is .Some(e) {
+        m.clearcoat = gltf_number(e, "clearcoatFactor", 0.0)?
+        m.clearcoat_roughness = gltf_number(e, "clearcoatRoughnessFactor", 0.0)?
+        if json_get(e, "clearcoatNormalTexture") is .Some(info) { m.clearcoat_normal_scale = gltf_number(info, "scale", 1.0)? }
+        w.texture(doc, e, "clearcoatTexture", .Clearcoat, mut m)?
+        w.texture(doc, e, "clearcoatRoughnessTexture", .ClearcoatRoughness, mut m)?
+        w.texture(doc, e, "clearcoatNormalTexture", .ClearcoatNormal, mut m)?
+    }
+    if json_get(n_all, "KHR_materials_anisotropy") is .Some(e) {
+        m.anisotropy = gltf_number(e, "anisotropyStrength", 0.0)?
+        m.anisotropy_turn = gltf_number(e, "anisotropyRotation", 0.0)?
+        w.texture(doc, e, "anisotropyTexture", .Anisotropy, mut m)?
+    }
+    if json_get(n_all, "KHR_materials_diffuse_transmission") is .Some(e) {
+        m.through = gltf_number(e, "diffuseTransmissionFactor", 0.0)?
+        m.through_tint = gltf_tint(e, "diffuseTransmissionColorFactor")?
+        w.texture(doc, e, "diffuseTransmissionTexture", .Through, mut m)?
+        w.texture(doc, e, "diffuseTransmissionColorTexture", .ThroughTint, mut m)?
+    }
+    if json_get(n_all, "KHR_materials_ior") is .Some(e) { m.ior = gltf_number(e, "ior", 1.5)? }
+    let mirror = mirror_of(m.ior)
+    if json_get(n_all, "KHR_materials_specular") is .Some(e) {
+        mirror *= std.f32.max(gltf_number(e, "specularFactor", 1.0)?, 0.0)
+        m.specular_tint = gltf_tint(e, "specularColorFactor")?
+        w.texture(doc, e, "specularTexture", .Specular, mut m)?
+        w.texture(doc, e, "specularColorTexture", .SpecularTint, mut m)?
+    }
+    m.reflectance = std.f32.clamp((mirror / 0.16).sqrt(), 0.0, 1.0)
+    if json_get(n_all, "BITEY_materials_blend") is .Some(e) {
+        m.surface = match gltf_text(e, "mode") {
+            "ADD" => .Add
+            "PREMULTIPLIED" => .Premultiplied
+            "MULTIPLY" => .Multiply
+            _ => m.surface
+        }
+    }
+    if json_get(n_all, "BITEY_materials_switches") is .Some(e) {
+        if gltf_flag(e, "backOnly") { m.sides = .Back }
+        m.receives_shadows = !gltf_flag(e, "noShadows")
+        m.fog = !gltf_flag(e, "noFog")
+        m.flip_normals = gltf_flag(e, "flipNormals")
+        m.forward = gltf_flag(e, "forward")
+        if gltf_flag(e, "ownThickness") { m.thickness = .None }
+        m.steady_glow = gltf_number(e, "steadyGlow", 0.0)?
+        m.depth_bias = gltf_number(e, "depthBias", 0.0)?
+    }
+    if json_get(n_all, "BITEY_materials_height") is .Some(e) {
+        m.height = gltf_number(e, "height", 0.0)?
+        m.height_steps = std.num.min(gltf_count(e, "steps", 24)?, 256).to_u32()
+        if gltf_flag(e, "occlusion") { m.parallax = .Occlusion }
+        w.texture(doc, e, "heightTexture", .Height, mut m)?
+    }
+    if json_get(n_all, "BITEY_materials_kind") is .Some(e) {
+        m.kind = KindId { index: gltf_count(e, "kind", 0)?.to_u32() }
+        m.extra = gltf_indices(e, "extra", 0x1_0000_0000)?
+    }
+}
+
+priv fn mirror_of(ior: f32) -> f32 {
+    if !(ior > 0.0) { return 1.0 }
+    let k = (ior - 1.0) / (ior + 1.0)
+    k * k
+}
+
+fn GltfWork.material(mut w: GltfWork, doc: std.json.DocNode, n: std.json.DocNode) -> (Material, GltfCoat) fails { Model.Error } {
+    let m = Material { name: gltf_text(n, "name"), metallic: 1.0, roughness: 1.0, extras: gltf_raw(n, "extras"), extensions: gltf_rest(n) }
+    if json_get(n, "pbrMetallicRoughness") is .Some(pbr) {
+        let c = gltf_numbers(pbr, "baseColorFactor", [1.0, 1.0, 1.0, 1.0])?
+        m.color = bitey.Color { r: c[0], g: c[1], b: c[2], a: c[3] }
+        m.metallic = gltf_number(pbr, "metallicFactor", 1.0)?
+        m.roughness = gltf_number(pbr, "roughnessFactor", 1.0)?
+        w.texture(doc, pbr, "baseColorTexture", .Color, mut m)?
+        w.texture(doc, pbr, "metallicRoughnessTexture", .MetallicRoughness, mut m)?
+    }
+    w.texture(doc, n, "normalTexture", .Normal, mut m)?
+    if json_get(n, "normalTexture") is .Some(info) { m.normal_scale = gltf_number(info, "scale", 1.0)? }
+    w.texture(doc, n, "occlusionTexture", .Occlusion, mut m)?
+    if json_get(n, "occlusionTexture") is .Some(info) { m.occlusion = gltf_number(info, "strength", 1.0)? }
+    w.texture(doc, n, "emissiveTexture", .Emissive, mut m)?
+    let glow = gltf_numbers(n, "emissiveFactor", [0.0, 0.0, 0.0])?
+    m.emissive = bitey.Vec3 { x: glow[0], y: glow[1], z: glow[2] }
+    let mode = gltf_text(n, "alphaMode")
+    m.surface = match mode {
+        "" | "OPAQUE" => .Opaque
+        "MASK" => .Mask
+        "BLEND" => .Alpha
+        _ => fail .Malformed { text: "no alpha mode '$mode'" }
+    }
+    m.cutoff = gltf_number(n, "alphaCutoff", 0.5)?
+    if gltf_flag(n, "doubleSided") { m.sides = .Both }
+    w.layers(doc, n, mut m)?
+    let places = std.mem.take(mut w.pictures.places)
+    let coat = gltf_settle_places(mut m, places, mut w.warnings)
+    (move m, coat)
+}
+
+priv fn gltf_settle_places(mut m: Material, places: Vec<GltfPlace>, mut warnings: Vec<str>) -> GltfCoat {
+    let coat = GltfCoat {}
+    let (first_known, second_known) = (false, false)
+    for p in places {
+        if p.set > 0 && !second_known {
+            coat.second = p.set
+            second_known = true
+        }
+    }
+    second_known = false
+    for p in places {
+        if p.set != 0 && p.set != coat.second {
+            warnings.push("a texture of the material '${m.name}' uses a third UV set, and was left out")
+            m.set_image(p.role, bitey.Handle {})
+            continue
+        }
+        let second = p.set != 0
+        if second && !second_known {
+            m.uv2 = p.uv
+            second_known = true
+        }
+        if !second && !first_known {
+            m.uv = p.uv
+            first_known = true
+        }
+        m.set_place(p.role, p.uv, second)
+    }
+    coat.bumpy = m.normal_image.generation != 0 || m.clearcoat_normal_image.generation != 0 || m.anisotropy != 0.0
+    coat
+}

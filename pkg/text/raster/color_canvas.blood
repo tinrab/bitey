@@ -1,0 +1,217 @@
+namespace bitey.text
+
+struct ColorCanvas { width: u64 = 0, height: u64 = 0, px: Vec<bitey.Vec4> = [] }
+fn ColorCanvas.new(width: u64, height: u64) -> ColorCanvas { ColorCanvas { width, height, px: Vec.filled(width * height, bitey.Vec4 {}) } }
+
+@inline
+priv fn ink_over(top: bitey.Vec4, under: bitey.Vec4) -> bitey.Vec4 { top.add(under.scaled(1.0 - top.w)) }
+
+@derive(Copy) priv enum Layering {
+    Nothing
+    Over
+    Under
+    OverOnly
+    UnderOnly
+    OverInside
+    UnderInside
+    OverOutside
+    UnderOutside
+    OverAtop
+    UnderAtop
+    Apart
+    Sum
+    Mixed { how: bitey.content.Mixing }
+}
+
+priv fn layering_of(number: u64) -> Layering {
+    match number {
+        0 => .Nothing
+        1 => .OverOnly
+        2 => .UnderOnly
+        3 => .Over
+        4 => .Under
+        5 => .OverInside
+        6 => .UnderInside
+        7 => .OverOutside
+        8 => .UnderOutside
+        9 => .OverAtop
+        10 => .UnderAtop
+        11 => .Apart
+        12 => .Sum
+        13 => .Mixed { how: .Screen }
+        14 => .Mixed { how: .Overlay }
+        15 => .Mixed { how: .Darken }
+        16 => .Mixed { how: .Lighten }
+        17 => .Mixed { how: .Dodge }
+        18 => .Mixed { how: .Burn }
+        19 => .Mixed { how: .HardLight }
+        20 => .Mixed { how: .SoftLight }
+        21 => .Mixed { how: .Difference }
+        22 => .Mixed { how: .Exclusion }
+        23 => .Mixed { how: .Multiply }
+        24 => .Mixed { how: .Hue }
+        25 => .Mixed { how: .Saturation }
+        26 => .Mixed { how: .Color }
+        _ => .Mixed { how: .Luminosity }
+    }
+}
+
+priv fn ink_layered(how: Layering, over: bitey.Vec4, under: bitey.Vec4) -> bitey.Vec4 {
+    match how {
+        .Nothing => bitey.Vec4 {}
+        .OverOnly => over
+        .UnderOnly => under
+        .Over => ink_over(over, under)
+        .Under => ink_over(under, over)
+        .OverInside => over.scaled(under.w)
+        .UnderInside => under.scaled(over.w)
+        .OverOutside => over.scaled(1.0 - under.w)
+        .UnderOutside => under.scaled(1.0 - over.w)
+        .OverAtop => over.scaled(under.w).add(under.scaled(1.0 - over.w))
+        .UnderAtop => under.scaled(over.w).add(over.scaled(1.0 - under.w))
+        .Apart => over.scaled(1.0 - under.w).add(under.scaled(1.0 - over.w))
+        .Sum => over.add(under).min(bitey.Vec4.splat(1.0f32))
+        .Mixed { how: mixing } => mixing.laid(under, over)
+    }
+}
+
+@derive(Copy) priv struct ColorStop { at: f32 = 0.0, ink: bitey.Vec4 = bitey.Vec4 {} }
+@derive(Copy, Default) priv enum ColorShape { @std.Default(default) Flat, Line, Rings, Sweep }
+
+priv struct ColorFill {
+    shape: ColorShape = .Flat
+    ink: bitey.Vec4 = bitey.Vec4 {}
+    stops: Vec<ColorStop> = []
+    spread: bitey.content.Spread = .Hold
+    a: bitey.Vec2 = bitey.Vec2 {}
+    b: bitey.Vec2 = bitey.Vec2 {}
+    from: f32 = 0.0
+    to: f32 = 0.0
+    back: bitey.Affine2 = bitey.Affine2 {}
+}
+
+priv fn ColorFill.at(f: ColorFill, x: f32, y: f32) -> bitey.Vec4 {
+    if f.shape is .Flat { return f.ink }
+    let p = f.back.point(bitey.Vec2 { x, y })
+    let t: f32 = 0.0
+    match f.shape {
+        .Line => {
+            let dx = f.b.x - f.a.x
+            let dy = f.b.y - f.a.y
+            let len = dx * dx + dy * dy
+            if len <= 0.0 { return bitey.Vec4 {} }
+            t = ((p.x - f.a.x) * dx + (p.y - f.a.y) * dy) / len
+        }
+        .Rings => {
+            let dx = f.b.x - f.a.x
+            let dy = f.b.y - f.a.y
+            let dr = f.to - f.from
+            let px = p.x - f.a.x
+            let py = p.y - f.a.y
+            let a = dx * dx + dy * dy - dr * dr
+            let b = px * dx + py * dy + f.from * dr
+            let c = px * px + py * py - f.from * f.from
+            if a.abs() < 1e-6 {
+                if b.abs() < 1e-9 { return bitey.Vec4 {} }
+                t = c / (2.0 * b)
+                if f.from + t * dr < 0.0 { return bitey.Vec4 {} }
+            } else {
+                let disc = b * b - a * c
+                if disc < 0.0 { return bitey.Vec4 {} }
+                let root = std.f32.sqrt(disc)
+                let high = std.f32.max((b + root) / a, (b - root) / a)
+                let low = std.f32.min((b + root) / a, (b - root) / a)
+                t = if f.from + high * dr >= 0.0 { high } else if f.from + low * dr >= 0.0 { low } else { return bitey.Vec4 {} }
+            }
+        }
+        _ => {
+            let angle = std.f32.atan2(p.y - f.a.y, p.x - f.a.x)
+            if angle < 0.0 { angle += std.f32.TAU }
+            if f.to == f.from { return bitey.Vec4 {} }
+            t = (angle - f.from) / (f.to - f.from)
+        }
+    }
+    f.along(t)
+}
+
+priv fn ColorFill.along(f: ColorFill, wanted: f32) -> bitey.Vec4 {
+    let n = f.stops.len()
+    if n == 0 { return bitey.Vec4 {} }
+    let first = f.stops[0]
+    let last = f.stops[n - 1]
+    let t = wanted
+    let span = last.at - first.at
+    if !(f.spread is .Hold) && span > 0.0 {
+        let k = (t - first.at) / span
+        let whole = std.f32.floor(k)
+        k -= whole
+        if f.spread is .Mirror && whole.to_i64() % 2 != 0 { k = 1.0 - k }
+        t = first.at + k * span
+    }
+    if t <= first.at { return first.ink }
+    if t >= last.at { return last.ink }
+    for i in 1..n {
+        let b = f.stops[i]
+        if t > b.at { continue }
+        let a = f.stops[i - 1]
+        let k = if b.at > a.at { (t - a.at) / (b.at - a.at) } else { 1.0 }
+        return a.ink.scaled(1.0 - k).add(b.ink.scaled(k))
+    }
+    last.ink
+}
+
+fn ColorCanvas.fill(mut c: ColorCanvas, f: ColorFill, mask: Option<Bitmap>, alpha: f32) {
+    if mask is .Some(m) {
+        for y in 0..m.height.to_i64() {
+            let row = y + m.top.to_i64()
+            if row < 0 || row >= c.height.to_i64() { continue }
+            for x in 0..m.width.to_i64() {
+                let col = x + m.left.to_i64()
+                if col < 0 || col >= c.width.to_i64() { continue }
+                let cover = m.bytes[(y * m.width.to_i64() + x).to_u64()]
+                if cover == 0 { continue }
+                let i = (row * c.width.to_i64() + col).to_u64()
+                let ink = f.at(col.to_f32() + 0.5, row.to_f32() + 0.5).scaled(cover.to_f32() / 255.0 * alpha)
+                c.px[i] = ink_over(ink, c.px[i])
+            }
+        }
+        return
+    }
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let i = y * c.width + x
+            let ink = f.at(x.to_f32() + 0.5, y.to_f32() + 0.5).scaled(alpha)
+            c.px[i] = ink_over(ink, c.px[i])
+        }
+    }
+}
+
+fn ColorCanvas.draw(mut c: ColorCanvas, top: ColorCanvas, mask: Option<Bitmap>, how: Layering) {
+    let cover: Vec<f32> = []
+    if mask is .Some(m) {
+        cover = Vec.filled(c.width * c.height, 0.0)
+        for y in 0..m.height.to_i64() {
+            let row = y + m.top.to_i64()
+            if row < 0 || row >= c.height.to_i64() { continue }
+            for x in 0..m.width.to_i64() {
+                let col = x + m.left.to_i64()
+                if col >= 0 && col < c.width.to_i64() {
+                    cover[(row * c.width.to_i64() + col).to_u64()] = m.bytes[(y * m.width.to_i64() + x).to_u64()].to_f32() / 255.0
+                }
+            }
+        }
+    }
+    for i in 0..c.px.len() {
+        let ink = top.px[i]
+        if !cover.is_empty() { ink = ink.scaled(cover[i]) }
+        c.px[i] = ink_layered(how, ink, c.px[i])
+    }
+}
+
+fn ColorCanvas.bitmap(c: ColorCanvas, room: RasterBox) -> Bitmap {
+    let bytes: Vec<u8> = Vec.with_capacity(c.px.len() * 4)
+    for p in c.px { for v in [p.x, p.y, p.z, p.w] { bytes.push((std.f32.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()) } }
+    let whole = raster_bitmap(room, move bytes)
+    whole.colored = true
+    bitmap_cropped(whole)
+}

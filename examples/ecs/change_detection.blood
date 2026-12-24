@@ -1,0 +1,109 @@
+namespace ecs.change_detection
+
+@derive(Copy, std.Eq, Default) pub struct Price { pub cents: u32 = 100 }
+@derive(Copy, std.Eq, Default) pub struct Till { pub cents: u32 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub prices: bitey.Column<Price>
+    pub price_dates: bitey.Dated<Price>
+    pub till: bitey.Marked<Till> = bitey.Marked.new(Till {})
+}
+
+pub struct Labels {
+    pub printed: Vec<Price> = []
+    pub seen: bitey.Seen<Labels> = bitey.Seen {}
+    pub looked: u64 = 0
+    pub changed: u64 = 0
+}
+
+pub fn Labels.update(mut labels: Labels, prices: bitey.Column<Price>) {
+    labels.looked = 0
+    labels.changed = 0
+    for i in prices.fresh(mut labels.seen) {
+        let .Some(price) = prices.get(i) else { continue }
+        while labels.printed.len() <= i { labels.printed.push(Price { cents: 0 }) }
+        labels.looked += 1
+        if labels.printed[i] == price { continue }
+        labels.printed[i] = price.to_owned()
+        labels.changed += 1
+    }
+}
+
+pub fn Labels.report(labels: Labels, what: str) needs { std.sys.Stdio } {
+    show.print("$what: looked at ${labels.looked}, printed ${labels.changed}")
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    let labels = Labels {}
+    for k in 0..5000 {
+        let i = w.entities.spawn()
+        w.prices.insert(i, Price { cents: 100 + (k % 50).to_u32() })
+    }
+    bitey.reap(mut w)
+    labels.update(w.prices)
+    labels.report("5000 goods arrive")
+
+    bitey.reap(mut w)
+    labels.update(w.prices)
+    labels.report("a quiet day")
+
+    let milk = w.prices.on(1234)
+    milk[0].cents += 5
+    bitey.reap(mut w)
+    labels.update(w.prices)
+    labels.report("milk costs more")
+
+    let bread = w.prices.on(77)
+    bread[0].cents = bread[0].cents
+    bitey.reap(mut w)
+    labels.update(w.prices)
+    labels.report("bread is written with its old price")
+
+    for day in 0..3 {
+        w.prices.edit(day * 1000) { mut one => one.cents = 1 }
+        bitey.reap(mut w)
+    }
+    labels.update(w.prices)
+    labels.report("three days without a look")
+
+    let old: bitey.Kept<Price> = bitey.Kept.new()
+    let _ = w.prices.changes(mut old)
+    for (i, cents) in [(4000u64, 7u32), (12, 9), (13, 113)] {
+        let one = w.prices.on(i)
+        one[0].cents = cents
+    }
+    let repriced = w.prices.changes(mut old)
+    show.print("exactly these rows have another price: $repriced")
+
+    let tick: u64 = 0
+    w.prices.date(mut w.price_dates, w.entities, tick)
+    for day in 1..=5u64 {
+        tick = day
+        if day == 2 {
+            let one = w.prices.on(4000)
+            one[0].cents = 8
+        }
+        if day == 3 { w.entities.despawn(12) }
+        if day == 4 {
+            let i = w.entities.spawn()
+            w.prices.insert(i, Price { cents: 9 })
+        }
+        bitey.reap(mut w)
+        w.prices.date(mut w.price_dates, w.entities, tick)
+    }
+    for i in [13u64, 4000, 5000] {
+        if w.price_dates.get(i) is .Some(at) {
+            show.print("row $i got its price on day ${at.added}, and it last changed on day ${at.changed}")
+        }
+    }
+    show.print("changed since day 1: ${w.price_dates.changed_since(1)}, added since then: ${w.price_dates.added_since(1)}")
+
+    let seen: bitey.Seen<Labels> = bitey.Seen {}
+    for paid in [0u32, 250, 0, 40] {
+        let now = w.till.get().cents + paid
+        let _ = w.till.set_new(Till { cents: now })
+        if w.till.is_new(mut seen) { show.print("the till shows $now") } else { show.print("the till is as it was") }
+    }
+}

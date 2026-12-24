@@ -1,0 +1,501 @@
+namespace bitey.content
+
+priv const ASTC_SEEDS: u32 = 1024
+
+@derive(Copy) priv struct AstcPlan { mode: u32, grid: AstcGrid, spread: u32, count: u32, bits: u32 }
+priv struct AstcSpread { count: u32, places: Vec<u8>, shares: Vec<f32>, pulls: Vec<f32> }
+priv struct AstcKit {
+    across: u32
+    down: u32
+    many: u32
+    plans: Vec<AstcPlan>
+    spreads: Vec<AstcSpread>
+    masks: Vec<u64>
+    room: Vec<u8>
+    near: Vec<u8>
+    tables: AstcTables
+}
+@derive(Copy) priv struct AstcLine { low: [f32; 4] = [0.0; 4], high: [f32; 4] = [0.0; 4] }
+@derive(Copy) priv struct AstcWork {
+    texels: [f32; 576] = [0.0; 576]
+    part: [u8; 144] = [0; 144]
+    channels: [u32; 4] = [0, 1, 2, 3]
+    many: u32 = 0
+    kind: u32 = 8
+    error: f32 = 1.0e30
+    bits: BlockBits = BlockBits {}
+}
+
+priv fn astc_kit(across: u32, down: u32) -> AstcKit {
+    let many = across * down
+    let plans: Vec<AstcPlan> = []
+    let spreads: Vec<AstcSpread> = []
+    let sizes: Vec<(u32, u32)> = []
+    for mode in 0u32..2048 {
+        let .Some(grid) = astc_grid(mode) else { continue }
+        if mode & 0x1FF == 0x1FC || grid.width > across || grid.height > down { continue }
+        let count = grid.width * grid.height * (if grid.dual { 2 } else { 1 })
+        let bits = astc_length(grid.range, count)
+        if count > 64 || bits < 24 || bits > 96 { continue }
+        if plans.any(
+            { p => p.grid.width == grid.width && p.grid.height == grid.height && p.grid.dual == grid.dual && p.grid.range == grid.range },
+        ) {
+            continue
+        }
+        let spread = sizes.len()
+        for k in 0..sizes.len() { if sizes[k].0 == grid.width && sizes[k].1 == grid.height { spread = k } }
+        if spread == sizes.len() {
+            sizes.push((grid.width, grid.height))
+            spreads.push(astc_spread(across, down, grid))
+        }
+        plans.push(AstcPlan { mode, grid, spread: spread.to_u32(), count, bits })
+    }
+    let masks: Vec<u64> = Vec.filled((ASTC_SEEDS * 3).to_u64(), 0)
+    for seed in 0..ASTC_SEEDS {
+        let split = astc_split(seed, 2, many < 31)
+        for i in 0..many {
+            if astc_part(split, i % across, i / across) == 1 { masks[seed * 3 + i / 64] = masks[seed * 3 + i / 64] | 1u64 << (i % 64) }
+        }
+    }
+    let room: Vec<u8> = Vec.filled(112 * 17, 0)
+    for left in 0..112u32 {
+        for values in 1..17u32 {
+            for range in ASTC_COLORS_FROM..21 { if astc_length(range, values) <= left { room[left * 17 + values] = range.to_u8() } }
+        }
+    }
+    let near: Vec<u8> = Vec.filled(12 * 65, 0)
+    for range in 0u64..12 {
+        for wanted in 0..65u32 {
+            let least = std.i32.MAX
+            for q in 0..ASTC_RANGES[range].levels {
+                let d = (astc_weight_value(range, q) - wanted.to_i32()).abs()
+                if d < least {
+                    least = d
+                    near[range * 65 + wanted.to_u64()] = q.to_u8()
+                }
+            }
+        }
+    }
+    AstcKit {
+        across
+        down
+        many
+        plans: move plans
+        spreads: move spreads
+        masks: move masks
+        room: move room
+        near: move near
+        tables: astc_tables()
+    }
+}
+
+priv fn astc_spread(across: u32, down: u32, grid: AstcGrid) -> AstcSpread {
+    let many = across * down
+    let count = grid.width * grid.height
+    let places: Vec<u8> = Vec.filled((many * 4).to_u64(), 0)
+    let shares: Vec<f32> = Vec.filled((many * 4).to_u64(), 0.0)
+    let pulls: Vec<f32> = Vec.filled(count.to_u64(), 0.0)
+    let step_x = (1024 + across / 2) / (across - 1)
+    let step_y = (1024 + down / 2) / (down - 1)
+    for i in 0..many {
+        let wide = (step_x * (i % across) * (grid.width - 1) + 32) >> 6
+        let high = (step_y * (i / across) * (grid.height - 1) + 32) >> 6
+        let at = (high >> 4) * grid.width + (wide >> 4)
+        let (fx, fy) = (wide & 15, high & 15)
+        let both = fx * fy + 8 >> 4
+        let share: [u32; 4] = [16 + both - fx - fy, fx - both, fy - both, both]
+        let place: [u32; 4] = [at, at + 1, at + grid.width, at + grid.width + 1]
+        let next = i * 4
+        for k in 0..4u32 {
+            if share[k] == 0 { continue }
+            places[next] = place[k].to_u8()
+            shares[next] = share[k].to_f32() / 16.0
+            next += 1
+            pulls[place[k]] += (share[k] * share[k]).to_f32() / 256.0
+        }
+    }
+    for k in 0..count { pulls[k] = if pulls[k] > 0.0 { 1.0 / pulls[k] } else { 0.0 } }
+    AstcSpread { count, places: move places, shares: move shares, pulls: move pulls }
+}
+
+priv fn astc_gather(s: AstcSpread, many: u32, wanted: [f32], turns: u32, mut held: [f32]) -> f32 {
+    if s.count == many {
+        for i in 0..many { held[i] = wanted[i] }
+        return 0.0
+    }
+    let places = s.places.view_of()
+    let shares = s.shares.view_of()
+    for k in 0..s.count { held[k] = 0.0 }
+    for i in 0..many {
+        for k in i * 4..i * 4 + 4 {
+            if shares[k] == 0.0 { break }
+            held[places[k]] += wanted[i] * shares[k] * shares[k]
+        }
+    }
+    for k in 0..s.count { held[k] *= s.pulls[k] }
+    let error: f32 = 0.0
+    for turn in 0..turns {
+        error = 0.0
+        let pull: [f32; 64] = [0.0; 64]
+        for i in 0..many {
+            let d = wanted[i]
+            for k in i * 4..i * 4 + 4 {
+                if shares[k] == 0.0 { break }
+                d -= held[places[k]] * shares[k]
+            }
+            error += d * d
+            if turn + 1 == turns { continue }
+            for k in i * 4..i * 4 + 4 {
+                if shares[k] == 0.0 { break }
+                pull[places[k]] += d * shares[k]
+            }
+        }
+        if turn + 1 == turns { break }
+        for k in 0..s.count { held[k] = std.num.clamp<f32>(held[k] + pull[k] * s.pulls[k] * 0.7, 0.0, 1.0) }
+    }
+    error
+}
+
+priv fn astc_line(w: AstcWork, count: u32, part: u32, apart: u32) -> AstcLine {
+    let mean: [f32; 4] = [0.0; 4]
+    let members: f32 = 0.0
+    for i in 0..count {
+        if w.part[i].to_u32() != part { continue }
+        members += 1.0
+        for c in 0..w.many { mean[c] += w.texels[i * 4 + c] }
+    }
+    let out = AstcLine {}
+    if members == 0.0 { return out }
+    for c in 0..w.many { mean[c] /= members }
+    let spread: [f32; 16] = [0.0; 16]
+    for i in 0..count {
+        if w.part[i].to_u32() != part { continue }
+        for a in 0..w.many {
+            if a == apart { continue }
+            let first = w.texels[i * 4 + a] - mean[a]
+            for b in 0..w.many { if b != apart { spread[a * 4 + b] += first * (w.texels[i * 4 + b] - mean[b]) } }
+        }
+    }
+    let widest: u32 = 0
+    for c in 1..w.many { if spread[c * 5] > spread[widest * 5] { widest = c } }
+    let axis: [f32; 4] = [0.0; 4]
+    for c in 0..w.many { axis[c] = spread[widest * 4 + c] }
+    for _ in 0..6 {
+        let next: [f32; 4] = [0.0; 4]
+        let most: f32 = 0.0
+        for a in 0..w.many {
+            for b in 0..w.many { next[a] += spread[a * 4 + b] * axis[b] }
+            most = std.num.max<f32>(most, next[a].abs())
+        }
+        if most < 0.0001 { break }
+        for c in 0..w.many { axis[c] = next[c] / most }
+    }
+    let size: f32 = 0.0
+    for c in 0..w.many { size += axis[c] * axis[c] }
+    let (least, most) = (1.0e9f32, -1.0e9f32)
+    let (low, high) = (255.0f32, 0.0f32)
+    for i in 0..count {
+        if w.part[i].to_u32() != part { continue }
+        let along: f32 = 0.0
+        for c in 0..w.many { along += (w.texels[i * 4 + c] - mean[c]) * axis[c] }
+        if size > 0.0 { along /= size }
+        least = std.num.min<f32>(least, along)
+        most = std.num.max<f32>(most, along)
+        if apart < 4 {
+            low = std.num.min<f32>(low, w.texels[i * 4 + apart])
+            high = std.num.max<f32>(high, w.texels[i * 4 + apart])
+        }
+    }
+    for c in 0..w.many {
+        out.low[c] = if c == apart { low } else { std.num.clamp<f32>(mean[c] + axis[c] * least, 0.0, 255.0) }
+        out.high[c] = if c == apart { high } else { std.num.clamp<f32>(mean[c] + axis[c] * most, 0.0, 255.0) }
+    }
+    out
+}
+
+priv fn astc_along(w: AstcWork, count: u32, lines: [AstcLine; 2], apart: u32, mut first: [f32], mut second: [f32]) -> [f32; 2] {
+    let sizes: [f32; 2] = [0.0; 2]
+    for p in 0..2u32 {
+        for c in 0..w.many { if c != apart { sizes[p] += (lines[p].high[c] - lines[p].low[c]) * (lines[p].high[c] - lines[p].low[c]) } }
+    }
+    for i in 0..count {
+        let p = w.part[i].to_u32()
+        let along: f32 = 0.0
+        for c in 0..w.many { if c != apart { along += (w.texels[i * 4 + c] - lines[p].low[c]) * (lines[p].high[c] - lines[p].low[c]) } }
+        first[i] = if sizes[p] > 0.0 { std.num.clamp<f32>(along / sizes[p], 0.0, 1.0) } else { 0.0 }
+        if apart < 4 {
+            let step = lines[p].high[apart] - lines[p].low[apart]
+            second[i] = if step.abs() > 0.0 {
+                std.num.clamp<f32>((w.texels[i * 4 + apart] - lines[p].low[apart]) / step, 0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+    }
+    sizes
+}
+
+priv fn astc_try(mut w: AstcWork, kit: AstcKit, parts: u32, seed: u32, apart: u32, tries: u32) {
+    let count = kit.many
+    let lines: [AstcLine; 2] = [AstcLine {}; 2]
+    for p in 0..parts { lines[p] = astc_line(w, count, p, apart) }
+    let first: [f32; 144] = [0.0; 144]
+    let second: [f32; 144] = [0.0; 144]
+    let sizes = astc_along(w, count, lines, apart, mut first, mut second)
+    let size = if parts == 2 { (sizes[0] + sizes[1]) * 0.5 } else { sizes[0] }
+    let side: f32 = 0.0
+    if apart < 4 { side = (lines[0].high[apart] - lines[0].low[apart]) * (lines[0].high[apart] - lines[0].low[apart]) }
+    let dual = apart < 4
+    let values = w.many * 2 * parts
+    let head: u32 = if parts == 2 { 29 } else if dual { 19 } else { 17 }
+    let held: [f32; 64] = [0.0; 64]
+    let losses: Vec<f32> = Vec.with_capacity(kit.spreads.len())
+    for s in kit.spreads {
+        if dual && s.count > 32 {
+            losses.push(1.0e30)
+            continue
+        }
+        let loss = astc_gather(s, count, first, 1, mut held) * size
+        if dual { loss += astc_gather(s, count, second, 1, mut held) * side }
+        losses.push(loss)
+    }
+    let picked: [u32; 4] = [0; 4]
+    let guesses: [f32; 4] = [1.0e30; 4]
+    let whole = count.to_f32()
+    for k in 0..kit.plans.len().to_u32() {
+        let plan = kit.plans[k]
+        if plan.grid.dual != dual { continue }
+        let left = 128 - plan.bits
+        if left <= head { continue }
+        let range = kit.room[(left - head) * 17 + values]
+        if range == 0 { continue }
+        let fine = 1.0 / (ASTC_RANGES[plan.grid.range].levels - 1).to_f32()
+        let step = 255.0 / (ASTC_RANGES[range].levels - 1).to_f32()
+        let guess = losses[plan.spread] + whole * (size + side) * fine * fine * 0.06 + whole * w.many.to_f32() * step * step * 0.05
+        let at = tries
+        while at > 0 && guess < guesses[at - 1] { at -= 1 }
+        if at == tries { continue }
+        let back = tries - 1
+        while back > at {
+            guesses[back] = guesses[back - 1]
+            picked[back] = picked[back - 1]
+            back -= 1
+        }
+        guesses[at] = guess
+        picked[at] = k
+    }
+    for k in 0..tries {
+        if guesses[k] < 1.0e29 && guesses[k] < w.error * 1.3 {
+            astc_settle(mut w, kit, kit.plans[picked[k]], lines, parts, seed, apart, head)
+        }
+    }
+}
+
+priv fn astc_settle(mut w: AstcWork, kit: AstcKit, plan: AstcPlan, guess: [AstcLine; 2], parts: u32, seed: u32, apart: u32, head: u32) {
+    let count = kit.many
+    let values = w.many * 2 * parts
+    let range = kit.room[(128 - plan.bits - head) * 17 + values].to_u64()
+    let lines = guess
+    let planes: u32 = if apart < 4 { 2 } else { 1 }
+    let cells = plan.count / planes
+    let weigh = plan.grid.range
+    for turn in 0..3 {
+        let raw: [u32; 16] = [0; 16]
+        let ends: [AstcLine; 2] = [AstcLine {}; 2]
+        for p in 0..parts {
+            let balance: i32 = 0
+            let from = p * w.many * 2
+            for c in 0..w.many {
+                raw[from + c * 2] = kit.tables.near[range * 256 + (lines[p].low[c] + 0.5).to_u64()].to_u32()
+                raw[from + c * 2 + 1] = kit.tables.near[range * 256 + (lines[p].high[c] + 0.5).to_u64()].to_u32()
+                let a = astc_color_value(range, raw[from + c * 2])
+                let b = astc_color_value(range, raw[from + c * 2 + 1])
+                if c < 3 { balance += b - a }
+                ends[p].low[c] = a.to_f32()
+                ends[p].high[c] = b.to_f32()
+            }
+            if balance >= 0 || w.kind < 8 { continue }
+            for c in 0..w.many {
+                let kept = raw[from + c * 2]
+                raw[from + c * 2] = raw[from + c * 2 + 1]
+                raw[from + c * 2 + 1] = kept
+            }
+            ends[p] = AstcLine { low: ends[p].high, high: ends[p].low }
+        }
+        let wanted: [[f32; 144]; 2] = [[0.0; 144]; 2]
+        let (one, two): ([f32; 144], [f32; 144]) = ([0.0; 144], [0.0; 144])
+        let _ = astc_along(w, count, ends, apart, mut one, mut two)
+        wanted[0] = one
+        wanted[1] = two
+        let picks: [u32; 64] = [0; 64]
+        let near: [[f32; 144]; 2] = [[0.0; 144]; 2]
+        for plane in 0..planes {
+            let held: [f32; 64] = [0.0; 64]
+            let _ = astc_gather(kit.spreads[plan.spread], count, wanted[plane], 3, mut held)
+            let set: [f32; 64] = [0.0; 64]
+            for k in 0..cells {
+                let q = kit.near[weigh * 65 + (held[k] * 64.0 + 0.5).to_u64()].to_u32()
+                picks[k * planes + plane] = q
+                set[k] = astc_weight_value(weigh, q).to_f32()
+            }
+            let places = kit.spreads[plan.spread].places.view_of()
+            let shares = kit.spreads[plan.spread].shares.view_of()
+            for i in 0..count {
+                let sum: f32 = 0.5
+                for k in i * 4..i * 4 + 4 {
+                    if shares[k] == 0.0 { break }
+                    sum += set[places[k]] * shares[k]
+                }
+                near[plane][i] = sum.floor() / 64.0
+            }
+        }
+        let error: f32 = 0.0
+        let (aa, ab, bb): ([f32; 4], [f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4], [0.0; 4])
+        let sums: [[f32; 8]; 2] = [[0.0; 8]; 2]
+        for i in 0..count {
+            let p = w.part[i].to_u32()
+            for plane in 0..planes {
+                let t = near[plane][i]
+                aa[p * 2 + plane] += (1.0 - t) * (1.0 - t)
+                ab[p * 2 + plane] += (1.0 - t) * t
+                bb[p * 2 + plane] += t * t
+            }
+            for c in 0..w.many {
+                let t = near[if c == apart { 1 } else { 0 }][i]
+                let value = w.texels[i * 4 + c]
+                let d = ends[p].low[c] + (ends[p].high[c] - ends[p].low[c]) * t - value
+                error += d * d
+                sums[p][c * 2] += (1.0 - t) * value
+                sums[p][c * 2 + 1] += t * value
+            }
+        }
+        if error < w.error {
+            w.error = error
+            let b = BlockBits {}
+            block_put(mut b, plan.mode, 11)
+            block_put(mut b, parts - 1, 2)
+            if parts == 2 {
+                block_put(mut b, seed, 10)
+                block_put(mut b, w.kind << 2, 6)
+            } else {
+                block_put(mut b, w.kind, 4)
+            }
+            astc_write(mut b, range, values, raw, kit.tables)
+            if apart < 4 {
+                b.at = 126 - plan.bits
+                block_put(mut b, w.channels[apart], 2)
+            }
+            astc_put_weights(mut b, weigh, plan.count, picks, kit.tables)
+            w.bits = b
+        }
+        if turn == 2 { break }
+        for p in 0..parts {
+            for c in 0..w.many {
+                let k = p * 2 + (if c == apart { 1 } else { 0 })
+                let whole = aa[k] * bb[k] - ab[k] * ab[k]
+                lines[p].low[c] = ends[p].low[c]
+                lines[p].high[c] = ends[p].high[c]
+                if whole < 0.001 { continue }
+                lines[p].low[c] = std.num.clamp<f32>((sums[p][c * 2] * bb[k] - sums[p][c * 2 + 1] * ab[k]) / whole, 0.0, 255.0)
+                lines[p].high[c] = std.num.clamp<f32>((sums[p][c * 2 + 1] * aa[k] - sums[p][c * 2] * ab[k]) / whole, 0.0, 255.0)
+            }
+        }
+    }
+}
+
+priv fn astc_halves(w: AstcWork, count: u32) -> [u64; 3] {
+    let line = astc_line(w, count, 0, 4)
+    let centers: [[f32; 4]; 2] = [line.low, line.high]
+    let out: [u64; 3] = [0; 3]
+    for _ in 0..4 {
+        let sums: [[f32; 4]; 2] = [[0.0; 4]; 2]
+        let members: [f32; 2] = [0.0; 2]
+        out = [0; 3]
+        for i in 0..count {
+            let far: [f32; 2] = [0.0; 2]
+            for e in 0..2u32 {
+                for c in 0..w.many { far[e] += (w.texels[i * 4 + c] - centers[e][c]) * (w.texels[i * 4 + c] - centers[e][c]) }
+            }
+            let e: u32 = if far[1] < far[0] { 1 } else { 0 }
+            if e == 1 { out[i / 64] = out[i / 64] | 1u64 << (i % 64) }
+            members[e] += 1.0
+            for c in 0..w.many { sums[e][c] += w.texels[i * 4 + c] }
+        }
+        if members[0] == 0.0 || members[1] == 0.0 { break }
+        for e in 0..2u32 { for c in 0..w.many { centers[e][c] = sums[e][c] / members[e] } }
+    }
+    out
+}
+
+priv fn astc_loosest(w: AstcWork, count: u32) -> u32 {
+    if w.many == 4 || w.kind == 4 { return w.many - 1 }
+    let line = astc_line(w, count, 0, 4)
+    let size: f32 = 0.0
+    for c in 0..w.many { size += (line.high[c] - line.low[c]) * (line.high[c] - line.low[c]) }
+    if size == 0.0 { return 0 }
+    let off: [f32; 4] = [0.0; 4]
+    for i in 0..count {
+        let along: f32 = 0.0
+        for c in 0..w.many { along += (w.texels[i * 4 + c] - line.low[c]) * (line.high[c] - line.low[c]) / size }
+        for c in 0..w.many {
+            let d = line.low[c] + (line.high[c] - line.low[c]) * along - w.texels[i * 4 + c]
+            off[c] += d * d
+        }
+    }
+    let out: u32 = 0
+    for c in 1..w.many { if off[c] > off[out] { out = c } }
+    out
+}
+
+priv fn astc_encode(texels: [u8], kit: AstcKit, mut out: [u8]) {
+    let count = kit.many
+    let (same, clear, gray) = (true, false, true)
+    for i in 0..count {
+        for c in 0..4u32 { if texels[i * 4 + c] != texels[c] { same = false } }
+        if texels[i * 4 + 3] != 255 { clear = true }
+        if texels[i * 4] != texels[i * 4 + 1] || texels[i * 4] != texels[i * 4 + 2] { gray = false }
+    }
+    if same {
+        astc_store(Uastc { mode: UASTC_FLAT, color: [texels[0], texels[1], texels[2], texels[3]] }, kit.tables, mut out)
+        return
+    }
+    let w = AstcWork { many: if gray { 1 } else { 3 }, kind: if gray { 0 } else { 8 } }
+    if gray { w.channels = [0, 3, 3, 3] }
+    if clear {
+        w.many += 1
+        w.kind += 4
+    }
+    for i in 0..count { for c in 0..w.many { w.texels[i * 4 + c] = texels[i * 4 + w.channels[c]].to_f32() } }
+    astc_try(mut w, kit, 1, 0, 4, 4)
+    let enough = count.to_f32() * 0.75
+    if w.error > enough && w.many > 1 { astc_try(mut w, kit, 1, 0, astc_loosest(w, count), 2) }
+    if w.error > enough {
+        let halves = astc_halves(w, count)
+        let seeds: [u32; 3] = [0; 3]
+        let misses: [u64; 3] = [1000; 3]
+        for seed in 0..ASTC_SEEDS {
+            let (miss, inside): (u64, u64) = (0, 0)
+            for k in 0..3u32 {
+                miss += (kit.masks[seed * 3 + k] ^ halves[k]).popcount()
+                inside += kit.masks[seed * 3 + k].popcount()
+            }
+            if inside == 0 || inside == count.to_u64() { continue }
+            miss = std.num.min<u64>(miss, count.to_u64() - miss)
+            if miss >= misses[2] { continue }
+            let at: u32 = 2
+            while at > 0 && miss < misses[at - 1] {
+                misses[at] = misses[at - 1]
+                seeds[at] = seeds[at - 1]
+                at -= 1
+            }
+            misses[at] = miss
+            seeds[at] = seed
+        }
+        for k in 0..3u32 {
+            if misses[k] == 1000 { continue }
+            for i in 0..count { w.part[i] = (kit.masks[seeds[k] * 3 + i / 64] >> (i % 64) & 1).to_u8() }
+            astc_try(mut w, kit, 2, seeds[k], 4, 2)
+        }
+    }
+    bc7_store(mut out, w.bits)
+}

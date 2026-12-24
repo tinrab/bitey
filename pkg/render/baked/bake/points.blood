@@ -1,0 +1,275 @@
+namespace bitey.render
+
+const BAKE_POINT_WORDS: u64 = 8
+priv const BAKE_REACH: f32 = 0.75
+
+priv struct BakePage { shelf: bitey.gpu.Shelf, distance: Vec<f32> = [], cells: Vec<u32> = [], points: Vec<u32> = [] }
+
+priv fn bake_point_words(at: bitey.Vec3, normal: bitey.Vec3, face: bitey.Vec3, size: f32, cell: u32, layers: u32) -> [u32; 8] {
+    [
+        at.x.to_bits(),
+        at.y.to_bits(),
+        at.z.to_bits(),
+        bitey.content.pack_normal(normal),
+        bitey.content.pack_normal(face),
+        size.to_bits(),
+        cell,
+        layers,
+    ]
+}
+
+priv fn bake_near(a: bitey.Vec2, b: bitey.Vec2, p: bitey.Vec2) -> (f32, f32) {
+    let edge = b.sub(a)
+    let squared = edge.dot(edge)
+    let t = if squared > 0.0 { bitey.saturate(p.sub(a).dot(edge) / squared) } else { 0.0 }
+    let q = a.add(edge.scaled(t))
+    (t, q.sub(p).length())
+}
+
+priv fn bake_closest(a: bitey.Vec2, b: bitey.Vec2, c: bitey.Vec2, p: bitey.Vec2) -> (bitey.Vec3, f32) {
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area.abs() > 1.0e-9f32 {
+        let u = ((b.x - p.x) * (c.y - p.y) - (b.y - p.y) * (c.x - p.x)) / area
+        let v = ((c.x - p.x) * (a.y - p.y) - (c.y - p.y) * (a.x - p.x)) / area
+        let w = 1.0 - u - v
+        if u >= 0.0 && v >= 0.0 && w >= 0.0 { return (bitey.Vec3 { x: u, y: v, z: w }, 0.0) }
+    }
+    let (t0, d0) = bake_near(a, b, p)
+    let (t1, d1) = bake_near(b, c, p)
+    let (t2, d2) = bake_near(c, a, p)
+    if d0 <= d1 && d0 <= d2 { return (bitey.Vec3 { x: 1.0 - t0, y: t0, z: 0.0 }, d0) }
+    if d1 <= d2 { return (bitey.Vec3 { x: 0.0, y: 1.0 - t1, z: t1 }, d1) }
+    (bitey.Vec3 { x: t2, y: 0.0, z: 1.0 - t2 }, d2)
+}
+
+priv fn BakePage.draw(
+    mut page: BakePage,
+    mesh: bitey.content.Mesh,
+    now: bitey.Affine3,
+    origin: bitey.Vec2,
+    scale: bitey.Vec2,
+    size: f32,
+    side: u32,
+    layers: u32,
+) {
+    for t in 0..mesh.triangle_count() {
+        let p: [bitey.Vec3; 3] = [bitey.Vec3 {}; 3]
+        let n: [bitey.Vec3; 3] = [bitey.Vec3 {}; 3]
+        let q: [bitey.Vec2; 3] = [bitey.Vec2 {}; 3]
+        for k in 0u64..3 {
+            let i = mesh.indices[t * 3 + k].to_u64()
+            p[k] = now.point(mesh.position(i))
+            n[k] = now.normal(mesh.normal(i))
+            let uv = mesh.second_uv(i)
+            q[k] = bitey.Vec2 { x: origin.x + uv.x * scale.x, y: origin.y + uv.y * scale.y }
+        }
+        let face = p[1].sub(p[0]).cross(p[2].sub(p[0])).normalized()
+        if face.length_squared() < 0.5 { continue }
+        if face.dot(n[0].add(n[1]).add(n[2])) < 0.0 { face = face.neg() }
+        let most = side.to_f32()
+        let x0 = std.f32.clamp(std.f32.min(std.f32.min(q[0].x, q[1].x), q[2].x) - 1.0, 0.0, most).to_u32()
+        let y0 = std.f32.clamp(std.f32.min(std.f32.min(q[0].y, q[1].y), q[2].y) - 1.0, 0.0, most).to_u32()
+        let x1 = std.f32.clamp(std.f32.max(std.f32.max(q[0].x, q[1].x), q[2].x) + 1.0, 0.0, most).to_u32()
+        let y1 = std.f32.clamp(std.f32.max(std.f32.max(q[0].y, q[1].y), q[2].y) + 1.0, 0.0, most).to_u32()
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let cell = y.to_u64() * side.to_u64() + x.to_u64()
+                if page.distance[cell] <= 0.0 { continue }
+                let (w, away) = bake_closest(q[0], q[1], q[2], bitey.Vec2 { x: x.to_f32() + 0.5, y: y.to_f32() + 0.5 })
+                if away > BAKE_REACH || away >= page.distance[cell] { continue }
+                page.distance[cell] = away
+                let at = p[0].scaled(w.x).add_scaled(p[1], w.y).add_scaled(p[2], w.z)
+                let normal = n[0].scaled(w.x).add_scaled(n[1], w.y).add_scaled(n[2], w.z).normalized_or(face)
+                let words = bake_point_words(at, normal, face, size, x | (y << 16), layers)
+                if page.cells[cell] == 0 {
+                    page.cells[cell] = (page.points.len() / BAKE_POINT_WORDS).to_u32() + 1
+                    for word in words { page.points.push(word) }
+                } else {
+                    let slot = (page.cells[cell] - 1).to_u64() * BAKE_POINT_WORDS
+                    for k in 0..BAKE_POINT_WORDS { page.points[slot + k] = words[k] }
+                }
+            }
+        }
+    }
+}
+
+priv fn bake_areas(mesh: bitey.content.Mesh, now: bitey.Affine3) -> (f32, f32, bitey.Rect) {
+    let world: f32 = 0.0
+    let flat: f32 = 0.0
+    let low = bitey.Vec2 { x: 1.0e30, y: 1.0e30 }
+    let high = bitey.Vec2 { x: -1.0e30, y: -1.0e30 }
+    for t in 0..mesh.triangle_count() {
+        let (i, j, k) = (mesh.indices[t * 3].to_u64(), mesh.indices[t * 3 + 1].to_u64(), mesh.indices[t * 3 + 2].to_u64())
+        let a = now.point(mesh.position(i))
+        world += now.point(mesh.position(j)).sub(a).cross(now.point(mesh.position(k)).sub(a)).length() * 0.5
+        let p = mesh.second_uv(i)
+        let q = mesh.second_uv(j).sub(p)
+        let r = mesh.second_uv(k).sub(p)
+        flat += (q.x * r.y - q.y * r.x).abs() * 0.5
+        for one in [i, j, k] {
+            let uv = mesh.second_uv(one)
+            low = bitey.Vec2 { x: std.f32.min(low.x, uv.x), y: std.f32.min(low.y, uv.y) }
+            high = bitey.Vec2 { x: std.f32.max(high.x, uv.x), y: std.f32.max(high.y, uv.y) }
+        }
+    }
+    (world, flat, bitey.Rect { min: low, max: high })
+}
+
+priv fn bake_lay_maps(
+    mut b: Bake,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    mapped: Vec<u64>,
+    frame: Frame,
+) {
+    let side = std.num.clamp(b.options.side, 64, 8192)
+    let gutter = b.options.gutter
+    let sizes: Vec<bitey.UVec2> = []
+    let scales: Vec<f32> = []
+    let boxes: Vec<bitey.Rect> = []
+    let units: Vec<f32> = []
+    for i in mapped {
+        let size = bitey.UVec2 {}
+        let scale: f32 = 1.0
+        let span = bitey.Rect {}
+        let unit: f32 = 1.0
+        if scene.meshes.get(i) is .Some(item) {
+            if assets.meshes.get(item.mesh) is .Some(mesh) {
+                let density = b.options.density * (if scene.bakings.get(i) is .Some(k) { std.f32.max(k.density, 0.01) } else { 1.0 })
+                let (world, flat, found) = bake_areas(mesh, shown_at(engine, i, 1.0))
+                if world > 0.0 && flat > 0.0 {
+                    span = found
+                    unit = (world / flat).sqrt()
+                    scale = unit * density
+                    let room = (side - gutter * 2 - 2).to_f32()
+                    let widest = std.f32.max(found.max.x - found.min.x, found.max.y - found.min.y) * scale
+                    if widest > room { scale = scale * room / widest }
+                    size = bitey.UVec2 {
+                        x: ((found.max.x - found.min.x) * scale).ceil().to_u32() + gutter * 2
+                        y: ((found.max.y - found.min.y) * scale).ceil().to_u32() + gutter * 2
+                    }
+                }
+            }
+        }
+        sizes.push(size)
+        scales.push(scale)
+        boxes.push(span)
+        units.push(unit)
+    }
+    let order: Vec<u64> = [k for k in 0..mapped.len()]
+    order.sort_by { x, y => if sizes[x].y == sizes[y].y { x.cmp(y) } else { sizes[y].y.cmp(sizes[x].y) } }
+    let pages: Vec<BakePage> = []
+    let cells = side.to_u64() * side.to_u64()
+    for k in order {
+        if sizes[k].x == 0 { continue }
+        let spot: Option<bitey.UVec2> = .None
+        let page: u64 = 0
+        for one in 0..pages.len() {
+            if spot.is_some() { continue }
+            spot = pages[one].shelf.add(sizes[k].x, sizes[k].y)
+            page = one
+        }
+        if spot.is_none() {
+            pages.push(
+                BakePage {
+                    shelf: bitey.gpu.Shelf { gap: 0, ..bitey.gpu.Shelf.new(side, side) }
+                    distance: Vec.filled(cells, 1.0e9f32)
+                    cells: Vec.filled(cells, 0u32)
+                },
+            )
+            page = pages.len() - 1
+            spot = pages[page].shelf.add(sizes[k].x, sizes[k].y)
+        }
+        let .Some(at) = spot else { continue }
+        let origin = bitey.Vec2 {
+            x: (at.x + gutter).to_f32() - boxes[k].min.x * scales[k]
+            y: (at.y + gutter).to_f32() - boxes[k].min.y * scales[k]
+        }
+        let i = mapped[k]
+        let layers = frame.visibility(scene, i).layers
+        if scene.meshes.get(i) is .Some(item) {
+            if assets.meshes.get(item.mesh) is .Some(mesh) {
+                pages[page].draw(
+                    mesh,
+                    shown_at(engine, i, 1.0),
+                    origin,
+                    bitey.Vec2 { x: scales[k], y: scales[k] },
+                    units[k] / scales[k],
+                    side,
+                    layers,
+                )
+            }
+        }
+        let all = side.to_f32()
+        b.places.push(BakedPlace {
+            entity: i.to_u32()
+            page: page.to_u32()
+            rect: bitey.Rect {
+                min: bitey.Vec2 { x: origin.x / all, y: origin.y / all }
+                max: bitey.Vec2 { x: (origin.x + scales[k]) / all, y: (origin.y + scales[k]) / all }
+            }
+        })
+    }
+    for p in pages {
+        b.sheets.push(
+            BakeSheet {
+                work: .Map
+                width: side
+                height: side
+                points: p.points.clone()
+                cells: p.cells.clone()
+                count: (p.points.len() / BAKE_POINT_WORDS).to_u32()
+            },
+        )
+    }
+}
+
+priv fn bake_lay_volume(mut b: Bake, entity: u64, volume: LightVolume, now: bitey.Affine3) {
+    let step = std.f32.max(volume.spacing, 0.01)
+    let size = volume.size
+    let x = std.f32.clamp((size.x / step).ceil(), 1.0, 256.0).to_u32()
+    let y = std.f32.clamp((size.y / step).ceil(), 1.0, 256.0).to_u32()
+    let z = std.f32.clamp((size.z / step).ceil(), 1.0, 256.0).to_u32()
+    let sheet = BakeSheet {
+        work: .Volume
+        entity: entity.to_u32()
+        width: x
+        height: y
+        deep: z
+        count: x * y * z
+        turn: bitey.Quat.from_axes(
+            now.x.normalized_or(bitey.Vec3.X),
+            now.y.normalized_or(bitey.Vec3.Y),
+            now.z.normalized_or(bitey.Vec3.Z),
+        )
+    }
+    for k in 0..z {
+        for j in 0..y {
+            for i in 0..x {
+                let part = bitey.Vec3 {
+                    x: (i.to_f32() + 0.5) / x.to_f32() - 0.5
+                    y: (j.to_f32() + 0.5) / y.to_f32() - 0.5
+                    z: (k.to_f32() + 0.5) / z.to_f32() - 0.5
+                }
+                let words = bake_point_words(now.point(part.mul(size)), bitey.Vec3.Y, bitey.Vec3.Y, step, 0, 1)
+                for word in words { sheet.points.push(word) }
+            }
+        }
+    }
+    b.sheets.push(move sheet)
+}
+
+priv fn bake_lay_probe(mut b: Bake, entity: u64, probe: Probe, now: bitey.Affine3) {
+    let width = std.num.clamp(b.options.probe_width / 2 * 2, 16, 4096)
+    let height = width / 2
+    let at = now.point(probe.eye)
+    let sheet = BakeSheet { work: .Probe, entity: entity.to_u32(), width, height, count: width * height }
+    for y in 0..height {
+        for x in 0..width {
+            let words = bake_point_words(at, bitey.Vec3.Y, bitey.Vec3.Y, width.to_f32(), x | (y << 16), 1)
+            for word in words { sheet.points.push(word) }
+        }
+    }
+    b.sheets.push(move sheet)
+}

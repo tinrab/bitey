@@ -1,0 +1,562 @@
+namespace bitey
+
+@derive(Copy) pub struct Grasp { pub entity: Entity, pub hit: Hit }
+pub struct Held {
+    pub button: Button = Button.LEFT
+    pub from: Vec2 = Vec2 {}
+    pub last: Vec2 = Vec2 {}
+    pub since: f64 = 0.0
+    pub count: u32 = 1
+    pub dragging: bool = false
+    pub long: bool = false
+    pub on: Vec<Grasp> = []
+    pub targets: Vec<Grasp> = []
+}
+@derive(Copy) pub struct Clicked {
+    pub button: Button = Button.LEFT
+    pub on: Option<Entity> = .None
+    pub at: Vec2 = Vec2 {}
+    pub time: f64 = -10.0
+    pub count: u32 = 0
+}
+@derive(Default) pub struct Pointer {
+    pub id: PointerId = .Mouse
+    pub window: WindowId = WindowId {}
+    pub camera: Option<u64> = .None
+    pub ray: Option<Ray> = .None
+    pub at: Vec2 = Vec2 {}
+    pub covered: bool = false
+    pub away: bool = false
+    pub shut: bool = false
+    pub rays: Vec<PointerRay> = []
+    pub hits: Vec<Hit> = []
+    pub over: Vec<Grasp> = []
+    pub inside: Vec<Entity> = []
+    pub held: Vec<Held> = []
+    pub captured: Option<Entity> = .None
+    pub clicked: Clicked = Clicked {}
+}
+@derive(Copy) pub struct Lent {
+    pub window: WindowId = WindowId {}
+    pub theirs: CursorShape = .Arrow
+    pub ours: CursorShape = .Arrow
+    pub theirs_picture: Option<CursorId> = .None
+    pub ours_picture: Option<CursorId> = .None
+}
+
+@derive(Default) pub struct Hover {
+    pub on: bool = true
+    pub reach: f32 = 4.0
+    pub touch_reach: f32 = 10.0
+    pub repeat: f64 = 0.4
+    pub long: f64 = 0.5
+    pub captures: bool = true
+    pub clicks_after_drag: bool = false
+    pub cursor: Option<CursorShape> = .None
+    pub picture: Option<CursorId> = .None
+    pub events: Vec<PointerEvent> = []
+    pub steps: Vec<PointerStep> = []
+    pub pointers: Vec<Pointer> = []
+    pub added: Vec<PointerStep> = []
+    pub lent: Option<Lent> = .None
+    pub home: IVec3 = IVec3 {}
+}
+
+pub fn Hover.add(mut h: Hover, move step: PointerStep) { h.added.push(move step) }
+
+pub fn Hover.follow(mut h: Hover, origin: bitey.Origin) {
+    if h.home == origin.cell { return }
+    let by = origin.between(origin.cell, h.home)
+    h.home = origin.cell
+    for p in mut h.pointers {
+        for r in mut p.rays { r.ray.origin = r.ray.origin.add(by) }
+        for x in mut p.hits { x.at = x.at.add(by) }
+        for g in mut p.over { g.hit.at = g.hit.at.add(by) }
+        for held in mut p.held {
+            for g in mut held.on { g.hit.at = g.hit.at.add(by) }
+            for g in mut held.targets { g.hit.at = g.hit.at.add(by) }
+        }
+    }
+}
+
+pub fn Hover.begin(mut h: Hover, engine: bitey.engine.World) {
+    h.events.clear()
+    h.steps.clear()
+    h.follow(engine.origin)
+    let added = std.mem.take(mut h.added)
+    if !h.on {
+        h.let_go(engine)
+        return
+    }
+    hover_marks(mut h, engine.typed, engine.window, WindowId.MAIN)
+    for side in engine.windows.all { hover_marks(mut h, side.typed, side.window, side.id) }
+    for s in move added { h.steps.push(move s) }
+    for k in 0..h.pointers.len() {
+        let id = h.pointers[k].id
+        if h.steps.any({ s => s.mark.pointer == id }) { continue }
+        h.steps.push(
+            PointerStep {
+                mark: PointerMark { pointer: id, does: if id == .Files { .Gone } else { .Rests }, at: h.pointers[k].at }
+                window: h.pointers[k].window
+                camera: h.pointers[k].camera
+                ray: h.pointers[k].ray
+            },
+        )
+    }
+    for s in mut h.steps {
+        let window = s.window
+        if s.mark.pointer != .Mouse { continue }
+        if window.is_main() {
+            if engine.window.cursor == .Locked { s.mark.at = hover_middle(engine.window) }
+        } else if engine.windows.find(window) is .Some(i) {
+            if engine.windows.all[i].window.cursor == .Locked { s.mark.at = hover_middle(engine.windows.all[i].window) }
+        }
+    }
+}
+
+priv fn hover_middle(w: Window) -> Vec2 { Vec2 { x: w.size.x.to_f32() * 0.5, y: w.size.y.to_f32() * 0.5 } }
+
+priv fn hover_marks(mut h: Hover, typed: Typed, window: Window, id: WindowId) {
+    for m in typed.marks {
+        if hover_doubled(typed, m) { continue }
+        if m.does == .Lost {
+            for p in h.pointers {
+                if p.window != id || p.held.len() == 0 { continue }
+                h.steps.push(PointerStep { mark: PointerMark { pointer: p.id, does: .Cancelled, at: p.at }, window: id })
+            }
+            continue
+        }
+        let mark = m
+        if m.does == .Wheel || m.does == .Away {
+            for p in h.pointers { if p.id == m.pointer { mark.at = p.at } }
+            for s in h.steps { if s.mark.pointer == m.pointer { mark.at = s.mark.at } }
+        }
+        h.steps.push(PointerStep { mark, window: id })
+    }
+}
+
+priv fn hover_doubled(typed: Typed, m: PointerMark) -> bool {
+    if m.pointer != .Mouse || !(m.does == .Moved || m.does == .Down || m.does == .Up) { return false }
+    typed.marks.any({ t => (t.pointer is .Touch { .. } || t.pointer is .Pen { .. }) && t.at.distance(m.at) < 1.0 })
+}
+
+pub fn Hover.finish(mut h: Hover, engine: bitey.engine.World) {
+    let steps = std.mem.take(mut h.steps)
+    for s in mut steps {
+        let id = s.mark.pointer
+        let k = match h.pointers.find_index({ p => p.id == id }) {
+            .Some(k) => k
+            .None => {
+                if s.mark.does == .Gone || s.mark.does == .Cancelled { continue }
+                h.pointers.push(Pointer { id })
+                h.pointers.len() - 1
+            }
+        }
+        let p = std.mem.take(mut h.pointers[k])
+        hover_step(mut h, mut p, mut s, engine)
+        if s.mark.does == .Gone { let _ = h.pointers.try_remove(k) } else { h.pointers[k] = move p }
+    }
+    h.steps = move steps
+}
+
+priv fn hover_step(mut h: Hover, mut p: Pointer, mut s: PointerStep, engine: bitey.engine.World) {
+    let m = s.mark
+    p.window = s.window
+    p.camera = s.camera
+    p.ray = s.ray
+    p.covered = s.covered
+    p.away = m.does == .Away || (p.away && m.does == .Rests)
+    p.at = m.at
+    if m.does == .Down && p.held.len() == 0 { p.shut = s.covered }
+    p.rays = std.mem.take(mut s.rays)
+    let hits: Vec<Hit> = []
+    if !p.covered && !p.away && !p.shut {
+        for x in hit_order(s.hits) { if engine.entities.is_alive(x.entity) { hits.push(x) } }
+    }
+    s.hits = hits.clone()
+    p.hits = move hits
+    if p.captured is .Some(e) && engine.entities.row(e).is_none() { p.captured = .None }
+    for one in mut p.held {
+        hover_living(mut one.on, engine)
+        hover_living(mut one.targets, engine)
+    }
+    match m.does {
+        .Down => {
+            hover_enter(mut h, mut p, engine)
+            if !p.covered && !p.shut { hover_press(mut h, mut p, m.button, engine) }
+        }
+        .Up => {
+            hover_drag(mut h, mut p, engine)
+            hover_enter(mut h, mut p, engine)
+            hover_release(mut h, mut p, m.button, engine)
+            if p.held.len() == 0 { p.shut = false }
+            hover_enter(mut h, mut p, engine)
+        }
+        .Moved => {
+            hover_enter(mut h, mut p, engine)
+            for g in p.over {
+                h.events.push(
+                    PointerEvent { kind: .Move, on: .Some(g.entity.index.to_u64()), by: m.by, hit: .Some(g.hit), ..hover_plain(p) },
+                )
+            }
+            if p.over.len() == 0 && p.held.len() == 0 && !p.covered && !p.shut {
+                h.events.push(PointerEvent { kind: .Move, by: m.by, ..hover_plain(p) })
+            }
+            hover_drag(mut h, mut p, engine)
+        }
+        .Wheel => {
+            hover_enter(mut h, mut p, engine)
+            let under = hover_under(p, engine, [])
+            for g in under {
+                h.events.push(
+                    PointerEvent { kind: .Scroll, on: .Some(g.entity.index.to_u64()), by: m.by, hit: .Some(g.hit), ..hover_plain(p) },
+                )
+            }
+            if under.len() == 0 && !p.covered { h.events.push(PointerEvent { kind: .Scroll, by: m.by, ..hover_plain(p) }) }
+        }
+        .Drops => {
+            hover_enter(mut h, mut p, engine)
+            for g in p.over {
+                h.events.push(PointerEvent { kind: .Drop, on: .Some(g.entity.index.to_u64()), hit: .Some(g.hit), ..hover_plain(p) })
+            }
+            if p.over.len() == 0 { h.events.push(PointerEvent { kind: .Drop, inside: !p.covered, ..hover_plain(p) }) }
+        }
+        .Cancelled | .Lost => {
+            hover_cancel(mut h, mut p, engine)
+            hover_enter(mut h, mut p, engine)
+        }
+        .Gone => {
+            p.hits.clear()
+            p.captured = .None
+            hover_cancel(mut h, mut p, engine)
+            hover_enter(mut h, mut p, engine)
+        }
+        .Away => hover_enter(mut h, mut p, engine)
+        .Rests => {
+            hover_enter(mut h, mut p, engine)
+            hover_drag(mut h, mut p, engine)
+            hover_long(mut h, mut p, engine)
+        }
+    }
+}
+
+priv fn hover_living(mut all: Vec<Grasp>, engine: bitey.engine.World) {
+    let kept: Vec<Grasp> = []
+    for g in all { if engine.entities.row(g.entity).is_some() { kept.push(g) } }
+    all.clear()
+    all.append_copy(kept)
+}
+
+priv fn hover_plain(p: Pointer) -> PointerEvent { PointerEvent { pointer: p.id, window: p.window, at: p.at } }
+
+priv fn hover_under(p: Pointer, engine: bitey.engine.World, skipped: [Grasp]) -> Vec<Grasp> {
+    let out: Vec<Grasp> = []
+    for x in p.hits {
+        let carried = false
+        for g in skipped {
+            let top = g.entity.index.to_u64()
+            if x.entity == top || engine.children.within(x.entity, top) { carried = true }
+        }
+        if carried { continue }
+        let entity = engine.entities.at(x.entity)
+        if x.hovers && !out.any({ g => g.entity == entity }) { out.push(Grasp { entity, hit: x }) }
+        if x.blocks { break }
+    }
+    out
+}
+
+priv fn hover_enter(mut h: Hover, mut p: Pointer, engine: bitey.engine.World) {
+    let now = hover_under(p, engine, [])
+    if p.captured is .Some(e) {
+        let hit = hover_hit(p, e.index.to_u64(), Hit { entity: e.index.to_u64() })
+        now = [Grasp { entity: e, hit }]
+    } else if h.captures && p.held.len() > 0 {
+        let kept: Vec<Grasp> = []
+        for g in now { if p.held.any({ held => held.on.any({ o => o.entity == g.entity }) }) { kept.push(g) } }
+        now = move kept
+    }
+    let inside: Vec<Entity> = []
+    for g in now {
+        let at = inside.len()
+        let i = g.entity.index.to_u64()
+        while true {
+            let e = engine.entities.at(i)
+            if inside.contains(e) { break }
+            inside.insert(at, e) catch { std.NotFound { .. } => break }
+            let .Some(up) = engine.children.parent(i) else { break }
+            i = up
+        }
+    }
+    let base = hover_plain(p)
+    for g in p.over {
+        if now.any({ n => n.entity == g.entity }) || engine.entities.row(g.entity).is_none() { continue }
+        h.events.push(PointerEvent { kind: .Out, on: .Some(g.entity.index.to_u64()), inside: false, hit: .Some(g.hit), ..base })
+    }
+    for k in 0..p.inside.len() {
+        let e = p.inside[p.inside.len() - 1 - k]
+        if inside.contains(e) || engine.entities.row(e).is_none() { continue }
+        h.events.push(PointerEvent { kind: .Leave, on: .Some(e.index.to_u64()), inside: false, ..base })
+    }
+    let front: Option<Hit> = if now.len() > 0 { .Some(now[0].hit) } else { .None }
+    for e in inside {
+        if !p.inside.contains(e) { h.events.push(PointerEvent { kind: .Enter, on: .Some(e.index.to_u64()), hit: front, ..base }) }
+    }
+    for g in now {
+        if !p.over.any({ o => o.entity == g.entity }) {
+            h.events.push(PointerEvent { kind: .Over, on: .Some(g.entity.index.to_u64()), hit: .Some(g.hit), ..base })
+        }
+    }
+    p.over = move now
+    p.inside = move inside
+}
+
+priv fn hover_hit(p: Pointer, on: u64, other: Hit) -> Hit {
+    for x in p.hits { if x.entity == on { return x } }
+    other
+}
+
+priv fn hover_hit_on(p: Pointer, on: Option<u64>) -> Option<Hit> {
+    let .Some(i) = on else { return .None }
+    .Some(hover_hit(p, i, Hit { entity: i }))
+}
+
+priv fn hover_press(mut h: Hover, mut p: Pointer, button: Button, engine: bitey.engine.World) {
+    if p.held.any({ held => held.button == button }) { return }
+    let now = engine.time.real_elapsed
+    let on = p.over.clone()
+    if on.len() == 0 { on = hover_under(p, engine, []) }
+    if h.captures && p.held.len() > 0 && p.captured.is_none() { on = p.held[0].on.clone() }
+    let first: Option<Entity> = if on.len() > 0 { .Some(on[0].entity) } else { .None }
+    let c = p.clicked
+    let near = c.at.distance(p.at) <= h.reach_of(p.id) * 2.0
+    let count = if c.button == button && c.on == first && near && now - c.time <= h.repeat { c.count + 1 } else { 1 }
+    p.clicked = Clicked { button, on: first, at: p.at, time: now, count }
+    let base = PointerEvent { kind: .Press, button, count, ..hover_plain(p) }
+    for g in on { h.events.push(PointerEvent { on: .Some(g.entity.index.to_u64()), hit: .Some(g.hit), ..base }) }
+    if on.len() == 0 { h.events.push(base) }
+    p.held.push(Held { button, from: p.at, last: p.at, since: now, count, on: move on })
+}
+
+priv fn hover_held(p: Pointer, held: Held, engine: bitey.engine.World) -> PointerEvent {
+    PointerEvent {
+        button: held.button
+        count: held.count
+        total: p.at.sub(held.from)
+        seconds: (engine.time.real_elapsed - held.since).to_f32()
+        ..hover_plain(p)
+    }
+}
+
+priv fn hover_is_under(p: Pointer, entity: Entity, engine: bitey.engine.World) -> bool {
+    hover_under(p, engine, []).any({ g => g.entity == entity }) || p.captured == .Some(entity)
+}
+
+pub fn Hover.reach_of(h: Hover, id: PointerId) -> f32 { if id is .Touch { .. } { h.touch_reach } else { h.reach } }
+
+priv fn hover_sources(held: Held) -> Vec<Option<u64>> {
+    if held.on.len() == 0 { return [Option<u64>.None] }
+    [Option<u64>.Some(g.entity.index.to_u64()) for g in held.on]
+}
+
+priv fn hover_drag(mut h: Hover, mut p: Pointer, engine: bitey.engine.World) {
+    let reach = h.reach_of(p.id)
+    for k in 0..p.held.len() {
+        let base = hover_held(p, p.held[k], engine)
+        let sources = hover_sources(p.held[k])
+        let started = !p.held[k].dragging && base.total.length() > reach
+        if started {
+            p.held[k].dragging = true
+            for g in p.held[k].on {
+                h.events.push(PointerEvent { kind: .DragStart, on: .Some(g.entity.index.to_u64()), hit: .Some(g.hit), ..base })
+            }
+            if p.held[k].on.len() == 0 { h.events.push(PointerEvent { kind: .DragStart, ..base }) }
+        }
+        if !p.held[k].dragging { continue }
+        let by = p.at.sub(p.held[k].last)
+        p.held[k].last = p.at
+        let moved = by != Vec2.ZERO
+        let targets = hover_under(p, engine, p.held[k].on)
+        if moved {
+            for on in sources { h.events.push(PointerEvent { kind: .Drag, on, by, hit: hover_hit_on(p, on), ..base }) }
+        }
+        for g in p.held[k].targets {
+            if targets.any({ t => t.entity == g.entity }) { continue }
+            for other in sources {
+                h.events.push(
+                    PointerEvent { kind: .DragLeave, on: .Some(g.entity.index.to_u64()), other, inside: false, hit: .Some(g.hit), ..base },
+                )
+            }
+        }
+        for g in targets {
+            let fresh = !p.held[k].targets.any({ t => t.entity == g.entity })
+            if !fresh && !moved { continue }
+            for other in sources {
+                h.events.push(
+                    PointerEvent {
+                        kind: if fresh { .DragEnter } else { .DragOver }
+                        on: .Some(g.entity.index.to_u64())
+                        other
+                        by
+                        hit: .Some(g.hit)
+                        ..base
+                    },
+                )
+            }
+        }
+        p.held[k].targets = move targets
+    }
+}
+
+priv fn hover_long(mut h: Hover, mut p: Pointer, engine: bitey.engine.World) {
+    for k in 0..p.held.len() {
+        if p.held[k].long || p.held[k].dragging || engine.time.real_elapsed - p.held[k].since < h.long { continue }
+        p.held[k].long = true
+        let base = PointerEvent { kind: .Hold, ..hover_held(p, p.held[k], engine) }
+        for g in p.held[k].on {
+            if hover_is_under(p, g.entity, engine) {
+                h.events.push(
+                    PointerEvent { on: .Some(g.entity.index.to_u64()), hit: .Some(hover_hit(p, g.entity.index.to_u64(), g.hit)), ..base },
+                )
+            }
+        }
+        if p.held[k].on.len() == 0 { h.events.push(base) }
+    }
+}
+
+priv fn hover_release(mut h: Hover, mut p: Pointer, button: Button, engine: bitey.engine.World) {
+    let .Some(k) = p.held.find_index({ held => held.button == button }) else { return }
+    let .Some(held) = p.held.try_remove(k) else { return }
+    let base = hover_held(p, held, engine)
+    let first: Option<u64> = if held.on.len() > 0 { .Some(held.on[0].entity.index.to_u64()) } else { .None }
+    let under = hover_under(p, engine, [])
+    for g in held.on {
+        let on = g.entity.index.to_u64()
+        let inside = hover_is_under(p, g.entity, engine)
+        h.events.push(PointerEvent { kind: .Release, on: .Some(on), other: .Some(on), inside, hit: .Some(hover_hit(p, on, g.hit)), ..base })
+    }
+    for g in under {
+        if held.on.any({ o => o.entity == g.entity }) { continue }
+        h.events.push(PointerEvent { kind: .Release, on: .Some(g.entity.index.to_u64()), other: first, hit: .Some(g.hit), ..base })
+    }
+    if held.on.len() == 0 && under.len() == 0 { h.events.push(PointerEvent { kind: .Release, inside: !p.covered, ..base }) }
+    if !held.dragging || h.clicks_after_drag {
+        for g in held.on {
+            let on = g.entity.index.to_u64()
+            if hover_is_under(p, g.entity, engine) {
+                h.events.push(PointerEvent { kind: .Click, on: .Some(on), hit: .Some(hover_hit(p, on, g.hit)), ..base })
+            }
+        }
+        if held.on.len() == 0 && under.len() == 0 && !p.covered { h.events.push(PointerEvent { kind: .Click, ..base }) }
+    }
+    if !held.dragging { return }
+    let sources = hover_sources(held)
+    let target: Option<u64> = if held.targets.len() > 0 { .Some(held.targets[0].entity.index.to_u64()) } else { .None }
+    for g in held.targets {
+        for other in sources {
+            h.events.push(PointerEvent { kind: .Drop, on: .Some(g.entity.index.to_u64()), other, hit: .Some(g.hit), ..base })
+        }
+    }
+    for on in sources {
+        h.events.push(PointerEvent { kind: .DragEnd, on, other: target, inside: !p.covered, hit: hover_hit_on(p, on), ..base })
+    }
+    for g in held.targets {
+        for other in sources {
+            h.events.push(
+                PointerEvent { kind: .DragLeave, on: .Some(g.entity.index.to_u64()), other, inside: false, hit: .Some(g.hit), ..base },
+            )
+        }
+    }
+}
+
+priv fn hover_cancel(mut h: Hover, mut p: Pointer, engine: bitey.engine.World) {
+    let all = std.mem.take(mut p.held)
+    for held in all {
+        let base = PointerEvent { inside: false, cancelled: true, ..hover_held(p, held, engine) }
+        let sources = hover_sources(held)
+        if held.dragging {
+            for g in held.targets {
+                for other in sources {
+                    h.events.push(PointerEvent { kind: .DragLeave, on: .Some(g.entity.index.to_u64()), other, hit: .Some(g.hit), ..base })
+                }
+            }
+            for on in sources { h.events.push(PointerEvent { kind: .DragEnd, on, ..base }) }
+        }
+        for on in sources { h.events.push(PointerEvent { kind: .Cancel, on, ..base }) }
+    }
+}
+
+pub fn Hover.cancel(mut h: Hover, engine: bitey.engine.World) {
+    let all = std.mem.take(mut h.pointers)
+    for p in mut all { hover_cancel(mut h, mut p, engine) }
+    h.pointers = move all
+}
+
+pub fn Hover.let_go(mut h: Hover, engine: bitey.engine.World) {
+    let all = std.mem.take(mut h.pointers)
+    for p in mut all {
+        p.hits.clear()
+        p.captured = .None
+        hover_cancel(mut h, mut p, engine)
+        hover_enter(mut h, mut p, engine)
+    }
+}
+
+pub fn Hover.capture(mut h: Hover, engine: bitey.engine.World, pointer: PointerId, on: u64) {
+    if !engine.entities.is_alive(on) { return }
+    for p in mut h.pointers { if p.id == pointer { p.captured = .Some(engine.entities.at(on)) } }
+}
+pub fn Hover.release(mut h: Hover, pointer: PointerId) { for p in mut h.pointers { if p.id == pointer { p.captured = .None } } }
+
+pub fn Hover.pointer(h: Hover, id: PointerId) -> Option<view Pointer> {
+    for k in 0..h.pointers.len() { if h.pointers[k].id == id { return h.pointers.get_view(k) } }
+    .None
+}
+pub fn Hover.hits(h: Hover) -> Vec<Hit> { match h.pointer(.Mouse) { .Some(p) => p.hits.clone(), .None => [] } }
+pub fn Hover.front(h: Hover) -> Option<Hit> {
+    for p in h.pointers { if p.over.len() > 0 { return .Some(p.over[0].hit) } }
+    .None
+}
+pub fn Hover.is_over(h: Hover, i: u64) -> bool { h.pointers.any({ p => p.over.any({ g => g.entity.index.to_u64() == i }) }) }
+pub fn Hover.is_inside(h: Hover, i: u64) -> bool { h.pointers.any({ p => p.inside.any({ e => e.index.to_u64() == i }) }) }
+pub fn Hover.is_held(h: Hover, i: u64) -> bool {
+    h.pointers.any({ p => p.held.any({ held => held.on.any({ g => g.entity.index.to_u64() == i }) }) })
+}
+pub fn Hover.is_dragged(h: Hover, i: u64) -> bool {
+    h.pointers.any({ p => p.held.any({ held => held.dragging && held.on.any({ g => g.entity.index.to_u64() == i }) }) })
+}
+pub fn Hover.is_target(h: Hover, i: u64) -> bool {
+    h.pointers.any({ p => p.held.any({ held => held.targets.any({ g => g.entity.index.to_u64() == i }) }) })
+}
+pub fn Hover.dragged(h: Hover) -> Option<u64> {
+    for p in h.pointers { for held in p.held { if held.dragging && held.on.len() > 0 { return .Some(held.on[0].entity.index.to_u64()) } } }
+    .None
+}
+pub fn Hover.is_dragging(h: Hover) -> bool { h.pointers.any({ p => p.held.any({ held => held.dragging }) }) }
+
+pub fn Hover.undress(mut h: Hover, mut engine: bitey.engine.World) {
+    let .Some(l) = h.lent else { return }
+    h.lent = .None
+    if l.window.is_main() {
+        hover_give_back(mut engine.window, l)
+    } else if engine.windows.find(l.window) is .Some(i) {
+        hover_give_back(mut engine.windows.all[i].window, l)
+    }
+}
+priv fn hover_give_back(mut w: Window, l: Lent) {
+    if w.shape == l.ours { w.shape = l.theirs }
+    if w.picture == l.ours_picture { w.picture = l.theirs_picture }
+}
+pub fn Hover.dress(mut h: Hover, mut engine: bitey.engine.World, window: WindowId, shape: CursorShape, picture: Option<CursorId>) {
+    h.undress(mut engine)
+    if window.is_main() {
+        h.lent = .Some(hover_lend(mut engine.window, window, shape, picture))
+    } else if engine.windows.find(window) is .Some(i) {
+        h.lent = .Some(hover_lend(mut engine.windows.all[i].window, window, shape, picture))
+    }
+}
+priv fn hover_lend(mut w: Window, id: WindowId, shape: CursorShape, picture: Option<CursorId>) -> Lent {
+    let l = Lent { window: id, theirs: w.shape, ours: shape, theirs_picture: w.picture, ours_picture: picture }
+    w.shape = shape
+    w.picture = picture
+    l
+}

@@ -1,0 +1,152 @@
+namespace bitey.content
+
+@derive(std.Eq, std.Show) pub enum World.Error {
+    Path { path: str }
+    NotReady { path: str }
+    Unsupported { text: str }
+    Failed { path: str, text: str }
+}
+pub fn World.Error.message(e: World.Error) -> str {
+    match e {
+        .Path { path } => "'$path' is no place in an asset folder"
+        .NotReady { path } => if path.len() == 0 { "the asset holds nothing yet" } else { "'$path' holds nothing yet" }
+        .Unsupported { text } => text.clone()
+        .Failed { path, text } => "cannot write '$path': $text"
+    }
+}
+
+pub trait Encode {
+    fn encode(value: Self, path: str) -> Vec<u8> fails { FormatError }
+}
+
+priv fn save_file(move made: Result<Vec<u8>, Image.Error>) -> Vec<u8> fails { World.Error } {
+    match move made {
+        .Ok(bytes) => move bytes
+        .Err(e) => fail .Unsupported { text: image_reason(e) }
+    }
+}
+
+priv fn save_ending(path: str) -> str {
+    let end = std.path.extension_in(.Posix, file_of(path)) ?? ""
+    std.text.lower(end)
+}
+
+priv fn encode_image(image: Image, path: str) -> Vec<u8> fails { World.Error } {
+    let .Some(how) = PictureKind.of(path) else {
+        fail .Unsupported { text: "'$path' must end in .png, .jpg, .webp, .bmp, .qoi, .gif, .ppm, .tga, .hdr, .ff, or .ktx2" }
+    }
+    try { image.encode(how)? } catch { e => fail .Unsupported { text: "cannot save '$path': ${image_reason(e)}" } }
+}
+
+pub fn encode_wav(sound: bitey.audio.Sound) -> Vec<u8> {
+    let size = (sound.samples.len() * 4).to_u32()
+    let frame = sound.channels * 4
+    let out = std.bytes.Bytes.with_capacity(sound.samples.len() * 4 + 58)
+    out.push_str("RIFF")
+    out.push_u32_le(size + 50)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(18)
+    out.push_u16_le(3)
+    out.push_u16_le(sound.channels.to_u16())
+    out.push_u32_le(sound.rate)
+    out.push_u32_le(sound.rate * frame)
+    out.push_u16_le(frame.to_u16())
+    out.push_u16_le(32)
+    out.push_u16_le(0)
+    out.push_str("fact")
+    out.push_u32_le(4)
+    out.push_u32_le(size / std.num.max<u32>(frame, 1))
+    out.push_str("data")
+    out.push_u32_le(size)
+    for x in sound.samples { out.push_u32_le((x * sound.gain).to_bits()) }
+    out.into_vec()
+}
+
+priv fn asset_restamp<T>(mut a: Assets<T>, now: Stamp) {
+    for i in 0..a.items.len() {
+        for k in 0..a.items[i].files.len() {
+            if a.items[i].files[k].file != now.file { continue }
+            a.items[i].files[k] = Stamp { file: now.file.clone(), modified: now.modified, len: now.len }
+        }
+    }
+}
+
+pub fn World.write_file(mut w: World, path: str, bytes: [u8]) needs { std.sys.Fs } fails { World.Error } {
+    let clean = clean_path(file_of(path)) ?? ""
+    let known = if clean.len() == 0 { Option<str>.None } else { w.file_for(clean) }
+    if known.is_none() { fail .Path { path: path.clone() } }
+    for h in w.held { if h.path == clean { fail .Failed { path: clean, text: "a file embedded in the program hides it" } } }
+    let file = known ?? clean
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+        std.sys.Fs.write_atomic(file, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Failed {
+            path: clean
+            text: if kind is .Denied { "no permission to write the file" } else { "the file could not be written" }
+        }
+    }
+    let now = asset_stamp(file)
+    let c = Chore { task: .Restamp, files: [move now] }
+    Stock.tend(mut w, mut c)
+}
+
+pub fn World.save_image(mut w: World, path: str, h: bitey.Handle<Image>) needs { std.sys.Fs } fails { World.Error } {
+    let .Some(image) = w.images.get(h) else { fail .NotReady { path: w.images.path(h) } }
+    let bytes = encode_image(image, path)?
+    w.write_file(path, bytes)?
+}
+pub fn World.save_universal_image(mut w: World, path: str, h: bitey.Handle<Image>) needs { std.sys.Fs } fails { World.Error } {
+    if save_ending(path) != "ktx2" { fail .Unsupported { text: "'$path' must end in .ktx2" } }
+    let .Some(image) = w.images.get(h) else { fail .NotReady { path: w.images.path(h) } }
+    let bytes = save_file(try image.to_universal())?
+    w.write_file(path, bytes)?
+}
+pub fn World.save_text(mut w: World, path: str, h: bitey.Handle<Text>) needs { std.sys.Fs } fails { World.Error } {
+    let .Some(text) = w.texts.get(h) else { fail .NotReady { path: w.texts.path(h) } }
+    let bytes = std.bytes.of_str(text.text)
+    w.write_file(path, bytes)?
+}
+pub fn World.save_sound(mut w: World, path: str, h: bitey.Handle<bitey.audio.Sound>) needs { std.sys.Fs } fails { World.Error } {
+    if save_ending(path) != "wav" { fail .Unsupported { text: "'$path' must end in .wav" } }
+    let .Some(sound) = w.sounds.get(h) else { fail .NotReady { path: w.sounds.path(h) } }
+    let bytes = match sound.stream {
+        .Some(t) => {
+            let whole = try { t.decode(path)? } catch { e => fail .Failed { path: path.clone(), text: e.message() } }
+            encode_wav(whole)
+        }
+        .None => encode_wav(sound)
+    }
+    w.write_file(path, bytes)?
+}
+pub fn World.save_model(mut w: World, path: str, h: bitey.Handle<Model>) needs { std.sys.Fs } fails { World.Error } {
+    if save_ending(path) != "glb" { fail .Unsupported { text: "'$path' must end in .glb" } }
+    let .Some(model) = w.models.get(h) else { fail .NotReady { path: w.models.path(h) } }
+    let bytes = w.encode_model(model)?
+    w.write_file(path, bytes)?
+}
+pub fn World.save_mesh(
+    mut w: World,
+    path: str,
+    h: bitey.Handle<Mesh>,
+    material: bitey.Handle<Material>,
+) needs { std.sys.Fs } fails { World.Error } {
+    if save_ending(path) != "glb" { fail .Unsupported { text: "'$path' must end in .glb" } }
+    let node = ModelNode { name: "mesh" }
+    node.parts.push(ModelPart { mesh: h, material })
+    let model = Model {}
+    model.nodes.push(move node)
+    let bytes = w.encode_model(model)?
+    w.write_file(path, bytes)?
+}
+pub fn World.save_custom<T: Encode>(
+    mut w: World,
+    mut store: Assets<T>,
+    path: str,
+    h: bitey.Handle<T>,
+) needs { std.sys.Fs } fails { World.Error } {
+    let .Some(value) = store.get(h) else { fail .NotReady { path: store.path(h) } }
+    let bytes = try { Encode.encode<T>(value, path)? } catch { FormatError { text } => fail .Unsupported { text } }
+    w.write_file(path, bytes)?
+    if w.file_for(path) is .Some(file) { asset_restamp(mut store, asset_stamp(file)) }
+}

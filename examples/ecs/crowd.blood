@@ -1,0 +1,177 @@
+namespace ecs.crowd
+
+@derive(Copy, std.Eq, Default) pub struct Place { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+@derive(Copy, std.Eq, Default) pub struct Seen { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+@derive(Copy, std.Eq, Default) pub struct Heading { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+@derive(Copy, std.Eq, Default) pub struct Team { pub red: bool = false }
+@derive(Copy, std.Eq, Default) pub struct Health { pub left: i32 = 40 }
+@derive(Copy, std.Eq, Default) pub struct Target { pub who: bitey.Entity = bitey.Entity {} }
+@derive(Copy, std.Eq) pub struct Hit { pub who: bitey.Entity, pub damage: i32 }
+
+@derive(Copy, std.Eq, Default) pub struct Battle { pub hits: u64 = 0, pub damage: i64 = 0, pub fallen: u64 = 0 }
+impl bitey.Gather for Battle {
+    fn gather(mut into: Battle, move part: Battle) {
+        into.hits += part.hits
+        into.damage += part.damage
+        into.fallen += part.fallen
+    }
+}
+
+const SIDE: u64 = 40
+const CELL: f32 = 5.0
+@derive(Default) pub struct Grid { pub cells: Vec<Vec<u32>> = [] }
+fn cell_of(v: f32) -> u64 { std.num.clamp((v / CELL).floor(), 0.0, 39.0).to_u64() }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub places: bitey.Column<Place>
+    pub seen: bitey.Column<Seen>
+    pub headings: bitey.Column<Heading>
+    pub teams: bitey.Column<Team>
+    pub healths: bitey.Column<Health>
+    pub targets: bitey.Column<Target>
+    pub grid: Grid
+    pub hits: bitey.Events<Hit>
+    pub battle: Battle
+}
+
+@derive(bitey.Each) pub fn remember(mut seen: Seen, place: Place) {
+    seen.x = place.x
+    seen.y = place.y
+}
+
+@derive(bitey.System)
+pub fn index(seen: bitey.Column<Seen>, mut grid: Grid) {
+    if grid.cells.len() == 0 { for _ in 0..SIDE * SIDE { grid.cells.push([]) } }
+    for cell in mut grid.cells { cell.clear() }
+    for i in seen.rows() { if seen.get(i) is .Some(p) { grid.cells[cell_of(p.y) * SIDE + cell_of(p.x)].push(i.to_u32()) } }
+}
+
+@derive(bitey.Each)
+pub fn choose(@bitey.Each(cost: 400) mut target: Target, me: Seen, team: Team,
+    @bitey.Each(is: .Shared) seen: bitey.Column<Seen>, @bitey.Each(is: .Shared) teams: bitey.Column<Team>,
+    @bitey.Each(is: .Shared) grid: Grid, @bitey.Each(is: .Shared) entities: bitey.Entities) {
+    let (cx, cy) = (cell_of(me.x), cell_of(me.y))
+    let best: f32 = 1.0e9
+    let found = bitey.Entity {}
+    for y in cy.saturating_sub(1)..std.num.min(cy + 2, SIDE) {
+        for x in cx.saturating_sub(1)..std.num.min(cx + 2, SIDE) {
+            for one in grid.cells[y * SIDE + x] {
+                let j = one.to_u64()
+                if teams.get(j) is .Some(other) && other.red != team.red {
+                    if seen.get(j) is .Some(at) {
+                        let away = (at.x - me.x) * (at.x - me.x) + (at.y - me.y) * (at.y - me.y)
+                        if away < best {
+                            best = away
+                            found = entities.at(j)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    target.who = found
+}
+
+@derive(bitey.Each)
+pub fn steer(@bitey.Each(cost: 30) mut place: Place, mut heading: Heading, target: Target, team: Team,
+    @bitey.Each(is: .Shared) seen: bitey.Column<Seen>, @bitey.Each(is: .Shared) entities: bitey.Entities) {
+    let goal = Place { x: if team.red { 0.0 } else { 200.0 }, y: place.y }
+    if entities.row(target.who) is .Some(j) { if seen.get(j) is .Some(at) { goal = Place { x: at.x, y: at.y } } }
+    let (dx, dy) = (goal.x - place.x, goal.y - place.y)
+    let far = (dx * dx + dy * dy).sqrt()
+    if far < 0.5 { return }
+    heading.x = heading.x * 0.8 + dx / far * 0.2
+    heading.y = heading.y * 0.8 + dy / far * 0.2
+    place.x += heading.x * 0.6
+    place.y += heading.y * 0.6
+}
+
+@derive(bitey.Each)
+pub fn strike(@bitey.Each(cost: 30) place: Place, target: Target,
+    @bitey.Each(is: .Shared) seen: bitey.Column<Seen>, @bitey.Each(is: .Shared) entities: bitey.Entities,
+    @bitey.Each(is: .Out) mut hits: Vec<Hit>, @bitey.Each(is: .Out) mut battle: Battle) {
+    let .Some(j) = entities.row(target.who) else { return }
+    let .Some(at) = seen.get(j) else { return }
+    if (at.x - place.x) * (at.x - place.x) + (at.y - place.y) * (at.y - place.y) > 4.0 { return }
+    hits.push(Hit { who: target.who, damage: 3 })
+    battle.hits += 1
+    battle.damage += 3
+}
+
+@derive(bitey.System)
+pub fn hurt(mut healths: bitey.Column<Health>, mut entities: bitey.Entities, hits: bitey.Events<Hit>, mut battle: Battle) {
+    for hit in hits.now {
+        let .Some(i) = entities.row(hit.who) else { continue }
+        let health = healths.on(i)
+        if health.len() == 0 { continue }
+        health[0].left -= hit.damage
+        if health[0].left <= 0 && entities.try_despawn(i) { battle.fallen += 1 }
+    }
+}
+@derive(bitey.Systems)
+pub service OneThread {
+    fn world(mut w: World)
+    @bitey.add(call: remember.each) fn remember(p: remember.Inputs)
+    @bitey.add(call: index) fn index(p: index.Inputs)
+    @bitey.add(call: choose.each) fn choose(p: choose.Inputs)
+    @bitey.add(call: steer.each) fn steer(p: steer.Inputs)
+    @bitey.add(call: strike.each) fn strike(p: strike.Inputs)
+    @bitey.add(call: hurt) fn hurt(p: hurt.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+@derive(bitey.Systems)
+pub service ManyThreads {
+    fn world(mut w: World)
+    @bitey.add(call: remember.par) fn remember(p: remember.Inputs)
+    @bitey.add(call: index) fn index(p: index.Inputs)
+    @bitey.add(call: choose.par) fn choose(p: choose.Inputs)
+    @bitey.add(call: steer.par) fn steer(p: steer.Inputs)
+    @bitey.add(call: strike.par) fn strike(p: strike.Inputs)
+    @bitey.add(call: hurt) fn hurt(p: hurt.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn armies(count: u64) -> World {
+    let w = World.default()
+    let random = bitey.Random.seeded(8)
+    for k in 0..count {
+        let red = k % 2 == 1
+        let i = w.entities.spawn_in(if red { 1 } else { 0 })
+        w.places.insert(
+            i,
+            Place { x: if red { random.range(110.0, 190.0) } else { random.range(10.0, 90.0) }, y: random.range(5.0, 195.0) },
+        )
+        w.seen.insert(i, Seen {})
+        w.headings.insert(i, Heading {})
+        w.teams.insert(i, Team { red })
+        w.healths.insert(i, Health {})
+        w.targets.insert(i, Target {})
+    }
+    w
+}
+pub fn even<T: std.Eq>(a: bitey.Column<T>, b: bitey.Column<T>) -> bool {
+    if a.count() != b.count() { return false }
+    for i in a.rows() {
+        let .Some(x) = a.get(i) else { return false }
+        let .Some(y) = b.get(i) else { return false }
+        if x != y { return false }
+    }
+    true
+}
+pub fn same(a: World, b: World) -> bool {
+    even(a.places, b.places) && even(a.healths, b.healths) && even(a.targets, b.targets) && a.battle == b.battle
+}
+
+pub fn run() needs { std.sys.Stdio, std.tasks.Tasks } {
+    let (one, many) = (armies(12_000), armies(12_000))
+    for tick in 1..181 {
+        OneThread.step(mut one)
+        ManyThreads.step(mut many)
+        if tick % 60 == 0 {
+            show.print(
+                "tick $tick: ${many.places.count()} units stand, ${many.battle.hits} hits, ${many.battle.fallen} fell; one thread says ${if same(one, many) { "the same" } else { "something else" }}",
+            )
+        }
+    }
+}

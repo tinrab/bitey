@@ -1,0 +1,71 @@
+namespace bitey.content
+
+@derive(Copy, Default, std.Eq, std.Hash, std.Show) pub enum Group { @std.Default(default) Always, Counted, Own { id: u32 } }
+
+priv fn group_join(mut groups: Vec<Group>, group: Group) -> bool {
+    if groups.contains(group) { return false }
+    groups.push(group)
+    true
+}
+priv fn group_leave(mut groups: Vec<Group>, group: Group) { groups.retain { g => g != group } }
+
+priv fn use_group(mut w: World, group: Group) {
+    w.work.group = group
+    let c = Chore { task: .Use, group }
+    Stock.tend(mut w, mut c)
+}
+pub fn World.new_group(mut w: World) -> Group {
+    w.work.groups += 1
+    .Own { id: w.work.groups }
+}
+pub fn World.begin_group(mut w: World) -> Group {
+    let group = w.new_group()
+    w.work.outer.push(w.work.group)
+    use_group(mut w, group)
+    group
+}
+pub fn World.end_group(mut w: World) {
+    let group = w.work.outer.pop() ?? Group.Always
+    use_group(mut w, group)
+}
+pub fn World.in_group<R>(mut w: World, group: Group, body: (mut World) -> R) -> R {
+    w.work.outer.push(w.work.group)
+    use_group(mut w, group)
+    let made = body(mut w)
+    w.end_group()
+    made
+}
+pub fn World.release_group(mut w: World, group: Group) -> u64 {
+    if group == Group.Always { return 0 }
+    if w.work.group == group { w.end_group() }
+    group_leave(mut w.work.outer, group)
+    if w.work.group == group { use_group(mut w, .Always) }
+    w.work.released.push(group)
+    let c = Chore { task: .Release, group }
+    Stock.tend(mut w, mut c)
+    c.count
+}
+
+@derive(Copy, std.Eq, Default, std.Show) pub struct Progress { pub ready: u64 = 0, pub loading: u64 = 0, pub failed: u64 = 0 }
+
+priv fn count_states<T>(a: Assets<T>, group: Option<Group>, mut p: Progress) {
+    for item in a.items {
+        if !item.used { continue }
+        if group is .Some(g) && !item.groups.contains(g) { continue }
+        match item.state {
+            .Loading => p.loading += 1
+            .Ready => p.ready += 1
+            .Failed => p.failed += 1
+        }
+    }
+}
+pub fn Assets.progress<T>(a: Assets<T>, group: Option<Group> = .None) -> Progress {
+    let p = Progress {}
+    count_states(a, group, mut p)
+    p
+}
+pub fn World.progress(w: World, group: Option<Group> = .None) -> Progress {
+    let c = Chore { task: .Count, only: group }
+    Stock.ask(w, mut c)
+    c.total
+}

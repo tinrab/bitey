@@ -1,0 +1,185 @@
+namespace bitey.text
+
+priv struct FontFamily { name: str = "", members: Vec<u32> = [] }
+
+@derive(Copy) priv struct FaceChoice { font: u32 = 0, weight: u32 = 0 }
+
+pub fn Fonts.family(mut fonts: Fonts, name: str, members: [Font]) -> Font {
+    let faces: Vec<u32> = []
+    for m in members {
+        let code = font_code(m)
+        if fonts_is_face(fonts, code) { faces.push(code) }
+    }
+    for i in 0..fonts.families.len() {
+        if fonts.families[i].name != name { continue }
+        for m in faces { if !fonts.families[i].members.contains(m) { fonts.families[i].members.push(m) } }
+        fonts.forget()
+        return .Family(i.to_u32())
+    }
+    let own = ""
+    own.push(name)
+    fonts.families.push(FontFamily { name: own, members: move faces })
+    .Family(fonts.families.len().to_u32() - 1)
+}
+
+pub fn Fonts.find_family(fonts: Fonts, name: str) -> Option<Font> {
+    for i in 0..fonts.families.len() { if fonts.families[i].name == name { return .Some(Font.Family(i.to_u32())) } }
+    .None
+}
+
+pub fn Fonts.members(fonts: Fonts, family: Font) -> Vec<Font> {
+    let code = font_code(family)
+    if code < FONT_FAMILY || !fonts_is_known(fonts, code) { return [family] }
+    [font_of(m) for m in fonts.families[code - FONT_FAMILY].members]
+}
+
+pub fn Fonts.vary(mut fonts: Fonts, font: Font, values: [(str, f32)]) -> Font {
+    let real = fonts_actual(fonts, font_code(font))
+    if !fonts_is_face(fonts, real) { return font_of(real) }
+    let i = (real - FONT_FIRST).to_u64()
+    let places = fonts.faces[i].places.clone()
+    for k in 0..places.len() {
+        let axis: view FontAxis = fonts.faces[i].about.axes[k]
+        for (tag, v) in values { if tag == axis.tag && v == v { places[k] = std.f32.clamp(v, axis.least, axis.most) } }
+    }
+    let made = fonts_instance(mut fonts, real, places)
+    font_of(made)
+}
+
+pub fn Fonts.set_standard(mut fonts: Fonts, font: Font) { fonts.set_weights(font, font, font) }
+
+pub fn Fonts.set_weights(mut fonts: Fonts, regular: Font, medium: Font, bold: Font) {
+    fonts.regular = weight_or(font_code(regular), FONT_DRAWN)
+    fonts.medium = weight_or(font_code(medium), FONT_DRAWN)
+    fonts.bold = weight_or(font_code(bold), FONT_DRAWN_BOLD)
+    fonts.forget()
+}
+
+pub fn Fonts.set_mono(mut fonts: Fonts, font: Font) {
+    fonts.fixed = weight_or(font_code(font), FONT_MONO)
+    fonts.forget()
+}
+
+priv fn font_key(font: u32, places: Vec<f32>) -> u64 {
+    let h = std.hash.FNV_BASIS ^ font.to_u64()
+    for p in places { h = bitey.hash_mix(h, p.to_bits().to_u64()) }
+    h
+}
+
+priv fn fonts_instance(mut fonts: Fonts, font: u32, places: Vec<f32>) -> u32 {
+    let i = (font - FONT_FIRST).to_u64()
+    if places == fonts.faces[i].places { return font }
+    let key = font_key(font, places)
+    if fonts.made.lookup(key) is .Some(m) { return m }
+    let face = fonts.faces[i].clone()
+    let placed = try face.place(fonts.files[face.file], places)
+    if placed is .Err(_) {
+        fonts.made.insert(key, font)
+        return font
+    }
+    let made = fonts_push_face(mut fonts, move face) ?? font
+    fonts.made.insert(key, made)
+    made
+}
+
+priv fn font_reach(face: FontFace, tag: str, own: f32) -> (f32, f32) {
+    for a in face.about.axes { if a.tag == tag { return (a.least, a.most) } }
+    (own, own)
+}
+
+priv fn font_miss(wanted: f32, least: f32, most: f32, prefer_low: bool) -> f32 {
+    if wanted >= least && wanted <= most { return 0.0 }
+    if wanted < least {
+        least - wanted + (if prefer_low { 10000.0 } else { 0.0 })
+    } else {
+        wanted - most + (if prefer_low { 0.0 } else { 10000.0 })
+    }
+}
+
+priv fn fonts_match_face(fonts: Fonts, font: u32, weight: u32, italic: bool, stretch: f32) -> FaceChoice {
+    let real = font
+    let heavy = weight
+    if font == FONT_REGULAR {
+        real = if weight >= 600 && fonts.bold != fonts.regular {
+            fonts.bold
+        } else if weight >= 500 && fonts.medium != fonts.regular {
+            fonts.medium
+        } else {
+            fonts.regular
+        }
+    }
+    if font == FONT_MEDIUM {
+        real = fonts.medium
+        if fonts.medium == fonts.regular { heavy = std.num.max(weight, 500) }
+    }
+    if font == FONT_BOLD {
+        real = fonts.bold
+        if fonts.bold == fonts.regular { heavy = std.num.max(weight, 700) }
+    }
+    if font == FONT_MONO { real = fonts.fixed }
+    if !fonts_is_known(fonts, real) { real = FONT_DRAWN }
+    if real == FONT_DRAWN && heavy >= 600 { return FaceChoice { font: FONT_DRAWN_BOLD, weight: heavy } }
+    if real < FONT_FAMILY { return FaceChoice { font: real, weight: heavy } }
+    let family: view FontFamily = fonts.families[real - FONT_FAMILY]
+    let want = if heavy == 0 { 400.0 } else { heavy.to_f32() }
+    let wide = if stretch <= 0.0 { 100.0 } else { stretch }
+    let best = FONT_DRAWN
+    let score = std.f32.INFINITY
+    for m in family.members {
+        let face: view FontFace = fonts.faces[m - FONT_FIRST]
+        let (w0, w1) = font_reach(face, "wdth", face.about.stretch)
+        let (b0, b1) = font_reach(face, "wght", face.about.weight.to_f32())
+        let leans = face.about.italic
+        for a in face.about.axes { if a.tag == "ital" || a.tag == "slnt" { leans = italic } }
+        let miss = font_miss(wide, w0, w1, wide <= 100.0) * 1000000.0
+        if leans != italic { miss += 1000000.0 }
+        let near = if want >= 400.0 && want <= 500.0 {
+            if b1 < want { 1000.0 + want - b1 } else if b0 > 500.0 { 2000.0 + b0 - want } else if b0 > want { b0 - want } else { 0.0 }
+        } else { font_miss(want, b0, b1, want < 400.0) }
+        miss += near
+        if miss < score {
+            score = miss
+            best = m
+        }
+    }
+    FaceChoice { font: best, weight: heavy }
+}
+
+priv fn fonts_actual(fonts: Fonts, font: u32) -> u32 { fonts_match_face(fonts, font, 0, false, 0.0).font }
+
+priv fn fonts_wanted(fonts: Fonts, face: u32, family: bool, weight: u32, italic: bool, stretch: f32) -> Vec<f32> {
+    let i = (face - FONT_FIRST).to_u64()
+    let places = fonts.faces[i].places.clone()
+    for k in 0..places.len() {
+        let axis: view FontAxis = fonts.faces[i].about.axes[k]
+        let tag: view str = axis.tag
+        if tag == "wght" && (weight != 0 || family) {
+            places[k] = std.f32.clamp(if weight == 0 { 400.0 } else { weight.to_f32() }, axis.least, axis.most)
+        }
+        if tag == "wdth" && (stretch > 0.0 || family) {
+            places[k] = std.f32.clamp(if stretch <= 0.0 { 100.0 } else { std.f32.round(stretch) }, axis.least, axis.most)
+        }
+        if tag == "ital" && italic { places[k] = axis.most }
+        if tag == "slnt" && italic { places[k] = if axis.least < 0.0 { std.f32.max(axis.least, -12.0) } else { axis.most } }
+    }
+    places
+}
+
+priv fn fonts_settled(fonts: Fonts, font: u32, weight: u32, italic: bool, stretch: f32) -> (u32, Vec<f32>) {
+    let choice = fonts_match_face(fonts, font, weight, italic, stretch)
+    let face = choice.font
+    let heavy = choice.weight
+    if !fonts_is_face(fonts, face) || fonts.faces[face - FONT_FIRST].places.is_empty() { return (face, []) }
+    let family = font < FONT_FIRST || font >= FONT_FAMILY
+    if !family && heavy == 0 && !italic && stretch <= 0.0 { return (face, []) }
+    (face, fonts_wanted(fonts, face, family, heavy, italic, stretch))
+}
+
+priv fn fonts_choose(mut fonts: Fonts, font: u32, weight: u32, italic: bool, stretch: f32) -> u32 {
+    let (face, places) = fonts_settled(fonts, font, weight, italic, stretch)
+    if places.is_empty() { face } else { fonts_instance(mut fonts, face, places) }
+}
+
+priv fn weight_or(font: u32, drawn: u32) -> u32 {
+    if font == FONT_REGULAR || font == FONT_MEDIUM || font == FONT_BOLD { drawn } else { font }
+}

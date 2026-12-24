@@ -1,0 +1,107 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Show) pub enum Target { Entity(bitey.Entity), Born(u64) }
+@derive(Copy, std.Eq) pub enum Command<P> {
+    Spawn { group: u64 }
+    Despawn { who: Target }
+    Insert { who: Target, part: P }
+    Remove { who: Target, part: P }
+    Attach { who: Target, parent: Target }
+    Detach { who: Target }
+}
+@derive(std.Eq) pub struct Commands<P> { pub list: Vec<Command<P>> = [], pub born: u64 = 0 }
+impl<P> Default for Commands<P> { fn default() -> Commands<P> { Commands<P> {} } }
+@derive(Default) pub struct Applied { pub born: Vec<bitey.Entity> = [], pub missed: u64 = 0 }
+
+pub fn Commands.new<P>() -> Commands<P> { Commands<P> {} }
+pub fn Commands.spawn<P>(mut c: Commands<P>) -> Target { c.spawn_in(0) }
+pub fn Commands.spawn_in<P>(mut c: Commands<P>, group: u64) -> Target {
+    c.list.push(.Spawn { group })
+    c.born += 1
+    .Born(c.born - 1)
+}
+pub fn Commands.spawn_with<P>(mut c: Commands<P>, move part: P) -> Target { c.spawn_in_with(0, move part) }
+pub fn Commands.spawn_in_with<P>(mut c: Commands<P>, group: u64, move part: P) -> Target {
+    let who = c.spawn_in(group)
+    c.insert(who, move part)
+    who
+}
+pub fn Commands.insert<P>(mut c: Commands<P>, who: Target, move part: P) { c.list.push(.Insert { who, part: move part }) }
+pub fn Commands.remove<P>(mut c: Commands<P>, who: Target, move part: P) { c.list.push(.Remove { who, part: move part }) }
+pub fn Commands.despawn<P>(mut c: Commands<P>, who: Target) { c.list.push(.Despawn { who }) }
+pub fn Commands.attach<P>(mut c: Commands<P>, who: Target, parent: Target) { c.list.push(.Attach { who, parent }) }
+pub fn Commands.detach<P>(mut c: Commands<P>, who: Target) { c.list.push(.Detach { who }) }
+pub fn Commands.len<P>(c: Commands<P>) -> u64 { c.list.len() }
+pub fn Commands.is_empty<P>(c: Commands<P>) -> bool { c.list.len() == 0 }
+pub fn Commands.clear<P>(mut c: Commands<P>) {
+    c.list.clear()
+    c.born = 0
+}
+
+priv fn moved(t: Target, by: u64) -> Target { match t { .Born(k) => .Born(k + by), .Entity(e) => .Entity(e) } }
+priv fn commands_joined<P: std.Storable>(move list: Vec<Command<P>>, move other: Vec<Command<P>>, by: u64) -> Vec<Command<P>> {
+    for one in move other {
+        list.push(match move one {
+            .Spawn { group } => .Spawn { group }
+            .Despawn { who } => .Despawn { who: moved(who, by) }
+            .Insert { who, part } => .Insert { who: moved(who, by), part: move part }
+            .Remove { who, part } => .Remove { who: moved(who, by), part: move part }
+            .Attach { who, parent } => .Attach { who: moved(who, by), parent: moved(parent, by) }
+            .Detach { who } => .Detach { who: moved(who, by) }
+        })
+    }
+    move list
+}
+pub fn Commands.join<P: std.Storable>(mut c: Commands<P>, move other: Commands<P>) {
+    let all = commands_joined(std.mem.take(mut c.list), std.mem.take(mut other.list), c.born)
+    std.mem.swap(mut c.list, mut all)
+    c.born += other.born
+}
+impl<P: std.Storable> bitey.Gather for Commands<P> {
+    fn gather(mut into: Self, move part: Self) {
+        let all = commands_joined(std.mem.take(mut into.list), std.mem.take(mut part.list), into.born)
+        std.mem.swap(mut into.list, mut all)
+        into.born += part.born
+    }
+}
+
+pub fn Derived.applied() -> Applied { Applied {} }
+priv fn target_row(t: Target, out: Applied, entities: bitey.Entities) -> Option<u64> {
+    match t {
+        .Entity(e) => entities.row(e)
+        .Born(k) => if k < out.born.len() { entities.row(out.born[k]) } else { .None }
+    }
+}
+pub fn Derived.command_row<P>(c: Commands<P>, k: u64, mut out: Applied, mut entities: bitey.Entities) -> u64 {
+    match c.list[k] {
+        .Spawn { group } => {
+            let i = entities.spawn_in(group)
+            out.born.push(entities.at(i))
+            return NOWHERE
+        }
+        .Despawn { who } => {
+            let found = target_row(who, out, entities)
+            if found is .Some(i) { entities.despawn(i) } else { out.missed += 1 }
+            return NOWHERE
+        }
+        .Insert { who, .. } | .Remove { who, .. } => { if target_row(who, out, entities) is .Some(i) { return i } }
+        .Attach { .. } | .Detach { .. } => { return NOWHERE }
+    }
+    out.missed += 1
+    NOWHERE
+}
+pub fn Derived.command_adds<P>(c: Commands<P>, k: u64) -> bool { c.list[k] is .Insert { .. } }
+pub fn Derived.command_part<P: std.Clone>(c: Commands<P>, k: u64) -> Vec<P> {
+    match c.list[k] { .Insert { part, .. } | .Remove { part, .. } => [part.clone()], _ => [] }
+}
+pub fn Derived.command_link<P, T>(c: Commands<P>, k: u64, mut out: Applied, entities: bitey.Entities, mut tree: bitey.Tree<T>) {
+    match c.list[k] {
+        .Attach { who, parent } => {
+            let (child, up) = (target_row(who, out, entities), target_row(parent, out, entities))
+            if child is .Some(i) { if up is .Some(p) { if tree.try_attach(i, p) { return } } }
+            out.missed += 1
+        }
+        .Detach { who } => { if target_row(who, out, entities) is .Some(i) { tree.detach(i) } else { out.missed += 1 } }
+        _ => {}
+    }
+}

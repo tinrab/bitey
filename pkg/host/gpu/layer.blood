@@ -1,0 +1,161 @@
+namespace bitey.host
+
+pub bundle GpuNative = { webgpu.Linked, sdl.Api, Metal }
+pub bundle Extended = { webgpu.Extension.Full }
+
+priv enum GpuJob { Draw { rig: Rig, commands: Vec<bitey.gpu.Command>, shows: bool }, Stop }
+
+priv fn gpu_cell() -> std.sync.Channel<Rig> needs { Screens } {
+    let cell: std.sync.Channel<Rig> = std.sync.Channel.new(1)
+    let _ = cell.send(Rig { options: Screens.options(), errors: webgpu.Errors.none() })
+    cell
+}
+priv fn gpu_jobs() -> std.sync.Channel<GpuJob> { std.sync.Channel.new(1) }
+priv fn gpu_spares() -> std.sync.Channel<Vec<bitey.gpu.Command>> { std.sync.Channel.new(1) }
+priv fn gpu_take(cell: std.sync.Channel<Rig>) -> Rig {
+    match move (try cell.recv()) { .Ok(r) => r, .Err(_) => Rig { errors: webgpu.Errors.none() } }
+}
+priv fn gpu_put(cell: std.sync.Channel<Rig>, move r: Rig) { let _ = cell.send(move r) }
+priv fn gpu_shut(
+    move cell: std.sync.Channel<Rig>,
+    move jobs: std.sync.Channel<GpuJob>,
+    move spares: std.sync.Channel<Vec<bitey.gpu.Command>>,
+) needs { webgpu.Live } {
+    let r = gpu_take(cell)
+    r.close()
+    std.sync.Channel.release(move cell)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move spares)
+}
+priv fn gpu_finish(
+    cell: std.sync.Channel<Rig>,
+    jobs: std.sync.Channel<GpuJob>,
+    spares: std.sync.Channel<Vec<bitey.gpu.Command>>,
+    away: std.sync.Atomic<bool>,
+    mut commands: Vec<bitey.gpu.Command>,
+    shows: bool,
+) needs { webgpu.Live } {
+    let r = gpu_take(cell)
+    if away.load(.Acquire) {
+        let spare: Vec<bitey.gpu.Command> = match move spares.try_recv() { .Ok(old) => old, .Err(_) => [] }
+        let _ = jobs.send(.Draw { rig: move r, commands: std.mem.replace(mut commands, move spare), shows })
+        return
+    }
+    r.submit(commands)
+    if shows { r.present() }
+    gpu_put(cell, move r)
+}
+priv fn gpu_work(
+    cell: std.sync.Channel<Rig>,
+    jobs: std.sync.Channel<GpuJob>,
+    spares: std.sync.Channel<Vec<bitey.gpu.Command>>,
+) needs { webgpu.Live } {
+    while true {
+        let job = match move (try jobs.recv()) { .Ok(got) => got, .Err(_) => { return } }
+        match move job {
+            .Draw { rig, commands, shows } => {
+                let r = move rig
+                let used = move commands
+                r.submit(used)
+                if shows { r.present() }
+                gpu_put(cell, move r)
+                used.clear()
+                let _ = spares.try_send(move used)
+            }
+            .Stop => { return }
+        }
+    }
+}
+
+priv fn with_rig<T: ?Discard>(cell: std.sync.Channel<Rig>, work: (mut Rig) -> T) -> T {
+    let r = gpu_take(cell)
+    let out = work(mut r)
+    gpu_put(cell, move r)
+    out
+}
+
+priv fn with_open_rig<T: ?Discard>(cell: std.sync.Channel<Rig>, work: (mut Rig) -> T) -> T needs { Screens, webgpu.Live, sdl.Api, Metal } {
+    let window = Screens.window()
+    let r = gpu_take(cell)
+    r.wake(window)
+    let out = work(mut r)
+    gpu_put(cell, move r)
+    out
+}
+
+fn Rig.wake(mut r: Rig, window: Option<sdl.Window>) needs { webgpu.Live, sdl.Api, Metal } {
+    if r.open && r.lost() { r.forget_lost() }
+    if r.open || r.failed { return }
+    if window is .Some(at) { r.attach(at) }
+    let surface = r.screen.raw
+    try { r.start(surface)? } catch { e => {
+        r.failed = true
+        r.note(e.message())
+    } }
+    if r.open && !r.screen.raw.is_null() { r.study_surface() }
+}
+
+pub layer Wgpu: bitey.gpu.Gpu, bitey.gpu.Hand needs { Screens, webgpu.Live, sdl.Api, Metal } {
+    let cell: std.sync.Channel<Rig> = gpu_cell()
+    let jobs: std.sync.Channel<GpuJob> = gpu_jobs()
+    let spares: std.sync.Channel<Vec<bitey.gpu.Command>> = gpu_spares()
+    let away: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    defer gpu_shut(move cell, move jobs, move spares)
+    fn open() { away.store(true, .Release) }
+    fn work() { gpu_work(cell, jobs, spares) }
+    fn close() {
+        away.store(false, .Release)
+        let _ = jobs.send(.Stop)
+    }
+    fn limits() -> bitey.gpu.Limits { with_open_rig(cell) { mut r => r.limits() } }
+    fn create_buffer(desc: bitey.gpu.BufferDesc) -> bitey.gpu.BufferId { with_open_rig(cell) { mut r => r.create_buffer(desc) } }
+    fn create_texture(desc: bitey.gpu.TextureDesc) -> bitey.gpu.TextureId { with_open_rig(cell) { mut r => r.create_texture(desc) } }
+    fn create_sampler(desc: bitey.gpu.SamplerDesc) -> bitey.gpu.SamplerId { with_open_rig(cell) { mut r => r.create_sampler(desc) } }
+    fn create_group(desc: bitey.gpu.GroupDesc) -> bitey.gpu.GroupId { with_open_rig(cell) { mut r => r.create_group(desc) } }
+    fn create_render(desc: bitey.gpu.RenderDesc) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> {
+        with_open_rig(cell) { mut r => r.create_render(desc) }
+    }
+    fn create_compute(desc: bitey.gpu.ComputeDesc) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> {
+        with_open_rig(cell) { mut r => r.create_compute(desc) }
+    }
+    fn create_mesh(desc: bitey.gpu.MeshDesc) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> {
+        with_open_rig(cell) { mut r => r.create_mesh(desc) }
+    }
+    fn pipeline_state(id: bitey.gpu.PipelineId, waits: bool) -> bitey.gpu.PipelineState {
+        with_rig(cell) { mut r => r.pipeline_state(id, waits) }
+    }
+    fn create_ray_mesh(desc: bitey.gpu.RayMeshDesc) -> bitey.gpu.RayMeshId { with_open_rig(cell) { mut r => r.create_ray_mesh(desc) } }
+    fn create_scene(desc: bitey.gpu.SceneDesc) -> bitey.gpu.SceneId { with_open_rig(cell) { mut r => r.create_scene(desc) } }
+    fn write_buffer(id: bitey.gpu.BufferId, offset: u64, words: [u32]) { with_rig(cell) { mut r => r.write_buffer(id, offset, words) } }
+    fn write_texture(id: bitey.gpu.TextureId, at: bitey.gpu.TextureRegion, bytes: [u8]) {
+        with_rig(cell) { mut r => r.write_texture(id, at, bytes) }
+    }
+    fn release_buffer(id: bitey.gpu.BufferId) { with_rig(cell) { mut r => r.release_buffer(id) } }
+    fn release_texture(id: bitey.gpu.TextureId) { with_rig(cell) { mut r => r.release_texture(id) } }
+    fn release_group(id: bitey.gpu.GroupId) { with_rig(cell) { mut r => r.release_group(id) } }
+    fn release_pipeline(id: bitey.gpu.PipelineId) { with_rig(cell) { mut r => r.release_pipeline(id) } }
+    fn release_ray_mesh(id: bitey.gpu.RayMeshId) { with_rig(cell) { mut r => r.release_ray_mesh(id) } }
+    fn release_scene(id: bitey.gpu.SceneId) { with_rig(cell) { mut r => r.release_scene(id) } }
+    fn acquire() -> bitey.gpu.Surface { with_open_rig(cell) { mut r => r.acquire_main() } }
+    fn acquire_window(window: bitey.WindowId, size: bitey.UVec2) -> bitey.gpu.Surface {
+        if window.is_main() { return with_open_rig(cell) { mut r => r.acquire_main() } }
+        with_open_rig(cell) { mut r => r.acquire_other(window, size) }
+    }
+    fn submit(commands: [bitey.gpu.Command]) { with_rig(cell) { mut r => r.submit(commands) } }
+    fn finish(mut commands: Vec<bitey.gpu.Command>, shows: bool) { gpu_finish(cell, jobs, spares, away, mut commands, shows) }
+    fn read_buffer(id: bitey.gpu.BufferId, offset: u64, size: u64) -> Vec<u8> {
+        with_rig(cell) { mut r => r.read_buffer(id, offset, size) }
+    }
+    fn read_texture(id: bitey.gpu.TextureId, mip: u32, layer: u32) -> Vec<u8> {
+        with_rig(cell) { mut r => r.read_texture(id, mip, layer) }
+    }
+    fn ask_buffer(id: bitey.gpu.BufferId, offset: u64, size: u64) -> bitey.gpu.ReadId {
+        with_rig(cell) { mut r => r.ask_buffer(id, offset, size) }
+    }
+    fn ask_texture(id: bitey.gpu.TextureId, mip: u32, layer: u32) -> bitey.gpu.ReadId {
+        with_rig(cell) { mut r => r.ask_texture(id, mip, layer) }
+    }
+    fn answer(id: bitey.gpu.ReadId) -> Option<Vec<u8>> { with_rig(cell) { mut r => r.answer(id) } }
+    fn timestamps() -> Vec<u64> { with_rig(cell) { mut r => r.timestamps() } }
+    fn errors() -> Vec<str> { with_rig(cell) { mut r => r.errors() } }
+}

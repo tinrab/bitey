@@ -1,0 +1,90 @@
+namespace bitey.fetch
+
+priv const KEPT_ENDING: str = ".web"
+priv const KEPT_SEED: u64 = 0x7765_6266_696C_6573
+
+@derive(std.Json, Default) priv struct KeptHead {
+    url: str = ""
+    tag: str = ""
+    changed: str = ""
+    stored: i64 = 0
+    fresh_until: i64 = 0
+    len: u64 = 0
+    sum: str = ""
+}
+priv struct Kept { head: KeptHead, body: Vec<u8> }
+
+priv fn kept_name(url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in std.hash.blake3(std.bytes.of_str(url)) { out.push_hex(b.to_u64(), 2, .Lower) }
+    "${out.to_str() ?? ""}$KEPT_ENDING"
+}
+priv fn kept_read(file: str, url: str) -> Option<Kept> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { .. } => { return .None } }
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+    if end == bytes.len() { return .None }
+    let text = std.text.from_utf8_slice(bytes[0..end]) ?? ""
+    let head = try { std.json.decode<KeptHead>(text)? } catch { std.json.Bad { .. } => { return .None } }
+    let body = bytes[end + 1..].to_vec()
+    if head.url != url || head.len != body.len() || head.sum != std.text.show(std.hash.xxh64(body, KEPT_SEED)) { return .None }
+    .Some(Kept { head: move head, body: move body })
+}
+priv fn kept_write(file: str, move head: KeptHead, body: [u8]) needs { std.sys.Fs } {
+    let h = move head
+    h.len = body.len()
+    h.sum = std.text.show(std.hash.xxh64(body, KEPT_SEED))
+    let out = std.bytes.Bytes.with_capacity(body.len() + 512)
+    out.push_str(std.json.encode<KeptHead>(h))
+    out.push_byte('\n')
+    out.push_bytes(body)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+        std.sys.Fs.write_atomic(file, out)?
+    } catch { std.sys.IoError { .. } => return }
+}
+priv fn kept_drop(file: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn renewed(old: KeptHead, answer: http.ClientResponse, now: i64) -> KeptHead {
+    let h = old.clone()
+    if answer.header("ETag") is .Some(tag) { h.tag = tag.clone() }
+    if answer.header("Last-Modified") is .Some(changed) { h.changed = changed.clone() }
+    h.stored = now
+    h.fresh_until = now + max_age(answer)
+    h
+}
+priv fn cache_words(answer: http.ClientResponse) -> Vec<str> {
+    let text = answer.header("Cache-Control") ?? ""
+    [w.trim().clone() for w in text.split(",")]
+}
+priv fn no_store(answer: http.ClientResponse) -> bool { cache_words(answer).contains("no-store") }
+priv fn max_age(answer: http.ClientResponse) -> i64 {
+    let words = cache_words(answer)
+    if words.contains("no-cache") { return 0 }
+    for w in words { if w.starts_with("max-age=") { return std.num.min(std.num.parse_i64(w["max-age=".len()..]) ?? 0, 31536000) } }
+    0
+}
+
+pub fn trim(folder: str, most: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? { return 0 }
+    let files: Vec<(i64, u64, str)> = []
+    let total: u64 = 0
+    for entry in std.sys.Fs.list(folder)? {
+        if !entry.name.ends_with(KEPT_ENDING) { continue }
+        let file = std.path.join(folder, entry.name)
+        let stat = std.sys.Fs.stat(file)?
+        total += stat.len
+        files.push((stat.modified.ns, stat.len, file))
+    }
+    files.sort_by { a, b => a.0.cmp(b.0) }
+    let gone: u64 = 0
+    for f in files {
+        if total <= most { break }
+        std.sys.Fs.remove(f.2)?
+        total -= f.1
+        gone += 1
+    }
+    gone
+}

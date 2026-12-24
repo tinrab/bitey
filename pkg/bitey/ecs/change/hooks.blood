@@ -1,0 +1,233 @@
+namespace bitey
+
+pub struct Heard<T> {
+    pub came: Vec<u64> = []
+    pub swapped: Vec<u64> = []
+    pub went: Vec<u64> = []
+    pub lost: Vec<Option<T>> = []
+    pub changed: Vec<u64> = []
+    pub was: Vec<T> = []
+}
+pub struct Kept<T> { pub cells: bitey.Sparse<T>, pub seen: bitey.Seen<T> = bitey.Seen {} }
+pub fn Kept.new<T>() -> Kept<T> { Kept<T> { cells: bitey.Sparse.new() } }
+impl<T> Default for Kept<T> { fn default() -> Kept<T> { Kept.new() } }
+
+priv fn heard_once(rows: Vec<u32>) -> Vec<u64> {
+    let all: Vec<u64> = [i.to_u64() for i in rows]
+    all.sort_by { a, b => a.cmp(b) }
+    let kept: Vec<u64> = []
+    for i in all { if kept.len() == 0 || kept[kept.len() - 1] != i { kept.push(i) } }
+    kept
+}
+priv fn heard_from<T: std.Storable>(mut n: bitey.Notes<T>, move all: bitey.Rows, still: [u64]) -> Heard<T> {
+    let out = Heard<T> {}
+    if !n.on {
+        n.on = true
+        n.clear()
+        for i in move all { out.came.push(i) }
+        return out
+    }
+    let left: Map<u64, i64> = Map.new()
+    for i in n.came {
+        let k = i.to_u64()
+        let was = left.lookup(k) ?? 0i64
+        left.insert(k, was - 1i64)
+    }
+    for i in n.went {
+        let k = i.to_u64()
+        let was = left.lookup(k) ?? 0i64
+        left.insert(k, was + 1i64)
+    }
+    let told: Set<u64> = Set.new()
+    for k in 0..n.went.len() {
+        let i = n.went[k].to_u64()
+        let now = if bitey.holds(still, i) { 1i64 } else { 0i64 }
+        let balance = left.lookup(i) ?? 0i64
+        if now + balance < 1i64 || told.contains(i) { continue }
+        told.insert(i)
+        out.went.push(i)
+        if k < n.lost.len() {
+            let old: Option<T> = std.mem.replace(mut n.lost[k], .None)
+            out.lost.push(move old)
+        } else { out.lost.push(.None) }
+    }
+    let came = heard_once(n.came)
+    for i in came { if bitey.holds(still, i) { out.came.push(i) } }
+    let swapped = heard_once(n.swapped)
+    let at: u64 = 0
+    for i in swapped {
+        while at < out.came.len() && out.came[at] < i { at += 1 }
+        let anew = at < out.came.len() && out.came[at] == i
+        if bitey.holds(still, i) && !anew { out.swapped.push(i) }
+    }
+    n.clear()
+    out
+}
+
+pub fn Derived.heed<T, C: bitey.Components<T>>(mut c: C) -> Heard<T> { bitey.Components.heed(mut c) }
+pub fn Derived.heed_tree<T>(mut c: bitey.Tree<T>) -> Heard<bool> {
+    if c.notes.on && c.notes.is_empty() { return Heard<bool> {} }
+    let (rows, still) = (c.rows(), mask_words(c))
+    heard_from(mut c.notes, move rows, still)
+}
+priv fn keep_rows<T: std.Eq + std.Clone + std.Storable>(mut k: Kept<T>, words: [u32], mut heard: Heard<T>, value_of: (u64) -> Option<T>) {
+    let at: u64 = 0
+    for word in words {
+        let first = word.to_u64() * 64
+        for i in first..first + 64 {
+            let .Some(value) = value_of(i) else {
+                k.cells.remove(i)
+                continue
+            }
+            while at < heard.came.len() && heard.came[at] < i { at += 1 }
+            let anew = at < heard.came.len() && heard.came[at] == i
+            if !anew && k.cells.owned(i) is .Some(old) {
+                if old == value { continue }
+                heard.changed.push(i)
+                heard.was.push(move old)
+            }
+            k.cells.insert(i, move value)
+        }
+    }
+}
+pub fn Column.keep<T: Default + std.Eq + std.Clone + std.Storable>(c: bitey.Column<T>, mut kept: Kept<T>, mut heard: Heard<T>) {
+    let words = bitey.news_words(c, mut kept.seen)
+    keep_rows(mut kept, words, mut heard) { i => c.owned(i) }
+}
+pub fn Column.changes<T: Default + std.Eq + std.Clone + std.Storable>(c: bitey.Column<T>, mut kept: Kept<T>) -> Vec<u64> {
+    let heard = Heard<T> {}
+    c.keep(mut kept, mut heard)
+    std.mem.take(mut heard.changed)
+}
+pub fn Sparse.keep<T: std.Eq + std.Clone + std.Storable>(c: bitey.Sparse<T>, mut kept: Kept<T>, mut heard: Heard<T>) {
+    let words = bitey.news_words(c, mut kept.seen)
+    keep_rows(mut kept, words, mut heard) { i => c.owned(i) }
+}
+pub fn Sparse.changes<T: std.Eq + std.Clone + std.Storable>(c: bitey.Sparse<T>, mut kept: Kept<T>) -> Vec<u64> {
+    let heard = Heard<T> {}
+    c.keep(mut kept, mut heard)
+    std.mem.take(mut heard.changed)
+}
+impl<T: std.Storable + std.Clone> bitey.World for Kept<T> {
+    fn wipe(mut w: Self, dead: [u64]) { bitey.World.wipe(mut w.cells, dead) }
+    fn clear(mut w: Self) {
+        w.cells.clear()
+        w.seen.clock = 0
+    }
+}
+pub fn Derived.heard_count<T>(h: Heard<T>, which: u64) -> u64 {
+    match which { 0 => h.went.len(), 1 => h.came.len(), 2 => h.swapped.len(), _ => h.changed.len() }
+}
+pub fn Derived.heard_row<T>(h: Heard<T>, which: u64, k: u64) -> u64 {
+    match which { 0 => h.went[k], 1 => h.came[k], 2 => h.swapped[k], _ => h.changed[k] }
+}
+pub fn Derived.heard_lost<T: std.Clone>(h: Heard<T>, k: u64) -> Option<T> { h.lost[k].clone() }
+pub fn Derived.heard_was<T: std.Clone>(h: Heard<T>, k: u64) -> T { h.was[k].clone() }
+
+pub trait hook {}
+
+@deriver(bitey.derive_hooks, outputs: ["fn {T}.run", "fn {T}.settle"],
+    uses: [bitey.hook, bitey.Heard, bitey.Kept, bitey.Column, bitey.Sparse, bitey.Tree])
+pub trait Hooks {}
+
+@budget(max_steps: 50000000)
+pub fn derive_hooks(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { hooks_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn hooks_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (ops, first) = world_op(s, "a list of hooks")?
+    let root = first.sig.params[0].clone()
+    let mark = std.meta.declared_use(s, "bitey.hook")?
+    let heard_def = std.meta.declared_use(s, "bitey.Heard")?
+    let kept_def = std.meta.declared_use(s, "bitey.Kept")?
+    let column = std.meta.declared_use(s, "bitey.Column")?
+    let sparse = std.meta.declared_use(s, "bitey.Sparse")?
+    let tree = std.meta.declared_use(s, "bitey.Tree")?
+    let b = std.meta.builder(s)
+    let all = seats_of(s, mut b, root, 0)
+    let unit = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    let bool_t = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.Bool })
+    let runs: Vec<std.meta.Expr> = []
+    let settles: Vec<std.meta.Expr> = []
+    for op in ops {
+        let name = op.sig.name.clone()
+        let .Some(a) = mark_on(op, mark) else {
+            fail std.meta.Refused { field: name, reason: "needs `@bitey.hook(added: .., changed: .., replaced: .., removed: ..)`" }
+        }
+        if op.sig.params.len() != 1 {
+            fail std.meta.Refused {
+                field: name
+                reason: "takes the one column to listen to, such as `fn ${name}(of: bitey.Column<Health>)`"
+            }
+        }
+        let .Some(seat) = seat_of_type(s, b, all, op.sig.params[0].ty, name)? else {
+            fail std.meta.Refused { field: name, reason: "no field of the world is a `${type_shown(s, b, op.sig.params[0].ty)}`" }
+        }
+        let .Some(item) = seat.item else { fail std.meta.Refused { field: name, reason: "takes a column, a sparse column, or a tree" } }
+        if seat.of != column.id && seat.of != sparse.id && seat.of != tree.id {
+            fail std.meta.Refused { field: name, reason: "takes a column, a sparse column, or a tree" }
+        }
+        let what = if seat.of == tree.id { bool_t } else { item }
+        let heard_t = plan_named(mut b, heard_def, [what])
+        let place = seat_at(mut b, seat)
+        let store = seat.ty
+        let heed = if seat.of != tree.id {
+            quote { bitey.Derived.heed::<$(item), $(store)>(mut $place) }
+        } else {
+            quote { bitey.Derived.heed_tree::<$(item)>(mut $place) }
+        }
+        let heard = std.meta.local(mut b, "heard")
+        let w = std.meta.param(mut b, 0)
+        let steps: Vec<std.meta.Expr> = []
+        let keep: Vec<std.meta.Expr> = []
+        if std.meta.attr_fn(a.args, "changed")?.is_some() {
+            if seat.of == tree.id { fail std.meta.Refused { field: name, reason: "a tree has `added` and `removed` only" } }
+            let .Some(kept) = seat_holding(s, b, all, kept_def, item, name)? else {
+                fail std.meta.Refused {
+                    field: name
+                    reason: "`changed` compares with old values, so the world needs a field of the type `bitey.Kept<${type_shown(s, b, item)}>`"
+                }
+            }
+            let old = seat_at(mut b, kept)
+            keep.push(
+                if seat.of == column.id {
+                    quote { bitey.Column.keep::<$(item)>($place, mut $old, mut $heard) }
+                } else {
+                    quote { bitey.Sparse.keep::<$(item)>($place, mut $old, mut $heard) }
+                },
+            )
+        }
+        for x in keep { steps.push(x) }
+        let keys: [str; 4] = ["removed", "added", "replaced", "changed"]
+        for which in 0..4u64 {
+            let .Some(callee) = std.meta.attr_fn(a.args, keys[which])? else { continue }
+            let k = std.meta.local(mut b, "k")
+            let row = quote { bitey.Derived.heard_row::<$(what)>($heard, $which, $k) }
+            let args: Vec<std.meta.CallArg> = [std.meta.inout_arg(w), std.meta.read_arg(row)]
+            if which == 0 && seat.of != tree.id {
+                let was = quote { bitey.Derived.heard_lost::<$(what)>($heard, $k) }
+                args.push(std.meta.read_arg(was))
+            }
+            if which == 3 {
+                let was = quote { bitey.Derived.heard_was::<$(what)>($heard, $k) }
+                args.push(std.meta.read_arg(was))
+            }
+            let call = std.meta.fn_call(mut b, callee, args)
+            let count = quote { bitey.Derived.heard_count::<$(what)>($heard, $which) }
+            steps.push(plan_loop(mut b, "k", count, call, .None))
+        }
+        let body = std.meta.block_stmts(mut b, steps)
+        runs.push(std.meta.let_expr(mut b, "heard", heard_t, heed, body))
+        let quiet = std.meta.block_stmts(mut b, keep)
+        settles.push(std.meta.let_expr(mut b, "heard", heard_t, heed, quiet))
+    }
+    let t = std.meta.def_info(s, s.target).name.clone()
+    let params: Vec<std.meta.ParamSig> = [plan_arg(root.name.clone(), root.ty, .Inout)]
+    let run = std.meta.block_stmts(mut b, runs)
+    let settle = std.meta.block_stmts(mut b, settles)
+    std.meta.items(b, [
+        std.meta.Item.Fn { name: t.concat(".run"), params: params.clone(), return_type: unit, needs: [], overflow: .Default, body: run },
+        std.meta.Item.Fn { name: t.concat(".settle"), params, return_type: unit, needs: [], overflow: .Default, body: settle },
+    ])
+}

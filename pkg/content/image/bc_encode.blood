@@ -1,0 +1,151 @@
+namespace bitey.content
+
+priv fn bc1_flat_table() -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(512, 0)
+    for wide in 0..2u32 {
+        let bits: u32 = 5 + wide
+        for value in 0..256u32 {
+            let least = std.i32.MAX
+            for a in 0..(1u32 << bits) {
+                let first = block_wide(a, bits)
+                if (first - value.to_i32()).abs() > 24 { continue }
+                for b in 0..(1u32 << bits) {
+                    let second = block_wide(b, bits)
+                    let error = ((first * 2 + second + 1) / 3 - value.to_i32()).abs() * 16 + (first - second).abs()
+                    if error < least {
+                        least = error
+                        out[wide * 256 + value] = (a << 8 | b).to_u16()
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn bc1_near(line: [f32; 4]) -> u32 {
+    let r = (line[0] * 31.0 / 255.0 + 0.5).to_u32()
+    let g = (line[1] * 63.0 / 255.0 + 0.5).to_u32()
+    let b = (line[2] * 31.0 / 255.0 + 0.5).to_u32()
+    r << 11 | g << 5 | b
+}
+
+priv fn bc1_encode(texels: [u8], flat: [u16], mut out: [u8]) {
+    let same = true
+    for i in 1..16u32 {
+        for c in 0..3u32 { if texels[i * 4 + c] != texels[c] { same = false } }
+    }
+    if same {
+        let r = flat[texels[0].to_u64()].to_u32()
+        let g = flat[256 + texels[1].to_u64()].to_u32()
+        let b = flat[texels[2].to_u64()].to_u32()
+        let first = (r >> 8) << 11 | (g >> 8) << 5 | b >> 8
+        let second = (r & 255) << 11 | (g & 255) << 5 | (b & 255)
+        bc1_store(mut out, first, second, 0xAAAA_AAAA)
+        return
+    }
+    let line = fit_line(texels, 0xFFFF, 3)
+    let least = std.i32.MAX
+    let best: (u32, u32, u32) = (0, 0, 0)
+    for _ in 0..3 {
+        let first = bc1_near(line.high)
+        let second = bc1_near(line.low)
+        if first == second { if first < 0xFFFF && first & 31 < 31 { first += 1 } else if second & 31 > 0 { second -= 1 } }
+        let palette = bc1_palette(first, second, true)
+        let picks: u32 = 0
+        let error: i32 = 0
+        let shares: [f32; 16] = [0.0; 16]
+        for i in 0..16u32 {
+            let near = std.i32.MAX
+            let pick: u32 = 0
+            for k in 0..4u32 {
+                let sum: i32 = 0
+                for c in 0..3u32 {
+                    let d = palette[k][c] - texels[i * 4 + c].to_i32()
+                    sum += d * d
+                }
+                if sum < near {
+                    near = sum
+                    pick = k
+                }
+            }
+            error += near
+            picks = picks | pick << (i * 2)
+            shares[i] = [1.0f32, 0.0, 0.6666667, 0.3333333][pick]
+        }
+        if error >= least { break }
+        least = error
+        best = (first, second, picks)
+        line = fit_again(texels, 0xFFFF, 3, shares, line)
+    }
+    bc1_store(mut out, best.0, best.1, best.2)
+}
+
+priv fn bc1_store(mut out: [u8], first: u32, second: u32, picks: u32) {
+    let swap = first < second
+    let chosen = if swap { picks ^ 0x5555_5555 } else if first == second { 0 } else { picks }
+    std.bytes.store_u16_le_slice(mut out, 0, (if swap { second } else { first }).to_u16())
+    std.bytes.store_u16_le_slice(mut out, 2, (if swap { first } else { second }).to_u16())
+    std.bytes.store_u32_le_slice(mut out, 4, chosen)
+}
+
+priv fn bc2_encode(texels: [u8], flat: [u16], mut out: [u8]) {
+    let alpha: u64 = 0
+    for i in 0..16u32 { alpha = alpha | ((texels[i * 4 + 3].to_u64() + 8) / 17) << (i * 4) }
+    std.bytes.store_u64_le_slice(mut out, 0, alpha)
+    bc1_encode(texels, flat, mut out[8..16])
+}
+
+priv fn bc4_try(values: [i32; 16], a: i32, b: i32) -> (u64, i32) {
+    let palette = bc4_palette(a, b)
+    let picks: u64 = 0
+    let error: i32 = 0
+    for i in 0..16u32 {
+        let near = std.i32.MAX
+        let pick: u32 = 0
+        for k in 0..8u32 {
+            let d = palette[k] - values[i]
+            if d * d < near {
+                near = d * d
+                pick = k
+            }
+        }
+        error += near
+        picks = picks | pick.to_u64() << (i * 3)
+    }
+    (a.to_u64() | b.to_u64() << 8 | picks << 16, error)
+}
+
+priv fn bc4_encode(texels: [u8], part: u32, mut out: [u8]) {
+    let values: [i32; 16] = [0; 16]
+    let (least, most) = (255i32, 0i32)
+    let (inner_least, inner_most) = (255i32, 0i32)
+    for i in 0..16u32 {
+        let v = texels[i * 4 + part].to_i32()
+        values[i] = v
+        least = std.num.min<i32>(least, v)
+        most = std.num.max<i32>(most, v)
+        if v > 0 && v < 255 {
+            inner_least = std.num.min<i32>(inner_least, v)
+            inner_most = std.num.max<i32>(inner_most, v)
+        }
+    }
+    let (word, error) = bc4_try(values, most, least)
+    if most > least {
+        let step = (most - least) / 16
+        if step > 0 {
+            for inset in 1..3i32 {
+                let (other, worse) = bc4_try(values, most - step * inset, least + step * inset)
+                if worse < error {
+                    word = other
+                    error = worse
+                }
+            }
+        }
+        if error > 0 && (least == 0 || most == 255) && inner_least <= inner_most {
+            let (other, worse) = bc4_try(values, inner_least, inner_most)
+            if worse < error { word = other }
+        }
+    }
+    std.bytes.store_u64_le_slice(mut out, 0, word)
+}

@@ -1,0 +1,537 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, std.Json, std.Show, Default) pub struct Simplify {
+    pub triangles: u64 = 0
+    pub error: f32 = 1.0e30
+    pub borders: bool = true
+    pub normals: f32 = 0.05
+    pub seams: f32 = 0.25
+}
+pub struct Simplified { pub indices: Vec<u32> = [], pub error: f32 = 0.0 }
+@derive(bitey.content.Packed) pub struct MeshLevel { pub indices: Vec<u32> = [], pub error: f32 = 0.0 }
+@derive(Copy, std.Eq, std.Json, std.Show, Default) pub struct Levels {
+    pub count: u32 = 4
+    pub ratio: f32 = 0.4
+    pub error: f32 = 0.1
+    pub least: u64 = 24
+}
+
+@derive(Copy) priv struct MeshQuadric {
+    aa: f64 = 0.0
+    ab: f64 = 0.0
+    ac: f64 = 0.0
+    ad: f64 = 0.0
+    bb: f64 = 0.0
+    bc: f64 = 0.0
+    bd: f64 = 0.0
+    cc: f64 = 0.0
+    cd: f64 = 0.0
+    dd: f64 = 0.0
+    weight: f64 = 0.0
+}
+@derive(Copy) priv struct MeshCollapse { from: u32, to: u32, cost: f32 }
+@derive(Copy) priv struct MeshWedge {
+    place: u32 = 0
+    normal: bitey.Vec3 = bitey.Vec3 {}
+    uv: bitey.Vec2 = bitey.Vec2 {}
+    color: u32 = 0
+}
+
+priv fn MeshQuadric.plus(a: MeshQuadric, b: MeshQuadric) -> MeshQuadric {
+    MeshQuadric {
+        aa: a.aa + b.aa
+        ab: a.ab + b.ab
+        ac: a.ac + b.ac
+        ad: a.ad + b.ad
+        bb: a.bb + b.bb
+        bc: a.bc + b.bc
+        bd: a.bd + b.bd
+        cc: a.cc + b.cc
+        cd: a.cd + b.cd
+        dd: a.dd + b.dd
+        weight: a.weight + b.weight
+    }
+}
+
+priv fn quadric_of(normal: bitey.Vec3, at: bitey.Vec3, weight: f32) -> MeshQuadric {
+    let a = normal.x.to_f64()
+    let b = normal.y.to_f64()
+    let c = normal.z.to_f64()
+    let d = -(a * at.x.to_f64() + b * at.y.to_f64() + c * at.z.to_f64())
+    let w = weight.to_f64()
+    MeshQuadric {
+        aa: a * a * w
+        ab: a * b * w
+        ac: a * c * w
+        ad: a * d * w
+        bb: b * b * w
+        bc: b * c * w
+        bd: b * d * w
+        cc: c * c * w
+        cd: c * d * w
+        dd: d * d * w
+        weight: w
+    }
+}
+
+priv fn MeshQuadric.at(q: MeshQuadric, p: bitey.Vec3) -> f32 {
+    if !(q.weight > 0.0) { return 0.0 }
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    let z = p.z.to_f64()
+    let sum = q.aa * x * x + q.bb * y * y + q.cc * z * z + 2.0 * (
+        q.ab * x * y + q.ac * x * z + q.bc * y * z + q.ad * x + q.bd * y + q.cd * z
+    ) + q.dd
+    let mean = sum / q.weight
+    if mean > 0.0 { mean.to_f32() } else { 0.0 }
+}
+
+fn Mesh.weld_points(m: Mesh) -> Vec<u32> {
+    let count = m.vertex_count()
+    let grid = weld_grid(m)
+    let size: u64 = 16
+    while size < count * 2 { size *= 2 }
+    let table: Vec<u32> = Vec.filled(size, std.u32.MAX)
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * VERTEX_WORDS
+        let x = weld_word(m.vertices[at], grid)
+        let y = weld_word(m.vertices[at + 1], grid)
+        let z = weld_word(m.vertices[at + 2], grid)
+        let hash = (x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ z.wrapping_mul(0xC2B2_AE3D)).wrapping_mul(0x27D4_EB2F)
+        let slot = (hash ^ (hash >> 15)).to_u64() & (size - 1)
+        loop {
+            let known = table[slot]
+            if known == std.u32.MAX {
+                table[slot] = i.to_u32()
+                out.push(i.to_u32())
+                break
+            }
+            let there = known.to_u64() * VERTEX_WORDS
+            if weld_word(m.vertices[there], grid) == x
+                && weld_word(m.vertices[there + 1], grid) == y
+                && weld_word(m.vertices[there + 2], grid) == z {
+                out.push(known)
+                break
+            }
+            slot = (slot + 1) & (size - 1)
+        }
+    }
+    out
+}
+
+priv fn weld_word(word: u32, grid: f32) -> u32 {
+    let near = (f32.from_bits(word) * grid).round().to_bits()
+    if near == 0x8000_0000 { 0 } else { near }
+}
+priv fn weld_grid(m: Mesh) -> f32 {
+    let far: f32 = 0.0
+    for i in 0..m.vertex_count() {
+        for k in 0..3u64 {
+            let x = f32.from_bits(m.vertices[i * VERTEX_WORDS + k]).abs()
+            if x > far && x < 1.0e30 { far = x }
+        }
+    }
+    if far > 1.0e-30 { 1048576.0 / far } else { 1.0 }
+}
+
+priv struct MeshReducer {
+    wedges: Vec<MeshWedge> = []
+    vertices: Vec<u32> = []
+    points: Vec<bitey.Vec3> = []
+    locked: Vec<bool> = []
+    quadrics: Vec<MeshQuadric> = []
+    indices: Vec<u32> = []
+    starts: Vec<u32> = []
+    fans: Vec<u32> = []
+    border: Vec<u8> = []
+    marks: Vec<u32> = []
+    stamp: u32 = 0
+    worst: f32 = 0.0
+}
+
+pub struct Simplifier {
+    priv welded: Vec<u32> = []
+    priv local: Vec<u32> = []
+    priv place: Vec<u32> = []
+}
+
+pub fn Simplifier.new(m: Mesh) -> Simplifier {
+    let count = m.vertex_count()
+    Simplifier { welded: m.weld_points(), local: Vec.filled(count, std.u32.MAX), place: Vec.filled(count, std.u32.MAX) }
+}
+
+
+pub fn Simplifier.run(mut s: Simplifier, m: Mesh, indices: [u32], held: [bool], options: Simplify) -> Simplified {
+    let r = MeshReducer {}
+    let places: Vec<u32> = []
+    for index in indices {
+        if s.local[index] == std.u32.MAX {
+            let home = s.welded[index]
+            if s.place[home] == std.u32.MAX {
+                s.place[home] = r.points.len().to_u32()
+                places.push(home)
+                r.points.push(m.position(home.to_u64()))
+                r.locked.push(held.len() > 0 && held[home])
+            }
+            s.local[index] = r.wedges.len().to_u32()
+            r.vertices.push(index)
+            r.wedges.push(
+                MeshWedge {
+                    place: s.place[home]
+                    normal: m.normal(index.to_u64())
+                    uv: m.uv(index.to_u64())
+                    color: m.vertices[index.to_u64() * VERTEX_WORDS + 7]
+                },
+            )
+        }
+        r.indices.push(s.local[index])
+    }
+    for vertex in r.vertices { s.local[vertex] = std.u32.MAX }
+    for home in places { s.place[home] = std.u32.MAX }
+    r.drop_flat()
+    r.quadrics = Vec.filled(r.points.len(), MeshQuadric {})
+    r.marks = Vec.filled(r.points.len(), 0u32)
+    r.link()
+    r.weigh(options.borders)
+    let most = options.error * options.error
+    for _ in 0..64 {
+        if r.indices.len() / 3 <= options.triangles { break }
+        if !r.pass(options, most) { break }
+        r.link()
+    }
+    let out: Vec<u32> = Vec.with_capacity(r.indices.len())
+    for i in r.indices { out.push(r.vertices[i]) }
+    Simplified { indices: move out, error: std.f32.sqrt(r.worst) }
+}
+
+priv fn MeshReducer.corner(r: MeshReducer, triangle: u32, corner: u64) -> u32 { r.wedges[r.indices[triangle.to_u64() * 3 + corner]].place }
+
+priv fn MeshReducer.drop_flat(mut r: MeshReducer) {
+    let kept: Vec<u32> = Vec.with_capacity(r.indices.len())
+    for t in 0..r.indices.len() / 3 {
+        let a = r.wedges[r.indices[t * 3]].place
+        let b = r.wedges[r.indices[t * 3 + 1]].place
+        let c = r.wedges[r.indices[t * 3 + 2]].place
+        if a == b || b == c || c == a { continue }
+        for k in 0..3u64 { kept.push(r.indices[t * 3 + k]) }
+    }
+    r.indices = move kept
+}
+
+priv fn MeshReducer.link(mut r: MeshReducer) {
+    let count = r.points.len()
+    let starts: Vec<u32> = Vec.filled(count + 1, 0u32)
+    for i in r.indices { starts[r.wedges[i].place.to_u64() + 1] += 1 }
+    for i in 0..count { starts[i + 1] += starts[i] }
+    let next = starts.clone()
+    let fans: Vec<u32> = Vec.filled(r.indices.len(), 0u32)
+    for k in 0..r.indices.len() {
+        let place = r.wedges[r.indices[k]].place
+        fans[next[place]] = (k / 3).to_u32()
+        next[place] += 1
+    }
+    r.starts = move starts
+    r.fans = move fans
+    let border: Vec<u8> = Vec.filled(count, 0u8)
+    for t in 0..r.indices.len() / 3 {
+        for k in 0..3u64 {
+            let a = r.corner(t.to_u32(), k)
+            let b = r.corner(t.to_u32(), (k + 1) % 3)
+            if r.edge_uses(b, a) == 1 && r.edge_uses(a, b) == 1 { continue }
+            if border[a] < 200 { border[a] += 1 }
+            if border[b] < 200 { border[b] += 1 }
+        }
+    }
+    r.border = move border
+}
+
+priv fn MeshReducer.edge_uses(r: MeshReducer, a: u32, b: u32) -> u32 {
+    let uses: u32 = 0
+    for f in r.starts[a]..r.starts[a.to_u64() + 1] {
+        let t = r.fans[f]
+        for k in 0..3u64 { if r.corner(t, k) == a && r.corner(t, (k + 1) % 3) == b { uses += 1 } }
+    }
+    uses
+}
+
+priv fn MeshReducer.weigh(mut r: MeshReducer, borders: bool) {
+    for t in 0..r.indices.len() / 3 {
+        let one = t.to_u32()
+        let corners: [u32; 3] = [r.corner(one, 0), r.corner(one, 1), r.corner(one, 2)]
+        let a = r.points[corners[0]]
+        let across = r.points[corners[1]].sub(a).cross(r.points[corners[2]].sub(a))
+        let doubled = across.length()
+        if !(doubled > 0.0) { continue }
+        let normal = across.scaled(1.0 / doubled)
+        let own = quadric_of(normal, a, doubled * 0.5)
+        for c in corners { r.quadrics[c] = r.quadrics[c].plus(own) }
+        if !borders { continue }
+        for k in 0..3u64 {
+            let from = corners[k]
+            let to = corners[(k + 1) % 3]
+            if r.edge_uses(to, from) > 0 { continue }
+            let along = r.points[to].sub(r.points[from])
+            let side = along.cross(normal).normalized()
+            let wall = quadric_of(side, r.points[from], along.length_squared())
+            r.quadrics[from] = r.quadrics[from].plus(wall)
+            r.quadrics[to] = r.quadrics[to].plus(wall)
+        }
+    }
+}
+
+priv fn MeshReducer.wedge_for(r: MeshReducer, wedge: u32, to: u32) -> (u32, bool) {
+    let from = r.wedges[wedge].place
+    for f in r.starts[from]..r.starts[from.to_u64() + 1] {
+        let t = r.fans[f].to_u64() * 3
+        let has = r.indices[t] == wedge || r.indices[t + 1] == wedge || r.indices[t + 2] == wedge
+        if !has { continue }
+        for k in 0..3u64 { if r.wedges[r.indices[t + k]].place == to { return (r.indices[t + k], true) } }
+    }
+    let best = std.u32.MAX
+    let nearest: f32 = 1.0e30
+    let own = r.wedges[wedge]
+    for f in r.starts[to]..r.starts[to.to_u64() + 1] {
+        let t = r.fans[f].to_u64() * 3
+        for k in 0..3u64 {
+            let other = r.indices[t + k]
+            if r.wedges[other].place != to { continue }
+            let there = r.wedges[other]
+            let away = 1.0 - own.normal.dot(there.normal) + own.uv.sub(there.uv).length() + (
+                if own.color == there.color { 0.0f32 } else { 0.5 }
+            )
+            if away < nearest {
+                nearest = away
+                best = other
+            }
+        }
+    }
+    (best, false)
+}
+
+priv fn MeshReducer.cost(r: MeshReducer, from: u32, to: u32, options: Simplify) -> Option<f32> {
+    if r.locked[from] { return .None }
+    if r.border[from] > 0 {
+        if r.border[from] > 2 || r.border[to] == 0 { return .None }
+        if r.edge_uses(from, to) + r.edge_uses(to, from) != 1 { return .None }
+    }
+    let target = r.points[to]
+    let shape = r.quadrics[from].plus(r.quadrics[to]).at(target)
+    let away = target.distance_squared(r.points[from])
+    let extra: f32 = 0.0
+    let seen: u32 = std.u32.MAX
+    for f in r.starts[from]..r.starts[from.to_u64() + 1] {
+        let t = r.fans[f].to_u64() * 3
+        for k in 0..3u64 {
+            let wedge = r.indices[t + k]
+            if r.wedges[wedge].place != from || wedge == seen { continue }
+            seen = wedge
+            let found = r.wedge_for(wedge, to)
+            if found.0 == std.u32.MAX { return .None }
+            let bend = 1.0 - r.wedges[wedge].normal.dot(r.wedges[found.0].normal)
+            let price = bend * options.normals + (if found.1 { 0.0f32 } else { options.seams })
+            if price > extra { extra = price }
+        }
+    }
+    .Some(shape + extra * away)
+}
+
+priv fn MeshReducer.shared_neighbours(mut r: MeshReducer, from: u32, to: u32) -> u32 {
+    r.stamp += 2
+    let mark = r.stamp
+    for f in r.starts[from]..r.starts[from.to_u64() + 1] {
+        let t = r.fans[f]
+        for k in 0..3u64 { r.marks[r.corner(t, k)] = mark }
+    }
+    let shared: u32 = 0
+    for f in r.starts[to]..r.starts[to.to_u64() + 1] {
+        let t = r.fans[f]
+        for k in 0..3u64 {
+            let place = r.corner(t, k)
+            if place != from && place != to && r.marks[place] == mark {
+                shared += 1
+                r.marks[place] = mark + 1
+            }
+        }
+    }
+    shared
+}
+
+priv fn MeshReducer.pass(mut r: MeshReducer, options: Simplify, most: f32) -> bool {
+    let choices: Vec<MeshCollapse> = []
+    for t in 0..r.indices.len() / 3 {
+        for k in 0..3u64 {
+            let a = r.corner(t.to_u32(), k)
+            let b = r.corner(t.to_u32(), (k + 1) % 3)
+            if a > b && r.edge_uses(b, a) > 0 { continue }
+            let there = r.cost(a, b, options)
+            let back = r.cost(b, a, options)
+            let forward = there ?? 1.0e30
+            let backward = back ?? 1.0e30
+            if there.is_none() && back.is_none() { continue }
+            let pick = if forward <= backward {
+                MeshCollapse { from: a, to: b, cost: forward }
+            } else {
+                MeshCollapse { from: b, to: a, cost: backward }
+            }
+            if pick.cost <= most { choices.push(pick) }
+        }
+    }
+    if choices.is_empty() { return false }
+    choices.sort_by { a, b =>
+        if a.cost < b.cost {
+            Ordering.Less
+        } else if a.cost > b.cost {
+            Ordering.Greater
+        } else if a.from == b.from {
+            a.to.cmp(b.to)
+        } else {
+            a.from.cmp(b.from)
+        }
+    }
+    let wanted = r.indices.len() / 3 - options.triangles
+    let gone: u64 = 0
+    let touched: Vec<bool> = Vec.filled(r.points.len(), false)
+    let moved: Vec<u32> = [i.to_u32() for i in 0..r.points.len()]
+    let remap: Vec<u32> = [i.to_u32() for i in 0..r.wedges.len()]
+    let soft = choices[choices.len() / 2].cost * 1.5 + 1.0e-12
+    for choice in choices {
+        if gone >= wanted { break }
+        if gone > 0 && choice.cost > soft { break }
+        if touched[choice.from] || touched[choice.to] { continue }
+        let removed = r.edge_uses(choice.from, choice.to) + r.edge_uses(choice.to, choice.from)
+        if r.shared_neighbours(choice.from, choice.to) > removed { continue }
+        if r.flips(choice, moved) { continue }
+        for f in r.starts[choice.from]..r.starts[choice.from.to_u64() + 1] {
+            let t = r.fans[f].to_u64() * 3
+            for k in 0..3u64 {
+                let wedge = r.indices[t + k]
+                if r.wedges[wedge].place != choice.from || remap[wedge] != wedge { continue }
+                remap[wedge] = r.wedge_for(wedge, choice.to).0
+            }
+        }
+        touched[choice.from] = true
+        touched[choice.to] = true
+        moved[choice.from] = choice.to
+        r.quadrics[choice.to] = r.quadrics[choice.to].plus(r.quadrics[choice.from])
+        if choice.cost > r.worst { r.worst = choice.cost }
+        gone += removed.to_u64()
+    }
+    if gone == 0 { return false }
+    for i in mut r.indices { i = remap[i] }
+    r.drop_flat()
+    true
+}
+
+priv fn MeshReducer.flips(r: MeshReducer, choice: MeshCollapse, moved: Vec<u32>) -> bool {
+    for f in r.starts[choice.from]..r.starts[choice.from.to_u64() + 1] {
+        let t = r.fans[f]
+        let before: [bitey.Vec3; 3] = [bitey.Vec3 {}; 3]
+        let after: [bitey.Vec3; 3] = [bitey.Vec3 {}; 3]
+        let dies = false
+        for k in 0..3u64 {
+            let place = r.corner(t, k)
+            if place == choice.to || moved[place] == choice.to { dies = true }
+            before[k] = r.points[moved[place]]
+            after[k] = r.points[if place == choice.from { choice.to } else { moved[place] }]
+        }
+        if dies { continue }
+        let old = before[1].sub(before[0]).cross(before[2].sub(before[0]))
+        let new = after[1].sub(after[0]).cross(after[2].sub(after[0]))
+        if new.dot(old) <= 0.2 * new.length() * old.length() { return true }
+    }
+    false
+}
+
+pub fn Mesh.simplified(m: Mesh, options: Simplify) -> Simplified {
+    if m.triangle_count() == 0 { return Simplified {} }
+    if m.shape != .Triangles { return Simplified { indices: m.indices.clone() } }
+    let s = Simplifier.new(m)
+    s.run(m, m.indices, [], options)
+}
+
+pub fn Mesh.reduced(m: Mesh, options: Simplify) -> Mesh {
+    let found = m.simplified(options)
+    let next = Mesh { indices: move found.indices }
+    next.vertices = m.vertices.clone()
+    next.skin = m.skin.clone()
+    next.influences = m.influences
+    next.shape = m.shape
+    next.thickness = m.thickness
+    next.uv2 = m.uv2.clone()
+    next.morphs = m.morphs.clone()
+    next.attributes = m.attributes.clone()
+    next.remove_unused()
+    next.finish()
+    next
+}
+
+pub fn Mesh.remove_unused(mut m: Mesh) {
+    m.clear_detail()
+    let count = m.vertex_count()
+    let place: Vec<u32> = Vec.filled(count, std.u32.MAX)
+    let order: Vec<u32> = []
+    for index in mut m.indices {
+        if place[index] == std.u32.MAX {
+            place[index] = order.len().to_u32()
+            order.push(index)
+        }
+        index = place[index]
+    }
+    mesh_keep_order(mut m, order)
+}
+
+priv fn mesh_keep_order(mut m: Mesh, order: Vec<u32>) {
+    let vertices: Vec<u32> = Vec.with_capacity(order.len() * VERTEX_WORDS)
+    for i in order { for w in 0..VERTEX_WORDS { vertices.push(m.vertices[i.to_u64() * VERTEX_WORDS + w]) } }
+    m.vertices = move vertices
+    if m.skin.len() > 0 {
+        let wide = m.skin_stride()
+        let skin: Vec<u32> = Vec.with_capacity(order.len() * wide)
+        for i in order { for w in 0..wide { skin.push(m.skin[i.to_u64() * wide + w]) } }
+        m.skin = move skin
+    }
+    if m.uv2.len() > 0 {
+        let uv2: Vec<f32> = Vec.with_capacity(order.len() * 2)
+        for i in order {
+            let uv = m.second_uv(i.to_u64())
+            uv2.push(uv.x)
+            uv2.push(uv.y)
+        }
+        m.uv2 = move uv2
+    }
+    for one in mut m.attributes {
+        let width = one.width.to_u64()
+        let values: Vec<f32> = Vec.with_capacity(order.len() * width)
+        for i in order { for w in 0..width { values.push(one.values[i.to_u64() * width + w]) } }
+        one.values = move values
+    }
+    for one in mut m.morphs {
+        if one.positions.len() > 0 { one.positions = [one.positions[i] for i in order] }
+        if one.normals.len() > 0 { one.normals = [one.normals[i] for i in order] }
+        if one.tangents.len() > 0 { one.tangents = [one.tangents[i] for i in order] }
+    }
+}
+
+pub fn Mesh.build_levels(mut m: Mesh, options: Levels) {
+    m.levels.clear()
+    let total = m.triangle_count()
+    if m.shape != .Triangles || total <= options.least || !(options.ratio > 0.0) || options.ratio >= 1.0 { return }
+    let size = m.bounds.half().length() * 2.0
+    let s = Simplifier.new(m)
+    let now = m.indices.clone()
+    let error: f32 = 0.0
+    for _ in 0..std.num.min(options.count, MOST_LEVELS) {
+        let before = now.len() / 3
+        let wanted = std.num.max((before.to_f32() * options.ratio).to_u64(), options.least)
+        if wanted >= before { break }
+        let found = s.run(m, now, [], Simplify { triangles: wanted, error: size * options.error })
+        let after = found.indices.len() / 3
+        if after == 0 || after.to_f32() > before.to_f32() * 0.9 { break }
+        error += found.error
+        now = found.indices.clone()
+        m.levels.push(MeshLevel { indices: move found.indices, error })
+        if error > size * options.error { break }
+    }
+}
+pub const MOST_LEVELS: u32 = 6

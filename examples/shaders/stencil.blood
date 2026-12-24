@@ -1,0 +1,128 @@
+namespace shaders.stencil
+
+@derive(Copy, bitey.gpu.Row) pub struct Rim { pub color: bitey.Color, pub width: f32 }
+
+const MARK: str = """
+#import bitey::core
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32, @builtin(instance_index) entity: u32) -> @builtin(position) vec4f {
+    return view.world_to_clip * vec4f(instance_point(instances[entity], read_vertex(index).position), 1.0);
+}
+
+@fragment
+fn fs() -> @location(0) vec4f {
+    return vec4f(0.0);
+}
+"""
+
+const RIM: str = """
+#import bitey::core
+
+struct RimRow {
+    color: vec4f,
+    width: f32,
+}
+
+@group(1) @binding(0) var<uniform> rim: RimRow;
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32, @builtin(instance_index) entity: u32) -> @builtin(position) vec4f {
+    let row = instances[entity];
+    let vertex = read_vertex(index);
+    var out = view.world_to_clip * vec4f(instance_point(row, vertex.position), 1.0);
+    let way = (view.world_to_clip * vec4f(instance_normal(row, vertex.normal), 0.0)).xy * view.size;
+    out = vec4f(out.xy + normalize(way + vec2f(0.00001)) * rim.width * 2.0 * out.w / view.size, out.zw);
+    return out;
+}
+
+@fragment
+fn fs() -> @location(0) vec4f {
+    return rim.color;
+}
+"""
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub rim_pass: bitey.render.PassOf<Rim>
+    pub mark_pass: bitey.render.PassId
+    pub chosen: Vec<u64> = []
+    pub width: f32 = 5.0
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(20.0, 1))
+        let _ = w.spawn_mesh(
+            ground,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x59636E), roughness: 0.6 }),
+            bitey.Transform {},
+        )
+        let shapes = [
+            s.assets.meshes.add(bitey.content.Mesh.torus(0.6, 0.25, 32, 64))
+            s.assets.meshes.add(bitey.content.Mesh.capsule(0.4, 0.9, 16, 32))
+            s.assets.meshes.add(bitey.content.Mesh.sphere(0.7, 32, 64))
+        ]
+        let colors: [u32; 3] = [0xEF476F, 0x118AB2, 0x8D99AE]
+        for k in 0..9u64 {
+            let paint = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(colors[(k / 2) % 3]), roughness: 0.6 })
+            let at = bitey.Transform.new((k % 5).to_f32() * 1.7 - 3.4 + (k / 5).to_f32() * 0.8, 0.95, (k / 5).to_f32() * 2.0 - 1.6)
+            let i = w.spawn_mesh(shapes[k % 3], paint, at)
+            if k % 2 == 0 { w.chosen.push(i) }
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let turn = bitey.Quat.from_euler_yxz(w.engine.time.elapsed.to_f32(), 0.5, 0.0)
+        for i in w.chosen {
+            w.engine.transforms.edit(i) { mut t => t.rotation = turn }
+        }
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        w.mark_pass = r.add_pass(bitey.render.GamePass {
+            shader: MARK
+            blend: .Add
+            depth: .Some(bitey.gpu.DepthDesc { write: false, compare: .Always, stencil: .Some(bitey.gpu.Stencil { passes: .Replace }) })
+            record: marked
+            ..bitey.render.GamePass.new("mark", .Hdr, .Draw)
+        })
+        w.rim_pass = r.add_pass_of<Rim>(bitey.render.GamePass {
+            shader: RIM
+            binds: [.Row]
+            blend: .Alpha
+            depth: .Some(bitey.gpu.DepthDesc { write: false, compare: .Always, stencil: .Some(bitey.gpu.Stencil { compare: .NotEqual }) })
+            record: marked
+            ..bitey.render.GamePass.new("rim", .Hdr, .Draw)
+        })
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        for pass in [w.mark_pass, w.rim_pass.id] {
+            let numbers: Vec<u32> = []
+            for i in w.chosen {
+                if w.scene.meshes.get(i) is .Some(shown) {
+                    numbers.push(i.to_u32())
+                    numbers.push(shown.mesh.index)
+                }
+            }
+            r.set_pass_data(pass, bitey.render.PassData { numbers })
+        }
+        r.set_pass_row(w.rim_pass, Rim { color: bitey.Color.linear(1.0, 0.62, 0.08), width: w.width })
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.panel("Outline") { s => s.dial("Pixels", mut w.width, 1.0, 16.0) }
+        s.note("One pass marks the chosen shapes in a stencil, the next draws them wider where there is no mark")
+    }
+}
+
+fn marked(data: bitey.render.PassData, core: bitey.render.Core, turn: bitey.render.Turn, mut out: Vec<bitey.gpu.Command>) {
+    for k in 0..data.numbers.len() / 2 { core.draw_mesh(data.numbers[k * 2 + 1], 1, data.numbers[k * 2], mut out) }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 3.4, z: 7.5 }, target: bitey.Vec3 { y: 0.8 } }
+            ..show.solid("Outlines with a stencil")
+        },
+    )
+}

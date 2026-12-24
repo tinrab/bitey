@@ -1,0 +1,374 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub enum Shape {
+    Line { from: u32, to: u32, width: f32 }
+    Area { from: u32, to: u32, base: f32 }
+    Hues { mode: u32, hue: f32 }
+    Icon { code: u32, size: f32 }
+}
+
+@derive(Copy, std.Eq, std.Show) pub enum Hues { Strip, Checks, Plane(ColorPlane) }
+priv const UI_WHOLE_UV: bitey.Rect = bitey.Rect { max: bitey.Vec2 { x: 1.0, y: 1.0 } }
+
+
+priv fn ui_shape_node(mut u: Ui, n: Node, shape: Shape) {
+    u.tree.shapes.push(shape)
+    let index = u.tree.shapes.len().to_u32()
+    ui_leaf(mut u, Node { shape: index, ..n })
+}
+
+priv fn ui_points(mut u: Ui, points: [bitey.Vec2]) -> Option<(u32, u32, bitey.Rect)> {
+    let low = bitey.Vec2 { x: std.f32.INFINITY, y: std.f32.INFINITY }
+    let high = bitey.Vec2 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY }
+    for p in points {
+        if !p.x.is_finite() || !p.y.is_finite() { continue }
+        low = bitey.Vec2 { x: std.f32.min(low.x, p.x), y: std.f32.min(low.y, p.y) }
+        high = bitey.Vec2 { x: std.f32.max(high.x, p.x), y: std.f32.max(high.y, p.y) }
+    }
+    if !(low.x <= high.x) || points.len() < 2 { return .None }
+    let from = u.tree.points.len().to_u32()
+    for p in points { u.tree.points.push(bitey.Vec2 { x: p.x - low.x, y: p.y - low.y }) }
+    .Some((from, u.tree.points.len().to_u32(), bitey.Rect { min: low, max: high }))
+}
+
+priv fn floating(at: bitey.Rect) -> Node {
+    let w = at.width()
+    let h = at.height()
+    Node { flags: FLOAT, x: at.min.x, y: at.min.y, w, h, wl: .Fixed(w), hl: .Fixed(h) }
+}
+
+priv fn ui_turn_points(mut u: Ui, from: u32, to: u32, wide: f32) {
+    if !u.mirrored { return }
+    for i in from..to { u.tree.points[i] = bitey.Vec2 { x: wide - u.tree.points[i].x, y: u.tree.points[i].y } }
+    let a = from.to_u64()
+    let b = to.to_u64()
+    while a + 1 < b {
+        b -= 1
+        u.tree.points.swap(a, b)
+        a += 1
+    }
+}
+
+pub fn Ui.curve_at(mut u: Ui, points: [bitey.Vec2], width: f32, color: u32) {
+    let .Some(p) = ui_points(mut u, points) else { return }
+    let half = width * 0.5 + 1.0
+    let at = bitey.Rect {
+        min: bitey.Vec2 { x: p.2.min.x - half, y: p.2.min.y - half }
+        max: bitey.Vec2 { x: p.2.max.x + half, y: p.2.max.y + half }
+    }
+    for i in p.0..p.1 { u.tree.points[i] = bitey.Vec2 { x: u.tree.points[i].x + half, y: u.tree.points[i].y + half } }
+    ui_turn_points(mut u, p.0, p.1, at.width())
+    ui_shape_node(mut u, Node { color, ..floating(at) }, .Line { from: p.0, to: p.1, width })
+}
+
+pub fn Ui.area_at(mut u: Ui, points: [bitey.Vec2], base: f32, color: u32) {
+    let .Some(p) = ui_points(mut u, points) else { return }
+    let top = std.f32.min(p.2.min.y, base) - 1.0
+    let move_by = p.2.min.y - top
+    for i in p.0..p.1 { u.tree.points[i] = bitey.Vec2 { x: u.tree.points[i].x, y: u.tree.points[i].y + move_by } }
+    let at = bitey.Rect {
+        min: bitey.Vec2 { x: p.2.min.x, y: top }
+        max: bitey.Vec2 { x: p.2.max.x, y: std.f32.max(p.2.max.y, base) + 1.0 }
+    }
+    ui_turn_points(mut u, p.0, p.1, at.width())
+    ui_shape_node(mut u, Node { color, ..floating(at) }, .Area { from: p.0, to: p.1, base: base - top })
+}
+
+pub fn Ui.hues(mut u: Ui, w: Len, h: Len, kind: Hues, hue: f32, look: Look) {
+    let mode: u32 = match kind { .Strip => 1, .Checks => 3, .Plane(p) => plane_code(p) }
+    ui_shape_node(mut u, Node { wl: w, hl: h, w: len_fits(w, 0.0), h: len_fits(h, 0.0), look: look.rest }, .Hues { mode, hue })
+}
+
+pub fn Ui.mark(mut u: Ui, mark: Mark, size: f32, look: Look) {
+    let code = mark_code(mark_faced(mark, u.mirrored))
+    ui_shape_node(mut u, Node { wl: .Fixed(size), hl: .Fixed(size), w: size, h: size, look: look.rest }, .Icon { code, size })
+}
+
+pub fn Ui.mark_at(mut u: Ui, at: bitey.Vec2, mark: Mark, size: f32, look: Look) {
+    let code = mark_code(mark_faced(mark, u.mirrored))
+    ui_shape_node(
+        mut u,
+        Node { look: look.rest, ..floating(bitey.Rect.sized(bitey.Vec2.new(at.x, at.y), bitey.Vec2.new(size, size))) },
+        .Icon { code, size },
+    )
+}
+
+pub fn Ui.show_pointer(mut u: Ui, at: bitey.Vec2) {
+    let size: f32 = 18.0
+    let look = u.plain
+    let _ = ui_layer(mut u, 0x504F_494E_5445_52, .Screen, .Stack, Box.full(), SEE_THROUGH)
+    let place = floating(bitey.Rect.sized(bitey.Vec2.new(at.x, at.y), bitey.Vec2.new(size, size)))
+    ui_shape_node(mut u, Node { look, color: 0xFF14_1210, ..place }, .Icon { code: MARK_POINTER_EDGE, size })
+    ui_shape_node(mut u, Node { look, color: 0xFFFF_FFFF, ..place }, .Icon { code: mark_code(.Pointer), size })
+    u.end()
+}
+
+pub fn Ui.fade(mut u: Ui, alpha: f32) {
+    if u.work.open.len() == 0 { return }
+    let i = u.work.open[u.work.open.len() - 1].node
+    u.tree.nodes[i].fade *= std.f32.clamp(alpha, 0.0, 1.0)
+}
+
+pub fn Ui.shadows(mut u: Ui, move list: Vec<bitey.render.Shadow>) -> u32 {
+    for i in 0..u.looks.shadows.len() { if u.looks.shadows[i] == list { return (i + 1).to_u32() } }
+    u.looks.shadows.push(move list)
+    u.looks.shadows.len().to_u32()
+}
+
+pub fn Ui.shadows_now(mut u: Ui, move list: Vec<bitey.render.Shadow>) -> u32 {
+    u.tree.shadows.push(move list)
+    u.tree.shadows.len().to_u32() | LOOK_NOW
+}
+
+priv fn ui_shadow_index(u: Ui, id: u32) -> u32 { if id & LOOK_NOW != 0 { (id & 0x7FFF_FFFF) + u.looks.shadows.len().to_u32() } else { id } }
+
+priv fn ui_walk_faded(mut u: Ui, mut overlay: bitey.render.Overlay, i: u64, layer: u32) {
+    let alpha = u.tree.nodes[i].fade
+    let end = u.tree.nodes[i].end.to_u64()
+    u.tree.nodes[i].fade = 1.0
+    let at = overlay.groups.len()
+    let first = overlay.quads.len()
+    overlay.groups.push(bitey.render.QuadGroup { first: first.to_u32(), alpha })
+    ui_walk(mut u, mut overlay, i, end, layer)
+    if alpha <= 0.0 || overlay.quads.len() == first {
+        overlay.quads.truncate(first)
+        overlay.groups.truncate(at)
+    } else {
+        overlay.groups[at].count = (overlay.quads.len() - first).to_u32()
+    }
+}
+
+priv fn ui_scale_looks(u: Ui, mut overlay: bitey.render.Overlay) {
+    let s = u.scale
+    for look in mut overlay.looks {
+        let l = look.scaled(s)
+        l.shadows = ui_shadow_index(u, l.shadows)
+        look = l
+    }
+    for list in mut overlay.shadows { for one in mut list { one = one.scaled(s) } }
+}
+
+priv fn ui_bound_groups(u: Ui, mut overlay: bitey.render.Overlay) {
+    for g in 0..overlay.groups.len() {
+        let low = bitey.Vec2 { x: std.f32.INFINITY, y: std.f32.INFINITY }
+        let high = bitey.Vec2 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY }
+        let first = overlay.groups[g].first.to_u64()
+        for i in first..first + overlay.groups[g].count.to_u64() {
+            let r = ui_quad_bounds(u, overlay, i)
+            if !(r.min.x < r.max.x && r.min.y < r.max.y) { continue }
+            low = bitey.Vec2 { x: std.f32.min(low.x, r.min.x), y: std.f32.min(low.y, r.min.y) }
+            high = bitey.Vec2 { x: std.f32.max(high.x, r.max.x), y: std.f32.max(high.y, r.max.y) }
+        }
+        let most = bitey.Vec2 { x: u.size.x * u.scale + 1.0, y: u.size.y * u.scale + 1.0 }
+        overlay.groups[g].at = if low.x < high.x {
+            bitey.Rect {
+                min: bitey.Vec2 { x: std.f32.max(low.x.floor(), 0.0), y: std.f32.max(low.y.floor(), 0.0) }
+                max: bitey.Vec2 { x: std.f32.min(high.x.ceil(), most.x), y: std.f32.min(high.y.ceil(), most.y) }
+            }
+        } else {
+            bitey.Rect {}
+        }
+    }
+}
+
+priv fn ui_quad_bounds(u: Ui, overlay: bitey.render.Overlay, i: u64) -> bitey.Rect {
+    let q = overlay.quads[i]
+    let far: f32 = if q.kind != .Glyph && q.look != 0 { overlay.looks[q.look].reach(overlay.shadows) } else { 1.0 }
+    let r = bitey.Rect {
+        min: bitey.Vec2 { x: q.x - far, y: q.y - far }
+        max: bitey.Vec2 { x: q.x + q.width + far, y: q.y + q.height + far }
+    }
+    if q.clip.to_u64() < overlay.clips.len() { r = rect_both(r, overlay.clips[q.clip]) }
+    if q.place == 0 { return r }
+    let p = u.work.places[q.place - 1]
+    bitey.Affine2 { at: bitey.Vec2 { x: p.at.x * u.scale, y: p.at.y * u.scale }, ..p }.bounds(r)
+}
+
+priv fn corners_out(c: bitey.render.Corners, by: f32) -> bitey.render.Corners {
+    bitey.render.Corners {
+        top_left: c.top_left + by
+        top_right: c.top_right + by
+        bottom_right: c.bottom_right + by
+        bottom_left: c.bottom_left + by
+    }
+}
+
+priv fn ui_ring(mut u: Ui, mut overlay: bitey.render.Overlay, at: bitey.Rect, n: Node) {
+    let wide = at.grown(2.0)
+    let clip = u.work.clips[n.clip]
+    if clip.min.x > wide.min.x && clip.min.x <= at.min.x { wide.min.x = clip.min.x }
+    if clip.min.y > wide.min.y && clip.min.y <= at.min.y { wide.min.y = clip.min.y }
+    if clip.max.x < wide.max.x && clip.max.x >= at.max.x { wide.max.x = clip.max.x }
+    if clip.max.y < wide.max.y && clip.max.y >= at.max.y { wide.max.y = clip.max.y }
+    let ring = u.look_of(u.ring_look)
+    let own = look_at(u, n.look)
+    let whole = bitey.render.Corners.all(u.theme.radius)
+    let (c, d) = if n.look != 0 { own.shaped(at.size()) } else { (whole, whole) }
+    ring.corners = .Some(corners_out(c, 2.0))
+    ring.down = .Some(corners_out(d, 2.0))
+    let look = (overlay.looks.len() - u.looks.list.len()).to_u32() | LOOK_NOW
+    overlay.looks.push(ring)
+    ui_paint_box(u, mut overlay, wide, look, 0xFFFF_FFFF, n.clip, 1.0)
+}
+
+priv fn way_of(x: f32, y: f32) -> u32 {
+    let turn = y.atan2(x) / std.f32.TAU
+    ((turn - turn.floor()) * 65535.0 + 0.5).to_u32() & 0xFFFF
+}
+
+priv fn joint_way(a: bitey.Vec2, b: bitey.Vec2, c: bitey.Vec2) -> Option<u32> {
+    let p = bitey.Vec2 { x: b.x - a.x, y: b.y - a.y }
+    let q = bitey.Vec2 { x: c.x - b.x, y: c.y - b.y }
+    let lp = std.f32.max((p.x * p.x + p.y * p.y).sqrt(), 0.00001)
+    let lq = std.f32.max((q.x * q.x + q.y * q.y).sqrt(), 0.00001)
+    let x = p.x / lp + q.x / lq
+    let y = p.y / lp + q.y / lq
+    if x * x + y * y < 0.0004 { .None } else { .Some(way_of(x, y)) }
+}
+
+priv fn ui_paint_shape(mut u: Ui, mut overlay: bitey.render.Overlay, n: Node) {
+    let s = u.scale
+    let place = ui_place_of(u, n.clip)
+    let color = packed_fade(n.color, n.alpha)
+    let clip = ui_snapped(u, u.work.clips[n.clip])
+    match u.tree.shapes[n.shape - 1] {
+        .Line { from, to, width } => {
+            let half = std.f32.max(width * s * 0.5, 0.25)
+            let all: Vec<bitey.Vec2> = []
+            for i in from..=to {
+                let p = if i < to { u.tree.points[i] } else { bitey.Vec2 { x: std.f32.NAN } }
+                if p.x.is_finite() && p.y.is_finite() {
+                    let at = bitey.Vec2 { x: (n.x + p.x) * s, y: (n.y + p.y) * s }
+                    if all.len() == 0 || (all[all.len() - 1].x - at.x).abs() + (all[all.len() - 1].y - at.y).abs() > 0.01 { all.push(at) }
+                    continue
+                }
+                paint_curve(all, half, color, n.clip, place, clip, mut overlay)
+                all.clear()
+            }
+        }
+        .Area { from, to, base } => {
+            let zero = (n.y + base) * s
+            for i in from + 1..to {
+                let a = u.tree.points[i - 1]
+                let b = u.tree.points[i]
+                if !a.x.is_finite() || !b.x.is_finite() || !a.y.is_finite() || !b.y.is_finite() || b.x <= a.x { continue }
+                let x0 = (n.x + a.x) * s
+                let x1 = (n.x + b.x) * s
+                if place == 0 && (x1 < clip.min.x || x0 > clip.max.x) { continue }
+                let y0 = (n.y + a.y) * s
+                let y1 = (n.y + b.y) * s
+                let top = std.f32.min(std.f32.min(y0, y1), zero)
+                let low = std.f32.max(std.f32.max(y0, y1), zero)
+                overlay.quads.push(
+                    bitey.render.Quad {
+                        x: x0
+                        y: top
+                        width: x1 - x0
+                        height: std.f32.max(low - top, 0.01)
+                        uv: bitey.Rect { min: bitey.Vec2 { x: x0, y: y0 }, max: bitey.Vec2 { x: x1, y: y1 } }
+                        color
+                        kind: .AreaPiece
+                        clip: n.clip
+                        place
+                        image: (zero - y0).to_bits()
+                    },
+                )
+            }
+        }
+        .Hues { mode, hue } => {
+            let r = ui_snapped(u, node_rect(n))
+            let look = ui_drawn_look(u, mut overlay, n.look, n.alpha)
+            overlay.quads.push(
+                bitey.render.Quad {
+                    x: r.min.x
+                    y: r.min.y
+                    width: r.width()
+                    height: r.height()
+                    uv: UI_WHOLE_UV
+                    color
+                    look
+                    kind: .Hues
+                    clip: n.clip
+                    place
+                    image: hue.to_bits()
+                    row: mode
+                },
+            )
+        }
+        .Icon { code, size } => {
+            let slot = mark_slot(mut u.fonts, code, size * s)
+            if slot.width == 0 || slot.height == 0 { return }
+            let ink = packed_times(look_at(u, n.look).fill, color)
+            if ink >> 24 == 0 { return }
+            let k = 1.0 / bitey.text.GLYPH_ATLAS.to_f32()
+            let uv = bitey.Rect {
+                min: bitey.Vec2 { x: slot.x.to_f32() * k, y: slot.y.to_f32() * k }
+                max: bitey.Vec2 { x: (slot.x + slot.width).to_f32() * k, y: (slot.y + slot.height).to_f32() * k }
+            }
+            overlay.quads.push(
+                bitey.render.Quad {
+                    x: (n.x * s).round() + slot.left.to_f32()
+                    y: (n.y * s).round() + slot.top.to_f32()
+                    width: slot.width.to_f32()
+                    height: slot.height.to_f32()
+                    uv
+                    color: ink
+                    kind: .Glyph
+                    clip: n.clip
+                    place
+                },
+            )
+        }
+    }
+}
+
+priv fn packed_times(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for i in 0..4u32 { out |= (((a >> (i * 8)) & 255) * ((b >> (i * 8)) & 255) + 127) / 255 << (i * 8) }
+    out
+}
+
+priv fn paint_curve(
+    all: [bitey.Vec2],
+    half: f32,
+    color: u32,
+    clip_index: u32,
+    place: u32,
+    clip: bitey.Rect,
+    mut overlay: bitey.render.Overlay,
+) {
+    let edge = half + 1.0
+    for i in 1..all.len() {
+        let a = all[i - 1]
+        let b = all[i]
+        let low = bitey.Vec2 { x: std.f32.min(a.x, b.x) - edge, y: std.f32.min(a.y, b.y) - edge }
+        let high = bitey.Vec2 { x: std.f32.max(a.x, b.x) + edge, y: std.f32.max(a.y, b.y) + edge }
+        if place == 0 && (high.x < clip.min.x || low.x > clip.max.x || high.y < clip.min.y || low.y > clip.max.y) { continue }
+        let cuts: u32 = 0
+        let flags: u32 = 0
+        if i > 1 && joint_way(all[i - 2], a, b) is .Some(way) {
+            cuts |= way
+            flags |= 1
+        }
+        if i + 1 < all.len() && joint_way(a, b, all[i + 1]) is .Some(way) {
+            cuts |= way << 16
+            flags |= 2
+        }
+        overlay.quads.push(
+            bitey.render.Quad {
+                x: low.x
+                y: low.y
+                width: high.x - low.x
+                height: high.y - low.y
+                uv: bitey.Rect { min: a, max: b }
+                color
+                kind: .LinePiece
+                clip: clip_index
+                place
+                image: half.to_bits()
+                paint: flags
+                row: cuts
+            },
+        )
+    }
+}

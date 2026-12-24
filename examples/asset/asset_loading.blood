@@ -1,0 +1,85 @@
+namespace asset.asset_loading
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub grounds: Vec<str> = []
+    pub tree: bitey.Handle<bitey.content.Model>
+    pub planted: bool = false
+}
+
+fn ground(light: u32, dark: u32) -> Vec<u8> {
+    let random = bitey.Random.seeded(9)
+    let out: Vec<u8> = []
+    for _ in 0..4096 {
+        let word = bitey.Color.hex(light).lerp(bitey.Color.hex(dark), random.f32()).packed()
+        for k in 0..4u32 { out.push((word >> (k * 8) & 255).to_u8()) }
+    }
+    out
+}
+
+fn write_files(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/grounds")?
+    std.sys.Fs.write("$folder/grounds/grass.png", bitey.content.encode_png(64, 64, ground(0x7FAE5C, 0x5E8F45)))?
+    std.sys.Fs.write("$folder/grounds/sand.png", bitey.content.encode_png(64, 64, ground(0xE2CF9F, 0xC9B27C)))?
+    std.sys.Fs.write("$folder/grounds/snow.png", bitey.content.encode_png(64, 64, ground(0xFFFFFF, 0xDCE6EE)))?
+    let trunk = bitey.content.Mesh.cylinder(0.16, 0.8, 12).transformed(bitey.Affine3.from_transform(bitey.Transform.new(0.0, 0.4, 0.0)))
+    let crown = bitey.content.Mesh.cone(0.8, 1.9, 20).transformed(bitey.Affine3.from_transform(bitey.Transform.new(0.0, 1.7, 0.0)))
+    trunk.finish()
+    crown.finish()
+    asset.write_model(
+        folder,
+        "tree",
+        [
+            asset.Piece { name: "trunk", mesh: trunk, color: bitey.Color.hex(0x6B4A2F) },
+            asset.Piece { name: "crown", mesh: crown, color: bitey.Color.hex(0x2F6B3C) },
+        ],
+    )?
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.tree = s.assets.load_model("tree.gltf")
+        let floor = s.assets.meshes.add(bitey.content.Mesh.plane(4.0, 1))
+        for k in 0..w.grounds.len() {
+            let color_image = s.assets.load_image(w.grounds[k])
+            let ground = s.assets.materials.add(bitey.content.Material { color_image, roughness: 0.95 })
+            let _ = w.spawn_mesh(floor, ground, bitey.Transform.new(k.to_f32() * 4.4 - 4.4, 0.0, 0.0))
+        }
+        let crown = s.assets.load_mesh("tree.gltf#mesh/1")
+        let gold = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xE6B25A), metallic: 1.0, roughness: 0.3 })
+        let _ = w.spawn_mesh(crown, gold, bitey.Transform.new(4.4, 0.0, 0.0))
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.planted || !s.assets.models.ready(w.tree) { return }
+        w.planted = true
+        for k in 0..8 {
+            let at = bitey.Transform.new(
+                (k / 4).to_f32() * 4.4 - 4.4 + (k % 2).to_f32() * 1.9 - 0.95,
+                0.0,
+                (k / 2 % 2).to_f32() * 1.9 - 0.95,
+            )
+            let _ = bitey.render.spawn_model(mut w.engine, mut w.scene, s.assets, w.tree, at)
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let p = s.assets.progress()
+        s.note("${p.ready} assets ready, ${p.loading} loading, ${p.failed} failed")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    try {
+        std.r#test.with_temp_dir("loading") { folder =>
+            write_files(folder)?
+            let grounds = bitey.content.World.new(folder).files("grounds", ".png")?
+            let options = show.Options {
+                assets: folder
+                view: .Solid { eye: bitey.Vec3 { x: 0.0, y: 6.5, z: 10.0 }, target: bitey.Vec3 { x: 0.0, y: 0.6, z: 0.0 } }
+                help: "Eight trees from one model, a mesh out of the same file in gold, and every image of a folder"
+                ..show.solid("Load files")
+            }
+            show.play(World { grounds: move grounds, ..World.default() }, options)
+        }?
+    } catch { e => asset.failed(e) }
+}

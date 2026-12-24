@@ -1,0 +1,221 @@
+namespace bitey.render
+
+const MODEL_GROUP: u64 = 1
+priv const FAINT_CANDELA: f32 = 0.02
+
+@derive(Default) pub enum SpawnClip { @std.Default(default) None, First, Named { name: str } }
+@derive(Default) pub struct SpawnOptions {
+    pub lights: bool = true
+    pub cameras: bool = true
+    pub active: bool = false
+    pub shadows: bool = false
+    pub play: SpawnClip = .None
+}
+
+pub fn spawn_model(
+    mut engine: bitey.engine.World,
+    mut scene: World,
+    assets: bitey.content.World,
+    model: bitey.Handle<bitey.content.Model>,
+    transform: bitey.Transform,
+    options: SpawnOptions = SpawnOptions {},
+) -> Option<u64> {
+    let .Some(source) = assets.models.get(model) else { return .None }
+    let root = spawn_node(mut engine, transform)
+    let rows: Vec<u64> = []
+    for node in source.nodes {
+        let i = spawn_node(mut engine, node.transform)
+        if node.name.len() > 0 { engine.names.insert(i, bitey.Name { text: node.name.clone() }) }
+        rows.push(i)
+    }
+    let active = options.active
+    for k in 0..source.nodes.len() {
+        let above = root
+        if source.nodes[k].parent is .Some(p) { if p.to_u64() < rows.len() && p.to_u64() != k { above = rows[p] } }
+        if !engine.children.try_attach(rows[k], above) { engine.children.attach(rows[k], root) }
+        if !source.nodes[k].visible { scene.visibility.insert(rows[k], Visibility { shown: .Never }) }
+        spawn_parts(mut engine, mut scene, source.nodes[k], rows[k])
+        if options.lights && source.nodes[k].light is .Some(light) {
+            scene.lights.insert(rows[k], Light { shadows: options.shadows, ..light_of(light) })
+        }
+        if options.cameras && source.nodes[k].camera is .Some(camera) {
+            scene.cameras.insert(rows[k], Camera { active, ..camera_of(camera) })
+            active = false
+        }
+    }
+    for h in source.clips {
+        let .Some(clip) = assets.clips.get(h) else { continue }
+        for t in clip.tracks {
+            if !(t.channel is .Field) || t.node.to_u64() >= rows.len() || !t.path.starts_with("visibility") { continue }
+            let i = rows[t.node]
+            if !scene.visibility.has(i) { scene.visibility.insert(i, Visibility {}) }
+        }
+    }
+    rig_model(mut scene, assets, engine, root, model, rows)
+    let clip: Option<bitey.Handle<bitey.content.Clip>> = match options.play {
+        .None => .None
+        .First => if source.clips.len() > 0 { .Some(source.clips[0]) } else { .None }
+        .Named { name } => assets.clip_named(model, name)
+    }
+    if clip is .Some(h) { scene.players.insert(root, Player.of(h)) }
+    .Some(root)
+}
+
+pub fn light_of(from: bitey.content.ModelLight) -> Light {
+    let out = Light { color: from.color, inner: from.inner, outer: from.outer, range: from.range ?? 0.0 }
+    if from.kind is .Directional {
+        out.kind = .Directional
+        out.intensity = from.intensity
+        return out
+    }
+    out.kind = if from.kind is .Spot { .Spot } else { .Point }
+    out.intensity = from.intensity * 12.566371
+    if !(out.range > 0.0) {
+        let most = from.intensity * std.f32.max(from.color.r, std.f32.max(from.color.g, from.color.b))
+        out.range = std.f32.clamp((std.f32.max(most, 0.0) / FAINT_CANDELA).sqrt(), 0.1, 500.0)
+    }
+    out
+}
+
+pub fn camera_of(from: bitey.content.ModelCamera) -> Camera {
+    match from.view {
+        .Perspective { fov_y, near, .. } => Camera { projection: .Perspective { fov_y, near } }
+        .Orthographic { height, near, far, .. } => Camera { projection: .Orthographic { height, near, far } }
+    }
+}
+
+pub fn wear_variant(
+    mut scene: World,
+    engine: bitey.engine.World,
+    assets: bitey.content.World,
+    root: u64,
+    model: bitey.Handle<bitey.content.Model>,
+    name: str,
+) -> bool {
+    let .Some(source) = assets.models.get(model) else { return false }
+    let chosen = source.variants.find_index { v => v == name }
+    if chosen is .None && name.len() > 0 { return false }
+    let worn: Map<u32, bitey.Handle<bitey.content.Material>> = Map.new()
+    for node in source.nodes {
+        for part in node.parts {
+            let material = part.material
+            if chosen is .Some(k) && k < part.variants.len() { material = part.variants[k] }
+            worn.insert(part.mesh.index, material)
+        }
+    }
+    for i in engine.children.descendants_by_level(root) {
+        let on = scene.meshes.on(i)
+        for m in mut on { if worn.lookup(m.mesh.index) is .Some(material) { m.material = material } }
+    }
+    true
+}
+
+priv fn spawn_node(mut engine: bitey.engine.World, transform: bitey.Transform) -> u64 {
+    let i = engine.entities.spawn_in(MODEL_GROUP)
+    engine.transforms.insert(i, transform)
+    engine.globals.insert(i, bitey.GlobalTransform { affine: bitey.Affine3.from_transform(transform) })
+    i
+}
+
+priv fn spawn_parts(mut engine: bitey.engine.World, mut scene: World, node: bitey.content.ModelNode, row: u64) {
+    if node.instances.len() > 0 {
+        for t in node.instances {
+            for part in node.parts {
+                let i = spawn_node(mut engine, t)
+                engine.children.attach(i, row)
+                scene.meshes.insert(i, MeshInstance { mesh: part.mesh, material: part.material })
+            }
+        }
+        return
+    }
+    for k in 0..node.parts.len() {
+        let i = row
+        if k > 0 {
+            i = spawn_node(mut engine, bitey.Transform {})
+            engine.children.attach(i, row)
+        }
+        scene.meshes.insert(i, MeshInstance { mesh: node.parts[k].mesh, material: node.parts[k].material })
+    }
+}
+
+pub fn dress_model(
+    mut engine: bitey.engine.World,
+    mut scene: World,
+    assets: bitey.content.World,
+    root: u64,
+    model: bitey.Handle<bitey.content.Model>,
+) -> bool {
+    let .Some(source) = assets.models.get(model) else { return false }
+    let count = source.nodes.len()
+    let rows: Vec<Option<u64>> = [Option<u64>.None for _ in 0..count]
+    let taken: Set<u64> = Set.new()
+    for _ in 0..count {
+        let found = false
+        for k in 0..count {
+            if rows[k].is_some() { continue }
+            let above: Option<u64> = .Some(root)
+            if source.nodes[k].parent is .Some(p) { if p.to_u64() < count && p.to_u64() != k { above = rows[p] } }
+            let .Some(up) = above else { continue }
+            let (parts, before) = (model_node_kids(source.nodes[k]), taken.len())
+            for i in engine.children.children(up) {
+                if taken.contains(i) || !model_node_fits(engine, i, source.nodes[k], parts) { continue }
+                rows[k] = .Some(i)
+                let _ = taken.insert(i)
+                break
+            }
+            if taken.len() == before { continue }
+            found = true
+            if rows[k] is .Some(i) { dress_parts(mut engine, mut scene, source.nodes[k], i, mut taken) }
+        }
+        if !found { break }
+    }
+    let all: Vec<u64> = []
+    for row in rows { if row is .Some(i) { all.push(i) } }
+    if all.len() != count { return false }
+    rig_model(mut scene, assets, engine, root, model, all)
+    true
+}
+
+
+priv fn model_node_fits(engine: bitey.engine.World, i: u64, node: bitey.content.ModelNode, parts: u64) -> bool {
+    let name = if engine.names.get(i) is .Some(n) { n.text.clone() } else { "" }
+    if name != node.name { return false }
+    if parts == 0 { return true }
+    let free: u64 = 0
+    for kid in engine.children.children(i) { if engine.names.get(kid) is .None { free += 1 } }
+    free >= parts
+}
+
+priv fn model_node_kids(node: bitey.content.ModelNode) -> u64 {
+    let parts = node.parts.len()
+    if node.instances.len() > 0 { return node.instances.len() * parts }
+    if parts > 0 { parts - 1 } else { 0 }
+}
+
+priv fn dress_parts(mut engine: bitey.engine.World, mut scene: World, node: bitey.content.ModelNode, row: u64, mut taken: Set<u64>) {
+    if node.instances.len() > 0 {
+        let free: Vec<u64> = []
+        for kid in engine.children.children(row) { if !taken.contains(kid) && engine.names.get(kid) is .None { free.push(kid) } }
+        for n in 0..std.num.min(free.len(), model_node_kids(node)) {
+            let k = n % node.parts.len()
+            let _ = taken.insert(free[n])
+            scene.meshes.insert(free[n], MeshInstance { mesh: node.parts[k].mesh, material: node.parts[k].material })
+        }
+        return
+    }
+    for k in 0..node.parts.len() {
+        let i = row
+        if k > 0 {
+            let free: Option<u64> = .None
+            for kid in engine.children.children(row) {
+                if free.is_none() && !taken.contains(kid) && engine.names.get(kid) is .None { free = .Some(kid) }
+            }
+            if free is .Some(kid) { i = kid } else {
+                i = spawn_node(mut engine, bitey.Transform {})
+                engine.children.attach(i, row)
+            }
+            let _ = taken.insert(i)
+        }
+        scene.meshes.insert(i, MeshInstance { mesh: node.parts[k].mesh, material: node.parts[k].material })
+    }
+}

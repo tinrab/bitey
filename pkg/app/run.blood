@@ -1,0 +1,181 @@
+namespace bitey.app
+
+@derive(Copy) pub struct Shot {
+    pub size: bitey.UVec2 = bitey.UVec2 { x: 1280, y: 720 }
+    pub frames: u64 = 60
+    pub drawn: u64 = 8
+    pub seconds: f64 = bitey.TICK
+}
+
+pub struct Run {
+    pub way: Way = .Play
+    pub shot: Shot = Shot {}
+    pub path: str = "picture.png"
+    pub frame: u64 = 0
+    pub most: Option<u64> = .None
+    pub surface: bitey.gpu.Surface = bitey.gpu.Surface { format: .Rgba8Srgb }
+    pub problems: Vec<str> = []
+    pub failed: bool = false
+    priv device: u32 = 0
+}
+impl std.Default for Run { fn default() -> Run { Run {} } }
+
+pub fn Run.new(name: str, asked: Asked, shot: Shot) -> Run needs { Screen } {
+    let run = Run { way: asked.way, shot }
+    run.most = if asked.count.is_none() && run.is_stepped() { .Some(shot.frames) } else { asked.count }
+    run.path = match asked.path {
+        .Some(path) => path.clone()
+        .None => Screen.picture_path(name)
+    }
+    run
+}
+
+pub fn Run.is_picture(run: Run) -> bool { run.way is .Picture }
+pub fn Run.is_stepped(run: Run) -> bool { run.way is .Picture | .Headless }
+
+pub fn Run.open(
+    mut run: Run,
+    mut engine: bitey.engine.World,
+) needs { Screen, bitey.Platform, bitey.gpu.Gpu, std.sys.Env } fails { Error } {
+    engine.logs.filter_from("BITEY_LOG")
+    let machine = bitey.Platform.machine()
+    engine.logs.color_from(machine.terminal)
+    engine.logs.debug("bitey", machine.shown())
+    match run.way {
+        .Play => Screen.open(engine.window)?
+        .Headless => {}
+        .Picture => run.fit()
+    }
+}
+
+pub fn Run.renderer(run: Run, mut assets: bitey.content.World) -> bitey.render.Renderer needs { bitey.gpu.Gpu } {
+    let format = if run.is_stepped() { run.surface.format } else { bitey.gpu.Gpu.acquire().format }
+    let r = bitey.render.Renderer.new(format)
+    assets.reads = bitey.render.image_reads(bitey.gpu.Gpu.limits())
+    r
+}
+
+priv fn Run.fit(mut run: Run) needs { bitey.gpu.Gpu } {
+    let device = bitey.gpu.Gpu.limits().device
+    if run.surface.ready && run.device == device { return }
+    run.device = device
+    let (width, height, format) = (run.shot.size.x, run.shot.size.y, run.surface.format)
+    let texture = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "picture"
+            width
+            height
+            format
+            usage: bitey.gpu.TextureUsage { target: true, sampled: true, copied: true }
+        },
+    )
+    run.surface = bitey.gpu.Surface { texture, format, width, height, ready: true }
+}
+
+pub fn Run.begin(mut run: Run) -> bool needs { Screen } {
+    if run.failed || run.frame >= (run.most ?? std.u64.MAX) { return false }
+    if run.frame > 0 { Screen.wait() }
+    run.frame += 1
+    true
+}
+
+pub fn Run.gather(
+    run: Run,
+    mut engine: bitey.engine.World,
+    assets: bitey.content.World,
+) -> Vec<bitey.Event> needs { bitey.Platform, std.sys.Clock } {
+    if run.is_stepped() { return [] }
+    let rest = engine.window.wait
+    if assets.loading() { engine.window.wait = std.num.min(rest, 0.01) }
+    let events = bitey.advance_frame(mut engine)
+    engine.window.wait = rest
+    events
+}
+
+pub fn Run.give(
+    run: Run,
+    mut engine: bitey.engine.World,
+    mut ui: bitey.ui.Ui,
+    move events: Vec<bitey.Event>,
+) -> bool needs { bitey.Platform } {
+    let left = ui.route(move events)
+    if run.is_stepped() { bitey.step_frame(mut engine, run.shot.seconds, left) } else { bitey.receive_events(mut engine, left) }
+    ui.exchange()
+    run.is_stepped() || engine.window.open
+}
+
+pub fn Run.load(run: Run, mut assets: bitey.content.World, mut logs: bitey.Logs) needs { Helpers, std.sys.Fs, std.sys.Stdio } {
+    if run.is_stepped() { assets.load_now() } else { Helpers.load(mut assets) }
+    assets.report(mut logs)
+}
+
+pub fn Run.sound(run: Run, mut mixer: bitey.audio.Mixer, assets: bitey.content.World) needs { Helpers } {
+    if !run.is_stepped() { Helpers.sound(mut mixer, assets) }
+}
+
+pub fn Run.draws(run: Run) -> bool {
+    match run.way {
+        .Play => true
+        .Headless => false
+        .Picture => {
+            let most = run.most ?? std.u64.MAX
+            run.frame >= most || most - run.frame < run.shot.drawn
+        }
+    }
+}
+
+pub fn Run.draw(
+    mut run: Run,
+    mut r: bitey.render.Renderer,
+    mut engine: bitey.engine.World,
+    scene: bitey.render.World,
+    mut assets: bitey.content.World,
+    overlay: bitey.render.Overlay,
+) needs { bitey.gpu.Gpu } {
+    if !run.draws() {
+        r.skip(overlay)
+        return
+    }
+    r.core.pipelines.waits = run.is_picture()
+    if run.is_picture() {
+        run.fit()
+        r.draw_to(run.surface, engine, scene, assets, overlay)
+    } else {
+        r.draw(engine, scene, assets, overlay)
+    }
+    run.hear_problems(mut r, mut engine.logs)
+    let _ = r.release_copies(mut assets)
+    assets.turn()
+}
+
+priv fn Run.hear_problems(mut run: Run, mut r: bitey.render.Renderer, mut logs: bitey.Logs) {
+    for text in r.take_problems() {
+        logs.warn("render", text)
+        if !run.problems.contains(text) { run.problems.push(text.clone()) }
+    }
+}
+
+pub fn Run.hear_errors(mut run: Run, mut logs: bitey.Logs) needs { bitey.gpu.Gpu } {
+    for text in bitey.gpu.Gpu.errors() {
+        if run.problems.contains(text) { continue }
+        logs.error("gpu", text)
+        run.problems.push(text.clone())
+    }
+}
+
+pub fn Run.picture(run: Run) -> bitey.tools.Picture needs { bitey.gpu.Gpu } { bitey.tools.read_picture(run.surface) }
+
+pub fn Run.close(run: Run) -> u8 needs { Screen, bitey.gpu.Gpu, std.sys.Fs, std.sys.Stdio } {
+    let problems = run.problems.clone()
+    for text in bitey.gpu.Gpu.errors() { problems.push(text.clone()) }
+    for text in problems { std.sys.Stdio.eprintln(text) }
+    let saved = true
+    if run.is_picture() && !run.failed {
+        run.picture().save(run.path) catch { e => {
+            std.sys.Stdio.eprintln(e.message())
+            saved = false
+        } }
+    }
+    Screen.close()
+    if problems.is_empty() && saved && !run.failed { 0 } else { 1 }
+}

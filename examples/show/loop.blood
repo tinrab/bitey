@@ -1,0 +1,292 @@
+namespace show
+
+pub struct Loop<W> {
+    pub w: W
+    pub stage: Stage
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub run: bitey.app.Run
+    pub mixed: Vec<f32> = []
+    pub sings: bool = false
+}
+
+@derive(Copy) pub struct Tunes<W> { pub world: Option<W> = .None }
+impl<W: Example> bitey.audio.Maker for Tunes<W> {
+    fn make(mut note: bitey.audio.Note, mut out: [f32]) -> bool { Example.make<W>(mut note, mut out) }
+}
+
+fn camera<W: bitey.render.Staged>(mut w: W, eye: bitey.Vec3, target: bitey.Vec3) -> u64 {
+    bitey.render.Staged.spawn_camera(
+        mut w,
+        bitey.render.Camera {},
+        bitey.Transform.from_translation(eye).looking_at(target, bitey.Vec3.UP),
+    )
+}
+
+fn flat_camera<W: bitey.render.Staged>(mut w: W, height: f32) -> u64 {
+    bitey.render.Staged.spawn_camera(
+        mut w,
+        bitey.render.Camera { projection: .Orthographic { height, near: 0.0, far: 2000.0 } },
+        bitey.Transform.new(0.0, 0.0, 1000.0),
+    )
+}
+
+fn stage_place<W: bitey.render.Staged>(mut w: W, mut s: Stage) {
+    let view = s.options.view
+    match view {
+        .None => {}
+        .Flat { height } => s.eye = flat_camera(mut w, height)
+        .Solid { eye, target } => {
+            s.eye = camera(mut w, eye, target)
+            s.free = bitey.tools.FreeCamera.new(bitey.Transform.from_translation(eye).looking_at(target, bitey.Vec3.UP))
+            s.free.keys.grab = bitey.Key {}
+        }
+    }
+    if s.options.sun { s.sun = show.sunlight(mut w, bitey.Vec3 { x: 5.0, y: 9.0, z: 6.0 }) }
+}
+
+fn stage_open(mut engine: bitey.engine.World, mut scene: bitey.render.World, mut s: Stage) {
+    let options = s.options.clone()
+    engine.window.title = options.title.clone()
+    engine.window.size = options.size
+    engine.window.now.pixels = options.pixels()
+    engine.window.now.scale = options.scale * options.sharp.to_f32()
+    s.assets.root = options.assets.clone()
+    scene.settings.look.ambient = bitey.Color.linear(0.22, 0.24, 0.28)
+    scene.cameras.edit(s.eye) { mut c => c.clear = .Some(options.clear) }
+}
+
+fn ui_end(mut engine: bitey.engine.World, mut scene: bitey.render.World, mut s: Stage) {
+    let notes = std.mem.take(mut s.notes)
+    if notes.len() > 0 {
+        let back = backdrop(mut s.ui)
+        s.ui.pin(
+            bitey.ui.key("show notes"),
+            bitey.Vec2 { x: 0.0, y: 0.0 },
+            bitey.Vec2 { x: 16.0, y: 16.0 },
+            .Col,
+            bitey.ui.Box { gap: 2.0, ..back },
+        ) { u =>
+            for text in notes { u.label(text) }
+        }
+    }
+    let help = s.options.help.clone()
+    if help.len() > 0 {
+        let back = backdrop(mut s.ui)
+        s.ui.pin(bitey.ui.key("show help"), bitey.Vec2 { x: 0.0, y: 1.0 }, bitey.Vec2 { x: 16.0, y: -16.0 }, .Col, back) { u =>
+            let style = u.theme.caption()
+            style.color = u.theme.palette.text
+            u.text(help, style)
+        }
+    }
+    s.ui.toasts()
+    bitey.render.write_texts(mut s.ui.fonts, engine, mut scene)
+    if s.options.pointer && s.off_screen && engine.window.cursor == .Free {
+        let at = engine.input.pointer.scaled(1.0 / s.ui.zoom)
+        s.ui.show_pointer(at)
+    }
+    s.ui.finish(mut s.overlay)
+    s.ui.dress(mut engine.window)
+}
+
+priv fn shot_of(options: Options) -> bitey.app.Shot {
+    bitey.app.Shot { size: options.pixels(), drawn: options.drawn, seconds: options.seconds }
+}
+
+pub fn Loop.new<W: bitey.World + bitey.render.Staged + Example>(
+    move w: W,
+    options: Options,
+) -> Loop<W> needs { bitey.app.Screen, std.sys.Env } {
+    let args = std.os.args()
+    let name = if args.len() > 0 { args[0].clone() } else { "picture" }
+    let asked = bitey.app.Asked.read(1) ?? bitey.app.Asked {}
+    let stage = Stage.default()
+    stage.options = options.clone()
+    stage.beside = options.beside
+    if asked.way is .Picture {
+        stage.beside = false
+        stage.off_screen = true
+        for word in asked.words {
+            if word == "light" {
+                stage.ui.set_theme(bitey.ui.Theme.light())
+                if options.clear == show.screen("").clear { stage.options.clear = bitey.Color.hex(0xE3E6EB) }
+            }
+            if word == "contrast" {
+                stage.ui.set_theme(bitey.ui.Theme.contrast())
+                if options.clear == show.screen("").clear { stage.options.clear = bitey.Color.hex(0x000000) }
+            }
+            if word == "beside" { stage.beside = true }
+            if word == "x2" { stage.options.sharp = 2 }
+            if word.starts_with("script=") { stage.options.script = word[7..].clone().replace(";", "\n") }
+        }
+    }
+    let run = bitey.app.Run.new(name, asked, shot_of(stage.options))
+    let l = Loop<W> {
+        w: move w
+        stage: move stage
+        engine: bitey.engine.World.default()
+        scene: bitey.render.World.default()
+        run: move run
+    }
+    if l.stage.off_screen { l.mixed = Vec.filled(1600, 0.0) }
+    stage_place(mut l.w, mut l.stage)
+    l.lend()
+    stage_open(mut l.engine, mut l.scene, mut l.stage)
+    l.lend()
+    Example.start(mut l.w, mut l.stage)
+    l
+}
+
+fn Loop.lend<W: bitey.World + bitey.render.Staged + Example>(mut l: Loop<W>) {
+    bitey.render.Staged.lend(mut l.w, mut l.engine, mut l.scene)
+}
+
+pub fn Loop.start<W: bitey.World + bitey.render.Staged + Example>(mut l: Loop<W>) -> bitey.render.Renderer needs { bitey.app.Kit } {
+    l.run.shot = shot_of(l.stage.options)
+    l.lend()
+    let problem = try {
+        l.run.open(mut l.engine)?
+        ""
+    } catch { e => e.message() }
+    l.lend()
+    if l.stage.off_screen {
+        try { l.stage.script = bitey.tools.Script.parse(l.stage.options.script)? } catch { e => { problem = e.message() } }
+    }
+    if problem.len() > 0 {
+        std.sys.Stdio.eprintln(problem)
+        l.run.failed = true
+    }
+    let r = l.run.renderer(mut l.stage.assets)
+    Example.ready(mut l.w, mut l.stage, mut r)
+    r
+}
+
+pub fn Loop.next<W: bitey.World + bitey.render.Staged + Example>(mut l: Loop<W>) -> bool needs { bitey.app.Kit } {
+    if l.stage.off_screen && l.run.frame > 0 {
+        bitey.content.mix_sounds<Tunes<W>>(mut l.stage.mixer, l.stage.assets, mut l.mixed)
+        for v in l.mixed { l.stage.loudest = std.num.max(l.stage.loudest, v.abs()) }
+    }
+    if !l.run.begin() { return false }
+    l.lend()
+    let going = l.receive()
+    if going {
+        l.run.load(mut l.stage.assets, mut l.engine.logs)
+        l.turn()
+        l.engine.logs.flush()
+        l.sound()
+    }
+    l.lend()
+    going
+}
+
+fn Loop.sound<W: Example>(mut l: Loop<W>) needs { bitey.app.Helpers, bitey.audio.Speaker, std.sys.Clock } {
+    if l.stage.off_screen || l.sings { return }
+    if l.stage.options.makes {
+        bitey.content.pump_sounds<Tunes<W>>(mut l.stage.mixer, l.stage.assets)
+    } else {
+        l.run.sound(mut l.stage.mixer, l.stage.assets)
+    }
+}
+
+fn Loop.receive<W: bitey.World + bitey.render.Staged + Example>(mut l: Loop<W>) -> bool needs { bitey.Platform, std.sys.Clock } {
+    let events = l.run.gather(mut l.engine, l.stage.assets)
+    if l.stage.off_screen {
+        let frame = l.run.frame - 1
+        l.stage.script.feed(frame, mut events)
+        l.lend()
+        for e in Example.play(mut l.w, mut l.stage, frame) { events.push(e.clone()) }
+        l.lend()
+    }
+    l.hear(events)
+    let going = l.run.give(mut l.engine, mut l.stage.ui, move events)
+    if l.stage.off_screen { return true }
+    going && l.stage.open && !(l.stage.options.escape && l.engine.input.pressed(bitey.Key.ESCAPE))
+}
+
+fn Loop.hear<W: bitey.World + bitey.render.Staged + Example>(mut l: Loop<W>, events: [bitey.Event]) {
+    l.lend()
+    Example.hear(mut l.w, mut l.stage, events)
+    l.lend()
+}
+
+fn Loop.turn<W: bitey.World + bitey.render.Staged + Example>(mut l: Loop<W>) {
+    let still = l.engine.time.paused && l.stage.options.steps
+    while bitey.begin_tick(mut l.engine) {
+        l.lend()
+        Example.tick(mut l.w, mut l.stage)
+        if l.stage.options.steps { bitey.doom(mut l.w) }
+        l.lend()
+        if l.stage.options.steps {
+            bitey.transform.Systems.step(mut l.engine)
+            l.stage.mixer.follow(l.engine.origin)
+            l.lend()
+            bitey.reap(mut l.w)
+            l.lend()
+        }
+    }
+    if l.stage.options.fly && !l.stage.ui.wants_keyboard() {
+        if l.engine.places.has(l.stage.eye) { if l.engine.transforms.get(l.stage.eye) is .Some(t) { l.stage.free.at = t.translation } }
+        l.stage.free.update(l.engine)
+        l.stage.free.show(mut l.engine, l.stage.eye)
+    }
+    l.scene.lines.clear()
+    l.lend()
+    Example.frame(mut l.w, mut l.stage)
+    l.lend()
+    bitey.render.animate(mut l.engine, mut l.scene, l.stage.assets)
+    bitey.render.animate_materials(mut l.scene, mut l.stage.assets)
+    l.lend()
+    Example.posed(mut l.w, mut l.stage)
+    l.lend()
+    bitey.transform.FrameSystems.step(mut l.engine)
+    l.stage.mixer.follow(l.engine.origin)
+    l.stage.ui.begin_frame(l.engine)
+    l.lend()
+    Example.ui(mut l.w, mut l.stage)
+    l.lend()
+    ui_end(mut l.engine, mut l.scene, mut l.stage)
+    l.lend()
+    if still { bitey.bury(mut l.w) }
+    bitey.World.turn_frame(mut l.w)
+    l.lend()
+}
+
+pub fn Loop.draws<W>(l: Loop<W>) -> bool { l.run.draws() }
+
+pub fn Loop.draw<W: bitey.World + bitey.render.Staged + Example>(mut l: Loop<W>, mut r: bitey.render.Renderer) needs { bitey.gpu.Gpu } {
+    if !l.draws() {
+        r.skip(l.stage.overlay)
+        return
+    }
+    r.core.pipelines.waits = l.stage.off_screen
+    if l.stage.warm > 0 && !l.stage.warmed { l.stage.warmed = r.warm_some(l.stage.assets, l.stage.warm) }
+    Example.paint(mut l.w, mut l.stage, mut r)
+    show.prepare_filters(mut l.stage.filters, l.stage.eye, mut r)
+    l.lend()
+    if l.stage.bake is .Some(options) {
+        l.stage.bake = .None
+        let baked = try bitey.render.bake(mut r, l.engine, mut l.scene, mut l.stage.assets, options)
+        if baked is .Err(e) {
+            l.engine.logs.warn("render", e.message())
+            l.run.problems.push(e.message())
+        }
+        if baked is .Ok(book) {
+            let lost = book.lost()
+            if lost > 0 { l.run.problems.push("the gpu gave back no light for $lost pictures") }
+        }
+    }
+    l.run.draw(mut r, mut l.engine, l.scene, mut l.stage.assets, l.stage.overlay)
+    l.lend()
+    for k in 0..l.stage.shown.len() { l.stage.slots[k] = r.picture(l.stage.shown[k]) }
+}
+
+pub fn Loop.finish<W>(l: Loop<W>) -> u8 needs { bitey.app.Screen, bitey.gpu.Gpu, std.sys.Fs, std.sys.Stdio } { l.run.close() }
+
+pub fn Loop.listen<W>(mut l: Loop<W>, frames: u64) {
+    l.stage.off_screen = true
+    l.run.way = .Headless
+    l.run.most = .Some(frames)
+    l.mixed = Vec.filled(1600, 0.0)
+}
+
+pub fn Loop.picture<W>(l: Loop<W>) -> bitey.tools.Picture needs { bitey.gpu.Gpu } { l.run.picture() }

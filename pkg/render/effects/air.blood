@@ -1,0 +1,353 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct SkyPaint {
+    pub top: bitey.Color = bitey.Color { r: 0.05, g: 0.16, b: 0.45 }
+    pub horizon: bitey.Color = bitey.Color { r: 0.55, g: 0.7, b: 0.85 }
+    pub bottom: bitey.Color = bitey.Color { r: 0.12, g: 0.11, b: 0.1 }
+    pub glow: bitey.Color = bitey.Color { r: 0.0, g: 0.0, b: 0.0 }
+    pub glow_sharpness: f32 = 24.0
+    pub bend: f32 = 0.5
+    pub haze: f32 = 0.0
+}
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct AirLayer {
+    @bitey.Saved(
+        tip: "how much of each color it scatters in a kilometer where it is thickest",
+    ) pub scatters: bitey.Vec3 = bitey.Vec3 { x: 0.01, y: 0.01, z: 0.01 }
+    pub absorbs: bitey.Vec3 = bitey.Vec3 {}
+    @bitey.Saved(unit: "km", tip: "the height where it is thickest") pub center: f32 = 0.0
+    @bitey.Saved(unit: "km", tip: "how fast it thins out above and below") pub falloff: f32 = 1.0
+    @bitey.Saved(range: "-1..1", tip: "how much it glows toward the sun") pub lean: f32 = 0.0
+}
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Air {
+    pub radius: f32 = 6360.0
+    pub height: f32 = 100.0
+    pub kilometers: f32 = 0.001
+    pub sea_level: f32 = 0.0
+    pub clear: bitey.Vec3 = bitey.Vec3 { x: 0.005802f32, y: 0.013558f32, z: 0.0331f32 }
+    pub clear_height: f32 = 8.0
+    pub haze: bitey.Vec3 = bitey.Vec3 { x: 0.003996f32, y: 0.003996f32, z: 0.003996f32 }
+    pub haze_absorbs: bitey.Vec3 = bitey.Vec3 { x: 0.000444f32, y: 0.000444f32, z: 0.000444f32 }
+    pub haze_height: f32 = 1.2
+    pub haze_lean: f32 = 0.8
+    pub ozone: bitey.Vec3 = bitey.Vec3 { x: 0.00065f32, y: 0.001881f32, z: 0.000085f32 }
+    pub ozone_center: f32 = 25.0
+    pub ozone_width: f32 = 15.0
+    pub layer: Option<AirLayer> = .None
+    pub ground: bitey.Color = bitey.Color { r: 0.3, g: 0.3, b: 0.3 }
+    pub sun_size: f32 = 0.00465
+    pub sun_disk: f32 = 400.0
+    pub tints_sun: bool = true
+    pub paint: Option<SkyPaint> = .None
+}
+
+const AIR_WIDTH: u32 = 256
+const AIR_HEIGHT: u32 = 64
+const AIR_BOUNCE: u32 = 32
+const AIR_GROUND: u32 = 64
+
+@derive(Copy) pub struct AirTables {
+    pub air: Air = Air {}
+    pub used: u64 = 0
+    pub row: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub transmittance: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub bounce: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub ground: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+}
+
+fn compute_image(label: str, width: u32, height: u32, mips: u32) -> bitey.gpu.TextureId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: label.clone()
+            width
+            height
+            mips
+            format: HDR
+            usage: bitey.gpu.TextureUsage { sampled: true, writable: true }
+        },
+    )
+}
+
+fn compute_solid(label: str, width: u32, height: u32, depth: u32) -> bitey.gpu.TextureId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: label.clone()
+            width
+            height
+            layers: depth
+            format: HDR
+            shape: .D3
+            usage: bitey.gpu.TextureUsage { sampled: true, writable: true }
+        },
+    )
+}
+
+pub fn Air.is_painted(a: Air) -> bool { a.paint.is_some() }
+
+pub fn Air.haze_reach(a: Air) -> f32 {
+    if a.paint is .Some(paint) { if paint.haze <= 0.0 { return 0.0 } }
+    a.height * 0.64
+}
+
+priv fn Air.sound(a: Air) -> Air {
+    Air {
+        radius: std.num.max(a.radius, 0.001)
+        height: std.num.max(a.height, 0.001)
+        kilometers: std.num.max(a.kilometers, 0.00000001)
+        clear_height: std.num.max(a.clear_height, 0.0001)
+        haze_height: std.num.max(a.haze_height, 0.0001)
+        haze_lean: std.num.clamp(a.haze_lean, -0.98, 0.98)
+        ozone_width: std.num.max(a.ozone_width, 0.0001)
+        ..a
+    }
+}
+
+priv fn Air.medium(a: Air) -> Air {
+    Air { kilometers: 1.0, sea_level: 0.0, sun_size: 0.0, sun_disk: 0.0, tints_sun: true, paint: .None, ..a }
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct AirRow {
+    pub clear: bitey.Vec3
+    pub clear_height: f32
+    pub haze: bitey.Vec3
+    pub haze_height: f32
+    pub haze_out: bitey.Vec3
+    pub lean: f32
+    pub ozone: bitey.Vec3
+    pub ozone_center: f32
+    pub ground: bitey.Vec3
+    pub ozone_width: f32
+    pub radius: f32
+    pub top: f32
+    pub kilometers: f32
+    pub sea_level: f32
+    pub sun_disk: f32
+    pub painted: bool
+    pub haze_reach: f32
+    pub paint_bend: f32
+    pub paint_top: bitey.Vec3
+    pub paint_haze: f32
+    pub paint_horizon: bitey.Vec3
+    pub paint_glow_sharpness: f32
+    pub paint_bottom: bitey.Vec3
+    pub spare: f32 = 0.0
+    pub paint_glow: bitey.Vec3
+    pub layer_lean: f32
+    pub layer: bitey.Vec3
+    pub layer_center: f32
+    pub layer_out: bitey.Vec3
+    pub layer_falloff: f32
+}
+
+priv fn air_row(air: Air) -> AirRow {
+    let a = air.sound()
+    let paint = a.paint ?? SkyPaint {}
+    let layer = a.layer ?? AirLayer { scatters: bitey.Vec3 {} }
+    AirRow {
+        clear: a.clear
+        clear_height: a.clear_height
+        haze: a.haze
+        haze_height: a.haze_height
+        haze_out: a.haze.add(a.haze_absorbs)
+        lean: a.haze_lean
+        ozone: a.ozone
+        ozone_center: a.ozone_center
+        ground: a.ground.linear_part()
+        ozone_width: a.ozone_width
+        radius: a.radius
+        top: a.radius + a.height
+        kilometers: a.kilometers
+        sea_level: a.sea_level
+        sun_disk: a.sun_disk
+        painted: a.is_painted()
+        haze_reach: a.haze_reach()
+        paint_bend: paint.bend
+        paint_top: paint.top.linear_part()
+        paint_haze: paint.haze
+        paint_horizon: paint.horizon.linear_part()
+        paint_glow_sharpness: paint.glow_sharpness
+        paint_bottom: paint.bottom.linear_part()
+        paint_glow: paint.glow.linear_part()
+        layer_lean: std.num.clamp(layer.lean, -0.98, 0.98)
+        layer: layer.scatters
+        layer_center: layer.center
+        layer_out: layer.scatters.add(layer.absorbs)
+        layer_falloff: std.num.max(layer.falloff, 0.0001)
+    }
+}
+
+fn air_buffer(label: str, air: Air) -> bitey.gpu.BufferId needs { bitey.gpu.Gpu } {
+    let id = bitey.gpu.Gpu.create_buffer(
+        bitey.gpu.BufferDesc { label: label.clone(), size: bitey.gpu.stride_bytes<AirRow>(), usage: bitey.gpu.BufferUsage.UNIFORM },
+    )
+    bitey.gpu.Gpu.write_buffer(id, 0, bitey.gpu.words_of(air_row(air)))
+    id
+}
+
+pub fn Core.need_air(mut c: Core, air: Air) -> u64 needs { bitey.gpu.Gpu } {
+    let turn = c.effects.turn
+    let free = c.effects.airs.len()
+    for k in 0..c.effects.airs.len() {
+        if c.effects.airs[k].air == air {
+            c.effects.airs[k].used = turn
+            return k
+        }
+        if c.effects.airs[k].used != turn && free == c.effects.airs.len() { free = k }
+    }
+    let fresh = free == c.effects.airs.len()
+    if fresh {
+        c.effects.airs.push(AirTables {
+            row: air_buffer("air", air)
+            transmittance: compute_image("air transmittance", AIR_WIDTH, AIR_HEIGHT, 1)
+            bounce: compute_image("air bounce", AIR_BOUNCE, AIR_BOUNCE, 1)
+            ground: compute_image("air ground", AIR_GROUND, 1, 1)
+        })
+    }
+    let stale = fresh || c.effects.airs[free].air.medium() != air.medium()
+    c.effects.airs[free].air = air
+    c.effects.airs[free].used = turn
+    let tables = c.effects.airs[free]
+    if !fresh { bitey.gpu.Gpu.write_buffer(tables.row, 0, bitey.gpu.words_of(air_row(air))) }
+    if stale { c.fill_air(tables) }
+    free
+}
+
+priv fn air_binding(row: bitey.gpu.BufferId) -> bitey.gpu.Binding { bitey.gpu.Binding.buffer(row, bitey.gpu.stride_bytes<AirRow>()) }
+
+priv fn Core.fill_air(mut c: Core, t: AirTables) needs { bitey.gpu.Gpu } {
+    let first_slots: Vec<bitey.gpu.Slot> = [HDR_WRITE_SLOT, bitey.gpu.Slot.Uniform]
+    let second_slots: Vec<bitey.gpu.Slot> = [HDR_WRITE_SLOT, bitey.gpu.Slot.Uniform, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.SAMPLER]
+    let third_slots: Vec<bitey.gpu.Slot> = [
+        HDR_WRITE_SLOT,
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.SAMPLER,
+    ]
+    let first = c.kernel("bitey::air_transmittance", "air_transmittance", first_slots, [])
+    let second = c.kernel("bitey::air_bounce", "air_bounce", second_slots, [])
+    let third = c.kernel("bitey::air_ground", "air_ground", third_slots, [])
+    let first_group = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc {
+            label: "air transmittance"
+            slots: first_slots
+            bindings: [bitey.gpu.Binding.texture(t.transmittance), air_binding(t.row)]
+        },
+    )
+    let second_group = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc {
+            label: "air bounce"
+            slots: second_slots
+            bindings: [
+                bitey.gpu.Binding.texture(t.bounce),
+                air_binding(t.row),
+                bitey.gpu.Binding.texture(t.transmittance),
+                bitey.gpu.Binding.sampler(c.clamp),
+            ]
+        },
+    )
+    let third_group = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+        label: "air ground"
+        slots: third_slots
+        bindings: [
+            bitey.gpu.Binding.texture(t.ground),
+            air_binding(t.row),
+            bitey.gpu.Binding.texture(t.transmittance),
+            bitey.gpu.Binding.texture(t.bounce),
+            bitey.gpu.Binding.texture(c.black),
+            bitey.gpu.Binding.sampler(c.clamp),
+        ]
+    })
+    let out: Vec<bitey.gpu.Command> = [bitey.gpu.Command.BeginCompute { label: "air" }]
+    effect_dispatch(mut out, first, first_group, AIR_WIDTH / 8, AIR_HEIGHT / 8, 1)
+    effect_dispatch(mut out, second, second_group, AIR_BOUNCE / 8, AIR_BOUNCE / 8, 1)
+    effect_dispatch(mut out, third, third_group, AIR_GROUND / 8, 1, 1)
+    out.push(.EndCompute)
+    bitey.gpu.Gpu.submit(out)
+    first_group.release()
+    second_group.release()
+    third_group.release()
+}
+
+fn air_slots(more: [bitey.gpu.Slot]) -> Vec<bitey.gpu.Slot> {
+    let out: Vec<bitey.gpu.Slot> = [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.SAMPLER,
+    ]
+    for s in more { out.push(s) }
+    out
+}
+
+pub fn Core.air_bindings(c: Core, view: u64, more: [bitey.gpu.Binding]) -> Vec<bitey.gpu.Binding> {
+    let out: Vec<bitey.gpu.Binding> = [c.effects.uniform(c.effects.rows[view].view)]
+    if c.effects.rows[view].air is .Some(k) {
+        let t = c.effects.airs[k]
+        out.push(air_binding(t.row))
+        for id in [t.transmittance, t.bounce, t.ground] { out.push(bitey.gpu.Binding.texture(id)) }
+    } else {
+        out.push(air_binding(c.effects.no_air))
+        for _i in 0..3 { out.push(bitey.gpu.Binding.texture(c.black)) }
+    }
+    out.push(bitey.gpu.Binding.sampler(c.clamp))
+    for b in more { out.push(b.clone()) }
+    out
+}
+
+priv fn air_depth(a: Air, height: f32) -> bitey.Vec3 {
+    let thin = (-height / a.clear_height).exp()
+    let low = (-height / a.haze_height).exp()
+    let ozone = std.num.max(0.0f32, 1.0 - (height - a.ozone_center).abs() / a.ozone_width)
+    a.clear.scaled(thin).add(a.haze.add(a.haze_absorbs).scaled(low)).add(a.ozone.scaled(ozone)).add(air_layer_depth(a, height))
+}
+
+priv fn air_layer_depth(a: Air, height: f32) -> bitey.Vec3 {
+    let .Some(layer) = a.layer else { return bitey.Vec3 {} }
+    layer.scatters.add(layer.absorbs).scaled((-(height - layer.center).abs() / std.num.max(layer.falloff, 0.0001)).exp())
+}
+
+pub fn Air.sunlight(air: Air, direction: bitey.Vec3, height: f32) -> bitey.Color {
+    if air.is_painted() { return bitey.Color {} }
+    let a = air.sound()
+    let up = -direction.normalized().y
+    let radius = a.radius + std.num.max((height - a.sea_level) * a.kilometers, a.height * 0.00001)
+    let horizon = -std.num.max(0.0f32, 1.0 - (a.radius / radius) * (a.radius / radius)).sqrt()
+    let edge = bitey.saturate((up - horizon + 0.0047) / 0.0094)
+    if edge <= 0.0 { return bitey.Color.linear(0.0, 0.0, 0.0) }
+    let shown = edge * edge * (3.0 - 2.0 * edge)
+    let steep = std.num.max(up, horizon)
+    let top = a.radius + a.height
+    let side = radius * std.num.max(0.0f32, 1.0 - steep * steep).sqrt()
+    if radius > top && (steep >= 0.0 || side >= top) { return bitey.Color.linear(shown, shown, shown) }
+    let half = std.num.max(0.0f32, (top - side) * (top + side)).sqrt()
+    let enter = if radius > top { -radius * steep - half } else { 0.0 }
+    let reach = -radius * steep + half - enter
+    let depth = bitey.Vec3 {}
+    let before: f32 = 0.0
+    for i in 0u32..32 {
+        let part = (i + 1).to_f32() / 32.0
+        let after = reach * part * part
+        let t = enter + (before + after) * 0.5
+        let far = (radius * radius + t * t + 2.0 * radius * steep * t).sqrt()
+        depth = depth.add_scaled(air_depth(a, far - a.radius), after - before)
+        before = after
+    }
+    bitey.Color.linear(shown * (-depth.x).exp(), shown * (-depth.y).exp(), shown * (-depth.z).exp())
+}
+
+pub fn Look.sunlight(look: Look, direction: bitey.Vec3, eye: bitey.Vec3) -> bitey.Color {
+    let .Some(air) = look.air else { return bitey.Color {} }
+    if !air.tints_sun { return bitey.Color {} }
+    air.sunlight(direction, eye.y)
+}
+
+fn sun_tint_word(tint: bitey.Color) -> u32 {
+    let word: u32 = 0
+    for part in [tint.b, tint.g, tint.r] { word = (word << 10) | (bitey.saturate(part).sqrt() * 1023.0 + 0.5).to_u32() }
+    word
+}

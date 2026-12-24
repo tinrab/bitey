@@ -1,0 +1,108 @@
+namespace bitey.app
+
+@derive(Copy, std.Eq, std.Show) pub enum Player { Engine, Game }
+
+pub service Helpers {
+    fn beside(player: Player, turns: || -> ())
+    fn draw_beside(turns: || -> ())
+    fn load(mut assets: bitey.content.World)
+    fn sound(mut mixer: bitey.audio.Mixer, assets: bitey.content.World)
+    fn wake_after(seconds: f32)
+}
+
+priv fn requests_open() -> std.sync.Channel<bitey.content.Request> { std.sync.Channel.new(0) }
+priv fn requests_close(move todo: std.sync.Channel<bitey.content.Request>) { std.sync.Channel.release(move todo) }
+priv fn replies_open() -> std.sync.Channel<bitey.content.Reply> { std.sync.Channel.new(0) }
+priv fn replies_close(move done: std.sync.Channel<bitey.content.Reply>) { std.sync.Channel.release(move done) }
+priv fn bells_open() -> std.sync.Channel<f32> { std.sync.Channel.new(0) }
+priv fn bells_close(move bells: std.sync.Channel<f32>) { std.sync.Channel.release(move bells) }
+priv fn ring_bells(bells: std.sync.Channel<f32>) needs { bitey.host.Waker, std.sys.Clock } {
+    loop {
+        let seconds = try { bells.recv()? } catch { std.sync.ChannelClosed { .. } => { return } }
+        std.sys.Clock.sleep(std.time.millis((seconds * 1000.0).to_i64()))
+        bitey.host.wake_loop()
+    }
+}
+priv fn ring_beside(bells: std.sync.Channel<f32>, turns: || -> ()) needs { bitey.host.Waker, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let ringer = fork { ring_bells(bells) }
+        turns()
+        bells.close()
+        let _ = ringer.join()
+    }
+}
+
+pub layer Helpers.Threads: Helpers needs {
+    bitey.audio.Speaker,
+    bitey.gpu.Hand,
+    bitey.host.Waker,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let line: std.sync.Mutex<bitey.audio.Traffic> = bitey.audio.open_line()
+    defer bitey.audio.close_line(move line)
+    let todo: std.sync.Channel<bitey.content.Request> = requests_open()
+    defer requests_close(move todo)
+    let done: std.sync.Channel<bitey.content.Reply> = replies_open()
+    defer replies_close(move done)
+    let bells: std.sync.Channel<f32> = bells_open()
+    defer bells_close(move bells)
+    let busy: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn beside(player: Player, turns: || -> ()) {
+        busy.store(true, .Release)
+        bitey.content.load_along<bitey.content.NoFormats>(2, todo, done) {
+            ring_beside(bells) {
+                if player is .Engine { bitey.audio.play_along<bitey.audio.Mute>(line) { turns() } } else { turns() }
+            }
+        }
+        busy.store(false, .Release)
+    }
+    fn draw_beside(turns: || -> ()) { bitey.gpu.draw_beside() { turns() } }
+    fn load(mut assets: bitey.content.World) {
+        if !busy.load(.Acquire) {
+            assets.load_some(4.0)
+            return
+        }
+        let crew = bitey.content.Crew.lend<bitey.content.NoFormats>(todo, done)
+        assets.deliver(crew, .Free)
+    }
+    fn sound(mut mixer: bitey.audio.Mixer, assets: bitey.content.World) {
+        if busy.load(.Acquire) {
+            bitey.content.send_sounds(mut mixer, assets, line)
+        } else {
+            bitey.content.pump_sounds<bitey.audio.Mute>(mut mixer, assets)
+        }
+    }
+    fn wake_after(seconds: f32) { let _ = bells.send(seconds) }
+}
+
+pub layer Helpers.Page: Helpers needs { bitey.audio.Speaker, bitey.web.Js, std.sys.Clock, std.sys.Fs } {
+    fn beside(_player: Player, turns: || -> ()) { turns() }
+    fn draw_beside(turns: || -> ()) { turns() }
+    fn load(mut assets: bitey.content.World) {
+        bitey.web.help(mut assets)
+        assets.load_some(4.0)
+    }
+    fn sound(mut mixer: bitey.audio.Mixer, assets: bitey.content.World) {
+        bitey.content.pump_sounds<bitey.audio.Mute>(mut mixer, assets)
+    }
+    fn wake_after(_seconds: f32) {}
+}
+
+pub layer Helpers.Drawer: Helpers needs { bitey.gpu.Hand, std.sys.Fs, std.tasks.Tasks } {
+    fn beside(_player: Player, turns: || -> ()) { turns() }
+    fn draw_beside(turns: || -> ()) { bitey.gpu.draw_beside() { turns() } }
+    fn load(mut assets: bitey.content.World) { assets.load_now() }
+    fn sound(mut _mixer: bitey.audio.Mixer, _assets: bitey.content.World) {}
+    fn wake_after(_seconds: f32) {}
+}
+
+pub layer Helpers.Nobody: Helpers needs { std.sys.Fs } {
+    fn beside(_player: Player, turns: || -> ()) { turns() }
+    fn draw_beside(turns: || -> ()) { turns() }
+    fn load(mut assets: bitey.content.World) { assets.load_now() }
+    fn sound(mut _mixer: bitey.audio.Mixer, _assets: bitey.content.World) {}
+    fn wake_after(_seconds: f32) {}
+}

@@ -1,0 +1,434 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum FillRule { Winding, EvenOdd }
+
+@derive(Default) pub struct Triangles { pub points: Vec<Vec2> = [], pub indices: Vec<u32> = [] }
+
+priv const FILL_STEPS: f64 = 8388608.0
+
+@derive(Copy, std.Eq) priv struct FillPoint { x: f64 = 0.0, y: f64 = 0.0 }
+@derive(Copy) priv struct FillEdge { a: FillPoint, b: FillPoint, way: i32 }
+@derive(Copy) priv struct FillCut { edge: u64, at: FillPoint }
+@derive(Copy) priv struct FillSpan {
+    left: u64
+    right: u64
+    piece: u64 = 0
+    low_left: f64 = 0.0
+    low_right: f64 = 0.0
+    high_left: f64 = 0.0
+    high_right: f64 = 0.0
+}
+@derive(Copy) priv struct FillCorner { at: FillPoint, right: bool }
+@derive(Default) priv struct FillPiece { top: Vec<FillPoint> = [], left: Vec<FillPoint> = [], right: Vec<FillPoint> = [] }
+
+@derive(Default) priv struct FillWork {
+    lo: Vec2 = Vec2 {}
+    grid: f64 = 1.0
+    edges: Vec<FillEdge> = []
+    pieces: Vec<FillPiece> = []
+    free: Vec<u64> = []
+    known: Map<u64, u32> = Map.new()
+    corners: Vec<FillCorner> = []
+    stack: Vec<FillCorner> = []
+    out: Triangles = Triangles {}
+}
+
+priv fn fill_cross(o: FillPoint, a: FillPoint, b: FillPoint) -> f64 { (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x) }
+
+priv fn fill_x(e: FillEdge, y: f64) -> f64 {
+    if y <= e.a.y { return e.a.x }
+    if y >= e.b.y { return e.b.x }
+    e.a.x + (e.b.x - e.a.x) * ((y - e.a.y) / (e.b.y - e.a.y))
+}
+
+priv fn fill_edges(mut w: FillWork, lines: [Outline]) {
+    let box = Rect.EMPTY
+    for line in lines { for p in line.points { box = box.with_point(p) } }
+    w.lo = box.min
+    let extent = box.size().max_element().to_f64()
+    if !(extent > 0.0) || !extent.is_finite() { return }
+    w.grid = extent / FILL_STEPS
+    let lo = w.lo
+    let grid = w.grid
+    for line in lines {
+        let n = line.points.len()
+        if n < 3 { continue }
+        let last = fill_snap(line.points[n - 1], lo, grid)
+        for p in line.points {
+            let next = fill_snap(p, lo, grid)
+            if next.y > last.y { w.edges.push(FillEdge { a: last, b: next, way: 1 }) }
+            if next.y < last.y { w.edges.push(FillEdge { a: next, b: last, way: -1 }) }
+            last = next
+        }
+    }
+}
+
+priv fn fill_snap(p: Vec2, lo: Vec2, grid: f64) -> FillPoint {
+    FillPoint { x: ((p.x.to_f64() - lo.x.to_f64()) / grid).round(), y: ((p.y.to_f64() - lo.y.to_f64()) / grid).round() }
+}
+
+priv fn fill_order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn fill_meet(e: FillEdge, f: FillEdge) -> Option<FillPoint> {
+    if std.f64.max(e.a.x, e.b.x) <= std.f64.min(f.a.x, f.b.x) || std.f64.max(f.a.x, f.b.x) <= std.f64.min(e.a.x, e.b.x) { return .None }
+    let p = fill_cross(f.a, f.b, e.a)
+    let q = fill_cross(f.a, f.b, e.b)
+    if (p >= 0.0 && q >= 0.0) || (p <= 0.0 && q <= 0.0) { return .None }
+    let r = fill_cross(e.a, e.b, f.a)
+    let s = fill_cross(e.a, e.b, f.b)
+    if (r >= 0.0 && s >= 0.0) || (r <= 0.0 && s <= 0.0) { return .None }
+    let t = p / (p - q)
+    .Some(FillPoint { x: (e.a.x + (e.b.x - e.a.x) * t).round(), y: (e.a.y + (e.b.y - e.a.y) * t).round() })
+}
+
+priv fn fill_split(mut w: FillWork) {
+    w.edges.sort_by { a, b => fill_order(a.a.y, b.a.y) }
+    let cuts: Vec<FillCut> = []
+    let active: Vec<u64> = []
+    for i in 0..w.edges.len() {
+        let e = w.edges[i]
+        let kept: u64 = 0
+        for k in 0..active.len() {
+            let j = active[k]
+            let f = w.edges[j]
+            if f.b.y <= e.a.y { continue }
+            active[kept] = j
+            kept += 1
+            if fill_meet(e, f) is .Some(at) {
+                cuts.push(FillCut { edge: i, at })
+                cuts.push(FillCut { edge: j, at })
+            }
+        }
+        active.truncate(kept)
+        active.push(i)
+    }
+    if cuts.is_empty() { return }
+    cuts.sort_by { a, b => if a.edge != b.edge { a.edge.cmp(b.edge) } else { fill_order(a.at.y, b.at.y) } }
+    let done: Vec<FillEdge> = Vec.with_capacity(w.edges.len() + cuts.len())
+    let c: u64 = 0
+    for i in 0..w.edges.len() {
+        let e = w.edges[i]
+        let from = e.a
+        while c < cuts.len() && cuts[c].edge == i {
+            let at = cuts[c].at
+            if at.y > from.y && at.y < e.b.y {
+                done.push(FillEdge { a: from, b: at, way: e.way })
+                from = at
+            }
+            c += 1
+        }
+        done.push(FillEdge { a: from, b: e.b, way: e.way })
+    }
+    done.sort_by { a, b => fill_order(a.a.y, b.a.y) }
+    w.edges = move done
+}
+
+priv fn fill_vertex(mut w: FillWork, p: FillPoint) -> u32 {
+    let x = std.f64.max(p.x, 0.0)
+    let key = (x.round().to_u64() << 32) | p.y.to_u64()
+    if w.known.lookup(key) is .Some(found) { return found }
+    let index = w.out.points.len().to_u32()
+    w.out.points.push(Vec2 { x: (w.lo.x.to_f64() + p.x * w.grid).to_f32(), y: (w.lo.y.to_f64() + p.y * w.grid).to_f32() })
+    w.known.insert(key, index)
+    index
+}
+
+priv fn fill_triangle(mut w: FillWork, a: FillPoint, b: FillPoint, c: FillPoint) {
+    let area = fill_cross(a, b, c)
+    if area == 0.0 { return }
+    let i = fill_vertex(mut w, a)
+    let j = fill_vertex(mut w, b)
+    let k = fill_vertex(mut w, c)
+    if i == j || j == k || k == i { return }
+    w.out.indices.push(i)
+    w.out.indices.push(if area > 0.0 { j } else { k })
+    w.out.indices.push(if area > 0.0 { k } else { j })
+}
+
+priv fn fill_end(mut w: FillWork, index: u64, bottom: [FillPoint]) {
+    let piece = std.mem.take(mut w.pieces[index])
+    w.free.push(index)
+    w.corners.clear()
+    for i in 0..piece.top.len() { w.corners.push(FillCorner { at: piece.top[i], right: i > 0 }) }
+    let l: u64 = 0
+    let r: u64 = 0
+    while l < piece.left.len() || r < piece.right.len() {
+        let left = r >= piece.right.len() || (l < piece.left.len() && piece.left[l].y <= piece.right[r].y)
+        if left {
+            w.corners.push(FillCorner { at: piece.left[l], right: false })
+            l += 1
+        } else {
+            w.corners.push(FillCorner { at: piece.right[r], right: true })
+            r += 1
+        }
+    }
+    for p in bottom { w.corners.push(FillCorner { at: p, right: false }) }
+    let n = w.corners.len()
+    if n < 3 { return }
+    w.stack.clear()
+    w.stack.push(w.corners[0])
+    w.stack.push(w.corners[1])
+    for i in 2..n {
+        let v = w.corners[i]
+        let last = w.stack[w.stack.len() - 1]
+        if i + 1 == n || v.right != last.right {
+            for k in 1..w.stack.len() {
+                let a = w.stack[k - 1].at
+                let b = w.stack[k].at
+                fill_triangle(mut w, v.at, a, b)
+            }
+            w.stack.clear()
+            w.stack.push(last)
+            w.stack.push(v)
+            continue
+        }
+        let _ = w.stack.pop() ?? last
+        while w.stack.len() > 0 {
+            let s = w.stack[w.stack.len() - 1]
+            let turn = fill_cross(s.at, v.at, last.at)
+            if (v.right && turn >= 0.0) || (!v.right && turn <= 0.0) { break }
+            fill_triangle(mut w, s.at, last.at, v.at)
+            last = s
+            let _ = w.stack.pop() ?? s
+        }
+        w.stack.push(last)
+        w.stack.push(v)
+    }
+}
+
+priv fn fill_line(from: f64, to: f64, y: f64, others: [f64]) -> Vec<FillPoint> {
+    let out: Vec<FillPoint> = [FillPoint { x: from, y }]
+    for x in others { if x > from && x < to && x > out[out.len() - 1].x { out.push(FillPoint { x, y }) } }
+    if to > from { out.push(FillPoint { x: to, y }) }
+    out
+}
+
+priv fn fill_join(mut w: FillWork, above: [FillSpan], mut below: Vec<FillSpan>, y: f64) {
+    let ups: Vec<f64> = []
+    let downs: Vec<f64> = []
+    for s in above {
+        ups.push(s.high_left)
+        ups.push(s.high_right)
+    }
+    for s in below {
+        downs.push(s.low_left)
+        downs.push(s.low_right)
+    }
+    let k: u64 = 0
+    for i in 0..below.len() {
+        let s = below[i]
+        while k < above.len() && above[k].high_right < s.low_left {
+            fill_end(mut w, above[k].piece, fill_line(above[k].high_left, above[k].high_right, y, downs))
+            k += 1
+        }
+        if k < above.len() && above[k].high_left == s.low_left && above[k].high_right == s.low_right && s.low_right > s.low_left {
+            let old = above[k]
+            if old.left != s.left { w.pieces[old.piece].left.push(FillPoint { x: s.low_left, y }) }
+            if old.right != s.right { w.pieces[old.piece].right.push(FillPoint { x: s.low_right, y }) }
+            below[i].piece = old.piece
+            k += 1
+            continue
+        }
+        let top = fill_line(s.low_left, s.low_right, y, ups)
+        let index = w.pieces.len()
+        if w.free.len() > 0 { index = w.free.pop() ?? 0 } else { w.pieces.push(FillPiece {}) }
+        w.pieces[index].top = move top
+        below[i].piece = index
+    }
+    while k < above.len() {
+        fill_end(mut w, above[k].piece, fill_line(above[k].high_left, above[k].high_right, y, downs))
+        k += 1
+    }
+}
+
+priv fn fill_spans(w: FillWork, active: [u64], low: f64, high: f64, rule: FillRule, mut out: Vec<FillSpan>) {
+    out.clear()
+    let turns: i32 = 0
+    let inside = false
+    let from: u64 = 0
+    for i in active {
+        turns += w.edges[i].way
+        let now = if rule == .EvenOdd { turns & 1 != 0 } else { turns != 0 }
+        if now == inside { continue }
+        inside = now
+        if now {
+            from = i
+            continue
+        }
+        let s = FillSpan { left: from, right: i }
+        s.low_left = fill_x(w.edges[from], low)
+        s.high_left = fill_x(w.edges[from], high)
+        s.low_right = std.f64.max(fill_x(w.edges[i], low), s.low_left)
+        s.high_right = std.f64.max(fill_x(w.edges[i], high), s.high_left)
+        if s.low_right == s.low_left && s.high_right == s.high_left { continue }
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if out[last].low_right >= s.low_left && out[last].high_right >= s.high_left {
+                out[last].right = i
+                out[last].low_right = std.f64.max(s.low_right, out[last].low_right)
+                out[last].high_right = std.f64.max(s.high_right, out[last].high_right)
+                continue
+            }
+        }
+        out.push(s)
+    }
+}
+
+pub fn fill_outlines(lines: [Outline], rule: FillRule) -> Triangles {
+    let w = FillWork {}
+    fill_edges(mut w, lines)
+    if w.edges.is_empty() { return Triangles {} }
+    fill_split(mut w)
+    let rows: Vec<f64> = Vec.with_capacity(w.edges.len() * 2)
+    for e in w.edges {
+        rows.push(e.a.y)
+        rows.push(e.b.y)
+    }
+    rows.sort_by { a, b => fill_order(a, b) }
+    rows.dedup()
+    let active: Vec<u64> = []
+    let middles: Vec<f64> = []
+    let above: Vec<FillSpan> = []
+    let below: Vec<FillSpan> = []
+    let next: u64 = 0
+    for r in 0..rows.len() - 1 {
+        let low = rows[r]
+        let high = rows[r + 1]
+        let middle = (low + high) * 0.5
+        let kept: u64 = 0
+        for k in 0..active.len() {
+            if w.edges[active[k]].b.y <= low { continue }
+            active[kept] = active[k]
+            kept += 1
+        }
+        active.truncate(kept)
+        while next < w.edges.len() && w.edges[next].a.y <= low {
+            active.push(next)
+            next += 1
+        }
+        middles.clear()
+        for k in 0..active.len() {
+            let e = active[k]
+            let x = fill_x(w.edges[e], middle)
+            middles.push(x)
+            let at = k
+            while at > 0 && middles[at - 1] > x {
+                middles[at] = middles[at - 1]
+                active[at] = active[at - 1]
+                at -= 1
+            }
+            middles[at] = x
+            active[at] = e
+        }
+        fill_spans(w, active, low, high, rule, mut below)
+        fill_join(mut w, above, mut below, low)
+        std.mem.swap(mut above, mut below)
+    }
+    below.clear()
+    let end = rows[rows.len() - 1]
+    fill_join(mut w, above, mut below, end)
+    std.mem.take(mut w.out)
+}
+
+pub fn Path.fill(p: Path, rule: FillRule, tolerance: f32) -> Triangles { fill_outlines(p.outlines(tolerance), rule) }
+
+pub fn Triangles.area(t: Triangles) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..t.indices.len() / 3 {
+        let a = t.points[t.indices[i * 3]]
+        sum += t.points[t.indices[i * 3 + 1]].sub(a).cross(t.points[t.indices[i * 3 + 2]].sub(a))
+    }
+    sum * 0.5
+}
+
+pub fn Triangles.rims(t: Triangles) -> Vec<Vec<u32>> {
+    let next: Map<u64, u32> = Map.new()
+    for i in 0..t.indices.len() {
+        let a = t.indices[i]
+        let b = t.indices[if i % 3 == 2 { i - 2 } else { i + 1 }]
+        let back = (b.to_u64() << 32) | a.to_u64()
+        if next.contains(back) { let _ = next.remove(back) } else { next.insert((a.to_u64() << 32) | b.to_u64(), b) }
+    }
+    let ways: Vec<Vec<u32>> = []
+    for _ in 0..t.points.len() { ways.push([]) }
+    for i in 0..t.indices.len() {
+        let a = t.indices[i]
+        let b = t.indices[if i % 3 == 2 { i - 2 } else { i + 1 }]
+        if next.contains((a.to_u64() << 32) | b.to_u64()) { ways[a].push(b) }
+    }
+    let out: Vec<Vec<u32>> = []
+    for first in 0..t.points.len() {
+        while ways[first].len() > 0 {
+            let rim: Vec<u32> = []
+            let at = first.to_u32()
+            loop {
+                if ways[at].is_empty() { break }
+                rim.push(at)
+                at = ways[at].pop() ?? at
+                if at.to_u64() == first { break }
+            }
+            out.push(move rim)
+        }
+    }
+    out
+}
+
+pub fn Triangles.within(t: Triangles, mask: Triangles) -> Triangles {
+    let out = Triangles {}
+    let known: Map<u64, u32> = Map.new()
+    let boxes: Vec<Rect> = []
+    for k in 0..mask.indices.len() / 3 { boxes.push(triangles_box(mask, k)) }
+    for i in 0..t.indices.len() / 3 {
+        let r = triangles_box(t, i)
+        for k in 0..boxes.len() {
+            let b = boxes[k]
+            if b.min.x >= r.max.x || r.min.x >= b.max.x || b.min.y >= r.max.y || r.min.y >= b.max.y { continue }
+            let piece: Vec<Vec2> = [t.points[t.indices[i * 3]], t.points[t.indices[i * 3 + 1]], t.points[t.indices[i * 3 + 2]]]
+            for e in 0u64..3 {
+                let a = mask.points[mask.indices[k * 3 + e]]
+                let c = mask.points[mask.indices[k * 3 + (e + 1) % 3]]
+                piece = convex_cut(piece, a, c)
+            }
+            if piece.len() < 3 { continue }
+            let first = triangles_point(mut out, mut known, piece[0])
+            let last = triangles_point(mut out, mut known, piece[1])
+            for q in 2..piece.len() {
+                let next = triangles_point(mut out, mut known, piece[q])
+                if first != last && last != next && next != first { for x in [first, last, next] { out.indices.push(x) } }
+                last = next
+            }
+        }
+    }
+    out
+}
+
+priv fn triangles_box(t: Triangles, i: u64) -> Rect {
+    let a = t.points[t.indices[i * 3]]
+    let b = t.points[t.indices[i * 3 + 1]]
+    let c = t.points[t.indices[i * 3 + 2]]
+    Rect { min: a.min(b).min(c), max: a.max(b).max(c) }
+}
+
+priv fn triangles_point(mut t: Triangles, mut known: Map<u64, u32>, p: Vec2) -> u32 {
+    let key = (p.x.to_bits().to_u64() << 32) | p.y.to_bits().to_u64()
+    if known.lookup(key) is .Some(found) { return found }
+    let index = t.points.len().to_u32()
+    t.points.push(p)
+    known.insert(key, index)
+    index
+}
+
+pub fn convex_cut(points: [Vec2], a: Vec2, b: Vec2) -> Vec<Vec2> {
+    let out: Vec<Vec2> = []
+    let way = b.sub(a)
+    let n = points.len()
+    for i in 0..n {
+        let p = points[i]
+        let q = points[(i + 1) % n]
+        let s = way.cross(p.sub(a))
+        let t = way.cross(q.sub(a))
+        if s >= 0.0 { out.push(p) }
+        if (s > 0.0 && t < 0.0) || (s < 0.0 && t > 0.0) { out.push(p.lerp(q, s / (s - t))) }
+    }
+    out
+}

@@ -1,0 +1,74 @@
+namespace shaders.height_map
+
+const HILLS: str = """
+fn height_at(row: Hills, uv: vec2f) -> f32 {
+    return texture_color_at(row.picture, uv, 0.0).r * row.height;
+}
+
+fn displace(in: VertexIn, row: Hills) -> VertexIn {
+    var out = in;
+    let step = 1.0 / 256.0;
+    let across = height_at(row, in.uv + vec2f(step, 0.0)) - height_at(row, in.uv - vec2f(step, 0.0));
+    let down = height_at(row, in.uv + vec2f(0.0, step)) - height_at(row, in.uv - vec2f(0.0, step));
+    out.position.y += height_at(row, in.uv);
+    out.normal = normalize(vec3f(-across, 2.0 * step * row.size, -down));
+    let high = saturate(height_at(row, in.uv) / row.height);
+    let green = mix(vec3f(0.16, 0.30, 0.11), vec3f(0.36, 0.30, 0.22), smoothstep(0.35, 0.6, high));
+    out.color = vec4f(mix(green, vec3f(0.92, 0.94, 0.97), smoothstep(0.68, 0.78, high)), 1.0);
+    return out;
+}
+"""
+
+@derive(Copy, bitey.gpu.Row) pub struct Hills { pub picture: u32, pub height: f32, pub size: f32 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+}
+
+fn hill(x: f32, y: f32) -> f32 {
+    let sum: f32 = 0.0
+    let size: f32 = 0.5
+    let turn: f32 = std.f32.TAU
+    for n in 0..5u64 {
+        let k = n.to_f32()
+        sum += size * (
+            0.5 + 0.5 * (x * turn + k * 1.7 + (y * turn * 2.0 + k).sin() * 0.8).sin() * (y * turn + k * 2.3 + (x * turn).cos() * 0.6).cos()
+        )
+        size *= 0.5
+        turn *= 2.0
+    }
+    bitey.saturate(sum)
+}
+
+impl show.Example for World {
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        s.surround(mut w.scene, show.Sky {})
+        let heights = bitey.content.Image.new(256, 256, .Rgba8)
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                let h = hill(x.to_f32() / 256.0, y.to_f32() / 256.0)
+                heights.set_pixel(x, y, bitey.Color.linear(h, h, h))
+            }
+        }
+        let picture = r.picture(s.assets.images.add(move heights))
+        let kind = r.add_kind_of<Hills>(bitey.render.MaterialKind { name: "hills", displace: .Some(HILLS) })
+        let ground = bitey.content.Material { roughness: 0.9 }
+        bitey.render.use_kind(mut ground, kind, Hills { picture, height: 2.6, size: 12.0 })
+        let paint = s.assets.materials.add(move ground)
+        let sheet = bitey.content.Mesh.plane(12.0, 255)
+        sheet.bounds.max.y = 2.6
+        let mesh = s.assets.meshes.add(move sheet)
+        let _ = w.spawn_mesh(mesh, paint, bitey.Transform {})
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 6.0, z: 10.0 }, target: bitey.Vec3 { y: 0.8 } }
+            fly: true
+            ..show.solid("Hills from a picture")
+        },
+    )
+}

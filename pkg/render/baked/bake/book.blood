@@ -1,0 +1,114 @@
+namespace bitey.render
+
+pub const BAKE_BOOK_VERSION: u32 = 2
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct BakedMesh {
+    pub mesh: u32 = 0
+    pub texels: f32 = 0.0
+    pub gutter: u32 = 0
+    pub most: u32 = 0
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct BakedPlace {
+    pub entity: u32 = 0
+    pub page: u32 = 0
+    pub rect: bitey.Rect = bitey.Rect {}
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct BakedFile { pub entity: u32 = 0, pub file: Option<u32> = .None }
+@derive(Default, std.Json) pub struct BakePlan {
+    pub version: u32 = BAKE_BOOK_VERSION
+    pub files: u32 = 0
+    pub meshes: Vec<BakedMesh> = []
+    pub places: Vec<BakedPlace> = []
+    pub maps: Vec<Option<u32>> = []
+    pub volumes: Vec<BakedFile> = []
+    pub probes: Vec<BakedFile> = []
+}
+@derive(Default) pub struct BakeBook {
+    pub plan: BakePlan = BakePlan {}
+    pub images: Vec<bitey.Handle<bitey.content.Image>> = []
+}
+pub enum BakeBook.Error {
+    File { path: str }
+    Bad { path: str, text: str }
+}
+pub fn BakeBook.Error.message(e: BakeBook.Error) -> str {
+    match e {
+        .File { path } => "can't read or write $path"
+        .Bad { path, text } => "$path isn't baked light: $text"
+    }
+}
+
+pub fn BakeBook.save(book: BakeBook, assets: bitey.content.World, folder: str) needs { std.sys.Fs } fails { BakeBook.Error } {
+    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => fail .File { path: folder.clone() } }
+    for k in 0..book.images.len() {
+        let path = std.path.join(folder, "light$k.ktx2")
+        let .Some(image) = assets.images.get(book.images[k]) else { fail .Bad { path, text: "the picture is gone" } }
+        let bytes = try { image.to_ktx2()? } catch { e => fail .Bad { path, text: e.message() } }
+        try { std.sys.Fs.write(path, bytes)? } catch { std.sys.IoError { .. } => fail .File { path } }
+    }
+    let path = std.path.join(folder, "light.json")
+    try { std.sys.write_text(path, std.json.encode(book.plan))? } catch { std.sys.IoError { .. } => fail .File { path } }
+}
+
+pub fn BakeBook.load(folder: str, mut assets: bitey.content.World) -> BakeBook needs { std.sys.Fs } fails { BakeBook.Error } {
+    let path = std.path.join(folder, "light.json")
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail .File { path }
+        std.Malformed { .. } => fail .Bad { path, text: "it isn't text" }
+    }
+    let plan = try { std.json.decode<BakePlan>(text)? } catch { std.json.Bad { .. } => fail .Bad { path, text: "its json is wrong" } }
+    if plan.version != BAKE_BOOK_VERSION {
+        fail .Bad { path, text: "it is of version ${plan.version}, and this engine reads $BAKE_BOOK_VERSION" }
+    }
+    let images: Vec<bitey.Handle<bitey.content.Image>> = []
+    for k in 0..plan.files {
+        let file = std.path.join(folder, "light$k.ktx2")
+        let bytes = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { .. } => fail .File { path: file } }
+        let image = try { bitey.content.decode_image(bytes, file)? } catch { e => fail .Bad { path: file, text: e.message() } }
+        let around = false
+        for p in plan.probes { if p.file == Option<u32>.Some(k) { around = true } }
+        image.wrap = if around { .Repeat } else { .Clamp }
+        images.push(assets.images.add(move image))
+    }
+    BakeBook { plan: move plan, images: move images }
+}
+
+pub fn BakeBook.lost(book: BakeBook) -> u32 {
+    let count: u32 = 0
+    for file in book.plan.maps { if file.is_none() { count += 1 } }
+    for one in book.plan.volumes { if one.file.is_none() { count += 1 } }
+    for one in book.plan.probes { if one.file.is_none() { count += 1 } }
+    count
+}
+
+priv fn BakeBook.image_of(book: BakeBook, file: Option<u32>) -> Option<bitey.Handle<bitey.content.Image>> {
+    let .Some(k) = file else { return .None }
+    if k.to_u64() >= book.images.len() { .None } else { .Some(book.images[k]) }
+}
+
+pub fn BakeBook.apply(book: BakeBook, mut scene: World, mut assets: bitey.content.World) {
+    for one in book.plan.meshes {
+        let handle = assets.meshes.handle_at(one.mesh.to_u64())
+        let there = if assets.meshes.get(handle) is .Some(mesh) { mesh.has_second_uv() } else { true }
+        if there { continue }
+        let _ = assets.meshes.edit(handle) { mesh =>
+            mesh.unwrap(bitey.content.Unwrap { texels: one.texels, gutter: one.gutter, most: one.most })
+        }
+    }
+    for p in book.plan.places {
+        if p.page.to_u64() >= book.plan.maps.len() { continue }
+        let .Some(image) = book.image_of(book.plan.maps[p.page]) else { continue }
+        let on = scene.meshes.on(p.entity.to_u64())
+        for m in mut on { m.baked = .Some(Baked { image, rect: p.rect }) }
+    }
+    for v in book.plan.volumes {
+        let .Some(image) = book.image_of(v.file) else { continue }
+        let on = scene.volumes.on(v.entity.to_u64())
+        for one in mut on { one.image = image }
+    }
+    for p in book.plan.probes {
+        let .Some(image) = book.image_of(p.file) else { continue }
+        let on = scene.probes.on(p.entity.to_u64())
+        for one in mut on { one.image = image }
+    }
+}

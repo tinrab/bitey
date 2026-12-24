@@ -1,0 +1,234 @@
+namespace bitey.text
+
+pub const LETTER_REACH: f32 = 8.0
+pub const FIELD_SMALL: f32 = 64.0
+priv const FIELD_LARGE: f32 = 192.0
+priv const FIELD_FINE: f32 = 8.0
+priv const FIELD_FAR: f32 = 1.0e12
+
+priv struct FieldWork { outside: Vec<f32>, inside: Vec<f32>, row: Vec<f32>, next: Vec<f32>, low: Vec<u32>, edge: Vec<f32> }
+
+fn field_size(large: bool) -> f32 { if large { FIELD_LARGE } else { FIELD_SMALL } }
+
+pub struct Letter {
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub size: bitey.Vec2 = bitey.Vec2 {}
+    pub uv: bitey.Rect = bitey.Rect {}
+    pub reach: f32 = 0.0
+    pub colored: bool = false
+    pub crisp: bool = false
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+}
+
+pub fn Fonts.letter(mut fonts: Fonts, g: Glyph, large: bool) -> Option<Letter> {
+    if g.font >= SHEET_FIRST { return sheet_letter(fonts.sheets[g.font - SHEET_FIRST], g) }
+    let slot = fonts.field(g, large)
+    if slot.width == 0 { return .None }
+    let k = g.size / field_size(large)
+    .Some(Letter {
+        at: bitey.Vec2 { x: g.at.x + slot.left.to_f32() * k, y: g.at.y + slot.top.to_f32() * k }
+        size: bitey.Vec2 { x: slot.width.to_f32() * k, y: slot.height.to_f32() * k }
+        uv: slot.uv()
+        reach: field_size(large) / g.size
+        colored: slot.colored
+    })
+}
+
+pub fn Fonts.field(mut fonts: Fonts, g: Glyph, large: bool) -> Slot { fonts_field_slot(mut fonts, g.font, g.glyph, large) }
+
+priv fn fonts_field_slot(mut fonts: Fonts, font: u32, glyph: u32, large: bool) -> Slot {
+    let key = key_field(font, glyph, large)
+    if fonts.slots.lookup(key) is .Some(s) { return s }
+    fonts_open_drawing(mut fonts, font, glyph)
+    let made = fonts_field_of(fonts, font, glyph, large)
+    fonts_keep_slot(mut fonts, key, made)
+}
+
+priv fn fonts_field_of(fonts: Fonts, font: u32, glyph: u32, large: bool) -> Bitmap {
+    if fonts_colored(fonts, font) {
+        let painted = fonts_raster(fonts, font, glyph, field_size(large), 0.0)
+        if painted.colored { return painted }
+    }
+    if fonts_is_face(fonts, font) {
+        let i = (font - FONT_FIRST).to_u64()
+        let face = fonts.view_of(i)
+        let k = field_size(large) * FIELD_FINE / face.font.em
+        let edges: Vec<Edge> = []
+        if face.outline(glyph, bitey.Affine2 { x: bitey.Vec2 { x: k }, y: bitey.Vec2 { y: -k } }, mut edges) {
+            for e in mut edges { e = e.scaled(1.0 / FIELD_FINE) }
+            return field_of_edges(edges)
+        }
+    }
+    let over: u64 = if large { 2 } else { 4 }
+    field_bitmap(fonts_raster(fonts, font, glyph, field_size(large) * over.to_f32(), 0.0), over)
+}
+
+priv fn field_winding(edges: [Edge], x: f32, y: f32) -> i32 {
+    let out: i32 = 0
+    for e in edges {
+        if (e.a.y <= y) == (e.b.y <= y) { continue }
+        if e.a.x + (y - e.a.y) * (e.b.x - e.a.x) / (e.b.y - e.a.y) < x { out += if e.b.y > e.a.y { 1 } else { -1 } }
+    }
+    out
+}
+
+priv fn field_outer(edges: [Edge]) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    for e in edges {
+        let (dx, dy) = (e.b.x - e.a.x, e.b.y - e.a.y)
+        let long = (dx * dx + dy * dy).sqrt()
+        if long <= 0.0 { continue }
+        let count = std.f32.ceil(long).to_u32()
+        for i in 0..count {
+            let (from, to) = (i.to_f32() / count.to_f32(), (i + 1).to_f32() / count.to_f32())
+            let mid = (from + to) * 0.5
+            let (x, y) = (e.a.x + dx * mid, e.a.y + dy * mid)
+            let (nx, ny) = (-dy / long * 0.01, dx / long * 0.01)
+            if (field_winding(edges, x + nx, y + ny) == 0) == (field_winding(edges, x - nx, y - ny) == 0) { continue }
+            out.push(Edge { a: e.a.lerp(e.b, from), b: e.a.lerp(e.b, to) })
+        }
+    }
+    out
+}
+
+fn field_of_edges(edges: [Edge]) -> Bitmap {
+    if edges.is_empty() { return Bitmap {} }
+    let reach = LETTER_REACH
+    let .Some(box) = raster_box(edge_bounds(edges).grown(reach)) else { return Bitmap {} }
+    let left = box.left
+    let top = box.top
+    let width = box.width
+    let height = box.height
+    let wide = width.to_f32()
+    let tall = height.to_f32()
+    let turns: Vec<i32> = Vec.filled((width + 1) * height, 0)
+    for e in edges {
+        let from = std.f32.max(std.f32.ceil(std.f32.min(e.a.y, e.b.y) - top - 0.5), 0.0)
+        let to = std.f32.ceil(std.f32.max(e.a.y, e.b.y) - top - 0.5)
+        let row = from
+        while row < to && row < tall {
+            let x = e.a.x + (row + 0.5 + top - e.a.y) * (e.b.x - e.a.x) / (e.b.y - e.a.y) - left
+            let column = std.f32.clamp(std.f32.ceil(x - 0.5), 0.0, wide).to_u64()
+            turns[row.to_u64() * (width + 1) + column] += if e.b.y > e.a.y { 1 } else { -1 }
+            row += 1.0
+        }
+    }
+    let crossed = false
+    for y in 0..height {
+        let sum: i32 = 0
+        for x in 0..width {
+            let at = y * (width + 1) + x
+            sum += turns[at]
+            turns[at] = sum
+            if sum > 1 || sum < -1 { crossed = true }
+        }
+    }
+    let near: Vec<f32> = Vec.filled(width * height, reach * reach)
+    if crossed {
+        for e in field_outer(edges) { edge_near(e, box, reach, mut near) }
+    } else {
+        for e in edges { edge_near(e, box, reach, mut near) }
+    }
+    let bytes = Vec.zeroed_u8(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            let away = near[y * width + x].sqrt() / (reach * 2.0)
+            let value = if turns[y * (width + 1) + x] != 0 { 0.5 + away } else { 0.5 - away }
+            bytes[y * width + x] = (std.f32.clamp(value, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        }
+    }
+    raster_bitmap(box, move bytes)
+}
+
+fn field_bitmap(sharp: Bitmap, over: u64) -> Bitmap {
+    if sharp.width == 0 || sharp.height == 0 { return Bitmap {} }
+    let step = over.to_i64()
+    let reach = LETTER_REACH.to_i64()
+    let left = field_floor(sharp.left.to_i64(), step) - reach
+    let top = field_floor(sharp.top.to_i64(), step) - reach
+    let right = field_floor(sharp.left.to_i64() + sharp.width.to_i64() + step - 1, step) + reach
+    let bottom = field_floor(sharp.top.to_i64() + sharp.height.to_i64() + step - 1, step) + reach
+    let width = (right - left).to_u64()
+    let height = (bottom - top).to_u64()
+    let wide = width * over
+    let tall = height * over
+    let work = FieldWork {
+        outside: Vec.filled(wide * tall, FIELD_FAR)
+        inside: Vec.filled(wide * tall, 0.0)
+        row: []
+        next: []
+        low: []
+        edge: []
+    }
+    let from_x = (sharp.left.to_i64() - left * step).to_u64()
+    let from_y = (sharp.top.to_i64() - top * step).to_u64()
+    for y in 0..sharp.height.to_u64() {
+        for x in 0..sharp.width.to_u64() {
+            let cover = sharp.bytes[y * sharp.width.to_u64() + x]
+            if cover == 0 { continue }
+            let at = (y + from_y) * wide + x + from_x
+            let past = 0.5 - cover.to_f32() / 255.0
+            work.outside[at] = if cover == 255 { 0.0 } else if past > 0.0 { past * past } else { 0.0 }
+            work.inside[at] = if cover == 255 { FIELD_FAR } else if past < 0.0 { past * past } else { 0.0 }
+        }
+    }
+    let outside = std.mem.take(mut work.outside)
+    field_distances(mut outside, wide, tall, mut work)
+    let inside = std.mem.take(mut work.inside)
+    field_distances(mut inside, wide, tall, mut work)
+    let bytes = Vec.zeroed_u8(width * height)
+    let half = over / 2
+    let scale = 0.25 / over.to_f32() / (LETTER_REACH * 2.0)
+    for y in 0..height {
+        for x in 0..width {
+            let sum: f32 = 0.0
+            for dy in 0u64..2 {
+                for dx in 0u64..2 {
+                    let at = (y * over + half - 1 + dy) * wide + x * over + half - 1 + dx
+                    sum += inside[at].sqrt() - outside[at].sqrt()
+                }
+            }
+            bytes[y * width + x] = (std.f32.clamp(0.5 + sum * scale, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        }
+    }
+    Bitmap { left: left.to_i32(), top: top.to_i32(), width: width.to_u32(), height: height.to_u32(), bytes: move bytes }
+}
+
+priv fn field_floor(v: i64, step: i64) -> i64 { if v >= 0 { v / step } else { -((step - 1 - v) / step) } }
+
+priv fn field_distances(mut grid: Vec<f32>, wide: u64, tall: u64, mut work: FieldWork) {
+    for x in 0..wide { field_line(mut grid, x, wide, tall, mut work) }
+    for y in 0..tall { field_line(mut grid, y * wide, 1, wide, mut work) }
+}
+
+priv fn field_line(mut grid: Vec<f32>, start: u64, stride: u64, count: u64, mut work: FieldWork) {
+    work.row.clear()
+    work.low.clear()
+    work.edge.clear()
+    for i in 0..count { work.row.push(grid[start + i * stride]) }
+    for i in 0..count {
+        let value = work.row[i]
+        if value >= FIELD_FAR { continue }
+        let q = i.to_f32()
+        let edge = std.f32.NEG_INFINITY
+        while work.low.len() > 0 {
+            let last = work.low[work.low.len() - 1]
+            let p = last.to_f32()
+            edge = (value + q * q - work.row[last] - p * p) / (2.0 * (q - p))
+            if edge > work.edge[work.edge.len() - 1] { break }
+            work.low.truncate(work.low.len() - 1)
+            work.edge.truncate(work.edge.len() - 1)
+            edge = std.f32.NEG_INFINITY
+        }
+        work.low.push(i.to_u32())
+        work.edge.push(edge)
+    }
+    if work.low.is_empty() { return }
+    let k: u64 = 0
+    for i in 0..count {
+        let q = i.to_f32()
+        while k + 1 < work.low.len() && work.edge[k + 1] < q { k += 1 }
+        let away = q - work.low[k].to_f32()
+        grid[start + i * stride] = away * away + work.row[work.low[k]]
+    }
+}

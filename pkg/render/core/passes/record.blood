@@ -1,0 +1,138 @@
+namespace bitey.render
+
+pub fn Renderer.run_stage(mut r: Renderer, stage: Stage, view: u64) {
+    let copied: Option<bitey.gpu.TextureId> = .None
+    for i in 0..r.passes.len() {
+        if r.passes[i].stage != stage || !r.passes[i].made.active || view >= r.passes[i].made.views.len() { continue }
+        let made = r.passes[i].made.views[view]
+        if !made.runs { continue }
+        if made.copy is .Some(copy) && copied != .Some(copy) {
+            if picture_at(stage, r.core.targets[view]) is .Some((source, _)) {
+                let (width, height) = r.core.targets[view].picture_size(stage)
+                r.commands.push(.CopyTexture { from: source, to: copy, width, height })
+                copied = .Some(copy)
+            }
+        }
+        let start = r.commands.len()
+        run_pass(r.passes[i], r.core, r.owned, r.frame.time, made, view, mut r.commands)
+        if r.passes[i].marks() { r.core.marks[view].fresh = false }
+        if copied.is_some() && picture_changed(r.passes[i], r.core, stage, view, r.commands, start) { copied = .None }
+    }
+}
+
+priv fn picture_changed(p: GamePass, core: Core, stage: Stage, view: u64, commands: [bitey.gpu.Command], start: u64) -> bool {
+    let .Some((picture, _)) = picture_at(stage, core.targets[view]) else { return false }
+    for b in p.binds { if b is .Other { slot: .Writable { .. }, .. } { return true } }
+    for k in start..commands.len() {
+        match commands[k] {
+            .BeginRender { colors, .. } => { for c in colors { if c.texture == picture { return true } } }
+            .CopyTexture { to, .. } => { if to == picture { return true } }
+            .BeginCompute { .. } => { if p.work == .Record { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn run_pass(p: GamePass, core: Core, owned: Owned, time: bitey.Time, made: PassView, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let turn = Turn { view, time, pipeline: made.pipeline, group: made.group }
+    let record = p.record
+    match p.work {
+        .Record => record(p.data, core, turn, mut out)
+        .Compute { x, y, z } => {
+            out.push(.BeginCompute { label: p.name.clone() })
+            p.set_groups(core, turn, mut out)
+            out.push(.Dispatch { x, y, z })
+            out.push(.EndCompute)
+        }
+        .Screen => {
+            p.begin(core, owned, view, mut out)
+            p.set_groups(core, turn, mut out)
+            out.push(.Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 })
+            out.push(.EndRender)
+        }
+        .Mesh { x, y, z } => {
+            p.begin(core, owned, view, mut out)
+            p.set_groups(core, turn, mut out)
+            out.push(.DrawMeshTasks { x, y, z })
+            out.push(.EndRender)
+        }
+        .Draw => {
+            p.begin(core, owned, view, mut out)
+            p.set_groups(core, turn, mut out)
+            out.push(.SetIndex { id: core.geometry.indices.id })
+            record(p.data, core, turn, mut out)
+            out.push(.EndRender)
+        }
+    }
+}
+
+priv fn GamePass.set_groups(p: GamePass, core: Core, turn: Turn, mut out: Vec<bitey.gpu.Command>) {
+    out.push(.SetPipeline { id: turn.pipeline })
+    if p.marks() { out.push(.SetStencil { value: p.mark }) }
+    let next: u32 = 0
+    if p.uses_scene() {
+        core.use_view(turn.view, mut out)
+        next = 1
+    }
+    if turn.group.is_some() { out.push(.SetGroup { index: next, id: turn.group }) }
+}
+
+priv fn GamePass.begin(p: GamePass, core: Core, owned: Owned, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let t = core.targets[view]
+    if p.into is .Some(texture) {
+        out.push(.BeginRender { label: p.name.clone(), colors: [bitey.gpu.Target { texture: owned.texture_id(texture) }], depth: .None })
+        return
+    }
+    if p.draws_surfaces() {
+        let writes = (p.depth ?? bitey.gpu.DepthDesc {}).write
+        out.push(
+            .BeginRender {
+                label: p.name.clone()
+                colors: t.surfaces.targets(t.color, false)
+                depth: .Some(bitey.gpu.DepthTarget { texture: t.depth, read_only: !writes })
+            },
+        )
+        core.whole(view, mut out)
+        return
+    }
+    let depth: Option<bitey.gpu.DepthTarget> = if p.marks() {
+        let fresh = core.marks[view].fresh
+        .Some(
+            bitey.gpu.DepthTarget {
+                texture: core.marks[view].id
+                stencil: true
+                clear: if fresh { .Some(0.0) } else { .None }
+                clear_stencil: if fresh { .Some(0) } else { .None }
+            },
+        )
+    } else if (p.work == .Draw || p.work is .Mesh { .. }) && p.depth is .Some(d) {
+        .Some(bitey.gpu.DepthTarget { texture: t.depth, read_only: !d.write })
+    } else {
+        .None
+    }
+    if picture_at(p.stage, t) is .Some((picture, _)) {
+        out.push(.BeginRender { label: p.name.clone(), colors: [bitey.gpu.Target { texture: picture }], depth })
+        if p.stage == .Ldr { core.whole_ldr(view, mut out) } else { core.whole(view, mut out) }
+        return
+    }
+    let v = core.views[view]
+    out.push(.BeginRender { label: p.name.clone(), colors: [bitey.gpu.Target { texture: t.output }], depth: .None })
+    out.push(.SetViewport { x: v.x.to_f32(), y: v.y.to_f32(), width: v.shown_width.to_f32(), height: v.shown_height.to_f32() })
+    out.push(.SetScissor { x: v.x, y: v.y, width: v.shown_width, height: v.shown_height })
+}
+
+pub fn Core.draw_mesh(c: Core, mesh: u32, instances: u32, first_instance: u32, mut out: Vec<bitey.gpu.Command>) {
+    let row = c.mesh_row(mesh)
+    if row == NO_MESH || !c.geometry.mesh_infos[row].ready { return }
+    let info = c.geometry.mesh_infos[row]
+    out.push(
+        .DrawIndexed {
+            indices: info.indices
+            instances
+            first_index: info.first_index
+            base_vertex: info.first_vertex.to_i32()
+            first_instance
+        },
+    )
+}

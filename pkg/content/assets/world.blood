@@ -1,0 +1,123 @@
+namespace bitey.content
+
+pub struct Loading {
+    priv wanted: Vec<Request> = []
+    priv waiting: Vec<Request> = []
+    priv jobs: Vec<Job> = []
+    priv flying: u64 = 0
+    priv sequence: u64 = 0
+    priv options_of: Map<str, ModelOptions> = Map.new()
+    priv group: Group = .Always
+    priv groups: u32 = 0
+    priv outer: Vec<Group> = []
+    priv released: Vec<Group> = []
+    priv links: Vec<GraphLink> = []
+    priv watched: u64 = 0
+    priv watched_formats: u64 = 0
+}
+
+@derive(bitey.content.Stock, Default) pub struct World {
+    pub images: Assets<Image> = Assets {}
+    pub meshes: Assets<Mesh> = Assets {}
+    pub lines: Assets<KeptLines> = Assets {}
+    pub materials: Assets<Material> = Assets {}
+    pub models: Assets<Model> = Assets {}
+    pub clips: Assets<Clip> = Assets {}
+    pub graphs: Assets<Graph> = Assets {}
+    pub fonts: Assets<Font> = Assets {}
+    pub sounds: Assets<bitey.audio.Sound> = Assets {}
+    pub texts: Assets<Text> = Assets {}
+    pub tiles: Assets<TileFile> = Assets {}
+    pub frames: Assets<Frames> = Assets {}
+    pub root: str = "assets"
+    pub layers: Vec<str> = []
+    pub sources: Vec<Source> = []
+    pub held: Vec<HeldFile> = []
+    pub cache: str = ""
+    pub defaults: Defaults = Defaults {}
+    pub reads: ImageReads
+    pub pack: ImagePack = .Plain
+    pub flying_most: u64 = 32
+    pub upload_most: Option<u64> = .None
+    pub watch_most: u64 = 32
+    pub idle_most: u32 = 2
+    pub troubles: Vec<str> = []
+    pub work: Loading = Loading {}
+}
+
+pub fn World.new(root: str) -> World { World { root: root.clone(), ..World.default() } }
+
+pub fn World.loading(w: World) -> bool { w.work.flying > 0 || w.work.wanted.len() > 0 || w.work.jobs.len() > 0 }
+pub fn World.prefer<T: bitey.Linked>(mut w: World, h: bitey.Handle<T>, priority: f32) -> bool {
+    let kind = bitey.Linked.link_kind<T>()
+    for i in 0..w.work.wanted.len() {
+        if w.work.wanted[i].slot != h.index || w.work.wanted[i].generation != h.generation || kind_name(w.work.wanted[i].kind) != kind {
+            continue
+        }
+        w.work.wanted[i].priority = priority
+        return true
+    }
+    for i in 0..w.work.jobs.len() {
+        if w.work.jobs[i].request.slot != h.index
+            || w.work.jobs[i].request.generation != h.generation
+            || kind_name(w.work.jobs[i].request.kind) != kind {
+            continue
+        }
+        w.work.jobs[i].request.priority = priority
+        return true
+    }
+    false
+}
+pub fn World.turn(mut w: World) {
+    w.settle_graphs()
+    let c = Chore { task: .Turn }
+    Stock.tend(mut w, mut c)
+}
+
+priv fn world_asks(mut w: World, mut c: Chore) {
+    c.wanted = std.mem.take(mut w.work.wanted)
+    c.sequence = w.work.sequence
+    Stock.tend(mut w, mut c)
+    w.work.wanted = std.mem.take(mut c.wanted)
+    w.work.sequence = c.sequence
+}
+priv fn shelf_asks<S: Shelf>(mut w: World, mut formats: S, mut c: Chore) {
+    c.wanted = std.mem.take(mut w.work.wanted)
+    c.sequence = w.work.sequence
+    Shelf.tend(mut formats, mut c)
+    w.work.wanted = std.mem.take(mut c.wanted)
+    w.work.sequence = c.sequence
+}
+pub fn World.reload(mut w: World, path: str) -> bool {
+    let c = Chore { task: .Reload, path: file_of(clean_path(path) ?? path) }
+    world_asks(mut w, mut c)
+    c.count > 0
+}
+pub fn World.reload_with<S: Shelf>(mut w: World, mut formats: S, path: str) -> bool {
+    let c = Chore { task: .Reload, path: file_of(clean_path(path) ?? path) }
+    world_asks(mut w, mut c)
+    shelf_asks(mut w, mut formats, mut c)
+    c.count > 0
+}
+priv fn asset_reload<T>(mut a: Assets<T>, file: str, kind: Kind, mut wanted: Vec<Request>, mut sequence: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..a.items.len() {
+        if !a.items[i].used || a.items[i].asked == 0 || file_of(a.items[i].path) != file { continue }
+        asset_ask(mut a, i, kind, 0.0, mut wanted, mut sequence)
+        found += 1
+    }
+    found
+}
+
+pub fn World.json<T: std.Json>(w: World, h: bitey.Handle<Text>) -> Option<T> {
+    try { Option.Some(w.parse<T>(h)?) } catch { Text.Error.NotReady => .None, Text.Error.Malformed { .. } => .None }
+}
+pub fn World.parse<T: std.Json>(w: World, h: bitey.Handle<Text>) -> T fails { Text.Error } {
+    let .Some(source) = w.texts.get(h) else { fail .NotReady }
+    try { std.json.decode<T>(source.text)? } catch {
+        std.json.Bad { at, field, expected, .. } => {
+            let place = if field is .Some(name) { " in field '$name'" } else { "" }
+            fail .Malformed { text: "expected $expected at byte $at$place" }
+        }
+    }
+}

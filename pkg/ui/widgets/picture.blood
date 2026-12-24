@@ -1,0 +1,147 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub enum Fit { Stretch, Contain, Cover, Natural, Tile(f32), Slice(bitey.render.NineSlice) }
+@derive(Copy) pub struct Picture {
+    pub slot: u32 = 0
+    pub size: bitey.Vec2 = bitey.Vec2 { x: 1.0, y: 1.0 }
+    pub uv: bitey.Rect = bitey.Rect { max: bitey.Vec2 { x: 1.0, y: 1.0 } }
+    pub fit: Fit = .Stretch
+    pub at: bitey.Vec2 = bitey.Vec2 { x: 0.5, y: 0.5 }
+    pub color: u32 = 0xFFFF_FFFF
+    pub crisp: bool = false
+    pub look: Look = Look {}
+}
+
+const TILES_MOST: f32 = 128.0
+
+priv fn ui_fitted(mut u: Ui, w: Len, h: Len, p: Picture) {
+    u.tree.fits.push(p)
+    let fit = u.tree.fits.len().to_u32()
+    let tall = p.size.y / std.f32.max(p.size.x, 0.001)
+    let ratio: f32 = 0.0
+    let flags: u32 = 0
+    let wide = len_fits(w, p.size.x)
+    let high = len_fits(h, p.size.y)
+    if h is .Fit {
+        high = wide * tall
+        if !(w is .Fixed(_)) && !(w is .Fit) {
+            ratio = 1.0 / std.f32.max(tall, 0.0001)
+            flags = NODE_WRAPS
+            u.work.wraps = true
+        }
+    } else if w is .Fit && h is .Fixed(v) { wide = v / std.f32.max(tall, 0.0001) }
+    ui_leaf(mut u, Node { flags, wl: w, hl: h, w: wide, h: high, fit, ratio, look: p.look.rest })
+}
+
+pub fn Picture.sliced(slot: u32, slice: bitey.render.NineSlice) -> Picture {
+    let size = bitey.Vec2 { x: slice.border.left + slice.border.right, y: slice.border.top + slice.border.bottom }
+    Picture { slot, fit: .Slice(slice), size }
+}
+
+pub fn Ui.backed(mut u: Ui, p: Picture) {
+    if u.work.open.len() == 0 { return }
+    u.tree.fits.push(p)
+    let i = u.work.open[u.work.open.len() - 1].node
+    u.tree.nodes[i].fit = u.tree.fits.len().to_u32()
+}
+
+priv fn rect_part(at: bitey.Rect, from: bitey.Vec2, size: bitey.Vec2) -> bitey.Rect {
+    let min = bitey.Vec2 { x: at.min.x + from.x, y: at.min.y + from.y }
+    bitey.Rect { min, max: bitey.Vec2 { x: min.x + size.x, y: min.y + size.y } }
+}
+
+priv fn uv_part(uv: bitey.Rect, x0: f32, y0: f32, x1: f32, y1: f32) -> bitey.Rect {
+    let w = uv.width()
+    let h = uv.height()
+    bitey.Rect {
+        min: bitey.Vec2 { x: uv.min.x + w * x0, y: uv.min.y + h * y0 }
+        max: bitey.Vec2 { x: uv.min.x + w * x1, y: uv.min.y + h * y1 }
+    }
+}
+
+priv fn picture_parts(p: Picture, at: bitey.Rect) -> Vec<(bitey.Rect, bitey.Rect)> {
+    let out: Vec<(bitey.Rect, bitey.Rect)> = []
+    let room = at.size()
+    let size = bitey.Vec2 { x: std.f32.max(p.size.x, 0.001), y: std.f32.max(p.size.y, 0.001) }
+    match p.fit {
+        .Stretch => out.push((at, p.uv))
+        .Contain => {
+            let k = std.f32.min(room.x / size.x, room.y / size.y)
+            let shown = bitey.Vec2 { x: size.x * k, y: size.y * k }
+            out.push((rect_part(at, bitey.Vec2 { x: (room.x - shown.x) * p.at.x, y: (room.y - shown.y) * p.at.y }, shown), p.uv))
+        }
+        .Cover => {
+            let k = std.f32.max(room.x / size.x, room.y / size.y)
+            let x = std.f32.min(room.x / (size.x * k), 1.0)
+            let y = std.f32.min(room.y / (size.y * k), 1.0)
+            let x0 = (1.0 - x) * p.at.x
+            let y0 = (1.0 - y) * p.at.y
+            out.push((at, uv_part(p.uv, x0, y0, x0 + x, y0 + y)))
+        }
+        .Natural => {
+            let shown = bitey.Vec2 { x: std.f32.min(size.x, room.x), y: std.f32.min(size.y, room.y) }
+            let x = shown.x / size.x
+            let y = shown.y / size.y
+            let x0 = (1.0 - x) * p.at.x
+            let y0 = (1.0 - y) * p.at.y
+            out.push(
+                (
+                    rect_part(at, bitey.Vec2 { x: (room.x - shown.x) * p.at.x, y: (room.y - shown.y) * p.at.y }, shown),
+                    uv_part(p.uv, x0, y0, x0 + x, y0 + y),
+                ),
+            )
+        }
+        .Tile(scale) => {
+            let step = bitey.Vec2 {
+                x: std.f32.max(size.x * scale, room.x / TILES_MOST)
+                y: std.f32.max(size.y * scale, room.y / TILES_MOST)
+            }
+            if step.x <= 0.0 || step.y <= 0.0 { return out }
+            let y: f32 = 0.0
+            while y < room.y - 0.01 {
+                let h = std.f32.min(step.y, room.y - y)
+                let x: f32 = 0.0
+                while x < room.x - 0.01 {
+                    let w = std.f32.min(step.x, room.x - x)
+                    out.push(
+                        (rect_part(at, bitey.Vec2 { x, y }, bitey.Vec2 { x: w, y: h }), uv_part(p.uv, 0.0, 0.0, w / step.x, h / step.y)),
+                    )
+                    x += step.x
+                }
+                y += step.y
+            }
+        }
+        .Slice(slice) => {
+            for s in slice.parts(room, p.uv) {
+                out.push((rect_part(at, s.from, bitey.Vec2 { x: s.to.x - s.from.x, y: s.to.y - s.from.y }), s.uv))
+            }
+        }
+    }
+    out
+}
+
+priv fn ui_paint_fit(u: Ui, mut overlay: bitey.render.Overlay, at: bitey.Rect, n: Node, look: u32) {
+    let p = u.tree.fits[n.fit - 1]
+    let whole = p.fit is .Stretch | .Cover | .Contain | .Natural
+    let shape = if whole && look != 0 { ui_drawn_look(u, mut overlay, look, n.alpha) } else { 0 }
+    if look != 0 && !whole { ui_paint_box(u, mut overlay, at, look, n.color, n.clip, n.alpha) }
+    let place = ui_place_of(u, n.clip)
+    for (to, uv) in picture_parts(p, at) {
+        let r = ui_snapped(u, to)
+        overlay.quads.push(
+            bitey.render.Quad {
+                x: r.min.x
+                y: r.min.y
+                width: r.width()
+                height: r.height()
+                uv
+                color: packed_fade(p.color, n.alpha)
+                look: shape
+                kind: if p.crisp { .Crisp } else { .Image }
+                clip: n.clip
+                image: p.slot
+                place
+            },
+        )
+    }
+}

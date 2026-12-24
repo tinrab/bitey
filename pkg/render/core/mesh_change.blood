@@ -1,0 +1,45 @@
+namespace bitey.render
+
+pub struct MeshChange {
+    pub mesh: bitey.Handle<bitey.content.Mesh>
+    pub from: u32 = 0
+    pub vertices: bitey.UVec2 = bitey.UVec2 { x: 0xFFFF_FFFF }
+    pub indices: bitey.UVec2 = bitey.UVec2 { x: 0xFFFF_FFFF }
+}
+
+pub fn MeshChange.begin(assets: bitey.content.World, mesh: bitey.Handle<bitey.content.Mesh>) -> MeshChange {
+    MeshChange { mesh, from: assets.meshes.version(mesh) }
+}
+
+pub fn MeshChange.touch_vertices(mut c: MeshChange, first: u32, count: u32) {
+    if count == 0 { return }
+    c.vertices = bitey.UVec2 { x: std.num.min(c.vertices.x, first), y: std.num.max(c.vertices.y, first + count) }
+}
+
+pub fn MeshChange.touch_indices(mut c: MeshChange, first: u32, count: u32) {
+    if count == 0 { return }
+    c.indices = bitey.UVec2 { x: std.num.min(c.indices.x, first), y: std.num.max(c.indices.y, first + count) }
+}
+
+pub fn Core.replace_mesh(mut c: Core, assets: bitey.content.World, change: MeshChange) -> bool needs { bitey.gpu.Gpu } {
+    let .Some(mesh) = assets.meshes.get(change.mesh) else { return false }
+    let row = c.mesh_row(change.mesh.index)
+    if row == NO_MESH { return false }
+    let info = c.geometry.mesh_infos[row]
+    let words = bitey.content.VERTEX_WORDS
+    let same = info.ready && info.generation == change.mesh.generation && info.version == change.from
+    let sized = info.vertices.to_u64() * words == mesh.vertices.len() && info.indices.to_u64() == mesh.indices.len()
+    let inside = change.vertices.y <= info.vertices && change.indices.y <= info.indices
+    if !same || !sized || !inside || mesh.skin.len() > 0 { return false }
+    let first_vertex = std.num.min(change.vertices.x, change.vertices.y)
+    let first_index = std.num.min(change.indices.x, change.indices.y)
+    let indices = mesh.indices.view_of()[first_index.to_u64()..change.indices.y.to_u64()]
+    for index in indices { if index >= info.vertices { return false } }
+    let vertices = mesh.vertices.view_of()[first_vertex.to_u64() * words..change.vertices.y.to_u64() * words]
+    if !c.write_mesh_part(change.mesh.index, first_vertex, vertices, first_index, indices) { return false }
+    c.geometry.mesh_infos[row].version = assets.meshes.version(change.mesh)
+    c.geometry.mesh_infos[row].bounds = mesh.bounds
+    c.write_mesh_row(row)
+    c.geometry.changed_meshes.push(change.mesh.index)
+    true
+}

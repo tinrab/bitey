@@ -1,0 +1,319 @@
+namespace bitey.render
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct VolumeFog {
+    pub density: f32 = 0.02
+    pub color: bitey.Color = bitey.Color {}
+    pub absorbs: f32 = 0.1
+    pub lean: f32 = 0.4
+    pub suns: f32 = 1.0
+    pub lamps: f32 = 1.0
+    pub ambient: f32 = 1.0
+    pub reach: f32 = 64.0
+    pub height_falloff: f32 = 0.0
+    pub height: f32 = 0.0
+    pub noise: f32 = 0.0
+    pub noise_size: f32 = 4.0
+    pub drift: bitey.Vec3 = bitey.Vec3 {}
+    pub columns: u32 = 160
+    pub rows: u32 = 90
+    pub slices: u32 = 64
+    pub history: f32 = 0.9
+}
+
+pub const MOST_FOG_BOXES: u64 = 256
+
+@derive(Copy, std.Eq, Default) pub struct VolumeSize { pub x: u32 = 0, pub y: u32 = 0, pub z: u32 = 0 }
+pub struct VolumeMade {
+    pub entity: Option<u64> = .None
+    pub seen: u64 = 0
+    pub frames: u64 = 0
+    pub turn: u64 = 0
+    pub world_to_clip: bitey.Mat4 = bitey.Mat4 {}
+    pub plane: bitey.Vec4 = bitey.Vec4 {}
+    pub shown: VolumeShown = VolumeShown {}
+    pub row: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub gathered: [bitey.gpu.TextureId; 2] = [bitey.gpu.TextureId {}; 2]
+    pub marched: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub pictures: u32 = 0
+}
+impl Default for VolumeMade { fn default() -> VolumeMade { VolumeMade {} } }
+@derive(Default) pub struct Volumes {
+    pub fill: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub march: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub views: Vec<ViewKept<VolumeSize, VolumeMade>> = []
+    pub boxes: Vec<bitey.gpu.Pool> = []
+}
+@derive(Copy, bitey.gpu.Row) pub struct VolumeRow {
+    pub previous_world_to_clip: bitey.Mat4
+    pub previous_plane: bitey.Vec4
+    pub ray: bitey.Vec4
+    pub size: bitey.Vec3
+    pub history: f32
+    pub near: f32
+    pub reach: f32
+    pub previous_near: f32
+    pub previous_reach: f32
+    pub color: bitey.Vec3
+    pub density: f32
+    pub drift: bitey.Vec3
+    pub noise: f32
+    pub noise_size: f32
+    pub falloff: f32
+    pub height: f32
+    pub lean: f32
+    pub suns: f32
+    pub lamps: f32
+    pub ambient: f32
+    pub absorbs: f32
+    pub boxes: u32
+    pub frame: u32
+    pub perspective: bool
+    pub lights: u32 = 0
+}
+@derive(Copy, bitey.gpu.Row) pub struct FogBoxWords {
+    pub place: bitey.Affine3
+    pub color: bitey.Vec3
+    pub density: f32
+    pub glow: bitey.Vec3
+    pub soft: f32
+    pub drift: bitey.Vec3
+    pub noise: f32
+    pub image_drift: bitey.Vec3
+    pub noise_size: f32
+    pub ball: bool
+    pub image: u32
+    pub image_slices: u32
+    pub image_edge: f32
+}
+
+const SOLID_WRITE_SLOT: bitey.gpu.Slot = .Writable { format: .Rgba16Float, shape: .D3 }
+priv fn volume_fill_slots(keeps: bool) -> Vec<bitey.gpu.Slot> {
+    let slots: Vec<bitey.gpu.Slot> = [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.Storage { writable: false }, SOLID_WRITE_SLOT]
+    if keeps { slots.push(bitey.gpu.Slot.SOLID) }
+    slots
+}
+priv fn volume_keeps(core: Core) -> bool {
+    !core.binds_pictures
+        || bound_excess(core.limits, [core.slots(), light_slots(), Environment.slots(core), volume_fill_slots(true)]).is_none()
+}
+priv fn volume_march_slots() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.SOLID, SOLID_WRITE_SLOT] }
+
+fn Volumes.prepare(mut f: Volumes, mut core: Core, frame: Frame) needs { bitey.gpu.Gpu } {
+    fit_views(mut f.views, core.cameras)
+    for v in core.cameras..f.boxes.len() { f.boxes[v].release() }
+    f.boxes.truncate(core.cameras)
+    for _ in f.boxes.len()..core.cameras { f.boxes.push(bitey.gpu.Pool.new("fog boxes", bitey.gpu.BufferUsage.STORAGE)) }
+    if frame.shift != bitey.Vec3.ZERO {
+        for old in mut f.views {
+            old.made.world_to_clip = shifted_matrix(old.made.world_to_clip, frame.shift)
+            old.made.plane = shifted_plane(old.made.plane, frame.shift)
+        }
+    }
+    for v in 0..core.cameras {
+        if !f.prepare_view(mut core, frame, v) {
+            f.views[v].release()
+            f.boxes[v].release()
+        }
+    }
+}
+
+priv fn Volumes.prepare_view(mut f: Volumes, mut core: Core, frame: Frame, v: u64) -> bool needs { bitey.gpu.Gpu } {
+    let view = core.views[v]
+    let .Some(fog) = core.look(v).volume else { return false }
+    if fog.reach <= 0.0 { return false }
+    let words: Vec<u32> = []
+    let pictures: Vec<u32> = []
+    push_fog_boxes(mut core, frame, view, mut words, mut pictures)
+    let boxes = words.len() / bitey.gpu.stride_words<FogBoxWords>()
+    if fog.density <= 0.0 && boxes == 0 { return false }
+    let keeps = volume_keeps(core)
+    f.fetch(mut core, keeps)
+    if f.fill.is_none() || f.march.is_none() { return false }
+    if words.is_empty() { for _ in 0..bitey.gpu.stride_words<FogBoxWords>() { words.push(0) } }
+    let moved = f.boxes[v].replace(words)
+    let size = VolumeSize {
+        x: std.num.clamp(fog.columns, 8, 512)
+        y: std.num.clamp(fog.rows, 8, 512)
+        z: std.num.clamp(fog.slices, 8, 256)
+    }
+    let fresh = f.views[v].renews(size)
+    if fresh { f.views[v].made = volume_made(size, mut f.views[v].parts) }
+    if fresh || moved { f.bind(v, keeps) }
+    let shown = VolumeShown { slices: size.z, near: view.near, reach: view.near + fog.reach }
+    if f.views[v].made.entity != view.entity || f.views[v].made.turn + 1 != core.effects.turn { f.views[v].made.frames = 0 }
+    let row = volume_row(if keeps { fog } else { VolumeFog { history: 0.0, ..fog } }, view, frame, size, f.views[v].made, shown, boxes)
+    bitey.gpu.Gpu.write_buffer(f.views[v].made.row, 0, bitey.gpu.words_of(row))
+    f.views[v].made.pictures = core.picture_set(pictures)
+    f.views[v].made.entity = view.entity
+    f.views[v].made.turn = core.effects.turn
+    f.views[v].made.frames += 1
+    f.views[v].made.seen = 1 - f.views[v].made.seen
+    f.views[v].made.world_to_clip = view.world_to_clip
+    f.views[v].made.plane = view_depth_plane(view)
+    f.views[v].made.shown = shown
+    core.effects.rows[v].around.fog = f.views[v].made.marched
+    core.effects.rows[v].volume = shown
+    true
+}
+
+priv fn Volumes.fetch(mut f: Volumes, mut core: Core, keeps: bool) needs { bitey.gpu.Gpu } {
+    if f.fill.is_some() { return }
+    let flags: Vec<str> = if keeps { ["KEEPS"] } else { [] }
+    f.fill = core.compute("bitey::volume_fill", flags, bitey.gpu.ComputeDesc {
+        label: "volume_fill"
+        entry: "volume_fill"
+        groups: [core.slots(), light_slots(), Environment.slots(core), volume_fill_slots(keeps)]
+    })
+    f.march = core.kernel("bitey::volume_march", "volume_march", volume_march_slots(), [])
+}
+
+priv fn view_depth_plane(view: View) -> bitey.Vec4 {
+    let m = view.world_to_view
+    bitey.Vec4 { x: -m.x.z, y: -m.y.z, z: -m.z.z, w: -m.w.z }
+}
+
+priv fn volume_made(size: VolumeSize, mut parts: ViewParts) -> VolumeMade needs { bitey.gpu.Gpu } {
+    let made = VolumeMade {}
+    for k in 0..2 { made.gathered[k] = parts.image(compute_solid("fog of the volume", size.x, size.y, size.z)) }
+    made.marched = parts.image(compute_solid("fog seen from the eye", size.x, size.y, size.z))
+    made.row = parts.buffer(bitey.gpu.Gpu.create_buffer(bitey.gpu.BufferDesc {
+        label: "volume"
+        size: bitey.gpu.stride_bytes<VolumeRow>()
+        usage: bitey.gpu.BufferUsage.UNIFORM
+    }))
+    made
+}
+
+priv fn Volumes.bind(mut f: Volumes, v: u64, keeps: bool) needs { bitey.gpu.Gpu } {
+    f.views[v].parts.keep_groups(0)
+    let row = bitey.gpu.Binding.buffer(f.views[v].made.row, bitey.gpu.stride_bytes<VolumeRow>())
+    let gathered = f.views[v].made.gathered
+    let marched = bitey.gpu.Binding.texture(f.views[v].made.marched)
+    for k in 0..2 {
+        let bindings: Vec<bitey.gpu.Binding> = [row.clone(), f.boxes[v].binding(), bitey.gpu.Binding.texture(gathered[k])]
+        if keeps { bindings.push(bitey.gpu.Binding.texture(gathered[1 - k])) }
+        let _ = f.views[v].parts.group(
+            bitey.gpu.GroupDesc { label: "volume fill", slots: volume_fill_slots(keeps), bindings: move bindings },
+        )
+    }
+    for k in 0..2 {
+        let _ = f.views[v].parts.group(bitey.gpu.GroupDesc {
+            label: "volume march"
+            slots: volume_march_slots()
+            bindings: [row.clone(), bitey.gpu.Binding.texture(gathered[k]), marched.clone()]
+        })
+    }
+}
+
+priv fn drift_after(drift: f32, elapsed: f64, whole: f64, wrap: f32) -> f32 {
+    let far = drift.to_f64() * elapsed - whole
+    let turn = std.num.max(wrap, 0.0001).to_f64()
+    (far - (far / turn).floor() * turn).to_f32()
+}
+priv fn drift_all(drift: bitey.Vec3, elapsed: f64, whole: bitey.DVec3, wrap: bitey.Vec3) -> bitey.Vec3 {
+    bitey.Vec3 {
+        x: drift_after(drift.x, elapsed, whole.x, wrap.x)
+        y: drift_after(drift.y, elapsed, whole.y, wrap.y)
+        z: drift_after(drift.z, elapsed, whole.z, wrap.z)
+    }
+}
+
+priv fn volume_row(fog: VolumeFog, view: View, frame: Frame, size: VolumeSize, old: VolumeMade, now: VolumeShown, boxes: u64) -> VolumeRow {
+    let m = view.view_to_clip
+    let count = if view.fresh { 0.0 } else { std.num.min(old.frames, 1000).to_f32() }
+    let noise_size = std.num.max(fog.noise_size, 0.0001)
+    VolumeRow {
+        previous_world_to_clip: old.world_to_clip
+        previous_plane: old.plane
+        ray: bitey.Vec4 { x: 1.0 / m.x.x, y: 1.0 / m.y.y, z: m.z.x, w: m.z.y }
+        size: bitey.Vec3 { x: size.x.to_f32(), y: size.y.to_f32(), z: size.z.to_f32() }
+        history: std.num.min(std.num.clamp(fog.history, 0.0, 0.99), count / (count + 1.0))
+        near: now.near
+        reach: now.reach
+        previous_near: old.shown.near
+        previous_reach: old.shown.reach
+        color: fog.color.linear_part()
+        density: std.num.max(fog.density, 0.0)
+        drift: noise_drift(fog.drift, frame, noise_size)
+        noise: bitey.saturate(fog.noise)
+        noise_size
+        falloff: fog.height_falloff
+        height: fog.height
+        lean: std.num.clamp(fog.lean, -0.95, 0.95)
+        suns: fog.suns
+        lamps: fog.lamps
+        ambient: fog.ambient
+        absorbs: bitey.saturate(fog.absorbs)
+        boxes: boxes.to_u32()
+        frame: (frame.time.frame % 1024).to_u32()
+        perspective: !view.is_orthographic()
+    }
+}
+
+priv fn noise_drift(drift: bitey.Vec3, frame: Frame, size: f32) -> bitey.Vec3 {
+    let wrap = size * 256.0
+    drift_all(drift, frame.time.elapsed, frame.whole, bitey.Vec3 { x: wrap, y: wrap, z: wrap })
+}
+
+priv fn push_fog_boxes(mut core: Core, frame: Frame, view: View, mut out: Vec<u32>, mut pictures: Vec<u32>) {
+    let count: u64 = 0
+    for k in 0..frame.fog_boxes.len() {
+        let row = frame.fog_boxes[k]
+        if row.layers & view.layers == 0 { continue }
+        let radius = (row.at.x.length_squared() + row.at.y.length_squared() + row.at.z.length_squared()).sqrt() * 0.5
+        if radius <= 0.0 || !view.frustum.sees_sphere(bitey.Sphere { center: row.at.at, radius }) { continue }
+        if count == MOST_FOG_BOXES {
+            core.problem("more than 256 fog boxes in one view")
+            return
+        }
+        count += 1
+        let words = fog_box_words(mut core, frame, row)
+        if words.image != WHITE_SLOT { pictures.push(picture_word(words.image, 0)) }
+        bitey.gpu.Row.push_words(words, mut out)
+    }
+}
+
+priv fn fog_box_words(mut core: Core, frame: Frame, row: FogBoxRow) -> FogBoxWords {
+    let long = bitey.Vec3 {
+        x: std.num.max(row.at.x.length(), 0.0001)
+        y: std.num.max(row.at.y.length(), 0.0001)
+        z: std.num.max(row.at.z.length(), 0.0001)
+    }
+    let slide = drift_all(row.fog.drift, frame.time.elapsed, bitey.DVec3 {}, long)
+    let noise_size = std.num.max(row.fog.noise_size, 0.0001)
+    let slot = core.texture_slot_or(row.fog.image, WHITE_SLOT)
+    let index = row.fog.image.index.to_u64()
+    let slices = if slot == WHITE_SLOT { 0 } else { std.num.max(row.fog.image_slices, 1) }
+    let tall: u32 = if slot != WHITE_SLOT && index < core.images.len() { core.images[index].height } else { 1 }
+    FogBoxWords {
+        place: row.at.inverse()
+        color: row.fog.color.linear_part()
+        density: row.fog.density
+        glow: row.fog.glow.linear_part()
+        soft: bitey.saturate(row.fog.soft)
+        drift: noise_drift(row.fog.drift, frame, noise_size)
+        noise: bitey.saturate(row.fog.noise)
+        image_drift: bitey.Vec3 { x: -slide.x / long.x, y: -slide.y / long.y, z: -slide.z / long.z }
+        noise_size
+        ball: row.fog.shape == .Ball
+        image: slot
+        image_slices: slices
+        image_edge: 0.5 * std.num.max(slices, 1).to_f32() / std.num.max(tall, 1).to_f32()
+    }
+}
+
+fn Volumes.record(f: Volumes, core: Core, groups: SceneGroups, mut out: Vec<bitey.gpu.Command>) {
+    let view = groups.view
+    if view >= f.views.len() { return }
+    let .Some(size) = f.views[view].key else { return }
+    let k = f.views[view].made.seen
+    out.push(.BeginCompute { label: "volumetric fog" })
+    out.push(.SetPipeline { id: f.fill })
+    core.use_pictures(view, f.views[view].made.pictures, mut out)
+    out.push(.SetGroup { index: 1, id: groups.lights })
+    out.push(.SetGroup { index: 2, id: groups.around })
+    out.push(.SetGroup { index: 3, id: f.views[view].parts.groups[k] })
+    out.push(.Dispatch { x: (size.x + 3) / 4, y: (size.y + 3) / 4, z: (size.z + 3) / 4 })
+    effect_dispatch(mut out, f.march, f.views[view].parts.groups[2 + k], (size.x + 7) / 8, (size.y + 7) / 8, 1)
+    out.push(.EndCompute)
+}

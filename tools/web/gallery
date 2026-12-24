@@ -1,0 +1,50 @@
+#!/usr/bin/env -S uv run --no-project python
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pages
+
+root = Path(__file__).resolve().parents[2]
+web = root / "pkg/web"
+wanted = set(sys.argv[1:])
+out = Path(os.environ.get("BITEY_BUILD", root / "build")) / "web/examples"
+entry = re.compile(r'\("([a-z0-9_]+)", "((?:[^"\\]|\\.)*)"\)')
+
+if out.exists() and not (out / "examples.json").exists() and any(out.iterdir()):
+    sys.exit(f"{out} exists and is not a gallery")
+if out.exists() and not wanted:
+    shutil.rmtree(out)
+pages.engine(out)
+shutil.copy(web / "page/gallery.html", out / "index.html")
+shutil.copy(web / "page/example.html", out / "example.html")
+
+failed = []
+groups = []
+for page in sorted([*(root / "examples").glob("*/web.blood"), *(root / "tests").glob("*/web.blood")]):
+    folder = page.parent
+    program = folder.name
+    lists = re.search(r"EXAMPLES: .*?= \[\n(.*?)\n\]", (folder / "main.blood").read_text(), re.S)
+    listed = [{"name": n, "about": a.replace('\\"', '"')} for n, a in entry.findall(lists.group(1))] if lists else []
+    if not listed:
+        title = re.search(r"^# (.+)$", (folder / "README.md").read_text(), re.M)
+        listed = [{"name": "", "about": title.group(1)}]
+    into = out / program
+    into.mkdir(exist_ok=True)
+    if not wanted or program in wanted:
+        print(program, flush=True)
+        if subprocess.run([root / "tools/web/program", program, into / f"{program}.wasm"], cwd=root).returncode != 0:
+            failed.append(program)
+    if (folder / "assets").is_dir():
+        shutil.copytree(folder / "assets", into / "assets", dirs_exist_ok=True)
+    pages.index(into, f"{folder.relative_to(root)}/")
+    if (into / f"{program}.wasm").exists():
+        groups.append({"program": program, "examples": listed})
+(out / "examples.json").write_text(json.dumps(groups, indent=1))
+print(f"{out}: serve this folder with any web server, such as `tools/web/serve {out}`")
+if failed:
+    sys.exit(f"not built: {', '.join(failed)}")

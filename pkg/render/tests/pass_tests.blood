@@ -1,0 +1,234 @@
+namespace bitey.render
+
+service Loss {
+    fn losses() -> u32
+    fn lose()
+}
+layer Loss.Count: Loss {
+    let count: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    fn losses() -> u32 { count.load(.Relaxed) }
+    fn lose() { let _ = count.fetch_add(1, .Relaxed) }
+}
+layer Fragile: bitey.gpu.Gpu needs { bitey.gpu.Gpu, Loss } {
+    fn limits() -> bitey.gpu.Limits { bitey.gpu.Limits { device: Loss.losses(), ..bitey.gpu.Gpu.limits() } }
+    ..
+}
+
+const TINT: str = """
+#import bitey::screen
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@fragment
+fn fs(in: ScreenOut) -> @location(0) vec4f {
+    return textureLoad(picture, vec2i(in.position.xy), 0);
+}
+"""
+
+const COUNT: str = """
+@group(0) @binding(0) var<storage, read_write> cells: array<u32>;
+@compute @workgroup_size(1)
+fn cs() {
+    cells[0] += 1u;
+}
+"""
+
+@derive(Default) struct Bench { engine: bitey.engine.World, scene: World, assets: bitey.content.World }
+
+fn bench(sharpness: Sharpness) -> Bench { bench_with(sharpness, Camera {}) }
+fn bench_with(sharpness: Sharpness, move camera: Camera) -> Bench {
+    let b = Bench.default()
+    let i = b.engine.entities.spawn()
+    b.engine.transforms.insert(i, bitey.Transform.new(0.0, 0.0, 5.0))
+    b.scene.cameras.insert(i, move camera)
+    b.scene.settings.sharpness = sharpness
+    b
+}
+
+fn frame(mut r: Renderer, mut b: Bench) -> Vec<bitey.gpu.Command> needs { bitey.gpu.Gpu } {
+    bitey.step_frame(mut b.engine, 0.016, [])
+    r.draw(b.engine, b.scene, b.assets, Overlay {})
+    r.commands.clone()
+}
+
+fn copies(commands: [bitey.gpu.Command]) -> u64 {
+    let n: u64 = 0
+    for c in commands { if c is .CopyTexture { .. } { n += 1 } }
+    n
+}
+fn starts(commands: [bitey.gpu.Command], name: str) -> u64 {
+    let n: u64 = 0
+    for c in commands {
+        match c {
+            .BeginRender { label, .. } | .BeginCompute { label } => { if label == name { n += 1 } }
+            _ => {}
+        }
+    }
+    n
+}
+fn clean(r: Renderer) -> bool needs { bitey.gpu.Gpu } { r.core.problems.is_empty() && bitey.gpu.Gpu.errors().is_empty() }
+
+test "the picture is copied only for passes that read it and draw on it" {
+    provide { bitey.gpu.Gpu.Record } {
+        let b = bench(.Fxaa)
+        let r = Renderer.new(.Bgra8Srgb)
+        let plain = frame(mut r, mut b)
+        assert copies(plain) == 0
+        let small = r.add_texture(
+            bitey.gpu.TextureDesc { width: 64, height: 64, format: HDR, usage: bitey.gpu.TextureUsage { target: true, sampled: true } },
+            [],
+        )
+        let small_pass = r.add_pass(
+            GamePass { shader: TINT, binds: [.Picture], into: .Some(small), ..GamePass.new("small", .Hdr, .Screen) },
+        )
+        assert copies(frame(mut r, mut b)) == 0
+        let first = r.add_pass(GamePass { shader: TINT, binds: [.Picture], ..GamePass.new("one", .Hdr, .Screen) })
+        let second = r.add_pass(GamePass { shader: TINT, binds: [.Picture], ..GamePass.new("two", .Hdr, .Screen) })
+        let both = frame(mut r, mut b)
+        assert copies(both) == 2
+        assert starts(both, "one") == 1 && starts(both, "two") == 1
+        assert r.copies.len() == 1
+        r.set_pass_on(first, false)
+        r.set_pass_on(second, false)
+        assert copies(frame(mut r, mut b)) == 0
+        assert r.copies.is_empty()
+        r.drop_pass(small_pass)
+        assert r.find_pass("small").is_none()
+        let _ = frame(mut r, mut b)
+        assert clean(r)
+    }
+}
+
+test "passes that only look share one copy of the picture" {
+    provide { bitey.gpu.Gpu.Record } {
+        let b = bench(.Fxaa)
+        let r = Renderer.new(.Bgra8Srgb)
+        let _ = r.add_pass(GamePass { binds: [.Picture], ..GamePass.new("a", .Hdr, .Record) })
+        let _ = r.add_pass(GamePass { binds: [.Picture], ..GamePass.new("b", .Hdr, .Record) })
+        assert copies(frame(mut r, mut b)) == 1
+        assert clean(r)
+    }
+}
+
+test "a pass at Ldr is shown without sharpening too" {
+    provide { bitey.gpu.Gpu.Record } {
+        let b = bench(.None)
+        let r = Renderer.new(.Bgra8Srgb)
+        assert starts(frame(mut r, mut b), "finish") == 0
+        let _ = r.add_pass(GamePass { shader: TINT, binds: [.Picture], ..GamePass.new("tint", .Ldr, .Screen) })
+        let drawn = frame(mut r, mut b)
+        assert starts(drawn, "tint") == 1 && starts(drawn, "finish") == 1
+        assert clean(r)
+    }
+}
+
+test "groups follow buffers that grow and take turns" {
+    provide { bitey.gpu.Gpu.Record } {
+        let b = bench(.Fxaa)
+        let r = Renderer.new(.Bgra8Srgb)
+        let (one, two) = (r.add_buffer("one", 16, []), r.add_buffer("two", 16, [7]))
+        let count = r.add_pass(
+            GamePass { shader: COUNT, binds: [.Write { buffer: one }], ..GamePass.new("count", .Prepare, .Compute { x: 1, y: 1, z: 1 }) },
+        )
+        for k in 0..20 {
+            r.set_pass_binds(count, [.Write { buffer: if k % 2 == 0 { one } else { two } }])
+            assert starts(frame(mut r, mut b), "count") == 1
+        }
+        assert r.passes[0].made.groups.len() == 2
+        let before = r.buffer_id(one)
+        r.write_buffer(one, 100, [5])
+        r.set_pass_binds(count, [.Write { buffer: one }])
+        assert starts(frame(mut r, mut b), "count") == 1
+        assert r.buffer_id(one) != before
+        let _ = frame(mut r, mut b)
+        assert clean(r)
+    }
+}
+
+test "a dropped buffer or texture is not the one that takes its place" {
+    provide { bitey.gpu.Gpu.Record } {
+        let b = bench(.Fxaa)
+        let r = Renderer.new(.Bgra8Srgb)
+        let small = bitey.gpu.TextureDesc { width: 1, height: 1, format: .Rgba8Unorm }
+        let one = r.add_buffer("one", 16, [])
+        let two = r.add_texture(small, [1, 2, 3, 4])
+        r.drop_buffer(one)
+        r.drop_texture(two)
+        let three = r.add_buffer("three", 16, [7])
+        let four = r.add_texture(small, [5, 6, 7, 8])
+        assert three.index == one.index && four.index == two.index
+        r.write_buffer(one, 0, [9])
+        r.write_texture(two, [0, 0, 0, 0])
+        let _ = r.add_pass(
+            GamePass { shader: COUNT, binds: [.Write { buffer: one }], ..GamePass.new("count", .Prepare, .Compute { x: 1, y: 1, z: 1 }) },
+        )
+        assert starts(frame(mut r, mut b), "count") == 0
+        assert r.core.problems.len() == 1 && r.buffer_id(one).is_none() && r.texture_id(two).is_none()
+        let now = bitey.gpu.Recorder.recording()
+        assert now.buffers.rows[r.buffer_id(three).index].words[0] == 7
+        assert now.textures.rows[r.texture_id(four).index].writes[0].bytes[0] == 5
+    }
+}
+
+test "a lost device takes nothing from passes that name what they use" {
+    provide { Loss.Count, bitey.gpu.Gpu.Record, Fragile } {
+        let b = bench(.Fxaa)
+        let r = Renderer.new(.Bgra8Srgb)
+        let kept = r.add_buffer("kept", 16, [1, 2, 3])
+        let flat = r.add_texture(bitey.gpu.TextureDesc { width: 1, height: 1, format: .Rgba8Unorm }, [1, 2, 3, 4])
+        let image = b.assets.images.add(bitey.content.Image.new(4, 4, .Rgba8Srgb))
+        let (slot, own) = (r.picture(image), r.picture_of(flat))
+        assert slot != own && slot > FLAT_SLOT
+        let _ = r.add_pass(
+            GamePass { shader: COUNT, binds: [.Write { buffer: kept }], ..GamePass.new("count", .Prepare, .Compute { x: 1, y: 1, z: 1 }) },
+        )
+        let raw = r.add_pass(
+            GamePass {
+                data: PassData { buffers: [bitey.gpu.BufferId { index: 1, generation: 1 }] }
+                ..GamePass.new("raw", .Prepare, .Record)
+            },
+        )
+        let _ = frame(mut r, mut b)
+        r.write_buffer(kept, 1, [9])
+        let _ = frame(mut r, mut b)
+        let (old, picture) = (r.buffer_id(kept), r.core.slots[picture_slot(slot)].texture)
+        Loss.lose()
+        assert starts(frame(mut r, mut b), "count") == 1
+        assert r.buffer_id(kept) != old
+        let now = bitey.gpu.Recorder.recording()
+        assert now.buffers.rows[r.buffer_id(kept).index].words[0..3] == [1u32, 9, 3]
+        assert r.picture(image) == slot && r.picture_of(flat) == own
+        assert r.core.slots[picture_slot(slot)].texture.is_some() && r.core.slots[picture_slot(slot)].texture != picture
+        assert r.core.slots[picture_slot(own)].texture == .Some(r.texture_id(flat))
+        assert r.passes[1].made.data_lost && r.passes[1].data.buffers.is_empty()
+        r.set_pass_data(raw, PassData {})
+        assert !r.passes[1].made.data_lost
+        assert clean(r)
+    }
+}
+
+test "every way to finish a picture records without errors" {
+    provide { bitey.gpu.Gpu.Record } {
+        for sharpness in [Sharpness.None, .Fxaa, .Smaa, .Temporal, .Upscaled] {
+            for samples in [SampleCount.One, .Four] {
+                let b = bench_with(
+                    sharpness,
+                    Camera {
+                        samples
+                        scale: 0.5
+                        sharpen: Sharpen { amount: 0.5 }
+                        sorted: .Independent { sheets: Sheets {} }
+                        reflections: .Some(Reflections {})
+                    },
+                )
+                b.scene.settings.look.occlusion.strength = 1.0
+                b.scene.settings.look.bloom.strength = 0.2
+                let r = Renderer.new(.Bgra8Srgb)
+                let _ = frame(mut r, mut b)
+                let drawn = frame(mut r, mut b)
+                assert starts(drawn, "finish") == 1
+                let smoothed: u64 = if sharpness is (.Temporal | .Upscaled) { 1 } else { 0 }
+                assert starts(drawn, "temporal") == smoothed
+                assert clean(r)
+            }
+        }
+    }
+}

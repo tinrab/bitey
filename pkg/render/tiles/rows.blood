@@ -1,0 +1,183 @@
+namespace bitey.render
+
+priv const TILE_KEEP: u64 = 240
+priv const TILE_SWEEP: u64 = 64
+
+@derive(Copy, std.Eq, std.Hash) pub struct TileKey { pub entity: u32 = 0, pub x: i32 = 0, pub y: i32 = 0, pub part: u32 = 0 }
+@derive(Copy) pub struct TileSpan {
+    pub key: TileKey = TileKey {}
+    pub digest: u64 = 0
+    pub seen: u64 = 0
+    pub version: u64 = 0
+    pub strips: u64 = 0
+    pub live: bool = false
+}
+@derive(Default) pub struct TileStore {
+    pub spans: Vec<TileSpan> = []
+    pub places: Map<TileKey, u32> = Map.new()
+    pub free: Vec<u32> = []
+    pub words: Vec<u32> = []
+    pub turn: u64 = 0
+    pub version: u64 = 0
+}
+
+fn TileStore.next(mut s: TileStore) {
+    s.turn += 1
+    if s.turn % TILE_SWEEP != 0 { return }
+    for i in 0..s.spans.len() {
+        if !s.spans[i].live || s.spans[i].seen + TILE_KEEP >= s.turn { continue }
+        let key = s.spans[i].key
+        let _ = s.places.remove(key)
+        s.spans[i].live = false
+        s.free.push(i.to_u32())
+    }
+}
+
+fn TileStore.slot(mut s: TileStore, key: TileKey, digest: u64) -> (u32, bool) {
+    if s.places.lookup(key) is .Some(k) {
+        s.spans[k].seen = s.turn
+        if s.spans[k].digest == digest { return (k, false) }
+        s.spans[k].digest = digest
+        s.version += 1
+        s.spans[k].version = s.version
+        return (k, true)
+    }
+    s.version += 1
+    let span = TileSpan { key, digest, seen: s.turn, version: s.version, live: true }
+    let k = s.spans.len()
+    if s.free.len() > 0 {
+        k = s.free[s.free.len() - 1].to_u64()
+        s.free.truncate(s.free.len() - 1)
+        s.spans[k] = span
+    } else {
+        s.spans.push(span)
+        s.words.append_move([0u32 for _ in 0..TILE_CHUNK_WORDS])
+    }
+    s.places.insert(key, k.to_u32())
+    (k.to_u32(), true)
+}
+
+fn TileStore.keep(mut s: TileStore, key: TileKey, digest: u64, words: [u32]) -> (u32, bool) {
+    let (k, fresh) = s.slot(key, digest)
+    let at = k.to_u64() * TILE_CHUNK_WORDS
+    if fresh { for n in 0..TILE_CHUNK_WORDS { s.words[at + n] = words[n] } }
+    (k, fresh)
+}
+
+fn TileStore.span(s: TileStore, k: u32) -> [u32] {
+    let at = k.to_u64() * TILE_CHUNK_WORDS
+    s.words.view_of()[at..at + TILE_CHUNK_WORDS]
+}
+
+fn tile_strip(shape: bitey.content.TileShape, x: u32, y: u32) -> u32 {
+    match shape {
+        .Isometric => x + y
+        .HexFlat => y * 2 + (x & 1)
+        _ => y
+    }
+}
+
+priv fn tile_strips(shape: bitey.content.TileShape, tiles: [u32]) -> u64 {
+    let out: u64 = 0
+    for k in 0..TILE_CHUNK_WORDS {
+        if tiles[k] & bitey.content.TILE_INDEX != 0 { out |= 1u64 << tile_strip(shape, (k % 32).to_u32(), (k / 32).to_u32()).to_u64() }
+    }
+    out
+}
+
+priv fn tile_motion(mut s: TileStore, map: TileMap, entity: u32, time: f64) -> u32 {
+    let now: Vec<(u32, u32)> = []
+    let pages: Vec<u32> = []
+    for m in map.motions {
+        if m.tile / 1024 >= 1024 { continue }
+        now.push((m.tile, m.at(time)))
+        let page = m.tile / 1024
+        if !pages.contains(page) { pages.push(page) }
+    }
+    if now.len() == 0 { return TILE_NONE }
+    let directory: Vec<u32> = [TILE_NONE for _ in 0..TILE_CHUNK_WORDS]
+    let digest: u64 = 0
+    for page in pages {
+        let mixed: u64 = 0
+        for (tile, frame) in now { if tile / 1024 == page { mixed = mixed ^ tile_mix((tile % 1024).to_u64(), frame + 1) } }
+        let (k, fresh) = s.slot(TileKey { entity, part: page + 3 }, mixed)
+        let at = k.to_u64() * TILE_CHUNK_WORDS
+        if fresh {
+            for n in 0..TILE_CHUNK_WORDS { s.words[at + n] = 0 }
+            for (tile, frame) in now { if tile / 1024 == page { s.words[at + (tile % 1024).to_u64()] = frame + 1 } }
+        }
+        directory[page] = at.to_u32()
+        digest = digest ^ tile_mix(page.to_u64(), k + 1)
+    }
+    let (k, _) = s.keep(TileKey { entity, part: 2 }, digest, directory)
+    k * 1024
+}
+
+priv fn tile_reach(l: TileLattice, size: bitey.Vec2, picture: bitey.Rect) -> bitey.Rect {
+    let flat = TileLattice { corner: bitey.Vec2 {}, ..l }
+    let out = bitey.Rect { max: size }.union(picture)
+    let whole = out
+    for (x, y) in [(31i32, 0i32), (0, 31), (31, 31), (1, 1), (30, 31), (31, 30)] {
+        out = out.union(whole.moved(flat.at(bitey.IVec2 { x, y })))
+    }
+    out
+}
+
+priv fn extract_tiles(mut frame: Frame, engine: bitey.engine.World, scene: World, t: f32) {
+    frame.tiles.clear()
+    frame.tile_store.next()
+    for i in scene.tile_maps.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(map) = scene.tile_maps.get(i) else { continue }
+        let shown = frame.visibility(scene, i)
+        if frame.hidden.has(i) || map.chunks.list.len() == 0 { continue }
+        if map.order != 0.0 || map.by_row { frame.ordered = true }
+        let at = shown_at(engine, i, t)
+        let clip = frame.clip_row(map.clip)
+        let lattice = map.lattice()
+        let picture = map.picture_box()
+        let rows = map.by_row || map.is_tall()
+        let parts: TileParts = if rows { .Rows } else if map.shape is .Square { .Whole } else { .Cells }
+        let reach = tile_reach(lattice, map.tile_size, picture)
+        let entity = i.to_u32()
+        let motion = TILE_NONE
+        if map.motions.len() > 0 { motion = tile_motion(mut frame.tile_store, map, entity, engine.time.elapsed * map.speed.to_f64()) }
+        let step = if map.shape is .Square | .Staggered | .HexPointy { lattice.up.y } else { map.tile_size.y * 0.5 }
+        let kind = tile_mix(TILE_CHUNK_WORDS, match map.shape { .Isometric => 1, .HexFlat => 2, _ => 0 })
+        for chunk in map.chunks.list {
+            let corner = lattice.at(bitey.IVec2 { x: chunk.at.x * 32, y: chunk.at.y * 32 })
+            let box = reach.moved(corner)
+            let half = box.size().scaled(0.5)
+            let middle = box.center()
+            let far = std.num.max(
+                at.x.scaled(half.x).add(at.y.scaled(half.y)).length(),
+                at.x.scaled(half.x).sub(at.y.scaled(half.y)).length(),
+            )
+            let bounds = bitey.Sphere { center: at.point(bitey.Vec3 { x: middle.x, y: middle.y }), radius: far }
+            let seen = shown.cull == false
+            for v in frame.views { if v.layers & shown.layers != 0 && v.frustum.sees_sphere(bounds) { seen = true } }
+            if !seen { continue }
+            let place = bitey.Affine3 { at: at.point(bitey.Vec3 { x: corner.x, y: corner.y }), ..at }
+            let foot = place.point(bitey.Vec3 { x: map.tile_size.x * 0.5, y: map.tile_size.y * 0.5 }).y
+            let foot_step = at.y.y * step
+            let (words, fresh) = frame.tile_store.keep(TileKey { entity, x: chunk.at.x, y: chunk.at.y }, chunk.digest ^ kind, chunk.tiles)
+            if fresh { frame.tile_store.spans[words].strips = tile_strips(map.shape, chunk.tiles) }
+            let colors = TILE_NONE
+            if chunk.colors.len() > 0 {
+                let (k, _) = frame.tile_store.keep(
+                    TileKey { entity, x: chunk.at.x, y: chunk.at.y, part: 1 },
+                    chunk.color_digest,
+                    chunk.colors,
+                )
+                colors = k * 1024
+            }
+            let strips = frame.tile_store.spans[words].strips
+            frame.tiles.push(TileRow {
+                at: place, color: map.color, sheet: map.sheet, image: map.image
+                layers: shown.layers, order: map.order, crisp: map.crisp, entity, shape: map.shape
+                lattice, picture, parts, by_row: map.by_row, strips, foot, foot_step, bounds
+                words: words * 1024, colors, motion
+                always: !shown.cull, glow: map.glow, normals: map.normals, clip
+            })
+        }
+    }
+}

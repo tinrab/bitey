@@ -1,0 +1,270 @@
+namespace bitey.ui
+
+pub struct Plot {
+    pub title: str = ""
+    pub across: Option<PlotSpan> = .None
+    pub rise: Option<PlotSpan> = .None
+    pub from_zero: bool = false
+    pub axes: bool = true
+    pub legend: bool = true
+    pub movable: bool = true
+    pub unit: str = ""
+    pub shown_across: PlotSpan = PlotSpan {}
+    pub shown_rise: PlotSpan = PlotSpan {}
+    pub hovered: Option<f32> = .None
+    pub lines: Vec<PlotMark> = []
+}
+
+pub struct PlotMark { pub value: f32 = 0.0, pub color: u32 = 0xFF50_50E0, pub text: str = "", pub upright: bool = false }
+
+pub fn Plot.new(title: str) -> Plot { Plot { title: title.clone() } }
+
+pub fn Plot.reset(mut p: Plot) {
+    p.across = .None
+    p.rise = .None
+}
+
+pub fn Ui.plot(mut u: Ui, key: u64, mut p: Plot, mut series: Vec<PlotSeries>, b: Box = Box {}) {
+    let mirrored = u.straight()
+    plot_straight(mut u, key, mut p, mut series, b)
+    u.mirrored = mirrored
+}
+
+priv fn plot_words(p: Plot, series: [PlotSeries]) -> str {
+    let out = ""
+    for s in series {
+        let n = s.count()
+        if s.hidden || n == 0 { continue }
+        let least = s.values[0]
+        let most = least
+        for i in 0..n {
+            least = std.f32.min(least, s.values[i])
+            most = std.f32.max(most, s.values[i])
+        }
+        if out.len() > 0 { out.push(", ") }
+        if s.name.len() > 0 { out.push("${s.name} ") }
+        out.push("${decimal_text(s.values[n - 1], 2)}${p.unit} (${decimal_text(least, 2)} to ${decimal_text(most, 2)})")
+    }
+    out
+}
+
+priv fn plot_straight(mut u: Ui, key: u64, mut p: Plot, mut series: Vec<PlotSeries>, b: Box) {
+    let frame = if b.look.is_none() { u.theme.skin.frame } else { b.look }
+    let _ = ui_open(mut u, key, .Col, Box { look: frame, left: 6.0, right: 6.0, top: 4.0, bottom: 4.0, gap: 3.0, ..b }, BLOCK)
+    if p.title.len() > 0 || p.legend { plot_head(mut u, p, mut series) }
+    let flags = SENSE | CLIP | if p.movable { WHEEL } else { 0 }
+    let area = u.id(2)
+    let touch = u.touch(area)
+    let wide = touch.rect.width()
+    let tall = touch.rect.height()
+    let quiet = bitey.text.Style { size: u.theme.size - 3.0, color: u.theme.palette.muted }
+    let left: f32 = if p.axes { 44.0 } else { 0.0 }
+    let bottom: f32 = if p.axes { 16.0 } else { 0.0 }
+    let inner = bitey.Vec2 { x: wide - left, y: tall - bottom }
+    if inner.x > 4.0 { plot_move(mut u, mut p, series, touch, left, inner) }
+    let _ = u.open(2, .Stack, Box { w: .Fill(1.0), h: .Fill(1.0) }, Flags { bits: flags })
+    if p.movable { u.claim(area, Claims { bits: CLAIM_DRAG_X | CLAIM_DRAG_Y }) }
+    if u.reading { u.describe(area, .Chart, p.title, plot_words(p, series)) }
+    if inner.x > 4.0 && inner.y > 4.0 {
+        plot_grid(mut u, p, quiet, left, inner)
+        let _ = u.open_at(1, bitey.Rect.sized(bitey.Vec2.new(left, 0.0), bitey.Vec2.new(inner.x, inner.y)), .Stack, Box {}, Flags.CLIP)
+        let pixel = 1.0 / std.f32.max(u.scale, 0.1)
+        for s in series {
+            if s.hidden { continue }
+            if s.kind is .Line | .Area {
+                let path = s.path(p.shown_across, p.shown_rise, inner.x, inner.y, pixel)
+                if s.kind is .Area {
+                    u.area_at(path, std.f32.clamp((1.0 - p.shown_rise.at(0.0)) * inner.y, 0.0, inner.y), packed_fade(s.color, 0.28))
+                }
+                u.curve_at(path, s.thickness, s.color)
+                continue
+            }
+            let color = s.color
+            let ink = u.look(bitey.render.QuadLook { fill: color, radius: if s.kind is .Points { 2.0 } else { 0.0 } })
+            for r in s.bars(p.shown_across, p.shown_rise, inner.x, inner.y, pixel) { u.rect_at(r, ink) }
+        }
+        for m in p.lines {
+            let ink = u.look(bitey.render.QuadLook { fill: m.color })
+            let t = if m.upright { p.shown_across.at(m.value) } else { p.shown_rise.at(m.value) }
+            if !(t >= 0.0 && t <= 1.0) { continue }
+            let x = if m.upright { t * inner.x } else { 0.0 }
+            let y = if m.upright { 0.0 } else { (1.0 - t) * inner.y }
+            u.rect_at(
+                if m.upright {
+                    bitey.Rect.sized(bitey.Vec2.new(x, 0.0), bitey.Vec2.new(1.0, inner.y))
+                } else {
+                    bitey.Rect.sized(bitey.Vec2.new(0.0, y), bitey.Vec2.new(inner.x, 1.0))
+                },
+                ink,
+            )
+            if m.text.len() > 0 {
+                u.text_at(
+                    bitey.Vec2 { x: x + 3.0, y: if m.upright { 0.0 } else { std.f32.max(y - quiet.size * 1.3, 0.0) } },
+                    m.text,
+                    bitey.text.Style { color: m.color, ..quiet },
+                )
+            }
+        }
+        if p.hovered is .Some(x) { plot_cursor(mut u, p, series, x, inner) }
+        u.end()
+    } else {
+        u.moving = true
+    }
+    u.end()
+    u.end()
+}
+
+priv fn plot_head(mut u: Ui, p: Plot, mut series: Vec<PlotSeries>) {
+    let _ = ui_open(mut u, 1, .Row, Box { w: .Fill(1.0), gap: 12.0, align: .Center }, 0)
+    if p.title.len() > 0 { u.text(p.title, u.theme.tool()) }
+    u.space()
+    if p.legend {
+        for i in 0..series.len() {
+            if series[i].name.len() == 0 { continue }
+            let hidden = series[i].hidden
+            let hit = ui_open(mut u, 10 + i, .Row, Box { gap: 5.0, align: .Center }, SENSE | FOCUS)
+            if u.clicked(hit) { series[i].hidden = !hidden }
+            let dot = u.look(bitey.render.QuadLook { fill: if hidden { u.theme.palette.line } else { series[i].color }, radius: 2.0 })
+            u.rect(.Fixed(9.0), .Fixed(9.0), dot)
+            u.text(
+                series[i].name,
+                if hidden { bitey.text.Style { color: u.theme.palette.line, ..u.theme.tool_quiet() } } else { u.theme.tool_quiet() },
+            )
+            u.end()
+        }
+    }
+    u.end()
+}
+
+priv fn plot_move(mut u: Ui, mut p: Plot, series: Vec<PlotSeries>, touch: Touch, left: f32, inner: bitey.Vec2) {
+    let across = p.across ?? plot_reach(series)
+    let rise = p.rise ?? plot_rise(series, across, p.from_zero)
+    p.hovered = .None
+    let t = (touch.at.x - left) / inner.x
+    if p.movable && touch.wheel.y != 0.0 {
+        let by = std.f32.pow(0.85f32, touch.wheel.y)
+        if u.mods.command() {
+            let level = rise.lo + (1.0 - touch.at.y / std.f32.max(inner.y, 1.0)) * rise.size()
+            rise = rise.zoomed(level, by)
+            p.rise = .Some(rise)
+        } else {
+            across = across.zoomed(across.lo + std.f32.clamp(t, 0.0, 1.0) * across.size(), by)
+            p.across = .Some(across)
+            if p.rise is .None { rise = plot_rise(series, across, p.from_zero) }
+        }
+        u.moving = true
+    }
+    if p.movable && touch.held && touch.dragging && (touch.drag.x != 0.0 || touch.drag.y != 0.0) {
+        across = across.moved(-touch.drag.x / inner.x * across.size())
+        p.across = .Some(across)
+        if p.rise is .Some(_) {
+            rise = rise.moved(touch.drag.y / std.f32.max(inner.y, 1.0) * rise.size())
+            p.rise = .Some(rise)
+        } else {
+            rise = plot_rise(series, across, p.from_zero)
+        }
+        u.moving = true
+    }
+    if touch.pressed && touch.count == 2 {
+        p.reset()
+        across = plot_reach(series)
+        rise = plot_rise(series, across, p.from_zero)
+    }
+    if touch.held && touch.dragging { u.shape = .Move }
+    if touch.over && t >= 0.0 && t <= 1.0 && touch.at.y <= inner.y { p.hovered = .Some(across.lo + t * across.size()) }
+    p.shown_across = across
+    p.shown_rise = rise
+}
+
+priv fn plot_grid(mut u: Ui, p: Plot, quiet: bitey.text.Style, left: f32, inner: bitey.Vec2) {
+    let line = u.look(bitey.render.QuadLook { fill: packed_fade(u.theme.palette.line, 0.6) })
+    let zero = u.theme.skin.line
+    let most_y = std.f32.max(inner.y / 28.0, 1.0)
+    let step_y = tick_step(p.shown_rise.size(), most_y)
+    for v in p.shown_rise.ticks(most_y) {
+        let y = ((1.0 - p.shown_rise.at(v)) * inner.y).round()
+        u.rect_at(bitey.Rect.sized(bitey.Vec2.new(left, y), bitey.Vec2.new(inner.x, 1.0)), if v == 0.0 { zero } else { line })
+        if !p.axes { continue }
+        let text = tick_text(v, step_y)
+        text.push(p.unit)
+        let size = u.measure(text, quiet, .None)
+        u.text_at(bitey.Vec2 { x: std.f32.max(left - size.x - 5.0, 0.0), y: std.f32.clamp(y - size.y * 0.5, 0.0, inner.y) }, text, quiet)
+    }
+    if !p.axes { return }
+    let most_x = std.f32.max(inner.x / 70.0, 1.0)
+    let step_x = tick_step(p.shown_across.size(), most_x)
+    for v in p.shown_across.ticks(most_x) {
+        let x = left + (p.shown_across.at(v) * inner.x).round()
+        u.rect_at(bitey.Rect.sized(bitey.Vec2.new(x, 0.0), bitey.Vec2.new(1.0, inner.y)), line)
+        let text = tick_text(v, step_x)
+        let size = u.measure(text, quiet, .None)
+        u.text_at(
+            bitey.Vec2 { x: std.f32.clamp(x - size.x * 0.5, left, std.f32.max(left + inner.x - size.x, left)), y: inner.y + 1.0 },
+            text,
+            quiet,
+        )
+    }
+}
+
+priv fn plot_cursor(mut u: Ui, p: Plot, series: Vec<PlotSeries>, x: f32, inner: bitey.Vec2) {
+    let ink = u.theme.skin.mark_faint
+    let at: Option<f32> = .None
+    for s in series {
+        if s.hidden { continue }
+        if s.nearest(x) is .Some(i) {
+            let place = s.place(i)
+            if at is .None || (at is .Some(best) && (place - x).abs() < (best - x).abs()) { at = .Some(place) }
+        }
+    }
+    let .Some(place) = at else { return }
+    let px = p.shown_across.at(place) * inner.x
+    if px < 0.0 || px > inner.x { return }
+    u.rect_at(bitey.Rect.sized(bitey.Vec2.new(px, 0.0), bitey.Vec2.new(1.0, inner.y)), ink)
+    for s in series {
+        if s.hidden { continue }
+        let .Some(i) = s.nearest(place) else { continue }
+        let y = (1.0 - p.shown_rise.at(s.values[i])) * inner.y
+        if !y.is_finite() { continue }
+        let dot = u.look(bitey.render.QuadLook { fill: s.color, border: u.theme.palette.text, width: 1.0, radius: 4.0 })
+        u.rect_at(
+            bitey.Rect.sized(bitey.Vec2.new(p.shown_across.at(s.place(i)) * inner.x - 3.5, y - 4.0), bitey.Vec2.new(8.0, 8.0)),
+            dot,
+        )
+    }
+    let card = u.look(
+        bitey.render.QuadLook {
+            fill: u.theme.palette.raised
+            border: u.theme.palette.line
+            width: 1.0
+            radius: u.theme.radius - 1.0
+            shadow: u.theme.palette.shadow
+            shadow_size: 10.0
+            shadow_offset: bitey.Vec2 { y: 3.0 }
+        },
+    )
+    let _ = ui_layer(mut u, 3, .Pointer, .Col, Box { look: card, gap: 2.0 }.pad(8.0, 6.0), 0)
+    u.text(tick_text(place, tick_step(p.shown_across.size(), 200.0)), u.theme.tool_quiet())
+    for i in 0..series.len() {
+        if series[i].hidden { continue }
+        let .Some(k) = series[i].nearest(place) else { continue }
+        let _ = ui_open(mut u, 10 + i, .Row, Box { gap: 6.0, align: .Center }, 0)
+        let dot = u.look(bitey.render.QuadLook { fill: series[i].color, radius: 2.0 })
+        u.rect(.Fixed(8.0), .Fixed(8.0), dot)
+        if series[i].name.len() > 0 { u.text(series[i].name, u.theme.tool_quiet()) }
+        let value = tick_text(series[i].values[k], tick_step(p.shown_rise.size(), 200.0))
+        value.push(p.unit)
+        u.text(value, u.theme.tool())
+        u.end()
+    }
+    u.end()
+}
+
+pub fn Ui.sparkline(mut u: Ui, key: u64, values: [f32], color: u32, w: f32, h: f32) {
+    let s: [PlotSeries; 1] = [PlotSeries { color, values: values.to_vec() }]
+    let across = plot_reach(s)
+    let rise = plot_rise(s, across, false)
+    let _ = ui_open(mut u, key, .Stack, Box { w: .Fixed(w), h: .Fixed(h) }, 0)
+    let pixel = 1.0 / std.f32.max(u.scale, 0.1)
+    u.curve_at(s[0].path(across, rise, w, h, pixel), 1.5, color)
+    u.end()
+}

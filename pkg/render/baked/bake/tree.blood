@@ -1,0 +1,66 @@
+namespace bitey.render
+
+priv const BAKE_LEAF: u64 = 4
+
+priv fn bake_plant(mut b: Bake, core: Core, frame: Frame, scene: World, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    let words: Vec<u32> = Vec.filled(RAY_HEADER_ROWS.to_u64() * 4, 0u32)
+    let planted: Map<u32, BakeTree> = Map.new()
+    let places: Vec<RayPlace> = []
+    let trees: Vec<BakeTree> = []
+    let boxes: Vec<bitey.Aabb> = []
+    for one in frame.instances {
+        let i = one.entity.to_u64()
+        if one.layers == 0 || !one.now.is_finite() || one.now.determinant() == 0.0 || !bake_blocks(scene, assets, i) { continue }
+        let row = core.instance_row(one)
+        if row == NO_MESH || !core.geometry.mesh_infos[row].ready { continue }
+        let .Some(mesh) = assets.meshes.at(one.mesh.to_u64()) else { continue }
+        let known = planted.lookup(one.mesh)
+        if known.is_none() {
+            let made = plant_mesh(mut words, mesh)
+            planted.insert(one.mesh, made)
+            known = .Some(made)
+        }
+        let .Some(tree) = known else { continue }
+        if !tree.ready { continue }
+        let key = core.material_infos[core.material_row(one)].key
+        places.push(
+            RayPlace {
+                entity: one.entity
+                mesh: one.mesh
+                nodes_at: tree.nodes_at
+                first_vertex: core.geometry.mesh_infos[row].first_vertex
+                solid: !(key.surface is .Mask)
+                casts: one.flags & InstanceFlags.CASTS != 0
+            },
+        )
+        trees.push(tree)
+        boxes.push(ray_world_box(mesh.bounds, one.now))
+    }
+    let top = ray_tree(boxes, 1, true)
+    let top_at = (words.len() / 4).to_u32()
+    words.append_copy(top.nodes)
+    let places_at = (words.len() / 4).to_u32()
+    for k in top.order {
+        let place = places[k]
+        push_ray_place(mut words, frame.instances[place.entity].now, place, trees[k].triangles_at)
+    }
+    words[0] = top_at
+    words[1] = places_at
+    words[5] = places.len().to_u32()
+    words[7] = 1
+    let _ = b.tree.write(0, words)
+}
+
+@derive(Copy) priv struct BakeTree { ready: bool = false, nodes_at: u32 = 0, triangles_at: u32 = 0 }
+
+priv fn plant_mesh(mut words: Vec<u32>, mesh: bitey.content.Mesh) -> BakeTree {
+    let boxes = ray_mesh_boxes(mesh)
+    if boxes.is_empty() { return BakeTree {} }
+    let tree = ray_tree(boxes, BAKE_LEAF, true)
+    let nodes_at = (words.len() / 4).to_u32()
+    words.append_copy(tree.nodes)
+    let triangles_at = (words.len() / 4).to_u32()
+    let corners = ray_mesh_triangles(mesh, tree.order)
+    words.append_copy(corners)
+    BakeTree { ready: true, nodes_at, triangles_at }
+}

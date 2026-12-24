@@ -1,0 +1,95 @@
+namespace solid3d.kit
+
+@derive(Copy) pub struct Room {
+    pub middle: bitey.Vec3 = bitey.Vec3 { y: 1.6 }
+    pub half: bitey.Vec3 = bitey.Vec3 { x: 3.0, y: 1.6, z: 3.0 }
+    pub wall: bitey.Color = bitey.Color.hex(0xC9BFAE)
+    pub accent: bitey.Color = bitey.Color.hex(0xB5483A)
+}
+
+@derive(Copy) pub struct Side { pub normal: bitey.Vec3, pub right: bitey.Vec3, pub up: bitey.Vec3 }
+
+pub const SIDES: [Side; 6] = [
+    Side { normal: bitey.Vec3 { x: -1.0 }, right: bitey.Vec3 { z: 1.0 }, up: bitey.Vec3 { y: 1.0 } }
+    Side { normal: bitey.Vec3 { x: 1.0 }, right: bitey.Vec3 { z: -1.0 }, up: bitey.Vec3 { y: 1.0 } }
+    Side { normal: bitey.Vec3 { y: -1.0 }, right: bitey.Vec3 { x: 1.0 }, up: bitey.Vec3 { z: 1.0 } }
+    Side { normal: bitey.Vec3 { y: 1.0 }, right: bitey.Vec3 { x: 1.0 }, up: bitey.Vec3 { z: -1.0 } }
+    Side { normal: bitey.Vec3 { z: -1.0 }, right: bitey.Vec3 { x: -1.0 }, up: bitey.Vec3 { y: 1.0 } }
+    Side { normal: bitey.Vec3 { z: 1.0 }, right: bitey.Vec3 { x: 1.0 }, up: bitey.Vec3 { y: 1.0 } }
+]
+
+pub fn Room.color(room: Room, side: u64, x: f32, y: f32) -> bitey.Color {
+    let edge = std.num.min(1.0 - x.abs(), 1.0 - y.abs())
+    let shade: f32 = 0.35 + 0.35 * bitey.smoothstep(0.0, 0.5, edge)
+    if side == 2 {
+        if x.abs() < 0.45 && y.abs() < 0.45 { return bitey.Color.linear(5.0, 4.7, 4.1) }
+        return dim(room.wall, shade)
+    }
+    if side == 3 {
+        let odd = ((x * 3.0 + 6.0).floor().to_i32() + (y * 3.0 + 6.0).floor().to_i32()) % 2 != 0
+        return dim(if odd { bitey.Color.hex(0x5A4636) } else { bitey.Color.hex(0xB89C7C) }, shade)
+    }
+    if side < 2 && y.abs() < 0.5 && (x.abs() - 0.5).abs() < 0.28 { return bitey.Color.linear(1.3, 2.0, 3.0) }
+    if side == 5 && x.abs() < 0.35 && y.abs() < 0.55 { return dim(room.accent, 1.1) }
+    dim(if y < -0.6 { room.accent } else { room.wall }, shade)
+}
+fn dim(c: bitey.Color, by: f32) -> bitey.Color { bitey.Color.linear(c.r * by, c.g * by, c.b * by) }
+
+pub fn Room.seen(room: Room, eye: bitey.Vec3, direction: bitey.Vec3) -> bitey.Color {
+    let best = 1.0e30f32
+    let found: u64 = 0
+    for k in 0..6 {
+        let slope = -SIDES[k].normal.dot(direction)
+        if slope < 0.00001f32 { continue }
+        let t = (room.half.dot(SIDES[k].normal.abs()) + SIDES[k].normal.dot(eye.sub(room.middle))) / slope
+        if t < best {
+            best = t
+            found = k
+        }
+    }
+    let part = eye.sub(room.middle).add_scaled(direction, best).div(room.half)
+    room.color(found, part.dot(SIDES[found].right), part.dot(SIDES[found].up))
+}
+
+pub fn Room.panorama(room: Room, eye: bitey.Vec3) -> bitey.content.Image {
+    let image = bitey.content.Image.new(1024, 512, .Rgba16Float)
+    for y in 0..512u32 {
+        for x in 0..1024u32 {
+            let sum = bitey.Vec3 {}
+            for part in 0..4u32 {
+                let polar = (y.to_f32() + 0.25 + (part / 2).to_f32() * 0.5) / 512.0 * std.f32.PI
+                let turn = ((x.to_f32() + 0.25 + (part % 2).to_f32() * 0.5) / 1024.0 - 0.5) * std.f32.TAU
+                let seen = room.seen(eye, bitey.Vec3 { x: polar.sin() * turn.sin(), y: polar.cos(), z: -polar.sin() * turn.cos() })
+                sum = sum.add(bitey.Vec3 { x: seen.r, y: seen.g, z: seen.b })
+            }
+            image.set_pixel(x, y, bitey.Color.linear(sum.x * 0.25, sum.y * 0.25, sum.z * 0.25))
+        }
+    }
+    image.build_mips()
+    image
+}
+
+pub fn Room.build(
+    room: Room,
+    mut engine: bitey.engine.World,
+    mut scene: bitey.render.World,
+    mut assets: bitey.content.World,
+    skip: Vec<u64>,
+) {
+    for k in 0..6 {
+        if skip.contains(k) { continue }
+        let side = SIDES[k]
+        let image = bitey.content.Image.new(192, 192, .Rgba16Float)
+        for y in 0..192u32 {
+            for x in 0..192u32 { image.set_pixel(x, y, room.color(k, (x.to_f32() + 0.5) / 96.0 - 1.0, 1.0 - (y.to_f32() + 0.5) / 96.0)) }
+        }
+        image.build_mips()
+        let picture = assets.images.add(move image)
+        let look = bitey.content.Material { color: bitey.Color.BLACK, unlit: true, emissive: bitey.Vec3.ONE, emissive_image: picture }
+        let sheet = bitey.content.Mesh.quad(room.half.dot(side.right.abs()) * 2.0, room.half.dot(side.up.abs()) * 2.0)
+        let at = bitey.Transform.from_translation(room.middle.sub(side.normal.mul(room.half))).with_rotation(
+            bitey.Quat.from_axes(side.right, side.up, side.normal),
+        )
+        let _ = solid3d.kit.dress(mut engine, mut scene, mut assets, move sheet, move look, at)
+    }
+}

@@ -1,0 +1,123 @@
+namespace bitey.render
+
+const SKY_WIDTH: u32 = 192
+const SKY_HEIGHT: u32 = 112
+const HAZE_SIDE: u32 = 32
+
+@derive(Copy, std.Eq) pub struct AtmosphereKey {
+    pub target: EffectView
+    pub picture: SkyPicture
+    pub air: Option<u64>
+    pub fills: bool
+    pub mists: bool
+}
+@derive(Copy, Default) pub struct AtmosphereMade {
+    pub sky: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub haze: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub fill: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub mist: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub show: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+pub struct Atmosphere {
+    pub fill: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub mist: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub show: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub show_cube: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub views: Vec<ViewKept<AtmosphereKey, AtmosphereMade>> = []
+}
+
+priv fn sky_fill_slots() -> Vec<bitey.gpu.Slot> { air_slots([HDR_WRITE_SLOT]) }
+priv fn sky_mist_slots() -> Vec<bitey.gpu.Slot> { air_slots([bitey.gpu.Slot.Writable { format: .Rgba16Float, shape: .D3 }]) }
+priv fn sky_show_slots(cube: bool) -> Vec<bitey.gpu.Slot> {
+    let shape: bitey.gpu.Shape = if cube { .Cube } else { .D2 }
+    air_slots([bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.DEPTH, bitey.gpu.Slot.Texture { shape, depth: false, filterable: cube }])
+}
+
+fn Atmosphere.new(mut core: Core) -> Atmosphere { Atmosphere {} }
+
+fn Atmosphere.fetch(mut a: Atmosphere, mut core: Core) needs { bitey.gpu.Gpu } {
+    a.fill = core.kernel("bitey::sky_view", "sky_view", sky_fill_slots(), [])
+    a.mist = core.kernel("bitey::air_haze", "air_haze", sky_mist_slots(), [])
+    a.show = core.screen("bitey::sky", "sky_fragment", sky_show_slots(false), HDR, .Premultiplied)
+}
+
+fn Atmosphere.prepare(mut a: Atmosphere, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    fit_views(mut a.views, core.cameras)
+    for v in 0..core.cameras {
+        let look = core.look(v)
+        let row = core.effects.rows[v]
+        let air = look.air.is_some()
+        let made = look.air ?? Air {}
+        let picture = if air { SkyPicture {} } else { row.picture }
+        if !air && (picture.texture.is_none() || !look.show_environment) {
+            a.views[v].release()
+            continue
+        }
+        let key = AtmosphereKey {
+            target: row.view
+            picture
+            air: row.air
+            fills: air && look.show_environment && !made.is_painted()
+            mists: air && made.haze_reach() > 0.0
+        }
+        if a.fill.is_none() && key.fills { a.fill = core.kernel("bitey::sky_view", "sky_view", sky_fill_slots(), []) }
+        if a.mist.is_none() && key.mists { a.mist = core.kernel("bitey::air_haze", "air_haze", sky_mist_slots(), []) }
+        a.show = core.screen("bitey::sky", "sky_fragment", sky_show_slots(false), HDR, .Premultiplied)
+        if picture.cube {
+            a.show_cube = core.screen_with("bitey::sky", "sky_fragment", sky_show_slots(true), HDR, .Premultiplied, ["CUBE"])
+        }
+        if a.views[v].renews(key) { a.views[v].made = atmosphere_made(core, v, key, mut a.views[v].parts) }
+        if key.mists { core.effects.rows[v].around.haze = a.views[v].made.haze }
+    }
+}
+
+priv fn atmosphere_made(c: Core, index: u64, key: AtmosphereKey, mut parts: ViewParts) -> AtmosphereMade needs { bitey.gpu.Gpu } {
+    let made = AtmosphereMade {}
+    if key.fills {
+        made.sky = parts.image(compute_image("sky", SKY_WIDTH, SKY_HEIGHT, 1))
+        made.fill = parts.group(bitey.gpu.GroupDesc {
+            label: "sky fill"
+            slots: sky_fill_slots()
+            bindings: c.air_bindings(index, [bitey.gpu.Binding.texture(made.sky)])
+        })
+    }
+    if key.mists {
+        made.haze = parts.image(compute_solid("haze", HAZE_SIDE, HAZE_SIDE, HAZE_SIDE))
+        made.mist = parts.group(bitey.gpu.GroupDesc {
+            label: "haze"
+            slots: sky_mist_slots()
+            bindings: c.air_bindings(index, [bitey.gpu.Binding.texture(made.haze)])
+        })
+    }
+    let sky = if key.fills { made.sky } else { c.black }
+    let picture = if key.picture.texture.is_some() {
+        bitey.gpu.Binding.mip(key.picture.texture, 0)
+    } else {
+        bitey.gpu.Binding.texture(c.black)
+    }
+    made.show = parts.group(bitey.gpu.GroupDesc {
+        label: "sky"
+        slots: sky_show_slots(key.picture.cube)
+        bindings: c.air_bindings(index, [bitey.gpu.Binding.texture(sky), bitey.gpu.Binding.texture(key.target.depth), picture])
+    })
+    made
+}
+
+fn Atmosphere.record(a: Atmosphere, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= a.views.len() { return }
+    let .Some(key) = a.views[view].key else { return }
+    let made = a.views[view].made
+    if key.fills || key.mists {
+        out.push(.BeginCompute { label: "sky fill" })
+        if key.fills { effect_dispatch(mut out, a.fill, made.fill, SKY_WIDTH / 8, SKY_HEIGHT / 8, 1) }
+        if key.mists { effect_dispatch(mut out, a.mist, made.mist, HAZE_SIDE / 8, HAZE_SIDE / 8, 1) }
+        out.push(.EndCompute)
+    }
+    effect_pass(
+        mut out,
+        "sky",
+        bitey.gpu.Target { texture: key.target.color },
+        if key.picture.cube { a.show_cube } else { a.show },
+        made.show,
+    )
+}

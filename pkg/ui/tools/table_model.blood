@@ -1,0 +1,151 @@
+namespace bitey.ui
+
+@derive(std.Json, Default) pub struct TableColumn {
+    pub title: str = ""
+    pub width: f32 = 120.0
+    pub least: f32 = 32.0
+    pub fill: f32 = 0.0
+    pub end: bool = false
+    pub sortable: bool = true
+    pub hidden: bool = false
+}
+
+pub fn TableColumn.new(title: str, width: f32) -> TableColumn { TableColumn { title: title.clone(), width } }
+
+pub fn TableColumn.wide(title: str, fill: f32) -> TableColumn { TableColumn { title: title.clone(), fill, width: 60.0 } }
+
+pub fn TableColumn.number(title: str, width: f32) -> TableColumn { TableColumn { title: title.clone(), width, end: true } }
+
+@derive(Copy, std.Eq, std.Show, std.Json) pub struct SortKey { pub column: u32 = 0, pub down: bool = false }
+
+pub struct Table {
+    pub columns: Vec<TableColumn> = []
+    pub keys: Vec<SortKey> = []
+    pub selection: Selection = Selection {}
+    pub row_height: f32 = 22.0
+    pub head_height: f32 = 24.0
+    rows: Vec<u32> = []
+    stale: bool = true
+    lefts: Vec<f32> = []
+    widths: Vec<f32> = []
+    total: f32 = 0.0
+    body: Id = Id {}
+    hovered: Option<u64> = .None
+    first: u64 = 0
+    last: u64 = 0
+    grab: f32 = 0.0
+    opened: Option<u64> = .None
+    reveal: bool = false
+}
+
+pub fn Table.new(move columns: Vec<TableColumn>) -> Table { Table { columns: move columns } }
+
+pub fn Table.touch(mut t: Table) { t.stale = true }
+
+pub fn Table.sort_on(mut t: Table, column: u32) {
+    if column.to_u64() >= t.columns.len() || !t.columns[column].sortable { return }
+    t.stale = true
+    if t.keys.len() > 0 && t.keys[0].column == column {
+        if t.keys[0].down { t.keys.drop_front(1) } else { t.keys[0].down = true }
+        return
+    }
+    let next: Vec<SortKey> = [SortKey { column }]
+    for k in t.keys { if k.column != column && next.len() < 3 { next.push(k) } }
+    t.keys = next
+}
+
+pub fn Table.arrange(mut t: Table, count: u64, compare: (u32, u64, u64) -> Ordering) {
+    if !t.stale && t.rows.len() == count { return }
+    t.stale = false
+    let rows: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count { rows.push(i.to_u32()) }
+    if t.keys.len() > 0 {
+        let keys = t.keys.clone()
+        rows.sort_by { a, b =>
+            let out: Ordering = .Equal
+            for k in keys {
+                let found = compare(k.column, a.to_u64(), b.to_u64())
+                if found is .Equal { continue }
+                out = if !k.down { found } else if found is .Less { .Greater } else { .Less }
+                break
+            }
+            out
+        }
+    }
+    t.rows = rows
+    t.selection.keep_below(count)
+}
+
+pub fn Table.place_of(t: Table, row: u64) -> Option<u64> {
+    for i in 0..t.rows.len() { if t.rows[i].to_u64() == row { return .Some(i) } }
+    .None
+}
+
+pub fn Table.is_picked(t: Table, row: u64) -> bool { t.selection.has(row) }
+
+pub fn Table.pick(mut t: Table, row: u64, how: Pick) {
+    let s = std.mem.take(mut t.selection)
+    s.pick(row, how, t.rows.len()) { i => t.rows[i].to_u64() }
+    t.selection = move s
+}
+
+pub fn Table.show(mut t: Table, row: u64) {
+    t.selection.cursor = .Some(row)
+    t.reveal = true
+}
+
+pub fn Table.resize(mut t: Table, column: u32, width: f32) {
+    if column.to_u64() >= t.columns.len() { return }
+    let least = t.columns[column].least
+    t.columns[column].width = std.num.max(width, least)
+    t.columns[column].fill = 0.0
+}
+
+pub fn Table.lay_columns(mut t: Table, width: f32) {
+    let fixed: f32 = 0.0
+    let fill: f32 = 0.0
+    for c in t.columns {
+        if c.hidden { continue }
+        if c.fill > 0.0 { fill += c.fill } else { fixed += std.num.max(c.width, c.least) }
+    }
+    let free = std.num.max(width - fixed, 0.0)
+    t.lefts.clear()
+    t.widths.clear()
+    let x: f32 = 0.0
+    for c in t.columns {
+        let w: f32 = if c.hidden {
+            0.0
+        } else if c.fill > 0.0 {
+            std.num.max(free * c.fill / fill, std.num.max(c.width, c.least))
+        } else {
+            std.num.max(c.width, c.least)
+        }
+        w = w.floor()
+        t.lefts.push(x)
+        t.widths.push(w)
+        x += w
+    }
+    t.total = x
+}
+
+pub fn Table.edge_at(t: Table, x: f32, reach: f32) -> Option<u32> {
+    let i = t.lefts.len()
+    while i > 0 {
+        i -= 1
+        if !t.columns[i].hidden && (t.lefts[i] + t.widths[i] - x).abs() <= reach { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn Table.column_at(t: Table, x: f32) -> Option<u32> {
+    for i in 0..t.lefts.len() { if x >= t.lefts[i] && x < t.lefts[i] + t.widths[i] { return .Some(i.to_u32()) } }
+    .None
+}
+
+pub fn Table.lay_rows(mut t: Table, scroll: f32, height: f32) {
+    let count = t.rows.len()
+    t.first = std.num.min((std.num.max(scroll, 0.0) / t.row_height).to_u64(), count)
+    t.last = std.num.min((std.num.max(scroll + height, 0.0) / t.row_height).ceil().to_u64(), count)
+}
+
+pub fn Table.page(t: Table) -> i64 { std.num.max(t.last.saturating_sub(t.first).to_i64() - 2, 1) }

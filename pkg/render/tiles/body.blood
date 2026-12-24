@@ -1,0 +1,411 @@
+namespace bitey.render
+
+priv const TILE_SKIN: f32 = 0.0001
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct TileBlock {
+    pub from: bitey.IVec2 = bitey.IVec2 {}
+    pub to: bitey.IVec2 = bitey.IVec2 {}
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct TileHit {
+    pub time: f32 = 1.0
+    pub normal: bitey.Vec2 = bitey.Vec2 {}
+    pub at: bitey.IVec2 = bitey.IVec2 {}
+    pub flags: u32 = 0
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct TileSlide {
+    pub moved: bitey.Vec2 = bitey.Vec2 {}
+    pub left: bool = false
+    pub right: bool = false
+    pub up: bool = false
+    pub down: bool = false
+    pub slope: bool = false
+    pub ground: bitey.IVec2 = bitey.IVec2 {}
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct TileMove { pub drop: bool = false, pub climb: f32 = 0.0 }
+
+pub fn TileMap.give(mut m: TileMap, tile: u32, trait_of: bitey.content.TileTrait) {
+    while m.traits.len() <= tile.to_u64() { m.traits.push(bitey.content.TileTrait {}) }
+    m.traits[tile] = trait_of
+}
+
+pub fn TileMap.give_flags(mut m: TileMap, tiles: [u32], flags: u32) { for t in tiles { m.give(t, bitey.content.TileTrait { flags }) } }
+
+pub fn TileMap.trait_at(m: TileMap, at: bitey.IVec2) -> bitey.content.TileTrait {
+    let word = m.word(at)
+    let index = word & bitey.content.TILE_INDEX
+    if index == 0 || index.to_u64() > m.traits.len() { return bitey.content.TileTrait {} }
+    m.traits[index - 1].turned(word)
+}
+
+pub fn TileMap.flags_at(m: TileMap, at: bitey.IVec2) -> u32 {
+    let index = m.word(at) & bitey.content.TILE_INDEX
+    if index == 0 || index.to_u64() > m.traits.len() { 0 } else { m.traits[index - 1].flags }
+}
+
+pub fn TileMap.solid_at(m: TileMap, point: bitey.Vec2) -> bool { m.marked_at(point, bitey.content.TILE_SOLID) }
+
+pub fn TileMap.marked_at(m: TileMap, point: bitey.Vec2, flags: u32) -> bool {
+    let at = m.tile_at(point)
+    let t = m.trait_at(at)
+    if t.flags & flags == 0 { return false }
+    if t.is_full() { return true }
+    let box = m.rect(at)
+    let within = point.sub(box.min).div(m.tile_size)
+    if m.shape is .Isometric { within = m.to_cells(point).sub(at.to_vec()) }
+    t.area.contains(within) && within.y <= t.height_at(within.x)
+}
+
+pub fn TileMap.solid_blocks(m: TileMap, flags: u32) -> Vec<TileBlock> {
+    let runs: Vec<TileBlock> = []
+    let order: Vec<u64> = [k for k in 0..m.chunks.list.len()]
+    order.sort_by { a, b => tile_chunk_order(m.chunks.list[a].at, m.chunks.list[b].at) }
+    let open: Vec<TileBlock> = []
+    let k: u64 = 0
+    while k < order.len() {
+        let end = k
+        let row = m.chunks.list[order[k]].at.y
+        while end < order.len() && m.chunks.list[order[end]].at.y == row { end += 1 }
+        for line in 0..TILE_CHUNK.to_i32() {
+            let y = row * 32 + line
+            let now: Vec<TileBlock> = []
+            for i in order[k..end] {
+                let chunk = m.chunks.list[i]
+                for column in 0..TILE_CHUNK.to_i32() {
+                    let index = chunk.tiles[(line * 32 + column).to_u64()] & bitey.content.TILE_INDEX
+                    if index == 0 || index.to_u64() > m.traits.len() { continue }
+                    let t = m.traits[index - 1]
+                    if t.flags & flags == 0 || !t.is_full() { continue }
+                    let x = chunk.at.x * 32 + column
+                    let last = now.len()
+                    if last > 0 && now[last - 1].to.x == x { now[last - 1].to.x = x + 1 } else {
+                        now.push(TileBlock { from: bitey.IVec2 { x, y }, to: bitey.IVec2 { x: x + 1, y: y + 1 } })
+                    }
+                }
+            }
+            let next: Vec<TileBlock> = []
+            let o: u64 = 0
+            for block in now {
+                while o < open.len() && open[o].from.x < block.from.x {
+                    runs.push(open[o])
+                    o += 1
+                }
+                if o < open.len() && open[o].from.x == block.from.x && open[o].to.x == block.to.x && open[o].to.y == y {
+                    next.push(TileBlock { from: open[o].from, to: block.to })
+                    o += 1
+                } else { next.push(block) }
+            }
+            while o < open.len() {
+                runs.push(open[o])
+                o += 1
+            }
+            open = move next
+        }
+        k = end
+    }
+    for block in open { runs.push(block) }
+    runs
+}
+
+priv fn tile_chunk_order(a: bitey.IVec2, b: bitey.IVec2) -> std.Ordering {
+    if a.y == b.y { a.x.cmp(b.x) } else { a.y.cmp(b.y) }
+}
+
+pub fn TileMap.solid_rects(m: TileMap, flags: u32) -> Vec<bitey.Rect> {
+    let out: Vec<bitey.Rect> = []
+    let blocks = m.solid_blocks(flags)
+    for b in blocks { out.push(bitey.Rect { min: b.from.to_vec().mul(m.tile_size), max: b.to.to_vec().mul(m.tile_size) }) }
+    for chunk in m.chunks.list {
+        for k in 0..TILE_CHUNK_WORDS {
+            let word = chunk.tiles[k]
+            let index = word & bitey.content.TILE_INDEX
+            if index == 0 || index.to_u64() > m.traits.len() { continue }
+            if m.traits[index - 1].flags & flags == 0 || m.traits[index - 1].is_full() { continue }
+            let t = m.traits[index - 1].turned(word)
+            let corner = bitey.Vec2 {
+                x: (chunk.at.x * 32 + (k % 32).to_i32()).to_f32()
+                y: (chunk.at.y * 32 + (k / 32).to_i32()).to_f32()
+            }
+            out.push(bitey.Rect { min: corner.add(t.area.min).mul(m.tile_size), max: corner.add(t.area.max).mul(m.tile_size) })
+        }
+    }
+    out
+}
+
+priv fn tile_sweep_axis(low: f32, high: f32, from: f32, to: f32, way: f32) -> (f32, f32) {
+    if way == 0.0 { return if high > from && low < to { (std.f32.MIN, std.f32.MAX) } else { (std.f32.MAX, std.f32.MIN) } }
+    let a = (from - high) / way
+    let b = (to - low) / way
+    (std.num.min(a, b), std.num.max(a, b))
+}
+
+pub fn box_sweep(box: bitey.Rect, way: bitey.Vec2, wall: bitey.Rect) -> Option<TileHit> {
+    let (ax, bx) = tile_sweep_axis(box.min.x, box.max.x, wall.min.x, wall.max.x, way.x)
+    let (ay, by) = tile_sweep_axis(box.min.y, box.max.y, wall.min.y, wall.max.y, way.y)
+    let enter = std.num.max(ax, ay)
+    if enter >= std.num.min(bx, by) || enter < 0.0 || enter > 1.0 { return .None }
+    let normal = if ax > ay {
+        bitey.Vec2 { x: if way.x > 0.0 { -1.0 } else { 1.0 } }
+    } else {
+        bitey.Vec2 { y: if way.y > 0.0 { -1.0 } else { 1.0 } }
+    }
+    .Some(TileHit { time: enter, normal })
+}
+
+pub fn TileMap.sweep(m: TileMap, box: bitey.Rect, way: bitey.Vec2, flags: u32) -> Option<TileHit> {
+    if m.shape is .Isometric { return m.sweep_cells(bitey.Rect.from_points(m.cell_outline(box)), m.to_cells(way), flags) }
+    m.sweep_cells(bitey.Rect { min: box.min.div(m.tile_size), max: box.max.div(m.tile_size) }, way.div(m.tile_size), flags)
+}
+
+priv fn TileMap.cell_outline(m: TileMap, box: bitey.Rect) -> Vec<bitey.Vec2> {
+    [
+        m.to_cells(box.min),
+        m.to_cells(box.max),
+        m.to_cells(bitey.Vec2 { x: box.min.x, y: box.max.y }),
+        m.to_cells(bitey.Vec2 { x: box.max.x, y: box.min.y }),
+    ]
+}
+
+pub fn TileMap.sweep_cells(m: TileMap, box: bitey.Rect, way: bitey.Vec2, flags: u32) -> Option<TileHit> {
+    let best: Option<TileHit> = .None
+    let least: f32 = 2.0
+    let across = std.num.max(way.x.abs(), way.y.abs())
+    let parts = std.num.clamp((across / 8.0).ceil(), 1.0, 4096.0)
+    let step = way.scaled(1.0 / parts)
+    let k: f32 = 0.0
+    while k < parts {
+        let now = box.moved(step.scaled(k))
+        let reach = now.union(now.moved(step))
+        for y in tile_floor(reach.min.y)..tile_floor(reach.max.y) + 1 {
+            for x in tile_floor(reach.min.x)..tile_floor(reach.max.x) + 1 {
+                let t = m.trait_at(bitey.IVec2 { x, y })
+                if t.flags & flags == 0 { continue }
+                let corner = bitey.Vec2 { x: x.to_f32(), y: y.to_f32() }
+                let wall = t.area.moved(corner)
+                let .Some(hit) = box_sweep(now, step, wall) else { continue }
+                if t.flags & bitey.content.TILE_LEDGE != 0 && hit.normal.y <= 0.0 { continue }
+                let time = (k + hit.time) / parts
+                if time >= least { continue }
+                least = time
+                best = .Some(TileHit { time, normal: hit.normal, at: bitey.IVec2 { x, y }, flags: t.flags })
+            }
+        }
+        if best is .Some(_) { return best }
+        k += 1.0
+    }
+    best
+}
+
+pub fn TileMap.slide(m: TileMap, box: bitey.Rect, way: bitey.Vec2, how: TileMove) -> TileSlide {
+    let start = bitey.Rect { min: box.min.div(m.tile_size), max: box.max.div(m.tile_size) }
+    let goal = way.div(m.tile_size)
+    let out = TileSlide {}
+    let climb = how.climb / m.tile_size.y
+    let steps = std.num.clamp((std.num.max(goal.x.abs(), goal.y.abs()) / 0.45).ceil(), 1.0, 1024.0)
+    let now = start
+    let step = goal.scaled(1.0 / steps)
+    let k: f32 = 0.0
+    while k < steps {
+        k += 1.0
+        now = m.slide_side(now, step.x, climb, mut out)
+        if out.left || out.right { step.x = 0.0 }
+        now = m.slide_tall(now, step.y, how.drop, goal.x != 0.0 && goal.y <= 0.0, mut out)
+        if out.down || out.up { step.y = std.num.min(step.y, 0.0) }
+    }
+    out.moved = now.min.sub(start.min).mul(m.tile_size)
+    out
+}
+
+priv fn TileMap.slide_side(m: TileMap, box: bitey.Rect, step: f32, climb: f32, mut out: TileSlide) -> bitey.Rect {
+    if step == 0.0 { return box }
+    let reach = step
+    let next = box.moved(bitey.Vec2 { x: step })
+    let raise: f32 = 0.0
+    for y in tile_floor(box.min.y)..tile_floor(box.max.y - TILE_SKIN) + 1 {
+        for x in tile_floor(std.num.min(box.min.x, next.min.x))..tile_floor(std.num.max(box.max.x, next.max.x)) + 1 {
+            let t = m.trait_at(bitey.IVec2 { x, y })
+            if t.flags & bitey.content.TILE_SOLID == 0 || !t.is_flat() || t.flags & bitey.content.TILE_LEDGE != 0 { continue }
+            let wall = t.area.moved(bitey.Vec2 { x: x.to_f32(), y: y.to_f32() })
+            if wall.max.y <= box.min.y + TILE_SKIN || wall.min.y >= box.max.y - TILE_SKIN { continue }
+            let above = wall.max.y - box.min.y
+            if m.slope_beside(bitey.IVec2 { x, y }, step)
+                || (above <= climb && !m.blocked(next.moved(bitey.Vec2 { y: above + TILE_SKIN }))) {
+                raise = std.num.max(raise, if above <= climb { above } else { 0.0f32 })
+                continue
+            }
+            if step > 0.0 && wall.min.x >= box.max.x - TILE_SKIN * 4.0 {
+                let free = std.num.max(wall.min.x - box.max.x - TILE_SKIN, 0.0)
+                if free < reach {
+                    reach = free
+                    out.right = true
+                }
+            }
+            if step < 0.0 && wall.max.x <= box.min.x + TILE_SKIN * 4.0 {
+                let free = std.num.min(wall.max.x - box.min.x + TILE_SKIN, 0.0)
+                if free > reach {
+                    reach = free
+                    out.left = true
+                }
+            }
+        }
+    }
+    box.moved(bitey.Vec2 { x: reach, y: if out.left || out.right { 0.0 } else { raise } })
+}
+
+priv fn TileMap.slope_beside(m: TileMap, at: bitey.IVec2, step: f32) -> bool {
+    let t = m.trait_at(bitey.IVec2 { x: if step > 0.0 { at.x - 1 } else { at.x + 1 }, y: at.y })
+    t.flags & bitey.content.TILE_SOLID != 0 && !t.is_flat() && (if step > 0.0 { t.right } else { t.left }) >= 1.0
+}
+
+priv fn TileMap.blocked(m: TileMap, box: bitey.Rect) -> bool {
+    for y in tile_floor(box.min.y)..tile_floor(box.max.y) + 1 {
+        for x in tile_floor(box.min.x)..tile_floor(box.max.x) + 1 {
+            let t = m.trait_at(bitey.IVec2 { x, y })
+            if t.flags & bitey.content.TILE_SOLID != 0
+                && t.is_flat()
+                && t.flags & bitey.content.TILE_LEDGE == 0
+                && t.area.moved(bitey.Vec2 { x: x.to_f32(), y: y.to_f32() }).intersects(box) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn TileMap.slide_tall(m: TileMap, box: bitey.Rect, step: f32, drop: bool, stick: bool, mut out: TileSlide) -> bitey.Rect {
+    let reach = step
+    let middle = (box.min.x + box.max.x) * 0.5
+    let low = std.num.min(box.min.y, box.min.y + step) - if stick { 0.5f32 } else { 0.0 }
+    let high = std.num.max(box.max.y, box.max.y + step)
+    let floor = std.f32.MIN
+    let slope = false
+    for y in tile_floor(low)..tile_floor(high) + 1 {
+        for x in tile_floor(box.min.x + TILE_SKIN)..tile_floor(box.max.x - TILE_SKIN) + 1 {
+            let t = m.trait_at(bitey.IVec2 { x, y })
+            let ledge = t.flags & bitey.content.TILE_LEDGE != 0
+            if t.flags & (bitey.content.TILE_SOLID | bitey.content.TILE_LEDGE) == 0 || (ledge && drop) { continue }
+            let corner = bitey.Vec2 { x: x.to_f32(), y: y.to_f32() }
+            let wall = t.area.moved(corner)
+            if wall.max.x <= box.min.x + TILE_SKIN || wall.min.x >= box.max.x - TILE_SKIN { continue }
+            if !t.is_flat() {
+                if step > 0.0 || middle < wall.min.x || middle > wall.max.x { continue }
+                let top = corner.y + t.height_at(middle - corner.x)
+                if box.min.y < wall.min.y - 0.5 || box.min.y + std.num.min(step, 0.0) > top + (if stick { 0.3f32 } else { 0.0 }) {
+                    continue
+                }
+                if top > floor || !slope {
+                    floor = top
+                    slope = true
+                    out.ground = bitey.IVec2 { x, y }
+                }
+                continue
+            }
+            if step <= 0.0
+                && !slope
+                && wall.max.y <= box.min.y + TILE_SKIN * 4.0
+                && wall.max.y > floor
+                && wall.max.y + TILE_SKIN >= box.min.y + step {
+                if m.slope_above(middle, y) { continue }
+                floor = wall.max.y
+                out.ground = bitey.IVec2 { x, y }
+            }
+            if step > 0.0 && !ledge && wall.min.y >= box.max.y - TILE_SKIN * 4.0 {
+                let free = std.num.max(wall.min.y - box.max.y - TILE_SKIN, 0.0)
+                if free < reach {
+                    reach = free
+                    out.up = true
+                }
+            }
+        }
+    }
+    if step <= 0.0 && floor > std.f32.MIN {
+        reach = floor + TILE_SKIN - box.min.y
+        out.down = true
+        out.slope = slope
+    }
+    box.moved(bitey.Vec2 { y: reach })
+}
+
+priv fn TileMap.slope_above(m: TileMap, middle: f32, y: i32) -> bool {
+    let t = m.trait_at(bitey.IVec2 { x: tile_floor(middle), y })
+    t.flags & bitey.content.TILE_SOLID != 0 && !t.is_flat()
+}
+
+pub fn TileMap.push_out(m: TileMap, center: bitey.Vec2, radius: f32, flags: u32) -> bitey.Vec2 {
+    let at = center
+    for _ in 0..4u32 {
+        let deepest: f32 = 0.0
+        let away = bitey.Vec2 {}
+        let low = at.sub(bitey.Vec2.splat(radius)).sub(m.tile_size)
+        let high = at.add(bitey.Vec2.splat(radius)).add(m.tile_size)
+        for cell in m.tiles_in(bitey.Rect { min: low, max: high }) {
+            if m.flags_at(cell) & flags == 0 { continue }
+            let (normal, depth) = outline_depth(m.corners(cell), at, radius)
+            if depth > deepest {
+                deepest = depth
+                away = normal
+            }
+        }
+        if deepest <= 0.0 { return at }
+        at = at.add_scaled(away, deepest + radius * 0.0001)
+    }
+    at
+}
+
+pub fn TileMap.slide_circle(m: TileMap, center: bitey.Vec2, radius: f32, way: bitey.Vec2, flags: u32) -> bitey.Vec2 {
+    let steps = std.num.clamp((way.length() / std.num.max(radius * 0.5, 0.000001f32)).ceil(), 1.0, 256.0)
+    let step = way.scaled(1.0 / steps)
+    let at = center
+    let k: f32 = 0.0
+    while k < steps {
+        at = m.push_out(at.add(step), radius, flags)
+        k += 1.0
+    }
+    at
+}
+
+pub fn TileMap.tiles_in(m: TileMap, area: bitey.Rect) -> Vec<bitey.IVec2> {
+    let out: Vec<bitey.IVec2> = []
+    let corners = [
+        m.tile_at(area.min),
+        m.tile_at(area.max),
+        m.tile_at(bitey.Vec2 { x: area.min.x, y: area.max.y }),
+        m.tile_at(bitey.Vec2 { x: area.max.x, y: area.min.y }),
+    ]
+    let low = corners[0]
+    let high = corners[0]
+    for c in corners {
+        low = low.min(c)
+        high = high.max(c)
+    }
+    for y in low.y - 1..high.y + 2 {
+        for x in low.x - 1..high.x + 2 { if m.rect(bitey.IVec2 { x, y }).intersects(area) { out.push(bitey.IVec2 { x, y }) } }
+    }
+    out
+}
+
+priv fn outline_depth(corners: [bitey.Vec2], at: bitey.Vec2, radius: f32) -> (bitey.Vec2, f32) {
+    let nearest = std.f32.MAX
+    let away = bitey.Vec2 { y: 1.0 }
+    let inside = true
+    let shallow = std.f32.MAX
+    let out = away
+    for k in 0..corners.len() {
+        let a = corners[k]
+        let b = corners[(k + 1) % corners.len()]
+        let edge = b.sub(a)
+        let normal = bitey.Vec2 { x: edge.y, y: -edge.x }.normalized()
+        let side = at.sub(a).dot(normal)
+        if side > 0.0 { inside = false }
+        if side.abs() < shallow {
+            shallow = side.abs()
+            out = normal
+        }
+        let share = bitey.saturate(at.sub(a).dot(edge) / std.num.max(edge.length_squared(), 0.000001f32))
+        let gap = at.sub(a.add_scaled(edge, share))
+        if gap.length() < nearest {
+            nearest = gap.length()
+            away = gap.normalized_or(normal)
+        }
+    }
+    if inside { (out, shallow + radius) } else { (away, radius - nearest) }
+}

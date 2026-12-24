@@ -1,0 +1,325 @@
+namespace bitey.text
+
+pub struct FontAxis {
+    pub tag: str = ""
+    pub name: str = ""
+    pub least: f32 = 0.0
+    pub normal: f32 = 0.0
+    pub most: f32 = 0.0
+    pub hidden: bool = false
+}
+
+priv fn vary_axes(d: [u8], fvar: FontTable, names: FontTable) -> Vec<FontAxis> {
+    let out: Vec<FontAxis> = []
+    if fvar.size < 16 { return out }
+    let first = fvar.at + font_u16(d, fvar.at + 4)
+    let step = font_u16(d, fvar.at + 10)
+    for i in 0..std.num.min(font_u16(d, fvar.at + 8), 64) {
+        let at = first + i * step
+        let tag = font_u32(d, at).to_u32()
+        out.push(FontAxis {
+            tag: font_tag_name(tag)
+            name: font_name(d, names, font_u16(d, at + 18))
+            least: font_fixed(d, at + 4)
+            normal: font_fixed(d, at + 8)
+            most: font_fixed(d, at + 12)
+            hidden: font_u16(d, at + 16) & 1 != 0
+        })
+    }
+    out
+}
+
+priv fn vary_normal(d: [u8], axes: Vec<FontAxis>, avar: FontTable, wanted: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let map = avar.at + 8
+    for i in 0..axes.len() {
+        let a: view FontAxis = axes[i]
+        let v = if wanted[i] < a.least { a.least } else if wanted[i] > a.most { a.most } else { wanted[i] }
+        let n: f32 = if v < a.normal && a.normal > a.least {
+            (v - a.normal) / (a.normal - a.least)
+        } else if v > a.normal && a.most > a.normal { (v - a.normal) / (a.most - a.normal) } else { 0.0 }
+        if avar.size > 8 && i < font_u16(d, avar.at + 6) {
+            let count = font_u16(d, map)
+            n = vary_segment(d, map + 2, count, n)
+            map += 2 + count * 4
+        }
+        out.push(std.f32.round(n * 16384.0) / 16384.0)
+    }
+    out
+}
+
+priv fn vary_segment(d: [u8], at: u64, count: u64, v: f32) -> f32 {
+    if count < 2 { return v }
+    for k in 1..count {
+        let from = font_f2(d, at + k * 4)
+        if v > from && k + 1 < count { continue }
+        let before = font_f2(d, at + k * 4 - 4)
+        let low = font_f2(d, at + k * 4 - 2)
+        let high = font_f2(d, at + k * 4 + 2)
+        if from <= before { return low }
+        let t = std.f32.clamp((v - before) / (from - before), 0.0, 1.0)
+        return low + (high - low) * t
+    }
+    v
+}
+
+priv fn vary_part(v: f32, start: f32, peak: f32, end: f32) -> f32 {
+    if peak == 0.0 || v == peak { return 1.0 }
+    if start > peak || peak > end || start < 0.0 && end > 0.0 { return 1.0 }
+    if v <= start || v >= end { return 0.0 }
+    if v < peak { (v - start) / (peak - start) } else { (end - v) / (end - peak) }
+}
+
+priv fn vary_region(d: [u8], store: u64, part: u64, coords: Vec<f32>) -> f32 {
+    let list = store + font_u32(d, store + 2)
+    let axes = font_u16(d, list)
+    if part >= font_u16(d, list + 2) { return 0.0 }
+    let at = list + 4 + part * axes * 6
+    let scale: f32 = 1.0
+    for i in 0..axes {
+        let v = if i < coords.len() { coords[i] } else { 0.0 }
+        let p = at + i * 6
+        scale *= vary_part(v, font_f2(d, p), font_f2(d, p + 2), font_f2(d, p + 4))
+        if scale == 0.0 { return 0.0 }
+    }
+    scale
+}
+
+@derive(Copy) pub struct VaryAt { pub outer: u64 = 0, pub inner: u64 = 0 }
+
+fn vary_delta(d: [u8], store: u64, at: VaryAt, coords: Vec<f32>) -> f32 {
+    let outer = at.outer
+    let inner = at.inner
+    if store == 0 || coords.is_empty() || outer >= font_u16(d, store + 6) { return 0.0 }
+    let data = store + font_u32(d, store + 8 + outer * 4)
+    if inner >= font_u16(d, data) { return 0.0 }
+    let words = font_u16(d, data + 2)
+    let long = words & 0x8000 != 0
+    words &= 0x7FFF
+    let count = font_u16(d, data + 4)
+    let wide: u64 = if long { 4 } else { 2 }
+    let slim: u64 = if long { 2 } else { 1 }
+    let row = data + 6 + count * 2 + inner * (words * wide + (std.num.max(count, words) - words) * slim)
+    let sum: f32 = 0.0
+    for k in 0..count {
+        let v: f32 = if k < words {
+            let cell = row + k * wide
+            if long { font_i32(d, cell).to_f32() } else { font_i16(d, cell) }
+        } else {
+            let cell = row + words * wide + (k - words) * slim
+            if long { font_i16(d, cell) } else { font_i8(d, cell) }
+        }
+        if v != 0.0 { sum += v * vary_region(d, store, font_u16(d, data + 6 + k * 2), coords) }
+    }
+    sum
+}
+
+fn vary_mapped(d: [u8], map: u64, index: u64) -> VaryAt {
+    let form = font_u8(d, map + 1)
+    let wide = font_u8(d, map) == 1
+    let count = if wide { font_u32(d, map + 2) } else { font_u16(d, map + 2) }
+    if count == 0 { return VaryAt { inner: index } }
+    let size = (form >> 4 & 3) + 1
+    let at = map + (if wide { 6 } else { 4 }) + std.num.min(index, count - 1) * size
+    let v: u64 = 0
+    for k in 0..size { v = v * 256 + font_u8(d, at + k) }
+    let bits = (form & 15) + 1
+    let one: u64 = 1
+    VaryAt { outer: v >> bits, inner: v & ((one << bits) - 1) }
+}
+
+priv fn vary_metric(d: [u8], mvar: FontTable, name: str, coords: Vec<f32>) -> f32 {
+    if mvar.size < 12 || coords.is_empty() { return 0.0 }
+    let tag = font_tag(name)
+    let step = font_u16(d, mvar.at + 6)
+    let store = font_u16(d, mvar.at + 10)
+    if store == 0 { return 0.0 }
+    for i in 0..font_u16(d, mvar.at + 8) {
+        let at = mvar.at + 12 + i * step
+        if font_u32(d, at) == tag.to_u64() {
+            return vary_delta(d, mvar.at + store, VaryAt { outer: font_u16(d, at + 4), inner: font_u16(d, at + 6) }, coords)
+        }
+    }
+    0.0
+}
+
+priv fn vary_points(d: [u8], mut at: u64, most: u64, mut out: Vec<u64>) -> bool {
+    out.clear()
+    let count = font_u8(d, at)
+    at += 1
+    if count == 0 { return true }
+    if count & 128 != 0 {
+        count = (count & 127) * 256 + font_u8(d, at)
+        at += 1
+    }
+    let last: u64 = 0
+    while out.len() < count && at < d.len() {
+        let run = font_u8(d, at)
+        at += 1
+        for _ in 0..(run & 127) + 1 {
+            if out.len() >= count { break }
+            if run & 128 != 0 {
+                last += font_u16(d, at)
+                at += 2
+            } else {
+                last += font_u8(d, at)
+                at += 1
+            }
+            out.push(std.num.min(last, most))
+        }
+    }
+    false
+}
+
+priv fn vary_deltas(d: [u8], mut at: u64, count: u64, mut out: Vec<f32>) {
+    out.clear()
+    while out.len() < count && at < d.len() {
+        let run = font_u8(d, at)
+        at += 1
+        for _ in 0..(run & 63) + 1 {
+            if out.len() >= count { break }
+            if run & 0xC0 == 0xC0 {
+                out.push(font_i32(d, at).to_f32())
+                at += 4
+            } else if run & 128 != 0 { out.push(0.0) } else if run & 64 != 0 {
+                out.push(font_i16(d, at))
+                at += 2
+            } else {
+                out.push(font_i8(d, at))
+                at += 1
+            }
+        }
+    }
+    while out.len() < count { out.push(0.0) }
+}
+
+priv fn vary_tuple(d: [u8], peak: u64, start: u64, end: u64, coords: Vec<f32>) -> f32 {
+    let scale: f32 = 1.0
+    for i in 0..coords.len() {
+        let p = font_f2(d, peak + i * 2)
+        let v = coords[i]
+        if p == 0.0 || v == p { continue }
+        if v == 0.0 { return 0.0 }
+        if start != 0 {
+            scale *= vary_part(v, font_f2(d, start + i * 2), p, font_f2(d, end + i * 2))
+            if scale == 0.0 { return 0.0 }
+        } else if v < std.f32.min(0.0, p) || v > std.f32.max(0.0, p) { return 0.0 } else { scale *= v / p }
+    }
+    scale
+}
+
+priv fn vary_glyph(d: [u8], gvar: FontTable, glyph: u64, coords: Vec<f32>, ends: Vec<u64>, mut points: Vec<bitey.Vec2>) {
+    if gvar.size < 20 || coords.is_empty() || glyph >= font_u16(d, gvar.at + 12) { return }
+    let axes = font_u16(d, gvar.at + 4)
+    if axes != coords.len() { return }
+    let list = gvar.at + 20
+    let long = font_u16(d, gvar.at + 14) & 1 != 0
+    let from = if long { font_u32(d, list + glyph * 4) } else { font_u16(d, list + glyph * 2) * 2 }
+    let to = if long { font_u32(d, list + glyph * 4 + 4) } else { font_u16(d, list + glyph * 2 + 2) * 2 }
+    if to <= from { return }
+    let base = gvar.at + font_u32(d, gvar.at + 16) + from
+    let shared = gvar.at + font_u32(d, gvar.at + 8)
+    let count = font_u16(d, base)
+    let head = base + 4
+    let body = base + font_u16(d, base + 2)
+    let total = points.len()
+    let common: Vec<u64> = []
+    let common_all = true
+    if count & 0x8000 != 0 { common_all = vary_points(d, mut body, total, mut common) }
+    let own: Vec<u64> = []
+    let dx: Vec<f32> = []
+    let dy: Vec<f32> = []
+    let sum: Vec<bitey.Vec2> = Vec.filled(total, bitey.Vec2 {})
+    for _ in 0..count & 0xFFF {
+        let size = font_u16(d, head)
+        let index = font_u16(d, head + 2)
+        head += 4
+        let peak = shared + (index & 0xFFF) * axes * 2
+        if index & 0x8000 != 0 {
+            peak = head
+            head += axes * 2
+        }
+        let start: u64 = 0
+        let end: u64 = 0
+        if index & 0x4000 != 0 {
+            start = head
+            end = head + axes * 2
+            head += axes * 4
+        }
+        let next = body + size
+        let scale = vary_tuple(d, peak, start, end, coords)
+        if scale != 0.0 {
+            let at = body
+            let all = common_all
+            let private = index & 0x2000 != 0
+            if private { all = vary_points(d, mut at, total, mut own) }
+            let used = if all { total } else if private { own.len() } else { common.len() }
+            vary_deltas(d, mut at, used, mut dx)
+            vary_deltas(d, mut at, used, mut dy)
+            if all {
+                for i in 0..total { sum[i] = sum[i].add(bitey.Vec2 { x: dx[i], y: dy[i] }.scaled(scale)) }
+            } else {
+                let moves: Vec<bitey.Vec2> = [bitey.Vec2 { x: dx[k] * scale, y: dy[k] * scale } for k in 0..used]
+                if private { vary_spread(own, moves, ends, points, mut sum) } else { vary_spread(common, moves, ends, points, mut sum) }
+            }
+        }
+        body = next
+    }
+    for i in 0..total { points[i] = points[i].add(sum[i]) }
+}
+
+priv fn vary_spread(named: Vec<u64>, moves: Vec<bitey.Vec2>, ends: Vec<u64>, points: Vec<bitey.Vec2>, mut sum: Vec<bitey.Vec2>) {
+    let total = points.len()
+    let moved: Vec<bool> = Vec.filled(total, false)
+    let own: Vec<bitey.Vec2> = Vec.filled(total, bitey.Vec2 {})
+    for k in 0..named.len() {
+        let i = named[k]
+        if i >= total { continue }
+        moved[i] = true
+        own[i] = own[i].add(moves[k])
+    }
+    let start: u64 = 0
+    for end in ends {
+        let first: Option<u64> = .None
+        for i in start..end {
+            if moved[i] {
+                first = .Some(i)
+                break
+            }
+        }
+        if first is .Some(f) {
+            let a = f
+            loop {
+                let b = a
+                loop {
+                    b = if b + 1 >= end { start } else { b + 1 }
+                    if moved[b] || b == a { break }
+                }
+                let i = a
+                loop {
+                    i = if i + 1 >= end { start } else { i + 1 }
+                    if i == b { break }
+                    if moved[i] { break }
+                    let x = vary_between(points[i].x, points[a].x, points[b].x, own[a].x, own[b].x)
+                    let y = vary_between(points[i].y, points[a].y, points[b].y, own[a].y, own[b].y)
+                    own[i] = bitey.Vec2 { x, y }
+                }
+                if b == f || b == a { break }
+                a = b
+            }
+        }
+        start = end
+    }
+    for i in 0..total { sum[i] = sum[i].add(own[i]) }
+}
+
+priv fn vary_between(v: f32, a: f32, b: f32, da: f32, db: f32) -> f32 {
+    if a == b { return if da == db { da } else { 0.0 } }
+    let low = std.f32.min(a, b)
+    let high = std.f32.max(a, b)
+    let at_low = if a < b { da } else { db }
+    let at_high = if a < b { db } else { da }
+    if v <= low { return at_low }
+    if v >= high { return at_high }
+    at_low + (at_high - at_low) * (v - low) / (high - low)
+}

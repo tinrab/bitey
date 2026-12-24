@@ -1,0 +1,116 @@
+namespace ecs.ecs_guide.ovens
+
+@derive(Copy, Default) pub struct Oven { pub minutes: u32 = 4, pub left: u32 = 4 }
+@derive(Copy) pub struct Baked { pub oven: bitey.Entity }
+
+@derive(bitey.World, Default) pub struct World {
+    pub ovens: bitey.Column<Oven>
+    pub baked: bitey.Events<Baked>
+}
+
+@derive(bitey.System)
+pub fn bake(mut ovens: bitey.Column<Oven>, entities: bitey.Entities, mut baked: bitey.Events<Baked>) {
+    for i in ovens.rows() {
+        let oven = ovens.on(i)
+        oven[0].left -= 1
+        if oven[0].left > 0 { continue }
+        oven[0].left = oven[0].minutes
+        baked.send(Baked { oven: entities.at(i) })
+    }
+}
+
+@derive(bitey.Systems)
+pub service Systems {
+    fn world(mut ovens: World, entities: bitey.Entities)
+    @bitey.add(call: bake) fn bake(p: bake.Inputs)
+}
+
+namespace ecs.ecs_guide
+
+const OVEN: u64 = 0
+const LOAF: u64 = 1
+
+@derive(Copy, Default) pub struct Warmth { pub degrees: f32 = 90.0 }
+@derive(Copy, Default) pub struct Burnt {}
+@derive(Copy, Default) pub struct Kitchen { pub degrees: f32 = 20.0, pub draught: f32 = 0.2 }
+@derive(Copy, Default) pub struct Till { pub sold: u32 = 0, pub cents: u32 = 0 }
+@derive(Copy) pub struct Sold { pub loaf: bitey.Entity, pub cents: u32 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub ovens: ecs.ecs_guide.ovens.World
+    pub warmth: bitey.Column<Warmth>
+    pub burnt: bitey.Column<Burnt>
+    pub sold: bitey.Events<Sold>
+    pub kitchen: Kitchen
+    pub till: Till
+}
+
+@derive(bitey.System)
+pub fn unload(
+    baked: bitey.Events<ecs.ecs_guide.ovens.Baked>,
+    mut entities: bitey.Entities,
+    mut warmth: bitey.Column<Warmth>,
+    mut burnt: bitey.Column<Burnt>,
+) {
+    for b in baked.now {
+        let loaf = entities.spawn_in(LOAF)
+        warmth.insert(loaf, Warmth {})
+        if loaf % 4 == 3 { burnt.insert(loaf, Burnt {}) }
+    }
+}
+
+@derive(bitey.Each)
+pub fn cool(mut loaf: Warmth, @bitey.Each(is: .Shared) kitchen: Kitchen) {
+    loaf.degrees += (kitchen.degrees - loaf.degrees) * kitchen.draught
+}
+
+@derive(bitey.System)
+pub fn sell(warmth: bitey.Column<Warmth>, burnt: bitey.Column<Burnt>, mut entities: bitey.Entities, mut sold: bitey.Events<Sold>) {
+    for i in warmth.rows().without(burnt) {
+        if warmth.get(i) is .Some(loaf) && loaf.degrees < 45.0 {
+            sold.send(Sold { loaf: entities.at(i), cents: 320 })
+            entities.despawn(i)
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn count(sold: bitey.Events<Sold>, mut till: Till) {
+    for s in sold.now {
+        till.sold += 1
+        till.cents += s.cents
+    }
+}
+
+@derive(bitey.Systems)
+pub service Minute {
+    fn world(mut w: World)
+    @bitey.include(run: ecs.ecs_guide.ovens.Systems.run, plan: ecs.ecs_guide.ovens.Systems.plan, lent: ecs.ecs_guide.ovens.Systems.lent)
+    fn ovens(mut ovens: ecs.ecs_guide.ovens.World, entities: bitey.Entities)
+    @bitey.add(call: unload) fn unload(p: unload.Inputs)
+    @bitey.add(call: cool.each) fn cool(p: cool.Inputs)
+    @bitey.add(call: sell) fn sell(p: sell.Inputs)
+    @bitey.add(call: count) fn count(p: count.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn add_oven(mut w: World, minutes: u32) {
+    let i = w.entities.spawn_in(OVEN)
+    w.ovens.ovens.insert(i, ecs.ecs_guide.ovens.Oven { minutes, left: minutes })
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    add_oven(mut w, 2)
+    add_oven(mut w, 3)
+    show.print("one minute runs ${std.text.join([e.name.clone() for e in Minute.entries()], ", ")}")
+    for minute in 1..21 {
+        Minute.step(mut w)
+        if minute % 4 == 0 {
+            show.print(
+                "minute $minute: ${w.warmth.count()} loaves on the shelf, ${w.burnt.count()} burnt, ${w.till.sold} sold for ${w.till.cents} cents",
+            )
+        }
+    }
+}

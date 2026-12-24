@@ -1,0 +1,339 @@
+namespace bitey.text
+
+pub struct FontAbout {
+    pub family: str = ""
+    pub style: str = ""
+    pub weight: u32 = 400
+    pub stretch: f32 = 100.0
+    pub italic: bool = false
+    pub mono: bool = false
+    pub colored: bool = false
+    pub kind: FontKind = .Other
+    pub axes: Vec<FontAxis> = []
+    pub index: u32 = 0
+}
+
+@derive(Copy, std.Eq, std.Show, Default) pub enum FontKind {
+    @std.Default(default) Other
+    Sans
+    Serif
+    Mono
+    Handwriting
+    Fancy
+    Emoji
+    Math
+    Interface
+}
+
+@derive(Copy, std.Eq, std.Show, Default) pub enum FontPaint { @std.Default(default) Plain, Bitmaps, Pictures, Layers, Drawings }
+
+pub struct FontFace {
+    pub file: u32 = 0
+    pub base: u64 = 0
+    pub about: FontAbout = FontAbout {}
+    pub em: f32 = 1000.0
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub gap: f32 = 0.0
+    pub glyphs: u64 = 0
+    pub coords: Vec<f32> = []
+    pub places: Vec<f32> = []
+    pub map: CharMap = CharMap {}
+    pub ascii: Vec<u16> = []
+    pub paint: FontPaint = .Plain
+    pub long: bool = false
+    pub advances: u64 = 0
+    pub loca: FontTable = FontTable {}
+    pub glyf: FontTable = FontTable {}
+    pub hmtx: FontTable = FontTable {}
+    pub gvar: FontTable = FontTable {}
+    pub hvar: FontTable = FontTable {}
+    pub gdef: FontTable = FontTable {}
+    pub gsub: FontTable = FontTable {}
+    pub gpos: FontTable = FontTable {}
+    pub kern: FontTable = FontTable {}
+    pub colr: FontTable = FontTable {}
+    pub cpal: FontTable = FontTable {}
+    pub cbdt: FontTable = FontTable {}
+    pub cblc: FontTable = FontTable {}
+    pub sbix: FontTable = FontTable {}
+    pub svg: FontTable = FontTable {}
+    pub classes: u64 = 0
+    pub attaches: u64 = 0
+    pub sets: u64 = 0
+    pub store: u64 = 0
+    pub has_cff: bool = false
+    pub cff: CffFont = CffFont {}
+}
+
+priv fn font_name(d: [u8], names: FontTable, id: u64) -> str {
+    if names.size < 6 { return "" }
+    let store = names.at + font_u16(d, names.at + 4)
+    let best = ""
+    let rank: u64 = 0
+    for k in 0..font_u16(d, names.at + 2) {
+        let at = names.at + 6 + k * 12
+        if font_u16(d, at + 6) != id { continue }
+        let platform = font_u16(d, at)
+        let language = font_u16(d, at + 4)
+        let score: u64 = if platform == 3 && language == 0x409 {
+            4
+        } else if platform == 3 && language & 0x3FF == 9 {
+            3
+        } else if platform == 1 && language == 0 {
+            2
+        } else {
+            1
+        }
+        if score <= rank { continue }
+        let from = store + font_u16(d, at + 10)
+        let size = font_u16(d, at + 8)
+        if from + size > d.len() { continue }
+        let text = ""
+        if platform == 1 {
+            for i in 0..size {
+                if font_u8(d, from + i) >= 32 && font_u8(d, from + i) < 127 {
+                    text.push(std.text.from_scalar(font_u8(d, from + i).to_u32()))
+                }
+            }
+        } else {
+            let i: u64 = 0
+            while i + 1 < size {
+                let c = font_u16(d, from + i)
+                i += 2
+                if c >= 0xD800 && c < 0xDC00 {
+                    let low = font_u16(d, from + i)
+                    i += 2
+                    if low >= 0xDC00 && low < 0xE000 {
+                        text.push(std.text.from_scalar((0x10000 + (c - 0xD800) * 1024 + low - 0xDC00).to_u32()))
+                    }
+                } else if c >= 32 && c < 0xD800 || c >= 0xE000 { text.push(std.text.from_scalar(c.to_u32())) }
+            }
+        }
+        if text.is_empty() { continue }
+        rank = score
+        best = move text
+    }
+    best
+}
+
+priv fn font_kind(d: [u8], os2: FontTable, name: str, mono: bool) -> FontKind {
+    let low = std.text.ascii_lower_str(name)
+    if low.contains("emoji") { return .Emoji }
+    if low.contains("math") { return .Math }
+    if mono || low.contains("mono") || low.contains("courier") { return .Mono }
+    if low.contains("sans") || low.contains("gothic") { return .Sans }
+    if low.contains("serif") || low.contains("times") || low.contains("mincho") || low.contains("roman") { return .Serif }
+    if low.contains("script") || low.contains("hand") || low.contains("comic") || low.contains("chancery") || low.contains("cursive") {
+        return .Handwriting
+    }
+    if os2.size < 42 { return .Other }
+    let class = font_u16(d, os2.at + 30) / 256
+    if class >= 1 && class <= 7 && class != 6 { return .Serif }
+    if class == 8 { return .Sans }
+    if class == 9 { return .Fancy }
+    if class == 10 { return .Handwriting }
+    let family = font_u8(d, os2.at + 32)
+    let serif = font_u8(d, os2.at + 33)
+    if family == 3 { return .Handwriting }
+    if family == 4 { return .Fancy }
+    if family == 2 && serif >= 11 && serif <= 15 { return .Sans }
+    if family == 2 && serif >= 2 && serif <= 10 { return .Serif }
+    .Other
+}
+
+priv fn font_about(d: [u8], base: u64, index: u32) -> FontAbout fails { Error } {
+    let names = font_table(d, base, "name")?
+    let os2 = font_table(d, base, "OS/2")?
+    let head = font_table(d, base, "head")?
+    let post = font_table(d, base, "post")?
+    let about = FontAbout { index, family: font_name(d, names, 16), style: font_name(d, names, 17) }
+    if about.family.is_empty() { about.family = font_name(d, names, 1) }
+    if about.style.is_empty() { about.style = font_name(d, names, 2) }
+    if os2.size >= 64 {
+        about.weight = std.num.clamp(font_u16(d, os2.at + 4), 1, 1000).to_u32()
+        about.stretch = match font_u16(d, os2.at + 6) {
+            1 => 50.0
+            2 => 62.5
+            3 => 75.0
+            4 => 87.5
+            6 => 112.5
+            7 => 125.0
+            8 => 150.0
+            9 => 200.0
+            _ => 100.0
+        }
+        about.italic = font_u16(d, os2.at + 62) & 0x201 != 0
+    } else {
+        let style = font_u16(d, head.at + 44)
+        about.weight = if style & 1 != 0 { 700 } else { 400 }
+        about.italic = style & 2 != 0
+    }
+    if post.size >= 16 { about.mono = font_u32(d, post.at + 12) != 0 }
+    about.kind = font_kind(d, os2, about.family, about.mono)
+    about.axes = vary_axes(d, font_table(d, base, "fvar")?, names)
+    about.colored = font_paint(d, base)? != .Plain
+    about
+}
+
+priv fn font_paint(d: [u8], base: u64) -> FontPaint fails { Error } {
+    if font_table(d, base, "COLR")?.size > 14 { return .Layers }
+    if font_table(d, base, "CBDT")?.size > 4 { return .Bitmaps }
+    if font_table(d, base, "sbix")?.size > 8 { return .Pictures }
+    if font_table(d, base, "SVG ")?.size > 10 { return .Drawings }
+    .Plain
+}
+
+@derive(Copy) struct FaceView { font: view FontFace, bytes: [u8] }
+
+fn FontFace.open(d: [u8], file: u32, index: u32) -> FontFace fails { Error } {
+    if d.len() < 12 { fail .Broken { text: "the file is too short" } }
+    let base = font_start(d, index)?
+    match font_u32(d, base) {
+        TAG_TRUETYPE | TAG_APPLE | TAG_OPENTYPE => {}
+        _ => { fail .Broken { text: "the file is not a font" } }
+    }
+    let face = FontFace { file, base }
+    let head = font_table(d, base, "head")?
+    font_need(head, 54, "head")?
+    if font_u32(d, head.at + 12) != 0x5F0F3CF5 { fail .Broken { text: "the head table has a wrong mark" } }
+    let em = font_u16(d, head.at + 18)
+    if em < 16 || em > 16384 { fail .Broken { text: "the units per em are out of range" } }
+    face.em = em.to_f32()
+    face.long = font_u16(d, head.at + 50) != 0
+    let maxp = font_table(d, base, "maxp")?
+    font_need(maxp, 6, "maxp")?
+    face.glyphs = font_u16(d, maxp.at + 4)
+    if face.glyphs == 0 { fail .Broken { text: "the font has no glyphs" } }
+    let hhea = font_table(d, base, "hhea")?
+    font_need(hhea, 36, "hhea")?
+    face.advances = font_u16(d, hhea.at + 34)
+    if face.advances == 0 { fail .Broken { text: "the font has no advance widths" } }
+    face.hmtx = font_table(d, base, "hmtx")?
+    font_need(face.hmtx, face.advances * 4, "hmtx")?
+    face.colr = font_table(d, base, "COLR")?
+    face.cpal = font_table(d, base, "CPAL")?
+    face.cbdt = font_table(d, base, "CBDT")?
+    face.cblc = font_table(d, base, "CBLC")?
+    face.sbix = font_table(d, base, "sbix")?
+    face.svg = font_table(d, base, "SVG ")?
+    face.paint = font_paint(d, base)?
+    face.glyf = font_table(d, base, "glyf")?
+    face.loca = font_table(d, base, "loca")?
+    let cff = font_table(d, base, "CFF ")?
+    let cff2 = font_table(d, base, "CFF2")?
+    if face.glyf.size > 0 && face.loca.at != 0 {
+        font_need(face.loca, (face.glyphs + 1) * (if face.long { 4 } else { 2 }), "loca")?
+    } else if cff2.size > 5 || cff.size > 4 {
+        face.cff = if cff2.size > 5 { CffFont.open(d, cff2, true)? } else { CffFont.open(d, cff, false)? }
+        face.has_cff = true
+    } else if face.paint == .Plain { fail .Unsupported { text: "the font has no outlines and no pictures" } }
+    face.gvar = font_table(d, base, "gvar")?
+    face.hvar = font_table(d, base, "HVAR")?
+    face.gdef = font_table(d, base, "GDEF")?
+    face.gsub = font_table(d, base, "GSUB")?
+    face.gpos = font_table(d, base, "GPOS")?
+    face.kern = font_table(d, base, "kern")?
+    if face.gdef.size >= 12 {
+        let g = face.gdef.at
+        let minor = font_u16(d, g + 2)
+        if font_u16(d, g + 4) != 0 { face.classes = g + font_u16(d, g + 4) }
+        if font_u16(d, g + 10) != 0 { face.attaches = g + font_u16(d, g + 10) }
+        if minor >= 2 && font_u16(d, g + 12) != 0 { face.sets = g + font_u16(d, g + 12) }
+        if minor >= 3 && font_u32(d, g + 14) != 0 { face.store = g + font_u32(d, g + 14) }
+    }
+    face.about = font_about(d, base, index)?
+    face.map = cmap_choose(d, font_table(d, base, "cmap")?)?
+    face.places = [a.normal for a in face.about.axes]
+    face.measure(d, hhea.at)?
+    let ascii: Vec<u16> = []
+    let seen = FaceView { font: face, bytes: d }
+    for c in 0u32..128 { ascii.push(seen.find(c).to_u16()) }
+    face.ascii = move ascii
+    face
+}
+
+fn FontFace.measure(mut face: FontFace, d: [u8], hhea: u64) fails { Error } {
+    let os2 = font_table(d, face.base, "OS/2")?
+    face.ascent = font_i16(d, hhea + 4)
+    face.descent = -font_i16(d, hhea + 6)
+    face.gap = font_i16(d, hhea + 8)
+    if os2.size >= 78 {
+        let typo = (font_u16(d, os2.at + 62) / 128) % 2 == 1
+        if typo || face.ascent + face.descent <= 0.0 {
+            face.ascent = font_i16(d, os2.at + 68)
+            face.descent = -font_i16(d, os2.at + 70)
+            face.gap = font_i16(d, os2.at + 72)
+        }
+        if face.ascent + face.descent <= 0.0 {
+            face.ascent = font_u16(d, os2.at + 74).to_f32()
+            face.descent = font_u16(d, os2.at + 76).to_f32()
+            face.gap = 0.0
+        }
+    }
+    if !face.coords.is_empty() {
+        let mvar = font_table(d, face.base, "MVAR")?
+        face.ascent += vary_metric(d, mvar, "hasc", face.coords)
+        face.descent -= vary_metric(d, mvar, "hdsc", face.coords)
+        face.gap += vary_metric(d, mvar, "hlgp", face.coords)
+    }
+    if face.ascent + face.descent <= 0.0 || face.ascent > face.em * 4.0 || face.descent > face.em * 4.0 {
+        face.ascent = face.em * 0.8
+        face.descent = face.em * 0.2
+    }
+    face.gap = std.f32.clamp(face.gap, 0.0, face.em)
+}
+
+fn FontFace.place(mut face: FontFace, d: [u8], places: [f32]) fails { Error } {
+    if places.len() != face.about.axes.len() || places.is_empty() { return }
+    let coords = vary_normal(d, face.about.axes, font_table(d, face.base, "avar")?, places)
+    face.places = places.to_vec()
+    face.coords = if coords.any({ c => c != 0.0 }) { move coords } else { [] }
+    for i in 0..places.len() {
+        let tag: view str = face.about.axes[i].tag
+        if tag == "wght" { face.about.weight = std.f32.round(places[i]).to_u32() }
+        if tag == "wdth" { face.about.stretch = places[i] }
+        if tag == "ital" { face.about.italic = places[i] >= 0.5 }
+        if tag == "slnt" { face.about.italic = places[i].abs() > 0.5 }
+    }
+    let hhea = font_table(d, face.base, "hhea")?
+    face.measure(d, hhea.at)?
+}
+
+fn FaceView.glyph(face: FaceView, code: u32) -> u32 {
+    if code < 128 && face.font.ascii.len() == 128 { face.font.ascii[code].to_u32() } else { face.find(code) }
+}
+
+fn FaceView.find(face: FaceView, code: u32) -> u32 {
+    let found = face.font.map.find(face.bytes, code)
+    if found < face.font.glyphs { found.to_u32() } else { 0 }
+}
+
+fn FaceView.advance(face: FaceView, glyph: u32) -> f32 {
+    let g = glyph.to_u64()
+    let plain = font_u16(face.bytes, face.font.hmtx.at + std.num.min(g, face.font.advances - 1) * 4).to_f32()
+    if face.font.coords.is_empty() { return plain }
+    if face.font.hvar.size >= 12 {
+        let map = font_u32(face.bytes, face.font.hvar.at + 8)
+        let at = if map != 0 { vary_mapped(face.bytes, face.font.hvar.at + map, g) } else { VaryAt { outer: 0, inner: g } }
+        return std.f32.round(
+            plain + vary_delta(face.bytes, face.font.hvar.at + font_u32(face.bytes, face.font.hvar.at + 4), at, face.font.coords),
+        )
+    }
+    if face.font.gvar.size > 0 { std.f32.round(glyf_advance(face, g)) } else { plain }
+}
+
+fn FaceView.outline(face: FaceView, glyph: u32, m: bitey.Affine2, mut out: Vec<Edge>) -> bool {
+    if face.font.has_cff { return face.font.cff.outline(face.bytes, glyph, face.font.coords, m, mut out) }
+    glyf_outline(face, glyph, m, mut out)
+}
+
+fn FaceView.bounds(face: FaceView, glyph: u32) -> Option<bitey.Rect> {
+    let edges: Vec<Edge> = []
+    if !face.outline(glyph, bitey.Affine2 {}, mut edges) || edges.is_empty() { return .None }
+    .Some(edge_bounds(edges))
+}
+
+fn FaceView.class(face: FaceView, glyph: u32) -> u8 {
+    if face.font.classes == 0 { 0 } else { ot_class(face.bytes, face.font.classes, glyph.to_u64()).to_u8() }
+}

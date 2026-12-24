@@ -1,0 +1,131 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq) pub struct MarkKey { pub scene: bitey.gpu.TextureId, pub marks: bitey.gpu.TextureId, pub sampled: bool }
+@derive(Copy, Default) pub struct MarkMade {
+    pub fill: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub back: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub fill_pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub back_pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+@derive(Default) pub struct KindMarks { pub views: Vec<ViewKept<MarkKey, MarkMade>> = [] }
+
+const MARKS: bitey.gpu.Format = .Depth24Stencil8
+
+pub fn Core.fit_kind_marks(mut c: Core, kinds: [MaterialKind]) needs { bitey.gpu.Gpu } {
+    for d in mut c.marks { d.kinds = false }
+    let any = false
+    for info in c.material_infos { if info.ready && info.key.marks && info.key.kind.to_u64() < kinds.len() { any = true } }
+    if !any { return }
+    for _ in c.marks.len()..c.cameras { c.marks.push(PassDepth {}) }
+    for v in 0..c.cameras {
+        if c.views[v].draws != .Everything { continue }
+        let t = c.targets[v]
+        c.marks[v].kinds = true
+        c.marks[v].fresh = true
+        c.marks[v].fit("marks", t.width, t.height, MARKS, bitey.gpu.TextureUsage { target: true, sampled: true })
+    }
+}
+
+priv fn mark_pipeline(mut core: Core, fill: bool, count: u32) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let flags: Vec<str> = []
+    if count > 1 { flags.push("SAMPLES") }
+    if fill { flags.push("FILL") }
+    let depth = if fill {
+        bitey.gpu.DepthDesc { format: MARKS, compare: .Always, stencil: .Some(bitey.gpu.Stencil {}) }
+    } else {
+        bitey.gpu.DepthDesc { compare: .Greater }
+    }
+    core.pipeline("bitey::marks", flags, move bitey.gpu.RenderDesc {
+        label: "marks of $count"
+        vertex: "screen_vertex"
+        fragment: .Some("marks_copy")
+        groups: [[mark_slot(count > 1)]]
+        depth: .Some(depth)
+        cull: .None
+        samples: count
+    })
+}
+
+priv fn mark_slot(sampled: bool) -> bitey.gpu.Slot { if sampled { .Samples { depth: true } } else { bitey.gpu.Slot.DEPTH } }
+
+priv fn mark_group(id: bitey.gpu.TextureId, sampled: bool) -> bitey.gpu.GroupDesc {
+    bitey.gpu.GroupDesc { label: "marks", slots: [mark_slot(sampled)], bindings: [bitey.gpu.Binding.texture(id)] }
+}
+
+fn KindMarks.prepare(mut k: KindMarks, mut core: Core, samples: Samples) needs { bitey.gpu.Gpu } {
+    fit_views(mut k.views, core.cameras)
+    for v in 0..core.cameras {
+        if v >= core.marks.len() || !core.marks[v].kinds {
+            k.views[v].release()
+            continue
+        }
+        let key = MarkKey { scene: core.targets[v].depth, marks: core.marks[v].id, sampled: false }
+        let count: u32 = 1
+        if samples.on(v) {
+            key = MarkKey { scene: samples.views[v].made.depth, marks: samples.views[v].made.marks, sampled: true }
+            if samples.views[v].key is .Some(from) { count = from.count }
+        }
+        if k.views[v].renews(key) {
+            k.views[v].made.fill = k.views[v].parts.group(mark_group(key.scene, key.sampled))
+            k.views[v].made.back = k.views[v].parts.group(mark_group(key.marks, key.sampled))
+        }
+        k.views[v].made.fill_pipeline = mark_pipeline(mut core, true, count)
+        k.views[v].made.back_pipeline = mark_pipeline(mut core, false, count)
+    }
+}
+
+fn KindMarks.on(k: KindMarks, view: u64) -> bool {
+    view < k.views.len() && k.views[view].on() && k.views[view].made.fill_pipeline.is_some() && k.views[view].made.back_pipeline.is_some()
+}
+
+fn KindMarks.record_fill(k: KindMarks, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let .Some(key) = k.views[view].key else { return }
+    let depth: Option<bitey.gpu.DepthTarget> = .Some(
+        bitey.gpu.DepthTarget { texture: key.marks, stencil: true, clear: .Some(0.0), clear_stencil: .Some(0) },
+    )
+    out.push(.BeginRender { label: "depth for marks", colors: [], depth })
+    core.whole(view, mut out)
+    effect_draw(mut out, k.views[view].made.fill_pipeline, k.views[view].made.fill)
+}
+
+fn KindMarks.record_back(k: KindMarks, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let .Some(key) = k.views[view].key else { return }
+    out.push(.BeginRender { label: "depth from marks", colors: [], depth: .Some(bitey.gpu.DepthTarget { texture: key.scene }) })
+    core.whole(view, mut out)
+    effect_draw(mut out, k.views[view].made.back_pipeline, k.views[view].made.back)
+}
+
+fn MaterialPasses.record_marked(f: MaterialPasses, core: Core, groups: SceneGroups, mut out: Vec<bitey.gpu.Command>) {
+    let view = groups.view
+    out.push(.BeginRender {
+        label: "marked"
+        colors: [bitey.gpu.Target { texture: core.targets[view].color }]
+        depth: .Some(bitey.gpu.DepthTarget { texture: core.marks[view].id, stencil: true })
+    })
+    core.whole(view, mut out)
+    groups.use_solid(core, mut out)
+    let state = DrawState { index: 3, group: f.blank }
+    for k in 1..f.kinds.len() {
+        if f.kinds[k].stencil.is_none() { continue }
+        out.push(.SetStencil { value: f.kinds[k].mark })
+        for b in core.batches.all[view] {
+            if !b.key.marks || b.key.kind.to_u64() != k { continue }
+            if !state.take(f, core, view, f.built(b.key.seen(core.views[view]), .Scene), b.key, mut out) { continue }
+            core.draw_batch(b, mut out)
+        }
+    }
+    out.push(.EndRender)
+}
+
+pub fn Renderer.record_marked(mut r: Renderer, groups: SceneGroups, from: u64) -> u64 {
+    let view = groups.view
+    if !r.marking.on(view) || !groups.are_lit() || !r.materials.any(r.core, view, .Marked) { return from }
+    r.samples.span(view, from, r.commands.len(), false)
+    r.marking.record_fill(r.core, view, mut r.commands)
+    let start = r.commands.len()
+    r.materials.record_marked(r.core, groups, mut r.commands)
+    r.samples.span(view, start, r.commands.len(), false)
+    r.marking.record_back(r.core, view, mut r.commands)
+    if !r.samples.on(view) { r.core.marks[view].fresh = false }
+    r.commands.len()
+}

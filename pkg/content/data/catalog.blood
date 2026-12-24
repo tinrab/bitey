@@ -1,0 +1,164 @@
+namespace bitey.content
+
+pub fn decode_data<T: std.Json>(text: str, path: str) -> T fails { bitey.FileError } {
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => fail bitey.malformed(path, text, std.json.Bad { at, field, expected, found })
+    }
+}
+pub fn read_data<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { bitey.FileError } {
+    let .Some(text) = bitey.read_file(path)? else { fail bitey.FileError.Read { path: path.clone(), reason: "no such file" } }
+    decode_data<T>(text, path)?
+}
+pub fn write_data<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { bitey.FileError } {
+    let text = std.json.encode_pretty<T>(value).concat("\n")
+    if (try std.json.decode<T>(text)) is .Err(bad) {
+        fail bitey.FileError.Write {
+            path: path.clone()
+            reason: "it couldn't be read again: ${bitey.malformed(path, text, bad).message()}"
+        }
+    }
+    bitey.write_file(path, text)?
+}
+priv fn parse_json(text: str, path: str) -> std.json.Value fails { bitey.FileError } {
+    let parsed = try std.json.Value.parse(text)
+    if parsed is .Err(bad) { fail bitey.malformed(path, text, bad) }
+    (move parsed).unwrap_or(.Null)
+}
+
+@derive(Copy) pub struct Id<T> { pub index: u32 = 0 }
+pub fn Id.eq<T>(a: Id<T>, b: Id<T>) -> bool { a.index == b.index }
+
+priv struct Draft { name: str, path: str, value: std.json.Value }
+pub struct Drafts { priv entries: Vec<Draft> = [], priv by_name: Map<str, u64> = Map.new(), pub problems: Vec<str> = [] }
+pub fn Drafts.new() -> Drafts { Drafts {} }
+pub fn Drafts.names(d: Drafts) -> Vec<str> { [e.name.clone() for e in d.entries] }
+
+pub fn Drafts.add(mut d: Drafts, name: str, value: std.json.Value, path: str) {
+    if d.by_name.lookup(name) is .Some(i) {
+        d.entries[i].value = bitey.json_merged(d.entries[i].value, value)
+        d.entries[i].path = path.clone()
+        return
+    }
+    d.by_name.insert(name.clone(), d.entries.len())
+    d.entries.push(Draft { name: name.clone(), path: path.clone(), value: value.clone() })
+}
+pub fn Drafts.add_text(mut d: Drafts, name: str, text: str, path: str) {
+    let parsed = try parse_json(text, path)
+    match parsed {
+        .Ok(value) => d.add(name, value, path)
+        .Err(e) => d.problems.push(e.message())
+    }
+}
+pub fn Drafts.add_table(mut d: Drafts, text: str, path: str) {
+    let parsed = try parse_json(text, path)
+    match parsed {
+        .Err(e) => d.problems.push(e.message())
+        .Ok(value) => {
+            if value is .Object {
+                keys, values
+            } {
+                for i in 0..keys.len() { d.add(keys[i], values[i], path) }
+            } else {
+                d.problems.push("$path: a table is an object of records")
+            }
+        }
+    }
+}
+pub fn Drafts.add_folder(mut d: Drafts, folder: str) needs { std.sys.Fs } {
+    let found: Vec<WalkedText> = []
+    walk_texts(folder, "", ".json", 0, mut found, mut d.problems)
+    for f in found {
+        let name = f.name[0..f.name.len() - 5].clone()
+        d.add_text(name, f.text, f.path)
+    }
+}
+pub fn Drafts.resolved(mut d: Drafts, name: str) -> Option<std.json.Value> {
+    let chain: Vec<u64> = []
+    let at = name.clone()
+    while true {
+        let .Some(i) = d.by_name.lookup(at) else {
+            if chain.len() == 0 { return .None }
+            d.problems.push("${d.entries[chain[chain.len() - 1]].path}: no record is called `$at`")
+            return .None
+        }
+        if chain.contains(i) {
+            d.problems.push("${d.entries[i].path}: `$at` is its own parent")
+            return .None
+        }
+        chain.push(i)
+        let up = d.entries[i].value.get_view("parent")
+        let .Some(parent) = up else { break }
+        let .Some(text) = parent.as_str() else { break }
+        at = text.clone()
+    }
+    let out = d.entries[chain[chain.len() - 1]].value.clone()
+    let k = chain.len() - 1
+    while k > 0 {
+        k -= 1
+        out = data_dropped(out, "abstract")
+        out = bitey.json_merged(out, d.entries[chain[k]].value)
+    }
+    .Some(data_dropped(out, "parent"))
+}
+priv fn data_dropped(value: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } }
+    (move out).finish()
+}
+
+pub struct Catalog<T> {
+    pub names: Vec<str> = []
+    pub values: Vec<T> = []
+    priv by_name: Map<str, u32> = Map.new()
+    pub problems: Vec<str> = []
+}
+pub fn Catalog.new<T>() -> Catalog<T> { Catalog<T> {} }
+pub fn Catalog.len<T>(c: Catalog<T>) -> u64 { c.values.len() }
+pub fn Catalog.find<T>(c: Catalog<T>, name: str) -> Option<Id<T>> {
+    let .Some(i) = c.by_name.lookup(name) else { return .None }
+    .Some(Id<T> { index: i })
+}
+pub fn Catalog.get<T>(c: Catalog<T>, id: Id<T>) -> view T { c.values[id.index.to_u64()] }
+pub fn Catalog.named<T>(c: Catalog<T>, name: str) -> Option<view T> {
+    let .Some(i) = c.by_name.lookup(name) else { return .None }
+    c.values.get_view(i.to_u64())
+}
+pub fn Catalog.name<T>(c: Catalog<T>, id: Id<T>) -> view str { c.names[id.index.to_u64()] }
+
+pub fn Catalog.take<T: std.Json + std.Clone>(mut c: Catalog<T>, move drafts: Drafts) -> u64 {
+    c.problems = []
+    let changed: u64 = 0
+    for name in drafts.names() {
+        let .Some(value) = drafts.resolved(name) else { continue }
+        if value.get_view("abstract") is .Some(.Bool { value: true }) { continue }
+        let decoded = try std.json.decode<T>(data_dropped(value, "abstract").encode())
+        match decoded {
+            .Err(bad) => {
+                let inside = if bad.field is .Some(field) { " in `$field`" } else { "" }
+                c.problems.push("${drafts.path_of(name)}: `$name` needs ${bad.expected}$inside")
+            }
+            .Ok(record) => {
+                changed += 1
+                if c.by_name.lookup(name) is .Some(i) { c.values[i.to_u64()] = record.clone() } else {
+                    c.by_name.insert(name.clone(), c.values.len().to_u32())
+                    c.names.push(name.clone())
+                    c.values.push(record.clone())
+                }
+            }
+        }
+    }
+    for p in drafts.problems { c.problems.push(p.clone()) }
+    changed
+}
+priv fn Drafts.path_of(d: Drafts, name: str) -> str { if d.by_name.lookup(name) is .Some(i) { d.entries[i].path.clone() } else { "" } }
+
+pub fn load_catalog<T: std.Json + std.Clone>(folder: str) -> Catalog<T> needs { std.sys.Fs } {
+    let drafts = Drafts.new()
+    drafts.add_folder(folder)
+    let c = Catalog.new<T>()
+    let _ = c.take(move drafts)
+    c
+}

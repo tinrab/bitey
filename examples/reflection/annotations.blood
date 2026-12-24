@@ -1,0 +1,89 @@
+namespace reflection.annotations
+
+@derive(Copy, Default, std.Json) pub struct Lantern {
+    @bitey.Saved(label: "Brightness", unit: "lm", range: "0..800", tip: "how much light it gives") pub lumens: f64 = 300.0
+    @bitey.Saved(label: "Warmth", unit: "K", range: "1800..6500", digits: 0) pub kelvin: f64 = 2700.0
+    @bitey.Saved(label: "Burnt", unit: "h", fixed: true) pub hours: f64 = 12.0
+    pub lit: bool = true
+}
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub entities: bitey.Entities
+    @bitey.Saved(label: "Lanterns") pub lanterns: bitey.Column<Lantern>
+}
+
+fn gauge(value: f64, low: f64, high: f64) -> str {
+    let filled = (std.num.clamp((value - low) / (high - low), 0.0, 1.0) * 20.0 + 0.5).to_u64()
+    "#".repeat(filled).concat("-".repeat(20 - filled))
+}
+
+fn note_of(field: bitey.FieldInfo) -> bitey.FieldNote {
+    match field.note { .Some(note) => note.clone(), .None => bitey.FieldNote {} }
+}
+
+fn row(field: bitey.FieldInfo, value: std.json.Value) -> str {
+    let note = note_of(field)
+    let line = if note.label.is_empty() { field.name.clone() } else { note.label.clone() }
+    line.push(" ".repeat(12u64.saturating_sub(line.len())))
+    if note.low is .Some(low) && note.high is .Some(high) && value.as_f64() is .Some(now) {
+        line.push(gauge(now, low, high))
+        line.push(" ")
+    }
+    line.push(
+        if note.digits is .Some(digits) && value.as_f64() is .Some(now) {
+            std.text.fmt_f64_fixed(now, digits.to_u64())
+        } else {
+            value.encode()
+        },
+    )
+    if !note.unit.is_empty() { line.push(" ${note.unit}") }
+    if note.fixed { line.push(", read only") }
+    if !note.tip.is_empty() { line.push(" (${note.tip})") }
+    line
+}
+
+pub fn panel<W: bitey.Saved>(w: W, i: u64) -> Vec<str> fails { std.json.Bad } {
+    let types = bitey.types<W>()
+    let lines: Vec<str> = []
+    for leaf in bitey.leaves<W>() {
+        if leaf.kind != .Column { continue }
+        let .Some(info) = types.get(leaf.component) else { continue }
+        let whole = std.json.Value.parse(bitey.read(w, leaf.path, .Some(i)) ?? "null")?
+        lines.push(leaf.label.clone())
+        for field in info.fields { if whole.get_view(field.name) is .Some(value) { lines.push("  ${row(field, value)}") } }
+    }
+    lines
+}
+
+pub fn change<W: bitey.Saved>(mut w: W, i: u64, path: str, name: str, wanted: f64) -> str {
+    let types = bitey.types<W>()
+    let leaves = bitey.leaves<W>()
+    let .Some(at) = bitey.leaf_at(leaves, path) else { return "there is no `$path`" }
+    let .Some(info) = types.get(leaves[at].component) else { return "`$path` has no fields" }
+    for field in info.fields {
+        if field.name != name { continue }
+        let note = note_of(field)
+        if note.fixed { return "$name is read only" }
+        let value = std.num.min(std.num.max(wanted, note.low ?? wanted), note.high ?? wanted)
+        if !bitey.write(mut w, "$path.$name", .Some(i), std.json.encode<f64>(value)) { return "$name takes no number" }
+        return if value == wanted { "$name is $value" } else { "$name is $value, the nearest that its range allows" }
+    }
+    "`$path` has no field `$name`"
+}
+
+fn show_all(w: World, i: u64) needs { std.sys.Stdio } {
+    let lines: Vec<str> = try { panel(w, i)? } catch { std.json.Bad { expected, .. } => ["expected $expected"] }
+    for line in lines { show.print(line) }
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    let i = w.entities.spawn()
+    w.lanterns.insert(i, Lantern {})
+    show_all(w, i)
+    for (name, value) in [("lumens", 780.0f64), ("kelvin", 9000.0), ("hours", 0.0), ("lit", 1.0), ("wick", 3.0)] {
+        let said = change(mut w, i, "lanterns", name, value)
+        show.print("set $name to $value: $said")
+    }
+    show_all(w, i)
+}

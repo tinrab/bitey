@@ -1,0 +1,183 @@
+namespace bitey
+
+pub struct Tree<T> {
+    pub bits: Vec<u64> = []
+    pub owns: Vec<u64> = []
+    priv parent: Vec<u32> = []
+    priv first: Vec<u32> = []
+    priv last: Vec<u32> = []
+    priv next: Vec<u32> = []
+    priv prev: Vec<u32> = []
+    priv touched: Vec<u64> = []
+    priv stamp: Vec<u64> = []
+    priv clock: u64 = 1
+    pub notes: bitey.Notes<bool> = bitey.Notes {}
+}
+priv const NONE: u32 = 0xFFFF_FFFF
+
+pub fn Tree.new<T>() -> Tree<T> { Tree<T> {} }
+impl<T> Default for Tree<T> { fn default() -> Tree<T> { Tree.new() } }
+fn Tree.grow<T>(mut c: Tree<T>, i: u64) {
+    while c.parent.len() <= i {
+        if c.bits.len() % 64 == 0 { c.touched.push(0) }
+        c.bits.push(0)
+        c.owns.push(0)
+        c.stamp.push(0)
+        for _ in 0..64 {
+            c.parent.push(NONE)
+            c.first.push(NONE)
+            c.last.push(NONE)
+            c.next.push(NONE)
+            c.prev.push(NONE)
+        }
+    }
+}
+fn Tree.mark<T>(mut c: Tree<T>, i: u64) { c.touched[i / 4096] |= 1u64 << (i / 64 % 64) }
+pub fn Tree.attach<T>(mut c: Tree<T>, i: u64, p: u64) { let _ = c.try_attach(i, p) }
+pub fn Tree.try_attach<T>(mut c: Tree<T>, i: u64, p: u64) -> bool {
+    let up = p
+    while true {
+        if up == i { return false }
+        if !bitey.holds(c.bits, up) { break }
+        up = c.parent[up].to_u64()
+    }
+    c.attach_unchecked(i, p)
+    true
+}
+pub fn Tree.attach_unchecked<T>(mut c: Tree<T>, i: u64, p: u64) {
+    c.grow(std.num.max(i, p))
+    c.detach(i)
+    c.mark(i)
+    c.bits[i / 64] |= 1u64 << (i % 64)
+    c.owns[p / 64] |= 1u64 << (p % 64)
+    c.parent[i] = p.to_u32()
+    let tail = c.last[p]
+    c.prev[i] = tail
+    c.next[i] = NONE
+    if tail != NONE { c.next[tail.to_u64()] = i.to_u32() } else { c.first[p] = i.to_u32() }
+    c.last[p] = i.to_u32()
+    if c.notes.on { c.notes.came.push(i.to_u32()) }
+}
+pub fn Tree.detach<T>(mut c: Tree<T>, i: u64) {
+    if !bitey.holds(c.bits, i) { return }
+    c.mark(i)
+    bitey.unset(mut c.bits, i)
+    let (n, p, up) = (c.next[i], c.prev[i], c.parent[i].to_u64())
+    if n != NONE { c.prev[n.to_u64()] = p } else { c.last[up] = p }
+    if p != NONE { c.next[p.to_u64()] = n } else { c.first[up] = n }
+    if c.first[up] == NONE { bitey.unset(mut c.owns, up) }
+    if c.notes.on { c.notes.went.push(i.to_u32()) }
+}
+pub fn Tree.remove<T>(mut c: Tree<T>, i: u64) {
+    while c.first_child(i) is .Some(kid) { c.detach(kid) }
+    c.detach(i)
+}
+pub fn Tree.has<T>(c: Tree<T>, i: u64) -> bool { bitey.holds(c.bits, i) }
+pub fn Tree.parent<T>(c: Tree<T>, i: u64) -> Option<u64> { if bitey.holds(c.bits, i) { .Some(c.parent[i].to_u64()) } else { .None } }
+pub fn Tree.first_child<T>(c: Tree<T>, of: u64) -> Option<u64> {
+    if bitey.holds(c.owns, of) { .Some(c.first[of].to_u64()) } else { .None }
+}
+pub fn Tree.next_sibling<T>(c: Tree<T>, i: u64) -> Option<u64> {
+    if bitey.holds(c.bits, i) && c.next[i] != NONE { .Some(c.next[i].to_u64()) } else { .None }
+}
+pub fn Tree.root<T>(c: Tree<T>, i: u64) -> u64 {
+    let at = i
+    while bitey.holds(c.bits, at) { at = c.parent[at].to_u64() }
+    at
+}
+pub fn Tree.within<T>(c: Tree<T>, i: u64, of: u64) -> bool {
+    let at = i
+    while bitey.holds(c.bits, at) {
+        at = c.parent[at].to_u64()
+        if at == of { return true }
+    }
+    false
+}
+pub fn Tree.children<T>(c: Tree<T>, of: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    c.children_into(of, mut out)
+    out
+}
+pub fn Tree.children_into<T>(c: Tree<T>, of: u64, mut out: Vec<u64>) {
+    if !bitey.holds(c.owns, of) { return }
+    let at = c.first[of]
+    while at != NONE {
+        out.push(at.to_u64())
+        at = c.next[at.to_u64()]
+    }
+}
+pub fn Tree.descendants_by_level<T>(c: Tree<T>, of: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    c.children_into(of, mut out)
+    let at: u64 = 0
+    while at < out.len() {
+        let i = out[at]
+        c.children_into(i, mut out)
+        at += 1
+    }
+    out
+}
+pub fn Tree.rows<T>(c: Tree<T>) -> bitey.Rows { bitey.Rows.flat(c.bits) }
+pub fn Tree.count<T>(c: Tree<T>) -> u64 {
+    let n: u64 = 0
+    for w in c.bits { n += w.popcount() }
+    n
+}
+pub fn Tree.clear<T>(mut c: Tree<T>) { for i in bitey.Rows.flat(c.owns) { while c.first_child(i) is .Some(kid) { c.detach(kid) } } }
+
+impl<T> bitey.News for Tree<T> {
+    fn clock(c: Self) -> u64 { c.clock }
+    fn since(c: Self, clock: u64) -> Vec<u32> {
+        let out: Vec<u32> = []
+        for w in 0..c.stamp.len() {
+            if (c.touched[w / 64] >> (w % 64)) & 1 == 1 || c.stamp[w] >= clock && c.stamp[w] != 0 { out.push(w.to_u32()) }
+        }
+        out
+    }
+}
+
+impl<T> bitey.World for Tree<T> {
+    fn wipe(mut c: Self, dead: [u64]) { for i in dead { c.remove(i) } }
+    fn sweep(mut c: Self, alive: [u64], name: str, mut out: Vec<bitey.Stray>) {
+        for k in 0..c.touched.len() {
+            let t = c.touched[k]
+            while t != 0 {
+                let w = k * 64 + t.trailing_zeros()
+                t &= t - 1
+                let left = c.bits[w]
+                while left != 0 {
+                    let i = w * 64 + left.trailing_zeros()
+                    left &= left - 1
+                    if bitey.holds(alive, i) && bitey.holds(alive, c.parent[i].to_u64()) { continue }
+                    c.detach(i)
+                    bitey.stray(mut out, i, name)
+                }
+            }
+        }
+    }
+    fn kids(c: Self, of: u64, mut out: Vec<u64>) { c.children_into(of, mut out) }
+    fn turn(mut c: Self) {
+        for k in 0..c.touched.len() {
+            let t = c.touched[k]
+            while t != 0 {
+                c.stamp[k * 64 + t.trailing_zeros()] = c.clock
+                t &= t - 1
+            }
+            c.touched[k] = 0
+        }
+        c.clock += 1
+    }
+    fn clear(mut c: Self) { c.clear() }
+    fn twin(mut c: Self, mut all: bitey.Copies, component: str) {
+        if !all.takes(component) { return }
+        for p in all.pairs {
+            let .Some(up) = c.parent(p.0) else { continue }
+            if all.onto { if !c.try_attach(p.1, all.of(up)) { continue } } else { c.attach_unchecked(p.1, all.of(up)) }
+            if all.moves { c.detach(p.0) }
+        }
+    }
+}
+
+pub fn Tree.is_empty<T>(c: bitey.Tree<T>) -> bool { c.rows().is_empty() }
+pub fn Tree.first<T>(c: bitey.Tree<T>) -> Option<u64> { c.rows().first() }
+pub fn Tree.only<T>(c: bitey.Tree<T>) -> Option<u64> { c.rows().only() }

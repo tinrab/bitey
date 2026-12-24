@@ -1,0 +1,108 @@
+namespace bitey.text
+
+priv const FEATURE_MOST_SETS: u64 = 32768
+
+priv const LANGUAGES: [(str, str); 47] = [
+    ("ar", "ARA"), ("as", "ASM"), ("az", "AZE"), ("bg", "BGR"), ("bn", "BEN"), ("ca", "CAT"), ("crh", "CRT"), ("cs", "CSY"), ("de", "DEU"), ("el", "ELL"), ("en", "ENG"), ("es", "ESP"), ("fa", "FAR"), ("fr", "FRA"), ("gu", "GUJ"), ("he", "IWR")
+    ("hi", "HIN"), ("ja", "JAN"), ("kk", "KAZ"), ("km", "KHM"), ("kn", "KAN"), ("ko", "KOR"), ("ks", "KSH"), ("ku", "KUR"), ("lo", "LAO"), ("lt", "LTH"), ("mk", "MKD"), ("ml", "MLR"), ("mo", "MOL"), ("mr", "MAR"), ("my", "BRM"), ("ne", "NEP")
+    ("nl", "NLD"), ("pa", "PAN"), ("pl", "PLK"), ("ro", "ROM"), ("sa", "SAN"), ("sd", "SND"), ("sr", "SRB"), ("ta", "TAM"), ("te", "TEL"), ("th", "THA"), ("tr", "TRK"), ("ug", "UYG"), ("ur", "URD"), ("vi", "VIT"), ("yi", "JII")
+]
+
+priv fn font_language(name: str) -> u32 {
+    let low = std.text.ascii_lower_str(name)
+    if low.is_empty() { return 0 }
+    if low.starts_with("zh") {
+        if low.contains("hk") { return font_tag("ZHH") }
+        return font_tag(if low.contains("hant") || low.contains("tw") { "ZHT" } else { "ZHS" })
+    }
+    let first = low.split("-")[0].clone()
+    for (code, tag) in LANGUAGES { if code == first { return font_tag(tag) } }
+    font_tag(std.text.ascii_upper_str(name))
+}
+
+pub fn Fonts.set_language(mut fonts: Fonts, name: str) {
+    let next = font_language(name)
+    if next == fonts.language { return }
+    fonts.language = next
+    fonts.plans.clear()
+    fonts.plan_index = Map.new()
+    fonts.forget()
+}
+
+pub fn Fonts.features(mut fonts: Fonts, list: str) -> FeatureSetId fails { Error } {
+    if fonts.set_names.lookup(list) is .Some(s) { return FeatureSetId { number: s } }
+    if fonts.sets.len() >= FEATURE_MOST_SETS { fail .Unsupported { text: "there are too many lists of features" } }
+    let set = FeatureSet {}
+    for part in list.split(",") {
+        let both = part.split("=")
+        let name = both[0].trim().replace("\"", "").clone()
+        if name.is_empty() { continue }
+        let value = if both.len() > 1 { both[1].trim().clone() } else { "1" }
+        if name == "language" {
+            set.language = font_language(value)
+            continue
+        }
+        if name.len() > 4 { fail .Unsupported { text: "'$name' isn't the name of a feature" } }
+        let n: u32 = match value {
+            "off" => 0
+            "on" => 1
+            _ => {
+                let given = std.num.parse_u64(value) catch {
+                    _ => fail .Unsupported { text: "'$value' isn't a value of the feature '$name'" }
+                }
+                std.num.min(given, 1000).to_u32()
+            }
+        }
+        set.tags.push((font_tag(name), n))
+    }
+    fonts.sets.push(move set)
+    let id = fonts.sets.len().to_u32() - 1
+    let own = ""
+    own.push(list)
+    fonts.set_names.insert(own, id)
+    FeatureSetId { number: id }
+}
+
+priv fn fonts_without_ligatures(mut fonts: Fonts, set: u32) -> u32 {
+    if fonts.set_loose.lookup(set) is .Some(s) { return s }
+    if fonts.sets.len() >= FEATURE_MOST_SETS { return set }
+    let next = fonts.sets[if set.to_u64() < fonts.sets.len() { set } else { 0 }].clone()
+    for name in ["liga", "clig", "dlig", "hlig"] { if plan_value(next, font_tag(name)) is .None { next.tags.push((font_tag(name), 0)) } }
+    fonts.sets.push(move next)
+    let id = fonts.sets.len().to_u32() - 1
+    fonts.set_loose.insert(set, id)
+    id
+}
+
+pub fn Fonts.offered(mut fonts: Fonts, font: Font) -> Vec<str> {
+    let real = fonts_actual(fonts, font_code(font))
+    fonts_ready(mut fonts, real)
+    let out: Vec<str> = []
+    if !fonts_is_face(fonts, real) { return out }
+    let face = fonts.view_of((real - FONT_FIRST).to_u64())
+    let d = face.bytes
+    for table in [face.font.gsub.at, face.font.gpos.at] {
+        if table == 0 { continue }
+        let list = table + font_u16(d, table + 6)
+        for i in 0..font_u16(d, list) {
+            let name = font_tag_name(font_u32(d, list + 2 + i * 6).to_u32())
+            if !out.contains(name) { out.push(name) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn fonts_plan(mut fonts: Fonts, font: u32, script: u32, rtl: bool, features: u32) -> u64 {
+    let set = if features.to_u64() < fonts.sets.len() { features } else { 0 }
+    let key = (font.to_u64() * 65536 + set.to_u64() * 2 + (if rtl { 1 } else { 0 })) * 0x1_0000_0000 + script.to_u64()
+    if fonts.plan_index.lookup(key) is .Some(p) { return p.to_u64() }
+    let own = fonts.sets[set].clone()
+    if own.language == 0 { own.language = fonts.language }
+    let i = (font - FONT_FIRST).to_u64()
+    let made = ShapePlan.new(fonts.view_of(i), script, own, rtl)
+    fonts.plans.push(move made)
+    let index = fonts.plans.len() - 1
+    fonts.plan_index.insert(key, index.to_u32())
+    index
+}

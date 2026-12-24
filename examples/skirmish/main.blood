@@ -1,0 +1,77 @@
+namespace skirmish
+
+fn headless(ticks: u64) -> str {
+    let w = World.default()
+    begin(mut w, 7)
+    while w.engine.time.tick < ticks {
+        bitey.step_frame(mut w.engine, bitey.TICK, [])
+        while bitey.begin_tick(mut w.engine) { run_tick(mut w) }
+    }
+    "tick ${w.engine.time.tick} units ${w.units.units.count()} killed ${w.units.score.killed} lost ${w.units.score.lost} wave ${w.units.waves.number} ore ${w.units.stock.ore} digest ${bitey.digest(w)}"
+}
+
+fn headless_battle(ticks: u64) -> str {
+    let w = World.default()
+    let b = Battle.default()
+    begin_battle(mut w, mut b, 7)
+    let lines: Vec<str> = []
+    while w.engine.time.tick < ticks {
+        bitey.step_frame(mut w.engine, bitey.TICK, [])
+        while bitey.begin_tick(mut w.engine) {
+            run_battle(mut w, mut b)
+            run_tick(mut w)
+        }
+        if w.engine.time.tick % 120 == 0 {
+            let won = if b.winner is .Some(side) { "$side won" } else { "" }
+            lines.push("second ${w.engine.time.tick / 60} blue ${b.blue.alive} red ${b.red.alive} $won")
+        }
+    }
+    lines.push("digest ${bitey.digest(w)}")
+    std.text.join(lines, "\n")
+}
+
+fn play(asked: bitey.app.Asked, battle: bool = false) -> u8 needs { bitey.app.Kit } {
+    let t = Table.new(if asked.way is .Play { (std.time.wall_ns() % 1_000_000).to_u64() } else { 7 })
+    if battle { t.start_battle() }
+    t.app.run = bitey.app.Run.new("skirmish", asked, bitey.app.Shot { frames: 240, drawn: 45 })
+    if t.app.run.is_picture() && !battle {
+        for frame in 0..(t.app.run.most ?? 0) { for event in demo(frame) { t.app.script.push(frame, event.clone()) } }
+    }
+    let r = t.open() catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        return 1
+    } }
+    bitey.app.beside() { while t.turn(mut r) {} }
+    t.app.close()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bitey.app.Native } {
+        let args = std.os.args()
+        let battle = args.len() > 0 && args[0] == "battle"
+        if battle && args.len() > 1 && args[1] == "film" {
+            let seconds = if args.len() > 2 {
+                std.num.parse_u64(args[2]) catch { std.Malformed { .. } => 40, std.Overflow { .. } => 40 }
+            } else {
+                40
+            }
+            let path = if args.len() > 3 { args[3].clone() } else { "skirmish.mp4" }
+            provide { bitey.app.Picture, bitey.video.Encoder.Programs } { return film(seconds, path) }
+        }
+        let .Some(asked) = bitey.app.Asked.read(if battle { 1 } else { 0 }) else {
+            std.sys.Stdio.eprintln("usage: skirmish [battle] ${bitey.app.USAGE}, or skirmish battle film [SECONDS] [FILE.mp4]")
+            return 2
+        }
+        match asked.way {
+            .Play => { provide { bitey.app.Window } { return play(asked, battle) } }
+            .Headless => std.sys.Stdio.write_out(
+                "${if battle { headless_battle(asked.count ?? 3600) } else { headless(asked.count ?? 3600) }}\n",
+            ) catch { e => {
+                std.sys.Stdio.eprintln(e.kind.message())
+                return 1
+            } }
+            .Picture => { provide { bitey.app.Picture } { return play(asked, battle) } }
+        }
+    }
+    0
+}

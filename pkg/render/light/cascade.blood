@@ -1,0 +1,129 @@
+namespace bitey.render
+
+const SHADOW_BORDER: f32 = 4.0
+pub const MOST_CASCADES: u32 = 4
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Cascades {
+    @bitey.Saved(range: "1..4", tip: "how many shadow maps lie behind each other") pub count: u32 = 3
+    @bitey.Saved(range: "0..", unit: "m", tip: "how far from the camera the shadows reach") pub distance: f32 = 80.0
+    @bitey.Saved(range: "0..", unit: "m", tip: "where the nearest map ends") pub first: Option<f32> = .None
+    @bitey.Saved(range: "0..1", tip: "0 makes near maps small and sharp, 1 makes all maps equally deep") pub even: f32 = 0.2
+    @bitey.Saved(range: "0..0.9", tip: "the part of a map that fades into the next one") pub overlap: f32 = 0.1
+}
+
+@derive(Copy) pub struct LightAxes {
+    pub right: bitey.Vec3 = bitey.Vec3 { x: 1.0 }
+    pub up: bitey.Vec3 = bitey.Vec3 { y: 1.0 }
+    pub back: bitey.Vec3 = bitey.Vec3 { z: 1.0 }
+}
+
+pub struct Cascade {
+    pub axes: LightAxes = LightAxes {}
+    pub center: bitey.Vec3 = bitey.Vec3 {}
+    pub radius: f32 = 1.0
+    pub half: f32 = 1.0
+    pub texel: f32 = 0.001
+    pub until: f32 = 0.0
+    pub top: f32 = 0.0
+}
+
+pub fn LightAxes.of(direction: bitey.Vec3) -> LightAxes {
+    let back = direction.neg().normalized()
+    let hint = if back.y.abs() > 0.99 { bitey.Vec3 { x: 1.0 } } else { bitey.Vec3 { y: 1.0 } }
+    let right = hint.cross(back).normalized()
+    LightAxes { right, up: back.cross(right), back }
+}
+
+pub fn LightAxes.into(a: LightAxes, p: bitey.Vec3) -> bitey.Vec3 {
+    bitey.Vec3 { x: a.right.dot(p), y: a.up.dot(p), z: a.back.dot(p) }
+}
+
+fn cascade_split(near: f32, far: f32, index: u32, count: u32, shape: Cascades) -> f32 {
+    if shape.first is .Some(first) {
+        if index + 1 == count { return far }
+        let begin = std.num.clamp(near + first, near + (far - near) * 0.001, far)
+        let part = index.to_f32() / (count - 1).to_f32()
+        let stretched = begin * (far / begin).pow(part)
+        return stretched + (begin + (far - begin) * part - stretched) * bitey.saturate(shape.even)
+    }
+    let t = (index + 1).to_f32() / count.to_f32()
+    let start = std.num.max(near, far * 0.004)
+    let logarithmic = start * (far / start).pow(t)
+    let even = start + (far - start) * t
+    even + (logarithmic - even) * (1.0 - bitey.saturate(shape.even))
+}
+
+fn slice_sphere(view: View, near: f32, far: f32) -> bitey.Sphere {
+    let m = view.view_to_clip
+    if m.is_orthographic() {
+        let wide = (1.0 + m.w.x.abs()) / m.x.x.abs()
+        let tall = (1.0 + m.w.y.abs()) / m.y.y.abs()
+        let deep = (far - near) * 0.5
+        return bitey.Sphere { center: bitey.Vec3 { z: -near - deep }, radius: (wide * wide + tall * tall + deep * deep).sqrt() }
+    }
+    let wide = (1.0 + m.z.x.abs()) / m.x.x.abs()
+    let tall = (1.0 + m.z.y.abs()) / m.y.y.abs()
+    let k2 = wide * wide + tall * tall
+    let middle = (near + far) * 0.5 * (1.0 + k2)
+    if middle >= far { return bitey.Sphere { center: bitey.Vec3 { z: -far }, radius: far * k2.sqrt() } }
+    let gap = far - middle
+    bitey.Sphere { center: bitey.Vec3 { z: -middle }, radius: (gap * gap + far * far * k2).sqrt() }
+}
+
+fn fit_cascade(view: View, axes: LightAxes, near: f32, far: f32, size: u32) -> Cascade {
+    let local = slice_sphere(view, near, far)
+    let radius = (local.radius * 16.0).ceil() / 16.0
+    let m = view.world_to_view
+    let forward = bitey.Vec3 { x: m.x.z, y: m.y.z, z: m.z.z }
+    let center = axes.into(view.eye.add_scaled(forward, local.center.z))
+    let inner = size.to_f32() - 2.0 * SHADOW_BORDER
+    let texel = 2.0 * radius / inner
+    Cascade {
+        axes
+        center: bitey.Vec3 { x: snap_to(center.x, texel), y: snap_to(center.y, texel), z: center.z }
+        radius
+        half: texel * size.to_f32() * 0.5
+        texel
+        until: far
+        top: center.z + radius
+    }
+}
+
+priv fn snap_to(value: f32, step: f32) -> f32 {
+    let s = step.to_f64()
+    ((value.to_f64() / s).floor() * s).to_f32()
+}
+
+fn fit_cascades(view: View, direction: bitey.Vec3, shape: Cascades, size: u32) -> Vec<Cascade> {
+    let axes = LightAxes.of(direction)
+    let out: Vec<Cascade> = []
+    let n = shape.maps()
+    let start = view.near
+    let far = start + std.num.max(shape.distance, 0.1)
+    for i in 0..n {
+        let until = cascade_split(view.near, far, i, n, shape)
+        out.push(fit_cascade(view, axes, start, until, size))
+        start = until * (1.0 - shape.fades())
+    }
+    out
+}
+
+pub fn Cascades.maps(s: Cascades) -> u32 { std.num.clamp(s.count, 1, MOST_CASCADES) }
+pub fn Cascades.fades(s: Cascades) -> f32 { std.num.clamp(s.overlap, 0.001, 0.9) }
+
+pub fn Cascade.depth(c: Cascade) -> f32 { c.top - c.center.z + c.radius + 0.01 }
+
+pub fn Cascade.world_to_clip(c: Cascade) -> bitey.Mat4 {
+    let inv = 1.0 / c.half
+    let bottom = c.center.z - c.radius
+    let deep = 1.0 / c.depth()
+    let r = c.axes.right.scaled(inv)
+    let u = c.axes.up.scaled(inv)
+    let b = c.axes.back.scaled(deep)
+    bitey.Mat4 {
+        x: bitey.Vec4 { x: r.x, y: u.x, z: b.x, w: 0.0 }
+        y: bitey.Vec4 { x: r.y, y: u.y, z: b.y, w: 0.0 }
+        z: bitey.Vec4 { x: r.z, y: u.z, z: b.z, w: 0.0 }
+        w: bitey.Vec4 { x: -c.center.x * inv, y: -c.center.y * inv, z: -bottom * deep, w: 1.0 }
+    }
+}

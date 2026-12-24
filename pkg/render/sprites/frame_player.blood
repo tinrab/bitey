@@ -1,0 +1,118 @@
+namespace bitey.render
+
+@derive(Default, bitey.content.Refers, std.Json) pub struct FramePlayer {
+    pub frames: bitey.Handle<bitey.content.Frames> = bitey.Handle {}
+    pub clip: u32 = 0
+    pub anchor: bitey.Vec2 = bitey.Vec2 { x: 0.5, y: 0.5 }
+    pub scale: f32 = 1.0
+    pub speed: f32 = 1.0
+    pub time: f32 = 0.0
+    pub step: u32 = 0
+    pub turns: u32 = 0
+    pub frame: u32 = 0
+    pub fresh: bool = true
+    pub finished: bool = false
+}
+
+pub fn FramePlayer.new(frames: bitey.Handle<bitey.content.Frames>, scale: f32) -> FramePlayer { FramePlayer { frames, scale } }
+
+pub fn FramePlayer.play(mut p: FramePlayer, clip: u32) { if p.clip != clip { p.restart(clip) } }
+
+pub fn FramePlayer.restart(mut p: FramePlayer, clip: u32) {
+    p.clip = clip
+    p.time = 0.0
+    p.step = 0
+    p.turns = 0
+    p.fresh = true
+    p.finished = false
+}
+
+pub fn Sprite.show_frame(mut s: Sprite, frames: bitey.content.Frames, index: u32, anchor: bitey.Vec2, scale: f32) {
+    if index.to_u64() >= frames.parts.len() { return }
+    let (size, at) = frames.place(index, frames.parts[index].anchor ?? anchor)
+    s.image = frames.image
+    s.uv = frames.uv(index)
+    s.turned = frames.parts[index].turned
+    s.size = size.scaled(scale)
+    s.anchor = at
+}
+
+pub fn frame_sprite(frames: bitey.content.Frames, index: u32, scale: f32) -> Sprite {
+    let out = Sprite {}
+    out.show_frame(frames, index, bitey.Vec2 { x: 0.5, y: 0.5 }, scale)
+    out
+}
+
+pub fn FramePlayer.tick(
+    mut p: FramePlayer,
+    frames: bitey.content.Frames,
+    seconds: f32,
+    entity: bitey.Entity,
+    mut moments: bitey.Events<Moment>,
+) -> bool {
+    let before = p.frame
+    let fresh = p.fresh
+    if p.clip.to_u64() >= frames.clips.len() {
+        p.frame = 0
+        p.fresh = false
+        return fresh || before != 0
+    }
+    let order = frames.clips[p.clip].order()
+    let count = order.len().to_u32()
+    if count == 0 { return false }
+    if fresh && p.speed < 0.0 && p.step == 0 && p.time == 0.0 {
+        p.step = count - 1
+        p.time = frame_lasts(frames, order[p.step])
+    }
+    p.step = std.num.min(p.step, count - 1)
+    p.frame = order[p.step]
+    p.fresh = false
+    if fresh { frame_event(frames, p.frame, entity, mut moments) }
+    if p.finished { return fresh || p.frame != before }
+    p.time += seconds * p.speed
+    for _ in 0..256u32 {
+        let lasts = frame_lasts(frames, p.frame)
+        let back = p.time < 0.0
+        if !back && p.time < lasts { break }
+        if !back { p.time -= lasts }
+        let ends = if back { p.step == 0 } else { p.step + 1 >= count }
+        if ends {
+            p.turns += 1
+            if frames.clips[p.clip].times is .Some(times) && times > 0 && p.turns >= times {
+                p.finished = true
+                p.time = 0.0
+                moments.send(Moment { entity, kind: .Finished, name: frames.clips[p.clip].name.clone() })
+                break
+            }
+            p.step = if back { count - 1 } else { 0 }
+        } else if back { p.step -= 1 } else { p.step += 1 }
+        p.frame = order[p.step]
+        if back { p.time += frame_lasts(frames, p.frame) }
+        frame_event(frames, p.frame, entity, mut moments)
+    }
+    fresh || p.frame != before
+}
+
+priv fn frame_lasts(frames: bitey.content.Frames, index: u32) -> f32 {
+    let lasts = if index.to_u64() < frames.parts.len() { frames.parts[index].seconds } else { 0.1f32 }
+    std.num.max(lasts, 0.001f32)
+}
+
+priv fn frame_event(frames: bitey.content.Frames, index: u32, entity: bitey.Entity, mut moments: bitey.Events<Moment>) {
+    if index.to_u64() >= frames.parts.len() || frames.parts[index].event.len() == 0 { return }
+    moments.send(Moment { entity, name: frames.parts[index].event.clone() })
+}
+
+priv fn play_frames(mut scene: World, engine: bitey.engine.World, assets: bitey.content.World, seconds: f32) {
+    for i in scene.frame_players.rows().with(scene.sprites).without(engine.asleep) {
+        let player = FramePlayer {}
+        if scene.frame_players.get(i) is .Some(p) { player = p.to_owned() }
+        let .Some(frames) = assets.frames.get(player.frames) else { continue }
+        let changed = player.tick(frames, seconds, engine.entities.at(i), mut scene.moments)
+        let kept = scene.frame_players.on(i)
+        for p in mut kept { p = player.clone() }
+        if !changed { continue }
+        let sprite = scene.sprites.on(i)
+        for s in mut sprite { s.show_frame(frames, player.frame, player.anchor, player.scale) }
+    }
+}

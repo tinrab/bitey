@@ -1,0 +1,141 @@
+namespace flat2d.slime_files
+
+pub const SIDE: u32 = 48
+const SHAPES: [(f32, f32, f32, u32); 8] = [
+    (15.0, 11.0, 0.0, 260)
+    (18.0, 8.0, 0.0, 120)
+    (11.0, 16.0, 3.0, 70)
+    (12.0, 14.0, 13.0, 110)
+    (13.0, 12.0, 18.0, 170)
+    (12.0, 14.0, 9.0, 80)
+    (19.0, 7.0, 0.0, 130)
+    (14.0, 12.0, 0.0, 120)
+]
+
+fn egg(mut to: bitey.content.Image, center: bitey.Vec2, wide: f32, tall: f32, color: bitey.Color) {
+    for y in 0..to.height {
+        for x in 0..to.width {
+            let at = bitey.Vec2 { x: (x.to_f32() + 0.5 - center.x) / wide, y: (y.to_f32() + 0.5 - center.y) / tall }
+            if at.length() < 1.0 { to.set_pixel(x, y, color) }
+        }
+    }
+}
+
+pub fn body(k: u64) -> bitey.content.Image {
+    let image = bitey.content.Image.new(SIDE, SIDE, .Rgba8Srgb)
+    let (wide, tall, up, _) = SHAPES[k]
+    let center = bitey.Vec2 { x: 24.0, y: 46.0 - up - tall }
+    egg(mut image, center, wide, tall, bitey.Color.hex(0x2F6B4F))
+    egg(mut image, center, wide - 1.5, tall - 1.5, bitey.Color.hex(0x58B368))
+    for side in [-1.0f32, 1.0] {
+        egg(mut image, center.add(bitey.Vec2 { x: side * wide * 0.32, y: -tall * 0.1 }), 1.7, 2.4, bitey.Color.hex(0x20302A))
+    }
+    image
+}
+
+pub fn shine(k: u64) -> bitey.content.Image {
+    let image = bitey.content.Image.new(SIDE, SIDE, .Rgba8Srgb)
+    let (wide, tall, up, _) = SHAPES[k]
+    egg(mut image, bitey.Vec2 { x: 24.0 - wide * 0.3, y: 46.0 - up - tall * 1.55 }, wide * 0.3, tall * 0.2, bitey.Color.hex(0x9FA98A))
+    image
+}
+
+pub fn sheet_files() -> (str, Vec<u8>) {
+    let atlas = bitey.content.Atlas.new(bitey.content.AtlasOptions { width: 32, height: 32 })
+    let pictures: Vec<(str, bitey.content.Image)> = []
+    for k in 0..SHAPES.len() { pictures.push(("slime $k", body(k))) }
+    let _ = atlas.pack(pictures) ?? []
+    let text = "{\"frames\": ["
+    for k in 0..atlas.parts.len() {
+        let p = atlas.parts[k].clone()
+        let (_, _, _, lasts) = SHAPES[k]
+        if k > 0 { text.push(", ") }
+        text.push(
+            "{\"filename\": \"${p.name}\", \"frame\": {\"x\": ${p.at.x}, \"y\": ${p.at.y}, \"w\": ${p.size.x}, \"h\": ${p.size.y}}, \"rotated\": ${p.turned}, \"trimmed\": true",
+        )
+        text.push(
+            ", \"spriteSourceSize\": {\"x\": ${p.inset.x}, \"y\": ${p.inset.y}, \"w\": ${p.size.x}, \"h\": ${p.size.y}}, \"sourceSize\": {\"w\": $SIDE, \"h\": $SIDE}, \"duration\": $lasts}",
+        )
+    }
+    text.push("], \"meta\": {\"image\": \"slime.png\", \"size\": {\"w\": ${atlas.image.width}, \"h\": ${atlas.image.height}}")
+    text.push(", \"frameTags\": [{\"name\": \"jump\", \"from\": 0, \"to\": 7, \"direction\": \"forward\"}]")
+    text.push(", \"layers\": [{\"name\": \"body\", \"cels\": [{\"frame\": 6, \"data\": \"land\"}]}]}}")
+    (text, bitey.content.encode_png(atlas.image.width, atlas.image.height, atlas.image.bytes))
+}
+
+fn chunk(mut to: std.bytes.Bytes, kind: u32, body: std.bytes.Bytes) {
+    to.push_u32_le(body.len().to_u32() + 6)
+    to.push_u16_le(kind.to_u16())
+    to.push_bytes(body.view_of())
+}
+
+fn words(mut to: std.bytes.Bytes, values: [u32]) { for v in values { to.push_u16_le(v.to_u16()) } }
+
+fn blanks(mut to: std.bytes.Bytes, count: u32) { for _ in 0..count { to.push_byte(0) } }
+
+fn named(mut to: std.bytes.Bytes, text: str) {
+    to.push_u16_le(text.len().to_u16())
+    to.push_str(text)
+}
+
+fn layer(mut to: std.bytes.Bytes, name: str, blend: u32) {
+    let b = std.bytes.Bytes.new()
+    words(mut b, [3, 0, 0, 0, 0, blend])
+    b.push_byte(255)
+    blanks(mut b, 3)
+    named(mut b, name)
+    chunk(mut to, 0x2004, b)
+}
+
+fn cel(mut to: std.bytes.Bytes, index: u32, image: bitey.content.Image) {
+    let b = std.bytes.Bytes.new()
+    words(mut b, [index, 0, 0])
+    b.push_byte(255)
+    words(mut b, [0, 0])
+    blanks(mut b, 5)
+    words(mut b, [image.width, image.height])
+    b.push_bytes(image.bytes)
+    chunk(mut to, 0x2005, b)
+}
+
+pub fn drawing_file() -> Vec<u8> {
+    let frames = std.bytes.Bytes.new()
+    for k in 0..SHAPES.len() {
+        let inside = std.bytes.Bytes.new()
+        let count: u32 = 2
+        if k == 0 {
+            layer(mut inside, "body", 0)
+            layer(mut inside, "shine", 2)
+            let tags = std.bytes.Bytes.new()
+            words(mut tags, [1])
+            blanks(mut tags, 8)
+            words(mut tags, [0, 7])
+            tags.push_byte(0)
+            blanks(mut tags, 12)
+            named(mut tags, "jump")
+            chunk(mut inside, 0x2018, tags)
+            count = 5
+        }
+        cel(mut inside, 0, body(k))
+        if k == 6 {
+            let note = std.bytes.Bytes.new()
+            note.push_u32_le(1)
+            named(mut note, "land")
+            chunk(mut inside, 0x2020, note)
+            count += 1
+        }
+        cel(mut inside, 1, shine(k))
+        let (_, _, _, lasts) = SHAPES[k]
+        frames.push_u32_le(inside.len().to_u32() + 16)
+        words(mut frames, [0xF1FA, count, lasts, 0])
+        frames.push_u32_le(count)
+        frames.push_bytes(inside.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(frames.len().to_u32() + 128)
+    words(mut out, [0xA5E0, SHAPES.len().to_u32(), SIDE, SIDE, 32])
+    out.push_u32_le(1)
+    blanks(mut out, 110)
+    out.push_bytes(frames.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,612 @@
+namespace bitey.content
+
+priv struct GlbWriter {
+    binary: std.bytes.Bytes = std.bytes.Bytes.new()
+    views: Vec<str> = []
+    accessors: Vec<str> = []
+    images: Vec<str> = []
+    materials: Vec<str> = []
+    meshes: Vec<str> = []
+    extensions: Vec<str> = []
+    needed: Vec<str> = []
+    textures: Vec<str> = []
+    samplers: Vec<str> = []
+    lights: Vec<str> = []
+    cameras: Vec<str> = []
+    variants: u64 = 0
+    known_images: Map<str, u64> = Map.new()
+    known_materials: Map<str, u64> = Map.new()
+    known_meshes: Map<str, u64> = Map.new()
+}
+
+priv fn glb_text(text: str) -> str { std.json.encode<str>(text) }
+priv fn glb_number(x: f32) -> str { if std.f32.is_finite(x) { "$x" } else { "0" } }
+priv fn glb_numbers(list: [f32]) -> str {
+    let out: Vec<str> = []
+    for x in list { out.push(glb_number(x)) }
+    "[${std.text.join(out, ",")}]"
+}
+priv fn glb_wholes(list: Vec<u32>) -> str {
+    let out: Vec<str> = []
+    for x in list { out.push("$x") }
+    "[${std.text.join(out, ",")}]"
+}
+priv fn glb_list(name: str, items: Vec<str>) -> str { if items.len() == 0 { "" } else { ",\"$name\":[${std.text.join(items, ",")}]" } }
+
+priv fn GlbWriter.view_at(mut g: GlbWriter, start: u64) -> u64 {
+    let size = g.binary.len() - start
+    while g.binary.len() % 4 != 0 { g.binary.push_byte(0) }
+    g.views.push("{\"buffer\":0,\"byteOffset\":$start,\"byteLength\":$size}")
+    g.views.len() - 1
+}
+priv fn GlbWriter.accessor(mut g: GlbWriter, start: u64, component: u32, count: u64, shape: str, more: str) -> u64 {
+    let view = g.view_at(start)
+    g.accessors.push("{\"bufferView\":$view,\"componentType\":$component,\"count\":$count,\"type\":\"$shape\"$more}")
+    g.accessors.len() - 1
+}
+priv fn GlbWriter.floats(mut g: GlbWriter, values: [f32], width: u64, shape: str, more: str) -> u64 {
+    let start = g.binary.len()
+    for x in values { g.binary.push_u32_le(x.to_bits()) }
+    g.accessor(start, 5126, values.len() / width, shape, more)
+}
+priv fn GlbWriter.vectors(mut g: GlbWriter, values: Vec<bitey.Vec3>, bounded: bool) -> u64 {
+    let start = g.binary.len()
+    let low = if values.len() > 0 { values[0] } else { bitey.Vec3 {} }
+    let high = low
+    for v in values {
+        g.binary.push_u32_le(v.x.to_bits())
+        g.binary.push_u32_le(v.y.to_bits())
+        g.binary.push_u32_le(v.z.to_bits())
+        low = low.min(v)
+        high = high.max(v)
+    }
+    let more = if bounded { ",\"min\":${glb_numbers([low.x, low.y, low.z])},\"max\":${glb_numbers([high.x, high.y, high.z])}" } else { "" }
+    g.accessor(start, 5126, values.len(), "VEC3", more)
+}
+priv fn GlbWriter.extend(mut g: GlbWriter, name: str) { if !g.extensions.contains(name) { g.extensions.push(name.clone()) } }
+priv fn GlbWriter.require(mut g: GlbWriter, name: str) {
+    g.extend(name)
+    if !g.needed.contains(name) { g.needed.push(name.clone()) }
+}
+
+priv fn GlbWriter.raw(mut g: GlbWriter, raw: str, mut more: Vec<str>) fails { World.Error } {
+    if raw.len() == 0 { return }
+    let parsed = try {
+        std.json.Doc.parse_bytes(std.bytes.of_str(raw))?
+    } catch {
+        e => fail .Unsupported { text: "the extensions of a model are broken json: ${e.format()}" }
+    }
+    let all = parsed.root()
+    if !all.is_object() { fail .Unsupported { text: "the extensions of a model are no json object" } }
+    let it = all.fields()
+    while it.next(all) is .Some(field) {
+        let name = field.key_str()
+        g.extend(name)
+        more.push("${glb_text(name)}:${std.text.from_utf8_lossy(field.value.raw_bytes())}")
+    }
+}
+priv fn glb_extensions(more: Vec<str>) -> str { if more.len() == 0 { "" } else { ",\"extensions\":{${std.text.join(more, ",")}}" } }
+priv fn glb_extras(extras: str) -> str { if extras.len() == 0 { "" } else { ",\"extras\":$extras" } }
+priv fn glb_wrap(w: Wrap) -> u32 { match w { .Repeat => 10497, .Clamp => 33071, .Mirror => 33648, .Border { .. } => 33071 } }
+
+priv fn GlbWriter.sampler(mut g: GlbWriter, image: Image) -> u64 {
+    let crisp = image.filter is .Crisp
+    let near = crisp || image.filter is .CrispNear
+    let text = "{\"magFilter\":${if near { 9728u32 } else { 9729u32 }},\"minFilter\":${if crisp { 9986u32 } else { 9987u32 }},\"wrapS\":${glb_wrap(image.wrap)},\"wrapT\":${glb_wrap(image.wrap_y ?? image.wrap)}}"
+    for k in 0..g.samplers.len() { if g.samplers[k] == text { return k } }
+    g.samplers.push(text)
+    g.samplers.len() - 1
+}
+
+priv fn GlbWriter.image(mut g: GlbWriter, w: World, h: bitey.Handle<Image>) -> Option<u64> fails { World.Error } {
+    if h.generation == 0 { return .None }
+    let key = "${h.index}:${h.generation}"
+    if g.known_images.lookup(key) is .Some(at) { return .Some(at) }
+    let .Some(image) = w.images.get(h) else { fail .NotReady { path: w.images.path(h) } }
+    let plain = image.layers == 1 && (image.format is .Rgba8 | .Rgba8Srgb)
+    let bytes = if plain { encode_png(image.width, image.height, image.layer_bytes(0, 0)) } else { save_file(try image.to_ktx2())? }
+    let start = g.binary.len()
+    g.binary.push_bytes(bytes)
+    let view = g.view_at(start)
+    g.images.push("{\"bufferView\":$view,\"mimeType\":\"image/${if plain { "png" } else { "ktx2" }}\"}")
+    let source = g.images.len() - 1
+    let sampler = g.sampler(image)
+    if plain { g.textures.push("{\"source\":$source,\"sampler\":$sampler}") } else {
+        g.require("KHR_texture_basisu")
+        g.textures.push("{\"sampler\":$sampler,\"extensions\":{\"KHR_texture_basisu\":{\"source\":$source}}}")
+    }
+    let at = g.textures.len() - 1
+    g.known_images.insert(key, at)
+    .Some(at)
+}
+
+priv fn GlbWriter.texture(mut g: GlbWriter, w: World, m: Material, role: TextureRole, key: str, more: str) -> str fails { World.Error } {
+    let found = g.image(w, m.image(role))?
+    let .Some(at) = found else { return "" }
+    let place = m.place(role)
+    let out = ",\"$key\":{\"index\":$at"
+    if place.second { out.push(",\"texCoord\":1") }
+    out.push(more)
+    if place.uv != (bitey.Affine2 {}) {
+        g.extend("KHR_texture_transform")
+        let a = place.uv
+        let across = (a.x.x * a.x.x + a.x.y * a.x.y).sqrt()
+        let down = (a.y.x * a.y.x + a.y.y * a.y.y).sqrt() * (if a.area() < 0.0 { -1.0 } else { 1.0 })
+        let turn = std.f32.atan2(-a.x.y, a.x.x)
+        out.push(
+            ",\"extensions\":{\"KHR_texture_transform\":{\"offset\":${glb_numbers([a.at.x, a.at.y])},\"rotation\":${glb_number(turn)},\"scale\":${glb_numbers([across, down])}}}",
+        )
+    }
+    out.push("}")
+    out
+}
+
+priv fn GlbWriter.layer(mut g: GlbWriter, name: str, fields: str, mut more: Vec<str>) {
+    g.extend(name)
+    more.push("\"$name\":{${if fields.starts_with(",") { fields[1..].clone() } else { fields.clone() }}}")
+}
+
+priv fn glb_tint(key: str, c: bitey.Color) -> str {
+    if c.r == 1.0 && c.g == 1.0 && c.b == 1.0 { "" } else { ",\"$key\":${glb_numbers([c.r, c.g, c.b])}" }
+}
+
+priv fn GlbWriter.layers(mut g: GlbWriter, w: World, m: Material, strength: f32) -> str fails { World.Error } {
+    let more: Vec<str> = []
+    if m.unlit { g.layer("KHR_materials_unlit", "", mut more) }
+    if strength > 1.0 { g.layer("KHR_materials_emissive_strength", "\"emissiveStrength\":${glb_number(strength)}", mut more) }
+    if m.transmission > 0.0 || m.transmission_image.generation != 0 {
+        let picture = g.texture(w, m, .Transmission, "transmissionTexture", "")?
+        g.layer("KHR_materials_transmission", "\"transmissionFactor\":${glb_number(m.transmission)}$picture", mut more)
+    }
+    let deep = m.thickness ?? 0.0
+    if deep > 0.0 || m.thickness_image.generation != 0 || m.glass_depth > 0.0 {
+        let picture = g.texture(w, m, .Thickness, "thicknessTexture", "")?
+        let depth = if m.glass_depth > 0.0 { ",\"attenuationDistance\":${glb_number(m.glass_depth)}" } else { "" }
+        g.layer(
+            "KHR_materials_volume",
+            "\"thicknessFactor\":${glb_number(deep)}$depth${glb_tint("attenuationColor", m.glass_tint)}$picture",
+            mut more,
+        )
+    }
+    if m.dispersion > 0.0 { g.layer("KHR_materials_dispersion", "\"dispersion\":${glb_number(m.dispersion)}", mut more) }
+    if m.clearcoat > 0.0 {
+        let pictures = "${g.texture(w, m, .Clearcoat, "clearcoatTexture", "")?}${g.texture(w, m, .ClearcoatRoughness, "clearcoatRoughnessTexture", "")?}${g.texture(w, m, .ClearcoatNormal, "clearcoatNormalTexture", ",\"scale\":${glb_number(m.clearcoat_normal_scale)}")?}"
+        g.layer(
+            "KHR_materials_clearcoat",
+            "\"clearcoatFactor\":${glb_number(m.clearcoat)},\"clearcoatRoughnessFactor\":${glb_number(m.clearcoat_roughness)}$pictures",
+            mut more,
+        )
+    }
+    if m.anisotropy != 0.0 {
+        let picture = g.texture(w, m, .Anisotropy, "anisotropyTexture", "")?
+        g.layer(
+            "KHR_materials_anisotropy",
+            "\"anisotropyStrength\":${glb_number(m.anisotropy)},\"anisotropyRotation\":${glb_number(m.anisotropy_turn)}$picture",
+            mut more,
+        )
+    }
+    if m.through > 0.0 {
+        let pictures = "${g.texture(w, m, .Through, "diffuseTransmissionTexture", "")?}${g.texture(w, m, .ThroughTint, "diffuseTransmissionColorTexture", "")?}"
+        g.layer(
+            "KHR_materials_diffuse_transmission",
+            "\"diffuseTransmissionFactor\":${glb_number(m.through)}${glb_tint("diffuseTransmissionColorFactor", m.through_tint)}$pictures",
+            mut more,
+        )
+    }
+    let want = 0.16 * m.reflectance * m.reflectance
+    let mirror = mirror_of(m.ior)
+    let ior = m.ior
+    let factor: f32 = 1.0
+    if want > mirror + 0.00001f32 {
+        let s = 0.4 * std.f32.clamp(m.reflectance, 0.0, 1.0)
+        ior = (1.0 + s) / (1.0 - s)
+    } else if want < mirror - 0.00001f32 { factor = want / mirror }
+    if ior != 1.5 { g.layer("KHR_materials_ior", "\"ior\":${glb_number(ior)}", mut more) }
+    let tint = glb_tint("specularColorFactor", m.specular_tint)
+    let pictures = "${g.texture(w, m, .Specular, "specularTexture", "")?}${g.texture(w, m, .SpecularTint, "specularColorTexture", "")?}"
+    if factor != 1.0 || tint.len() > 0 || pictures.len() > 0 {
+        g.layer("KHR_materials_specular", "\"specularFactor\":${glb_number(factor)}$tint$pictures", mut more)
+    }
+    let blend = match m.surface { .Add => "ADD", .Premultiplied => "PREMULTIPLIED", .Multiply => "MULTIPLY", _ => "" }
+    if blend.len() > 0 { g.layer("BITEY_materials_blend", "\"mode\":\"$blend\"", mut more) }
+    let switches: Vec<str> = []
+    if m.sides is .Back { switches.push("\"backOnly\":true") }
+    if !m.receives_shadows { switches.push("\"noShadows\":true") }
+    if !m.fog { switches.push("\"noFog\":true") }
+    if m.flip_normals { switches.push("\"flipNormals\":true") }
+    if m.forward { switches.push("\"forward\":true") }
+    if m.transmission > 0.0 && m.thickness is .None { switches.push("\"ownThickness\":true") }
+    if m.steady_glow != 0.0 { switches.push("\"steadyGlow\":${glb_number(m.steady_glow)}") }
+    if m.depth_bias != 0.0 { switches.push("\"depthBias\":${glb_number(m.depth_bias)}") }
+    if switches.len() > 0 { g.layer("BITEY_materials_switches", std.text.join(switches, ","), mut more) }
+    if m.height_image.generation != 0 {
+        let picture = g.texture(w, m, .Height, "heightTexture", "")?
+        let occlusion = if m.parallax == .Occlusion { ",\"occlusion\":true" } else { "" }
+        g.layer("BITEY_materials_height", "\"height\":${glb_number(m.height)},\"steps\":${m.height_steps}$occlusion$picture", mut more)
+    }
+    if m.kind.index != 0 || m.extra.len() > 0 {
+        g.layer("BITEY_materials_kind", "\"kind\":${m.kind.index},\"extra\":${glb_wholes(m.extra)}", mut more)
+    }
+    g.raw(m.extensions, mut more)?
+    glb_extensions(more)
+}
+
+priv fn GlbWriter.material(mut g: GlbWriter, w: World, h: bitey.Handle<Material>) -> Option<u64> fails { World.Error } {
+    if h.generation == 0 { return .None }
+    let key = "${h.index}:${h.generation}"
+    if g.known_materials.lookup(key) is .Some(at) { return .Some(at) }
+    let .Some(m) = w.materials.get(h) else { fail .NotReady { path: w.materials.path(h) } }
+    let base = "\"baseColorFactor\":${glb_numbers([m.color.r, m.color.g, m.color.b, m.color.a])},\"metallicFactor\":${glb_number(m.metallic)},\"roughnessFactor\":${glb_number(m.roughness)}"
+    base.push(g.texture(w, m, .Color, "baseColorTexture", "")?)
+    base.push(g.texture(w, m, .MetallicRoughness, "metallicRoughnessTexture", "")?)
+    let out = "{\"name\":${glb_text(m.name)},\"pbrMetallicRoughness\":{$base}"
+    out.push(g.texture(w, m, .Normal, "normalTexture", ",\"scale\":${glb_number(m.normal_scale)}")?)
+    out.push(g.texture(w, m, .Occlusion, "occlusionTexture", ",\"strength\":${glb_number(m.occlusion)}")?)
+    out.push(g.texture(w, m, .Emissive, "emissiveTexture", "")?)
+    let strength = std.f32.max(std.f32.max(m.emissive.x, m.emissive.y), std.f32.max(m.emissive.z, 1.0))
+    out.push(",\"emissiveFactor\":${glb_numbers([m.emissive.x / strength, m.emissive.y / strength, m.emissive.z / strength])}")
+    let mode = match m.surface { .Opaque => "OPAQUE", .Mask => "MASK", _ => "BLEND" }
+    out.push(",\"alphaMode\":\"$mode\"")
+    if m.surface is .Mask { out.push(",\"alphaCutoff\":${glb_number(m.cutoff)}") }
+    if m.sides != .Front { out.push(",\"doubleSided\":true") }
+    out.push(g.layers(w, m, strength)?)
+    out.push(glb_extras(m.extras))
+    out.push("}")
+    g.materials.push(out)
+    let at = g.materials.len() - 1
+    g.known_materials.insert(key, at)
+    .Some(at)
+}
+
+priv fn GlbWriter.primitive(mut g: GlbWriter, m: Mesh, material: Option<u64>, wears: str) -> str {
+    let count = m.vertex_count()
+    let points: Vec<bitey.Vec3> = []
+    let normals: Vec<bitey.Vec3> = []
+    let uvs: Vec<f32> = []
+    let tangents: Vec<f32> = []
+    let tinted = false
+    for i in 0..count {
+        let v = m.vertex(i)
+        points.push(v.position)
+        normals.push(v.normal)
+        uvs.push(v.uv.x)
+        uvs.push(v.uv.y)
+        tangents.push(v.tangent.x)
+        tangents.push(v.tangent.y)
+        tangents.push(v.tangent.z)
+        tangents.push(v.tangent.w)
+        if m.vertices[i * VERTEX_WORDS + 7] != 0xFFFF_FFFF { tinted = true }
+    }
+    let fields: Vec<str> = []
+    fields.push("\"POSITION\":${g.vectors(points, true)}")
+    fields.push("\"NORMAL\":${g.vectors(normals, false)}")
+    fields.push("\"TEXCOORD_0\":${g.floats(uvs, 2, "VEC2", "")}")
+    if count > 0 && m.uv2.len() == count * 2 { fields.push("\"TEXCOORD_1\":${g.floats(m.uv2, 2, "VEC2", "")}") }
+    fields.push("\"TANGENT\":${g.floats(tangents, 4, "VEC4", "")}")
+    if tinted {
+        let start = g.binary.len()
+        for i in 0..count { g.binary.push_u32_le(m.vertices[i * VERTEX_WORDS + 7]) }
+        fields.push("\"COLOR_0\":${g.accessor(start, 5121, count, "VEC4", ",\"normalized\":true")}")
+    }
+    if count > 0 && m.influences == 0 && m.skin.len() == count * SKIN_WORDS {
+        let start = g.binary.len()
+        for i in 0..count { g.binary.push_u32_le(m.skin[i * SKIN_WORDS]) }
+        fields.push("\"JOINTS_0\":${g.accessor(start, 5121, count, "VEC4", "")}")
+        let after = g.binary.len()
+        for i in 0..count { g.binary.push_u32_le(m.skin[i * SKIN_WORDS + 1]) }
+        fields.push("\"WEIGHTS_0\":${g.accessor(after, 5121, count, "VEC4", ",\"normalized\":true")}")
+    }
+    if count > 0 && m.influences > 0 && m.skin.len() == count * m.skin_stride() {
+        for set in 0..((m.influences + 3) / 4).to_u64() {
+            for part in 0..2 {
+                let start = g.binary.len()
+                for i in 0..count {
+                    for k in 0..4 {
+                        let word = m.skin_word(i, set * 4 + k)
+                        g.binary.push_u16_le((if part == 0 { word & 0xFFFF } else { word >> 16 }).to_u16())
+                    }
+                }
+                let at = g.accessor(start, 5123, count, "VEC4", if part == 0 { "" } else { ",\"normalized\":true" })
+                fields.push("\"${if part == 0 { "JOINTS" } else { "WEIGHTS" }}_$set\":$at")
+            }
+        }
+    }
+    for a in m.attributes {
+        let shape = match a.width { 1 => "SCALAR", 2 => "VEC2", 3 => "VEC3", 4 => "VEC4", _ => "" }
+        if shape.len() == 0 { continue }
+        fields.push("${glb_text(a.name)}:${g.floats(a.values, a.width.to_u64(), shape, "")}")
+    }
+    let out = "{\"attributes\":{${std.text.join(fields, ",")}}"
+    if m.indices.len() > 0 {
+        let start = g.binary.len()
+        for i in m.indices { g.binary.push_u32_le(i) }
+        out.push(",\"indices\":${g.accessor(start, 5125, m.indices.len(), "SCALAR", "")}")
+    }
+    match m.shape {
+        .Triangles => {}
+        .Lines => out.push(",\"mode\":1")
+        .Points => out.push(",\"mode\":0")
+    }
+    if material is .Some(at) { out.push(",\"material\":$at") }
+    let targets: Vec<str> = []
+    for morph in m.morphs {
+        let parts: Vec<str> = []
+        if morph.positions.len() > 0 { parts.push("\"POSITION\":${g.vectors(morph.positions, true)}") }
+        if morph.normals.len() > 0 { parts.push("\"NORMAL\":${g.vectors(morph.normals, false)}") }
+        if morph.tangents.len() > 0 { parts.push("\"TANGENT\":${g.vectors(morph.tangents, false)}") }
+        targets.push("{${std.text.join(parts, ",")}}")
+    }
+    if targets.len() > 0 { out.push(",\"targets\":[${std.text.join(targets, ",")}]") }
+    out.push(wears)
+    out.push("}")
+    out
+}
+
+priv fn GlbWriter.wears(mut g: GlbWriter, w: World, part: ModelPart) -> str fails { World.Error } {
+    let mappings: Vec<str> = []
+    for v in 0..part.variants.len() {
+        let same = part.variants[v].index == part.material.index && part.variants[v].generation == part.material.generation
+        if same || v >= g.variants { continue }
+        let found = g.material(w, part.variants[v])?
+        if found is .Some(at) { mappings.push("{\"material\":$at,\"variants\":[$v]}") }
+    }
+    if mappings.len() == 0 { return "" }
+    g.extend("KHR_materials_variants")
+    ",\"extensions\":{\"KHR_materials_variants\":{\"mappings\":[${std.text.join(mappings, ",")}]}}"
+}
+
+priv fn GlbWriter.mesh(mut g: GlbWriter, w: World, node: ModelNode) -> u64 fails { World.Error } {
+    let key = "${node.mesh_name}|${node.mesh_extras}|${node.mesh_extensions}"
+    for part in node.parts {
+        key.push("|${part.mesh.index}:${part.mesh.generation}:${part.material.index}:${part.material.generation}")
+        for h in part.variants { key.push(":${h.index}:${h.generation}") }
+    }
+    if g.known_meshes.lookup(key) is .Some(at) { return at }
+    let parts: Vec<str> = []
+    let names: Vec<str> = []
+    for part in node.parts {
+        let .Some(mesh) = w.meshes.get(part.mesh) else { fail .NotReady { path: w.meshes.path(part.mesh) } }
+        if names.len() == 0 { for morph in mesh.morphs { names.push(glb_text(morph.name)) } }
+        let material = g.material(w, part.material)?
+        let wears = g.wears(w, part)?
+        parts.push(g.primitive(mesh, material, wears))
+    }
+    let extras = if node.mesh_extras.len() > 0 {
+        node.mesh_extras.clone()
+    } else if names.len() > 0 {
+        "{\"targetNames\":[${std.text.join(names, ",")}]}"
+    } else {
+        ""
+    }
+    let out = "{\"name\":${glb_text(node.mesh_name)},\"primitives\":[${std.text.join(parts, ",")}]"
+    out.push(glb_extras(extras))
+    let more: Vec<str> = []
+    g.raw(node.mesh_extensions, mut more)?
+    out.push(glb_extensions(more))
+    out.push("}")
+    g.meshes.push(out)
+    let at = g.meshes.len() - 1
+    g.known_meshes.insert(key, at)
+    at
+}
+
+priv fn GlbWriter.clip(mut g: GlbWriter, clip: Clip, base: u32) -> str {
+    let channels: Vec<str> = []
+    let samplers: Vec<str> = []
+    for t in clip.tracks {
+        if t.times.len() == 0 || t.values.len() == 0 { continue }
+        let (aim, width, shape) = match t.channel {
+            .Translation => ("translation", 3u64, "VEC3")
+            .Rotation => ("rotation", 4u64, "VEC4")
+            .Scale => ("scale", 3u64, "VEC3")
+            _ => ("weights", 1u64, "SCALAR")
+        }
+        let how = match t.interpolation { .Step => "STEP", .Linear => "LINEAR", .Cubic => "CUBICSPLINE" }
+        let input = g.floats(
+            t.times,
+            1,
+            "SCALAR",
+            ",\"min\":${glb_numbers([t.times[0]])},\"max\":${glb_numbers([t.times[t.times.len() - 1]])}",
+        )
+        if t.channel is .Field | .Turn {
+            g.extend("BITEY_animation_field")
+            let own = "\"path\":${glb_text(t.path)}"
+            if t.channel is .Turn { own.push(",\"turn\":true") }
+            if t.node != OWN_NODE { own.push(",\"node\":${t.node + base}") }
+            let numbers = g.floats(t.values, 1, "SCALAR", "")
+            channels.push(
+                "{\"sampler\":${samplers.len()},\"target\":{\"path\":\"pointer\",\"extensions\":{\"BITEY_animation_field\":{$own}}}}",
+            )
+            samplers.push("{\"input\":$input,\"output\":$numbers,\"interpolation\":\"$how\"}")
+            continue
+        }
+        let output = g.floats(t.values, width, shape, "")
+        channels.push("{\"sampler\":${samplers.len()},\"target\":{\"node\":${t.node + base},\"path\":\"$aim\"}}")
+        samplers.push("{\"input\":$input,\"output\":$output,\"interpolation\":\"$how\"}")
+    }
+    let more: Vec<str> = []
+    if clip.events.len() > 0 {
+        let events: Vec<str> = []
+        for e in clip.events {
+            events.push(
+                "{\"time\":${glb_number(e.time)},\"name\":${glb_text(e.name)},\"value\":${glb_number(e.value)},\"text\":${glb_text(e.text)}}",
+            )
+        }
+        g.layer("BITEY_animation_events", "\"events\":[${std.text.join(events, ",")}]", mut more)
+    }
+    "{\"name\":${glb_text(clip.name)},\"channels\":[${std.text.join(channels, ",")}],\"samplers\":[${std.text.join(samplers, ",")}]${glb_extensions(more)}}"
+}
+
+priv fn GlbWriter.light(mut g: GlbWriter, l: ModelLight) -> u64 {
+    let kind = match l.kind { .Directional => "directional", .Point => "point", .Spot => "spot" }
+    let out = "{\"name\":${glb_text(l.name)},\"type\":\"$kind\",\"color\":${glb_numbers([l.color.r, l.color.g, l.color.b])},\"intensity\":${glb_number(l.intensity)}"
+    if l.range is .Some(range) && range > 0.0 { out.push(",\"range\":${glb_number(range)}") }
+    if l.kind is .Spot { out.push(",\"spot\":{\"innerConeAngle\":${glb_number(l.inner)},\"outerConeAngle\":${glb_number(l.outer)}}") }
+    out.push(glb_extras(l.extras))
+    out.push("}")
+    for k in 0..g.lights.len() { if g.lights[k] == out { return k } }
+    g.lights.push(out)
+    g.lights.len() - 1
+}
+
+priv fn GlbWriter.camera(mut g: GlbWriter, c: ModelCamera) -> u64 {
+    let body = match c.view {
+        .Perspective { fov_y, aspect, near, far } => {
+            let more = "\"yfov\":${glb_number(fov_y)},\"znear\":${glb_number(near)}"
+            if aspect is .Some(wide) && wide > 0.0 { more.push(",\"aspectRatio\":${glb_number(wide)}") }
+            if far is .Some(end) && end > 0.0 { more.push(",\"zfar\":${glb_number(end)}") }
+            "\"type\":\"perspective\",\"perspective\":{$more}"
+        }
+        .Orthographic {
+            width
+            height
+            near
+            far
+        } => "\"type\":\"orthographic\",\"orthographic\":{\"xmag\":${glb_number(width * 0.5)},\"ymag\":${glb_number(height * 0.5)},\"znear\":${glb_number(near)},\"zfar\":${glb_number(far)}}"
+    }
+    let out = "{\"name\":${glb_text(c.name)},$body${glb_extras(c.extras)}}"
+    for k in 0..g.cameras.len() { if g.cameras[k] == out { return k } }
+    g.cameras.push(out)
+    g.cameras.len() - 1
+}
+
+priv fn GlbWriter.instances(mut g: GlbWriter, all: Vec<bitey.Transform>, mut more: Vec<str>) {
+    let moved: Vec<bitey.Vec3> = []
+    let turned: Vec<f32> = []
+    let scaled: Vec<bitey.Vec3> = []
+    for t in all {
+        moved.push(t.translation)
+        scaled.push(t.scale)
+        for x in [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w] { turned.push(x) }
+    }
+    g.require("EXT_mesh_gpu_instancing")
+    more.push(
+        "\"EXT_mesh_gpu_instancing\":{\"attributes\":{\"TRANSLATION\":${g.vectors(moved, false)},\"ROTATION\":${g.floats(turned, 4, "VEC4", "")},\"SCALE\":${g.vectors(scaled, false)}}}",
+    )
+}
+
+priv fn GlbWriter.node(mut g: GlbWriter, w: World, model: Model, i: u64, children: Vec<u32>, first_skin: u32) -> str fails { World.Error } {
+    let n = model.nodes[i]
+    let t = n.transform
+    let out = "{\"name\":${glb_text(n.name)},\"translation\":${glb_numbers([t.translation.x, t.translation.y, t.translation.z])},\"rotation\":${glb_numbers([t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w])},\"scale\":${glb_numbers([t.scale.x, t.scale.y, t.scale.z])}"
+    if children.len() > 0 { out.push(",\"children\":${glb_wholes(children)}") }
+    if n.parts.len() > 0 {
+        out.push(",\"mesh\":${g.mesh(w, n)?}")
+        if n.weights.len() > 0 { out.push(",\"weights\":${glb_numbers(n.weights)}") }
+        if n.skin is .Some(skin) { out.push(",\"skin\":${skin + first_skin}") }
+    }
+    if n.camera is .Some(camera) { out.push(",\"camera\":${g.camera(camera)}") }
+    let more: Vec<str> = []
+    if n.light is .Some(light) {
+        let at = g.light(light)
+        g.layer("KHR_lights_punctual", "\"light\":$at", mut more)
+    }
+    if !n.visible { g.layer("KHR_node_visibility", "\"visible\":false", mut more) }
+    if n.instances.len() > 0 { g.instances(n.instances, mut more) }
+    g.raw(n.extensions, mut more)?
+    out.push(glb_extensions(more))
+    out.push(glb_extras(n.extras))
+    out.push("}")
+    out
+}
+
+priv struct GlbLists { nodes: Vec<str> = [], skins: Vec<str> = [], clips: Vec<str> = [], scenes: Vec<str> = [] }
+
+priv fn GlbWriter.scene(mut g: GlbWriter, w: World, model: Model, mut lists: GlbLists) fails { World.Error } {
+    let base = lists.nodes.len().to_u32()
+    let first_skin = lists.skins.len().to_u32()
+    let roots: Vec<u32> = []
+    let children: Vec<Vec<u32>> = []
+    for _ in model.nodes { children.push([]) }
+    for i in 0..model.nodes.len() {
+        let own = base + i.to_u32()
+        if model.nodes[i].parent is .Some(up) { children[up].push(own) } else { roots.push(own) }
+    }
+    for i in 0..model.nodes.len() { lists.nodes.push(g.node(w, model, i, children[i], first_skin)?) }
+    for s in model.skins {
+        let flat: Vec<f32> = []
+        for a in s.inverse {
+            for x in [a.x.x, a.x.y, a.x.z, 0.0, a.y.x, a.y.y, a.y.z, 0.0, a.z.x, a.z.y, a.z.z, 0.0, a.at.x, a.at.y, a.at.z, 1.0] {
+                flat.push(x)
+            }
+        }
+        let at = g.floats(flat, 16, "MAT4", "")
+        let joints: Vec<u32> = []
+        for joint in s.joints { joints.push(joint + base) }
+        lists.skins.push("{\"joints\":${glb_wholes(joints)},\"inverseBindMatrices\":$at}")
+    }
+    for h in model.clips {
+        let .Some(clip) = w.clips.get(h) else { fail .NotReady { path: w.clips.path(h) } }
+        lists.clips.push(g.clip(clip, base))
+    }
+    lists.scenes.push("{\"name\":${glb_text(model.name)},\"nodes\":${glb_wholes(roots)}}")
+}
+
+pub fn World.encode_model(w: World, model: Model) -> Vec<u8> fails { World.Error } {
+    let g = GlbWriter { variants: model.variants.len() }
+    let lists = GlbLists {}
+    let main: u64 = 0
+    let written = false
+    for one in model.scenes {
+        let other: Option<Model> = .None
+        if w.models.get(one.model) is .Some(found) { if found.scenes.len() == 0 { other = .Some(found.to_owned()) } }
+        if other is .Some(found) {
+            g.scene(w, found, mut lists)?
+        } else if !written {
+            main = lists.scenes.len()
+            written = true
+            g.scene(w, model, mut lists)?
+        }
+    }
+    if !written {
+        main = lists.scenes.len()
+        g.scene(w, model, mut lists)?
+    }
+    let more: Vec<str> = []
+    if g.lights.len() > 0 { more.push("\"KHR_lights_punctual\":{\"lights\":[${std.text.join(g.lights, ",")}]}") }
+    if model.variants.len() > 0 {
+        let names: Vec<str> = []
+        for name in model.variants { names.push("{\"name\":${glb_text(name)}}") }
+        g.layer("KHR_materials_variants", "\"variants\":[${std.text.join(names, ",")}]", mut more)
+    }
+    g.raw(model.extensions, mut more)?
+    let used: Vec<str> = []
+    for name in g.extensions { used.push(glb_text(name)) }
+    let needed: Vec<str> = []
+    for name in g.needed { needed.push(glb_text(name)) }
+    let doc = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"bitey\"},\"scene\":$main"
+    doc.push(glb_list("scenes", lists.scenes))
+    doc.push(glb_list("nodes", lists.nodes))
+    doc.push(glb_list("meshes", g.meshes))
+    doc.push(glb_list("materials", g.materials))
+    doc.push(glb_list("textures", g.textures))
+    doc.push(glb_list("images", g.images))
+    doc.push(glb_list("samplers", g.samplers))
+    doc.push(glb_list("cameras", g.cameras))
+    doc.push(glb_list("skins", lists.skins))
+    doc.push(glb_list("animations", lists.clips))
+    doc.push(glb_list("accessors", g.accessors))
+    doc.push(glb_list("bufferViews", g.views))
+    doc.push(glb_list("extensionsUsed", used))
+    doc.push(glb_list("extensionsRequired", needed))
+    doc.push(glb_extensions(more))
+    doc.push(glb_extras(model.extras))
+    if g.binary.len() > 0 { doc.push(",\"buffers\":[{\"byteLength\":${g.binary.len()}}]") }
+    doc.push("}")
+    while doc.len() % 4 != 0 { doc.push(" ") }
+    let total = 12 + 8 + doc.len() + (if g.binary.len() > 0 { 8 + g.binary.len() } else { 0 })
+    if total > 0xFFFF_FFFF { fail .Unsupported { text: "the model is larger than a glb file can be" } }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(GLB_MAGIC)
+    out.push_u32_le(2)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(doc.len().to_u32())
+    out.push_u32_le(GLB_JSON)
+    out.push_str(doc)
+    if g.binary.len() > 0 {
+        out.push_u32_le(g.binary.len().to_u32())
+        out.push_u32_le(GLB_BINARY)
+        out.push_bytes(g.binary)
+    }
+    out.into_vec()
+}

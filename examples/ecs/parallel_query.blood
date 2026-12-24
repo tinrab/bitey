@@ -1,0 +1,120 @@
+namespace ecs.parallel_query
+
+@derive(Copy, std.Eq, Default) pub struct Place { pub x: f32 = 0.0, pub y: f32 = 0.0, pub height: f32 = 0.0 }
+@derive(Copy, std.Eq, Default) pub struct Speed { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+@derive(Copy, std.Eq) pub struct Cry { pub bird: u64, pub hill: u32 }
+
+const SIDE: u64 = 64
+const CELL: f32 = 10.0
+@derive(Default) pub struct Land { pub heights: Vec<f32> = [] }
+pub fn Land.at(land: Land, x: f32, y: f32) -> u64 {
+    let column = std.num.clamp(x / CELL, 0.0, 63.0).to_u64()
+    let row = std.num.clamp(y / CELL, 0.0, 63.0).to_u64()
+    row * SIDE + column
+}
+
+@derive(Copy, std.Eq, Default) pub struct Tally { pub turns: u64 = 0, pub climbs: u64 = 0 }
+impl bitey.Gather for Tally {
+    fn gather(mut into: Tally, move part: Tally) {
+        into.turns += part.turns
+        into.climbs += part.climbs
+    }
+}
+@derive(Copy, std.Eq, Default) pub struct Heard { pub cries: u64 = 0, pub order: u64 = 7 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub places: bitey.Column<Place>
+    pub speeds: bitey.Column<Speed>
+    pub land: Land
+    pub tally: Tally
+    pub cries: bitey.Events<Cry>
+    pub heard: Heard
+}
+
+@derive(bitey.Each)
+pub fn fly(mut place: Place, mut speed: Speed, @bitey.Each(is: .Out) mut tally: Tally) {
+    place.x += speed.x
+    place.y += speed.y
+    if (place.x < 0.0 && speed.x < 0.0) || (place.x > 640.0 && speed.x > 0.0) {
+        speed.x = -speed.x
+        tally.turns += 1
+    }
+    if (place.y < 0.0 && speed.y < 0.0) || (place.y > 640.0 && speed.y > 0.0) {
+        speed.y = -speed.y
+        tally.turns += 1
+    }
+}
+
+@derive(bitey.Each)
+pub fn climb(mut place: Place, @bitey.Each(is: .Row) bird: u64, @bitey.Each(is: .Shared) land: Land,
+    @bitey.Each(is: .Out) mut tally: Tally, @bitey.Each(is: .Out) mut cries: Vec<Cry>) {
+    let hill = land.at(place.x, place.y)
+    let ground = land.heights[hill]
+    if place.height >= ground {
+        place.height -= 0.2
+        return
+    }
+    if ground - place.height > 60.0 { cries.push(Cry { bird, hill: hill.to_u32() }) }
+    place.height = std.num.min(place.height + 4.0, ground)
+    tally.climbs += 1
+}
+
+@derive(bitey.System)
+pub fn listen(cries: bitey.Events<Cry>, mut heard: Heard) {
+    for cry in cries.now {
+        heard.cries += 1
+        heard.order = heard.order.wrapping_mul(31).wrapping_add(cry.bird)
+    }
+}
+@derive(bitey.Systems)
+pub service OneThread {
+    fn world(mut w: World)
+    @bitey.add(call: fly.each) fn fly(p: fly.Inputs)
+    @bitey.add(call: climb.each) fn climb(p: climb.Inputs)
+    @bitey.add(call: listen) fn listen(p: listen.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+@derive(bitey.Systems)
+pub service ManyThreads {
+    fn world(mut w: World)
+    @bitey.add(call: fly.par) fn fly(p: fly.Inputs)
+    @bitey.add(call: climb.par) fn climb(p: climb.Inputs)
+    @bitey.add(call: listen) fn listen(p: listen.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn flock(count: u64) -> World {
+    let w = World.default()
+    let random = bitey.Random.seeded(3)
+    for y in 0..SIDE {
+        for x in 0..SIDE { w.land.heights.push(50.0 + 50.0 * (x.to_f32() * 0.4).sin() * (y.to_f32() * 0.3).sin()) }
+    }
+    for _ in 0..count {
+        let i = w.entities.spawn()
+        w.places.insert(i, Place { x: random.range(0.0, 640.0), y: random.range(0.0, 640.0), height: random.range(0.0, 100.0) })
+        w.speeds.insert(i, Speed { x: random.range(-4.0, 4.0), y: random.range(-4.0, 4.0) })
+    }
+    w
+}
+
+pub fn same(a: World, b: World) -> bool {
+    for i in a.places.rows() {
+        if a.places.get(i) != b.places.get(i) || a.speeds.get(i) != b.speeds.get(i) { return false }
+    }
+    a.places.count() == b.places.count() && a.tally == b.tally && a.heard == b.heard
+}
+
+pub fn run() needs { std.sys.Stdio, std.tasks.Tasks } {
+    let (one, many) = (flock(60_000), flock(60_000))
+    for tick in 1..301 {
+        OneThread.step(mut one)
+        ManyThreads.step(mut many)
+        if tick % 100 == 0 { show.print("after $tick ticks the two worlds are ${if same(one, many) { "equal" } else { "different" }}") }
+    }
+    show.print(
+        "${many.places.count()} birds in ${many.places.size()} pages turned ${many.tally.turns} times and climbed ${many.tally.climbs} times",
+    )
+    show.print("${many.heard.cries} cries near steep hills came in the same order: ${many.heard.order == one.heard.order}")
+}

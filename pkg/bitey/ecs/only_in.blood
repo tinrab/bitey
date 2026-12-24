@@ -1,0 +1,61 @@
+namespace bitey
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct OnlyIn<S> { pub state: S }
+pub fn OnlyIn.new<S>(move state: S) -> OnlyIn<S> { OnlyIn<S> { state: move state } }
+
+priv fn leaves_state<S: std.Eq>(state: bitey.State<S>, own: S) -> bool { own != state.now || state.frame.left(own) }
+pub fn leave<S: std.Eq, C: bitey.Components<OnlyIn<S>>>(state: bitey.State<S>, only: C, mut entities: bitey.Entities) {
+    if !state.frame.happened() { return }
+    for i in bitey.Components.rows(only) {
+        let .Some(o) = bitey.Components.get(only, i) else { continue }
+        if leaves_state(state, o.state) { entities.despawn(i) }
+    }
+}
+pub fn State.turn_with<S: std.Eq + std.Clone, C: bitey.Components<OnlyIn<S>>>(
+    mut state: bitey.State<S>,
+    only: C,
+    mut entities: bitey.Entities,
+) {
+    if state.turn() { bitey.leave(state, only, mut entities) }
+}
+pub fn Events.only_in<T, S: std.Eq>(mut c: bitey.Events<T>, state: bitey.State<S>, value: S) { if state.now != value { c.clear() } }
+pub fn Late.only_in<T, S: std.Eq>(mut c: bitey.Late<T>, state: bitey.State<S>, value: S) { if state.now != value { c.clear() } }
+pub fn FrameEvents.only_in<T, S: std.Eq>(mut c: bitey.FrameEvents<T>, state: bitey.State<S>, value: S) {
+    if state.now != value { c.clear() }
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Then { Nothing, Despawn, Sleep, Wake }
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Scoped<S> {
+    pub state: S
+    pub enter: Then = .Nothing
+    pub leave: Then = .Nothing
+}
+pub fn Scoped.only<S>(move state: S) -> Scoped<S> { Scoped<S> { state: move state, leave: .Despawn } }
+pub fn Scoped.until<S>(move state: S) -> Scoped<S> { Scoped<S> { state: move state, enter: .Despawn } }
+pub fn Scoped.awake<S>(move state: S) -> Scoped<S> { Scoped<S> { state: move state, enter: .Wake, leave: .Sleep } }
+pub fn Scoped.asleep<S>(move state: S) -> Scoped<S> { Scoped<S> { state: move state, enter: .Sleep, leave: .Wake } }
+pub fn scope<S: std.Eq, L>(
+    state: bitey.State<S>,
+    scoped: bitey.Column<Scoped<S>>,
+    mut entities: bitey.Entities,
+    mut asleep: bitey.Column<bitey.Asleep>,
+    tree: bitey.Tree<L>,
+) {
+    if !state.frame.happened() { return }
+    for i in scoped.rows() {
+        let .Some(o) = scoped.get(i) else { continue }
+        let outside = state.frame.left(o.state) || state.frame.from.is_none() && o.state != state.now
+        let steps: [Then; 2] = [
+            if outside { o.leave } else { Then.Nothing },
+            if state.frame.entered(o.state) { o.enter } else { Then.Nothing },
+        ]
+        for step in steps {
+            match step {
+                .Nothing => continue
+                .Despawn => { entities.despawn(i) }
+                .Sleep => { let _ = bitey.sleep(mut asleep, tree, i) }
+                .Wake => { let _ = bitey.wake(mut asleep, tree, i) }
+            }
+        }
+    }
+}

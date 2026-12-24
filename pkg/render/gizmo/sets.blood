@@ -1,0 +1,245 @@
+namespace bitey.render
+
+priv const LINE_WORDS: u64 = 28
+priv const LINE_SET_WORDS: u64 = 20
+priv const KEPT_SEGMENTS: u32 = 128
+
+@derive(Default, bitey.content.Refers, std.Json) pub struct LineSet {
+    pub lines: bitey.Handle<bitey.content.KeptLines> = bitey.Handle {}
+    pub color: bitey.Color = bitey.Color {}
+    pub width: f32 = 1.0
+    pub bias: f32 = 0.0
+    pub order: f32 = 0.0
+}
+
+@derive(std.Eq, Default, std.Json, std.Show) pub struct LineGroup { pub name: str = "", pub on: bool = true, pub pen: Pen = Pen {} }
+
+pub enum LineSource {
+    Lines { lines: bitey.Handle<bitey.content.KeptLines> }
+    Mesh { mesh: bitey.Handle<bitey.content.Mesh> }
+}
+pub struct LineSetRow {
+    pub source: LineSource = .Lines { lines: bitey.Handle {} }
+    pub at: bitey.Affine3 = bitey.Affine3 {}
+    pub color: bitey.Color = bitey.Color {}
+    pub width: f32 = 1.0
+    pub bias: f32 = 0.0
+    pub layers: u32 = 1
+    pub order: f32 = 0.0
+}
+
+fn line_words(l: Line, mut out: Vec<u32>) {
+    let end = l.end_color ?? l.color
+    let flags = l.flags | (if l.on_top { LINE_ON_TOP } else { 0 })
+    bitey.gpu.push_four(mut out, l.from.x, l.from.y, l.from.z, l.to.x)
+    bitey.gpu.push_four(mut out, l.to.y, l.to.z, l.color.r, l.color.g)
+    out.push(l.color.b.to_bits())
+    out.push(l.color.a.to_bits())
+    out.push(l.width.to_bits())
+    out.push(l.layers)
+    bitey.gpu.push_four(mut out, end.r, end.g, end.b, end.a)
+    bitey.gpu.push_four(mut out, l.end_width ?? l.width, l.dash, l.gap, l.phase)
+    out.push(l.pivot.x.to_bits())
+    out.push(l.pivot.y.to_bits())
+    out.push(l.pivot.z.to_bits())
+    out.push(flags)
+    out.push(line_offset(l.before))
+    out.push(line_offset(l.after))
+    out.push(l.speed.to_bits())
+    out.push(l.bias.to_bits())
+}
+
+priv fn arc_steps(turn: f32, pixels: f32) -> u32 {
+    let step = (1.0 / std.f32.max(pixels, 1.0)).sqrt()
+    std.num.clamp((turn / step).ceil(), 3.0, 2048.0).to_u32()
+}
+
+priv fn line_pixels(l: Line, view: View) -> f32 {
+    let radius = std.f32.max(l.to.length(), l.pivot.length())
+    let clip = view.world_to_clip.transform(l.from.extend(1.0))
+    let up = view.view_to_clip.y.y.abs() * view.height.to_f32() * 0.5
+    if view.is_orthographic() { return radius * up }
+    let near = std.f32.max(clip.w - radius, view.near)
+    if clip.w + radius < 0.0 { 0.0 } else { radius * up / near }
+}
+
+pub fn Line.expand(l: Line, steps: u32, mut out: Vec<Line>) {
+    let n = std.num.max(steps, 1)
+    let step = (l.arc_to - l.arc_from) / n.to_f32()
+    let whole = (l.arc_to - l.arc_from).abs() >= std.f32.TAU * 0.999999
+    let first = arc_point(l, l.arc_from)
+    let last = first
+    let phase = l.phase
+    for i in 1..=n {
+        let next = if i == n && whole { first } else { arc_point(l, l.arc_from + step * i.to_f32()) }
+        let piece = l.clone()
+        piece.flags = l.flags & ~LINE_ARC
+        piece.from = last
+        piece.to = next
+        if l.flags & LINE_FILL != 0 {
+            piece.pivot = l.from
+        } else {
+            piece.pivot = bitey.Vec3 {}
+            piece.phase = phase
+            phase += last.distance(next)
+            if i > 1 { piece.before = -1 } else if whole { piece.before = n.to_i32() - 1 }
+            if i < n { piece.after = 1 } else if whole { piece.after = 1 - n.to_i32() }
+        }
+        out.push(move piece)
+        last = next
+    }
+}
+
+priv fn arc_point(l: Line, a: f32) -> bitey.Vec3 { l.from.add_scaled(l.to, a.cos()).add_scaled(l.pivot, a.sin()) }
+
+fn extract_lines(mut frame: Frame, engine: bitey.engine.World, scene: World, assets: bitey.content.World) {
+    frame.lines.clear()
+    for l in scene.lines.all {
+        if l.group != 0 && !scene.lines.groups[l.group - 1].on { continue }
+        if l.flags & LINE_ARC == 0 {
+            frame.lines.push(l.clone())
+            continue
+        }
+        let steps = l.steps
+        if steps == 0 {
+            let most: f32 = 0.0
+            for view in frame.views { most = std.f32.max(most, line_pixels(l, view)) }
+            steps = arc_steps((l.arc_to - l.arc_from).abs(), most)
+        }
+        l.expand(steps, mut frame.lines)
+    }
+    frame.line_sets.clear()
+    for i in scene.line_sets.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(set) = scene.line_sets.get(i) else { continue }
+        let shown = frame.visibility(scene, i)
+        if frame.hidden.has(i) || set.lines.is_none() { continue }
+        frame.line_sets.push(
+            LineSetRow {
+                source: .Lines { lines: set.lines }
+                at: shown_at(engine, i, engine.time.overstep)
+                color: set.color
+                width: set.width
+                bias: set.bias
+                layers: shown.layers
+                order: set.order
+            },
+        )
+    }
+    let drawn = for item in assets.meshes.items { if item.value is .Some(m) { if m.shape != .Triangles { break true } } } else { false }
+    if !drawn { return }
+    for i in scene.meshes.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(instance) = scene.meshes.get(i) else { continue }
+        let .Some(mesh) = assets.meshes.get(instance.mesh) else { continue }
+        let shown = frame.visibility(scene, i)
+        if mesh.shape == .Triangles || frame.hidden.has(i) { continue }
+        let color = bitey.Color {}
+        if assets.materials.get(instance.material) is .Some(m) { color = m.color }
+        frame.line_sets.push(
+            LineSetRow {
+                source: .Mesh { mesh: instance.mesh }
+                at: shown_at(engine, i, engine.time.overstep)
+                color
+                layers: shown.layers
+            },
+        )
+    }
+}
+
+pub fn Lines.keep(l: Lines) -> bitey.content.KeptLines {
+    let out = bitey.content.KeptLines {}
+    let all: Vec<Line> = []
+    for line in l.all {
+        if line.group != 0 && !l.groups[line.group - 1].on { continue }
+        if line.flags & LINE_ARC != 0 {
+            line.expand(if line.steps == 0 { KEPT_SEGMENTS } else { line.steps }, mut all)
+        } else {
+            all.push(line.clone())
+        }
+    }
+    out.words.reserve(all.len() * LINE_WORDS)
+    for top in [false, true] {
+        for line in all {
+            if line.on_top != top { continue }
+            line_words(Line { layers: std.u32.MAX, ..line }, mut out.words)
+            if !top { out.tested += 1 }
+        }
+    }
+    out.count = all.len().to_u32()
+    out
+}
+
+pub fn mesh_lines(m: bitey.content.Mesh) -> bitey.content.KeptLines {
+    let out = bitey.content.KeptLines {}
+    for i in 0..m.piece_count() {
+        let .Some((a, b)) = m.piece(i) else { continue }
+        let from = m.vertex(a)
+        let to = m.vertex(b)
+        let line = Line {
+            from: from.position
+            to: to.position
+            color: from.color
+            end_color: .Some(to.color)
+            width: m.thickness
+            flags: LINE_ROUND
+            layers: std.u32.MAX
+        }
+        line_words(line, mut out.words)
+        out.count += 1
+    }
+    out.tested = out.count
+    out
+}
+
+pub fn Lines.set_group(mut l: Lines, group: LineGroup) {
+    for i in 0..l.groups.len() {
+        if l.groups[i].name == group.name {
+            l.groups[i] = group.clone()
+            return
+        }
+    }
+    l.groups.push(group.clone())
+}
+
+pub fn Lines.group(l: Lines, name: str) -> Option<LineGroup> {
+    for g in l.groups { if g.name == name { return .Some(g.clone()) } }
+    .None
+}
+
+pub fn Lines.switch(mut l: Lines, name: str, on: bool) {
+    let g = l.group(name) ?? LineGroup { name: name.clone() }
+    g.on = on
+    l.set_group(g)
+}
+
+pub fn Lines.is_on(l: Lines, name: str) -> bool {
+    for g in l.groups { if g.name == name { return g.on } }
+    true
+}
+
+pub fn Lines.begin(mut l: Lines, name: str) -> bool {
+    let index: u64 = 0
+    while index < l.groups.len() && l.groups[index].name != name { index += 1 }
+    if index == l.groups.len() { l.groups.push(LineGroup { name: name.clone(), pen: l.pen }) }
+    l.open.push(OpenLines { group: l.now, pen: l.pen })
+    l.now = index.to_u32() + 1
+    l.pen = l.groups[index].pen
+    l.groups[index].on
+}
+
+pub fn Lines.end(mut l: Lines) {
+    if l.open.is_empty() { return }
+    let last = l.open[l.open.len() - 1]
+    l.open.truncate(l.open.len() - 1)
+    l.now = last.group
+    l.pen = last.pen
+}
+
+@derive(Copy, Default) pub struct OpenLines { pub group: u32 = 0, pub pen: Pen = Pen {} }
+
+pub fn Lines.push(mut l: Lines, move line: Line) {
+    let own = move line
+    if own.group == 0 { own.group = l.now }
+    l.all.push(move own)
+}
+
+priv fn line_offset(x: i32) -> u32 { if x < 0 { std.u32.MAX - (-(x + 1)).to_u32() } else { x.to_u32() } }

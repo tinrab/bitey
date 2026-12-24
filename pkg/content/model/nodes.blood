@@ -1,0 +1,169 @@
+namespace bitey.content
+
+priv fn gltf_affine(c: [f32]) -> bitey.Affine3 {
+    bitey.Affine3 {
+        x: bitey.Vec3 { x: c[0], y: c[1], z: c[2] }
+        y: bitey.Vec3 { x: c[4], y: c[5], z: c[6] }
+        z: bitey.Vec3 { x: c[8], y: c[9], z: c[10] }
+        at: bitey.Vec3 { x: c[12], y: c[13], z: c[14] }
+    }
+}
+
+priv fn gltf_turn(x: f32, y: f32, z: f32, w: f32) -> bitey.Quat {
+    let length = (x * x + y * y + z * z + w * w).sqrt()
+    if !(length > 0.0) || !std.f32.is_finite(length) { return bitey.Quat {} }
+    bitey.Quat { x: x / length, y: y / length, z: z / length, w: w / length }
+}
+
+priv fn gltf_transform(n: std.json.DocNode) -> bitey.Transform fails { Model.Error } {
+    if json_get(n, "matrix") is .Some(_) {
+        let blank: [f32; 16] = [0.0; 16]
+        let c = gltf_numbers(n, "matrix", blank)?
+        let parts = gltf_affine(c).parts()
+        let r = parts.rotation
+        if !parts.translation.is_finite() || !parts.scale.is_finite() { fail .Malformed { text: "a node's matrix has no finite parts" } }
+        parts.rotation = gltf_turn(r.x, r.y, r.z, r.w)
+        return parts
+    }
+    let t = gltf_numbers(n, "translation", [0.0, 0.0, 0.0])?
+    let r = gltf_numbers(n, "rotation", [0.0, 0.0, 0.0, 1.0])?
+    let s = gltf_numbers(n, "scale", [1.0, 1.0, 1.0])?
+    bitey.Transform {
+        translation: bitey.Vec3 { x: t[0], y: t[1], z: t[2] }
+        rotation: gltf_turn(r[0], r[1], r[2], r[3])
+        scale: bitey.Vec3 { x: s[0], y: s[1], z: s[2] }
+    }
+}
+
+priv struct GltfTree {
+    priv parents: Vec<Option<u32>> = []
+    priv children: Vec<Vec<u32>> = []
+    priv order: Vec<u32> = []
+    priv places: Vec<Option<u32>> = []
+    priv shown: u64 = 0
+    priv top: u64 = 0
+    priv skins: Vec<Option<u32>> = []
+    priv used_skins: u32 = 0
+}
+
+priv fn gltf_enter(mut tree: GltfTree, node: u32) {
+    tree.places[node] = .Some(tree.order.len().to_u32())
+    tree.order.push(node)
+}
+
+priv fn gltf_walk(mut tree: GltfTree, root: u32) fails { Model.Error } {
+    let waiting: Vec<u32> = [root]
+    while waiting.len() > 0 {
+        let node = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        if tree.places[node] is .Some(_) { fail .Malformed { text: "node $node is in the scene twice" } }
+        gltf_enter(mut tree, node)
+        let kids = tree.children[node].len()
+        for i in 0..kids { waiting.push(tree.children[node][kids - 1 - i]) }
+    }
+}
+
+priv fn gltf_roots(doc: std.json.DocNode, tree: GltfTree, chosen: u64) -> Vec<u32> fails { Model.Error } {
+    let count = tree.parents.len()
+    if gltf_list(doc, "scenes")? is .Some(list) {
+        if list.len() > 0 {
+            let .Some(scene) = list.at(chosen) else { fail .Malformed { text: "there is no scene $chosen" } }
+            return gltf_indices(scene, "nodes", count)?
+        }
+    }
+    let roots: Vec<u32> = []
+    for i in 0..count { if tree.parents[i] is .None { roots.push(i.to_u32()) } }
+    roots
+}
+
+priv fn gltf_tree(doc: std.json.DocNode, chosen: u64, joints: Vec<Vec<u32>>, options: ModelOptions) -> GltfTree fails { Model.Error } {
+    let tree = GltfTree {}
+    let .Some(nodes) = gltf_list(doc, "nodes")? else { return tree }
+    if options.turned || options.scale != 1.0 {
+        tree.order.push(std.u32.MAX)
+        tree.top = 1
+    }
+    let count = nodes.len()
+    for _ in 0..count {
+        tree.parents.push(.None)
+        tree.places.push(.None)
+    }
+    let it = nodes.elems()
+    while it.next(nodes) is .Some(item) {
+        let here = tree.children.len().to_u32()
+        let children = gltf_indices(item, "children", count)?
+        for child in children {
+            if tree.parents[child] is .Some(_) { fail .Malformed { text: "node $child has two parents" } }
+            tree.parents[child] = .Some(here)
+        }
+        tree.children.push(move children)
+    }
+    let roots = gltf_roots(doc, tree, chosen)?
+    for root in roots { if tree.parents[root] is .None { gltf_walk(mut tree, root)? } }
+    for root in roots {
+        if tree.places[root] is .Some(_) { continue }
+        tree.parents[root] = .None
+        gltf_walk(mut tree, root)?
+    }
+    tree.shown = tree.order.len()
+    let used: Vec<bool> = Vec.filled(joints.len(), false)
+    let it = nodes.elems()
+    let index: u64 = 0
+    while it.next(nodes) is .Some(item) {
+        if tree.places[index] is .Some(_) { if gltf_index(item, "skin")? is .Some(skin) && skin < used.len() { used[skin] = true } }
+        index += 1
+    }
+    let needed: Vec<u32> = []
+    for skin in 0..joints.len() { if used[skin] { for joint in joints[skin] { needed.push(joint) } } }
+    for skin in 0..joints.len() {
+        tree.skins.push(if used[skin] { .Some(tree.used_skins) } else { .None })
+        if used[skin] { tree.used_skins += 1 }
+    }
+    for joint in needed {
+        let chain: Vec<u32> = []
+        let at: Option<u32> = .Some(joint)
+        while at is .Some(node) {
+            if tree.places[node] is .Some(_) { break }
+            if chain.len() > count { fail .Malformed { text: "node $node is its own ancestor" } }
+            chain.push(node)
+            at = tree.parents[node]
+        }
+        for i in 0..chain.len() { gltf_enter(mut tree, chain[chain.len() - 1 - i]) }
+    }
+    tree
+}
+
+priv fn gltf_joints(doc: std.json.DocNode, count: u64) -> Vec<Vec<u32>> fails { Model.Error } {
+    let out: Vec<Vec<u32>> = []
+    let .Some(list) = gltf_list(doc, "skins")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let joints = gltf_indices(item, "joints", count)?
+        if joints.len() == 0 { fail .Malformed { text: "skin ${out.len()} has no joints" } }
+        out.push(move joints)
+    }
+    out
+}
+
+priv fn gltf_skins(doc: std.json.DocNode, joints: Vec<Vec<u32>>, tree: GltfTree, mut data: GltfData) -> Vec<Skin> fails { Model.Error } {
+    let out: Vec<Skin> = []
+    let .Some(list) = gltf_list(doc, "skins")? else { return out }
+    let it = list.elems()
+    let index: u64 = 0
+    while it.next(list) is .Some(item) {
+        let here = index
+        index += 1
+        if here >= tree.skins.len() || tree.skins[here] is .None { continue }
+        let skin = Skin {}
+        for joint in joints[here] { skin.joints.push(tree.places[joint] ?? 0) }
+        if gltf_index(item, "inverseBindMatrices")? is .Some(index) {
+            let flat = gltf_floats(mut data, index, 16)?
+            if flat.len() / 16 < skin.joints.len() { fail .Malformed { text: "skin $here has too few inverse matrices" } }
+            for j in 0..skin.joints.len() { skin.inverse.push(gltf_affine(flat.view_of()[j * 16..j * 16 + 16])) }
+        } else {
+            for _ in 0..skin.joints.len() { skin.inverse.push(bitey.Affine3 {}) }
+        }
+        out.push(move skin)
+    }
+    out
+}

@@ -1,0 +1,263 @@
+namespace bitey.content
+
+pub struct Leaf {
+    pub clip: bitey.Handle<Clip> = bitey.Handle {}
+    pub weight: f32 = 1.0
+    pub speed: f32 = 1.0
+    pub additive: bool = false
+    pub mask: Vec<f32> = []
+}
+pub struct BlendPoint { pub clip: bitey.Handle<Clip>, pub at: f32, pub speed: f32 = 1.0 }
+pub struct BlendSpot { pub clip: bitey.Handle<Clip>, pub at: bitey.Vec2, pub speed: f32 = 1.0 }
+
+priv const BLEND_DEPTH: u32 = 32
+
+@derive(Copy, std.Eq, std.Show) pub enum BlendKind { Clip, Line, Plane, Directions, Mix, Add }
+@derive(Copy) pub struct BlendInput { pub node: u32 = 0, pub at: bitey.Vec2 = bitey.Vec2 {} }
+@derive(bitey.content.Refers) pub struct BlendNode {
+    pub kind: BlendKind = .Clip
+    pub clip: bitey.Handle<Clip> = bitey.Handle {}
+    pub speed: f32 = 1.0
+    pub x: Option<Parameter.Id> = .None
+    pub y: Option<Parameter.Id> = .None
+    pub amount: f32 = 1.0
+    pub mask: Vec<f32> = []
+    pub inputs: Vec<BlendInput> = []
+}
+@derive(Default, bitey.content.Refers) pub struct Blend { pub nodes: Vec<BlendNode> = [], pub root: u32 = 0 }
+
+pub fn Blend.push(mut blend: Blend, move node: BlendNode) -> u32 {
+    blend.nodes.push(move node)
+    blend.root = (blend.nodes.len() - 1).to_u32()
+    blend.root
+}
+
+pub fn Blend.of(clip: bitey.Handle<Clip>) -> Blend {
+    let blend = Blend {}
+    let _ = blend.push(BlendNode { clip: clip })
+    move blend
+}
+
+pub fn Blend.line(x: Parameter.Id, points: [BlendPoint]) -> Blend {
+    let blend = Blend {}
+    let inputs: Vec<BlendInput> = []
+    for p in points {
+        let node = blend.push(BlendNode { clip: p.clip, speed: p.speed })
+        inputs.push(BlendInput { node, at: bitey.Vec2 { x: p.at } })
+    }
+    let _ = blend.push(BlendNode { kind: .Line, x: .Some(x), inputs: move inputs })
+    move blend
+}
+
+pub fn Blend.plane(x: Parameter.Id, y: Parameter.Id, spots: [BlendSpot]) -> Blend { animation_spots(.Plane, x, y, spots) }
+pub fn Blend.directions(x: Parameter.Id, y: Parameter.Id, spots: [BlendSpot]) -> Blend { animation_spots(.Directions, x, y, spots) }
+
+priv fn animation_spots(kind: BlendKind, x: Parameter.Id, y: Parameter.Id, spots: [BlendSpot]) -> Blend {
+    let blend = Blend {}
+    let inputs: Vec<BlendInput> = []
+    for s in spots {
+        let node = blend.push(BlendNode { clip: s.clip, speed: s.speed })
+        inputs.push(BlendInput { node, at: s.at })
+    }
+    let _ = blend.push(BlendNode { kind, x: .Some(x), y: .Some(y), inputs: move inputs })
+    move blend
+}
+
+pub fn Blend.graft(mut blend: Blend, other: Blend) -> u32 {
+    let shift = blend.nodes.len().to_u32()
+    for node in other.nodes {
+        let copy = node.clone()
+        for input in mut copy.inputs { input.node += shift }
+        blend.nodes.push(move copy)
+    }
+    blend.root = shift + other.root
+    blend.root
+}
+
+pub fn Blend.mix(mut blend: Blend, a: u32, b: u32, x: Option<Parameter.Id>, amount: f32, move mask: Vec<f32>) -> u32 {
+    blend.push(BlendNode { kind: .Mix, x, amount, mask: move mask, inputs: [BlendInput { node: a }, BlendInput { node: b }] })
+}
+
+pub fn Blend.add(mut blend: Blend, base: u32, extra: u32, x: Option<Parameter.Id>, amount: f32, move mask: Vec<f32>) -> u32 {
+    blend.push(BlendNode { kind: .Add, x, amount, mask: move mask, inputs: [BlendInput { node: base }, BlendInput { node: extra }] })
+}
+
+pub fn parameter_at(values: [f32], parameter: Option<Parameter.Id>, absent: f32) -> f32 {
+    let .Some(id) = parameter else { return absent }
+    if id.index.to_u64() < values.len() { values[id.index.to_u64()] } else { absent }
+}
+
+priv fn line_weights(inputs: [BlendInput], x: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(inputs.len(), 0.0)
+    let below: Option<u64> = .None
+    let above: Option<u64> = .None
+    for i in 0..inputs.len() {
+        let at = inputs[i].at.x
+        if at <= x { if below is .Some(b) { if at > inputs[b].at.x { below = .Some(i) } } else { below = .Some(i) } }
+        if at > x { if above is .Some(a) { if at < inputs[a].at.x { above = .Some(i) } } else { above = .Some(i) } }
+    }
+    if below is .Some(b) {
+        if above is .Some(a) {
+            let t = (x - inputs[b].at.x) / (inputs[a].at.x - inputs[b].at.x)
+            out[b] = 1.0 - t
+            out[a] = t
+        } else { out[b] = 1.0 }
+    } else {
+        if above is .Some(a) { out[a] = 1.0 } else if out.len() > 0 { out[0] = 1.0 }
+    }
+    out
+}
+
+priv fn plane_weights(inputs: [BlendInput], at: bitey.Vec2, directions: bool) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let total: f32 = 0.0
+    for i in 0..inputs.len() {
+        let weight: f32 = 1.0
+        for j in 0..inputs.len() {
+            if i == j { continue }
+            let (span, to) = if directions { animation_polar(inputs[i].at, inputs[j].at, at) } else {
+                (
+                    bitey.Vec2 { x: inputs[j].at.x - inputs[i].at.x, y: inputs[j].at.y - inputs[i].at.y },
+                    bitey.Vec2 { x: at.x - inputs[i].at.x, y: at.y - inputs[i].at.y },
+                )
+            }
+            let length = span.x * span.x + span.y * span.y
+            if !(length > 1.0e-10f32) { continue }
+            weight = std.f32.min(weight, 1.0 - (to.x * span.x + to.y * span.y) / length)
+        }
+        weight = std.f32.max(weight, 0.0)
+        out.push(weight)
+        total += weight
+    }
+    if total > 0.0 { for w in mut out { w /= total } } else if out.len() > 0 { out[0] = 1.0 }
+    out
+}
+
+priv fn animation_polar(a: bitey.Vec2, b: bitey.Vec2, p: bitey.Vec2) -> (bitey.Vec2, bitey.Vec2) {
+    let (la, lb, lp) = (std.f32.hypot(a.x, a.y), std.f32.hypot(b.x, b.y), std.f32.hypot(p.x, p.y))
+    let mean = (la + lb) * 0.5
+    if !(mean > 1.0e-6f32) { return (bitey.Vec2 {}, bitey.Vec2 {}) }
+    let centered = !(la > 1.0e-6f32) || !(lb > 1.0e-6f32)
+    let turn = if centered { 0.0 } else { animation_angle(a, b) * 2.0 }
+    let way = if centered || !(lp > 1.0e-6f32) { 0.0 } else { animation_angle(a, p) * 2.0 }
+    (bitey.Vec2 { x: (lb - la) / mean, y: turn }, bitey.Vec2 { x: (lp - la) / mean, y: way })
+}
+priv fn animation_angle(a: bitey.Vec2, b: bitey.Vec2) -> f32 { std.f32.atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y) }
+
+pub fn Blend.leaves(blend: Blend, values: [f32], nodes: u64, weight: f32, mut out: Vec<Leaf>) {
+    animation_walk(blend, blend.root, values, nodes, Leaf { weight }, 0, mut out)
+}
+
+priv fn animation_walk(blend: Blend, at: u32, values: [f32], nodes: u64, so_far: Leaf, depth: u32, mut out: Vec<Leaf>) {
+    if at.to_u64() >= blend.nodes.len() || depth >= BLEND_DEPTH { return }
+    let node: view BlendNode = blend.nodes[at.to_u64()]
+    let speed = so_far.speed * node.speed
+    match node.kind {
+        .Clip => out.push(Leaf { clip: node.clip, weight: so_far.weight, speed, additive: so_far.additive, mask: so_far.mask.clone() })
+        .Line | .Plane | .Directions => {
+            let x = parameter_at(values, node.x, 0.0)
+            let y = parameter_at(values, node.y, 0.0)
+            let weights = if node.kind is .Line {
+                line_weights(node.inputs, x)
+            } else {
+                plane_weights(node.inputs, bitey.Vec2 { x, y }, node.kind is .Directions)
+            }
+            for i in 0..node.inputs.len() {
+                if !(weights[i] > 0.0) { continue }
+                animation_walk(
+                    blend,
+                    node.inputs[i].node,
+                    values,
+                    nodes,
+                    Leaf { weight: so_far.weight * weights[i], speed, additive: so_far.additive, mask: so_far.mask.clone() },
+                    depth + 1,
+                    mut out,
+                )
+            }
+        }
+        .Mix => {
+            if node.inputs.len() < 2 { return }
+            let amount = std.f32.clamp(node.amount * parameter_at(values, node.x, 1.0), 0.0, 1.0)
+            if node.mask.len() == 0 {
+                if amount < 1.0 {
+                    animation_walk(
+                        blend,
+                        node.inputs[0].node,
+                        values,
+                        nodes,
+                        Leaf { weight: so_far.weight * (1.0 - amount), speed, additive: so_far.additive, mask: so_far.mask.clone() },
+                        depth + 1,
+                        mut out,
+                    )
+                }
+                if amount > 0.0 {
+                    animation_walk(
+                        blend,
+                        node.inputs[1].node,
+                        values,
+                        nodes,
+                        Leaf { weight: so_far.weight * amount, speed, additive: so_far.additive, mask: so_far.mask.clone() },
+                        depth + 1,
+                        mut out,
+                    )
+                }
+                return
+            }
+            let (rest, part): (Vec<f32>, Vec<f32>) = ([], [])
+            for n in 0..nodes {
+                let old = mask_at(so_far.mask, n)
+                let share = amount * mask_at(node.mask, n)
+                rest.push(old * (1.0 - share))
+                part.push(old * share)
+            }
+            animation_walk(
+                blend,
+                node.inputs[0].node,
+                values,
+                nodes,
+                Leaf { weight: so_far.weight, speed, additive: so_far.additive, mask: move rest },
+                depth + 1,
+                mut out,
+            )
+            if amount > 0.0 {
+                animation_walk(
+                    blend,
+                    node.inputs[1].node,
+                    values,
+                    nodes,
+                    Leaf { weight: so_far.weight, speed, additive: so_far.additive, mask: move part },
+                    depth + 1,
+                    mut out,
+                )
+            }
+        }
+        .Add => {
+            if node.inputs.len() < 2 { return }
+            let amount = node.amount * parameter_at(values, node.x, 1.0)
+            animation_walk(
+                blend,
+                node.inputs[0].node,
+                values,
+                nodes,
+                Leaf { weight: so_far.weight, speed, additive: so_far.additive, mask: so_far.mask.clone() },
+                depth + 1,
+                mut out,
+            )
+            if amount == 0.0 { return }
+            let mask = so_far.mask.clone()
+            if node.mask.len() > 0 {
+                mask = []
+                for n in 0..nodes { mask.push(mask_at(so_far.mask, n) * mask_at(node.mask, n)) }
+            }
+            animation_walk(
+                blend,
+                node.inputs[1].node,
+                values,
+                nodes,
+                Leaf { weight: so_far.weight * amount, speed, additive: true, mask: move mask },
+                depth + 1,
+                mut out,
+            )
+        }
+    }
+}

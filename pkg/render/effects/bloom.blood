@@ -1,0 +1,113 @@
+namespace bitey.render
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Bloom {
+    @bitey.Saved(range: "0..1") pub strength: f32 = 0.0
+    pub threshold: f32 = 1.0
+    pub spread: f32 = 0.65
+    pub stretch: bitey.Vec2 = bitey.Vec2 { x: 1.0, y: 1.0 }
+    pub knee: f32 = 0.5
+    pub size: u32 = 7
+}
+
+@derive(Copy, std.Eq) pub struct BloomKey { pub target: EffectView, pub exposure: bitey.gpu.BufferId, pub size: u32 }
+@derive(Default) pub struct BloomMade {
+    pub image: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub levels: u32 = 0
+    pub first: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub groups: Vec<bitey.gpu.GroupId> = []
+}
+pub struct BloomPass {
+    pub first: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub down: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub up: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub views: Vec<ViewKept<BloomKey, BloomMade>> = []
+}
+
+fn bloom_slots() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.SAMPLER] }
+priv fn bloom_first_slots() -> Vec<bitey.gpu.Slot> {
+    [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.SAMPLER, bitey.gpu.Slot.Storage { writable: false }]
+}
+
+fn BloomPass.new(mut core: Core) -> BloomPass { BloomPass {} }
+
+fn BloomPass.fetch(mut b: BloomPass, mut core: Core) needs { bitey.gpu.Gpu } {
+    b.first = core.screen_with("bitey::bloom", "bloom_first", bloom_first_slots(), HDR, .Opaque, ["FIRST"])
+    b.down = core.screen("bitey::bloom", "bloom_down", bloom_slots(), HDR, .Opaque)
+    b.up = core.screen("bitey::bloom", "bloom_up", bloom_slots(), HDR, .Alpha)
+}
+
+fn BloomPass.prepare(mut b: BloomPass, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.blooms(v) { any = true } }
+    fit_views(mut b.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    b.fetch(mut core)
+    for v in 0..core.cameras {
+        if !core.blooms(v) {
+            b.views[v].release()
+            continue
+        }
+        let key = BloomKey {
+            target: core.effects.rows[v].shown
+            exposure: core.effects.rows[v].exposure
+            size: std.num.clamp(core.look(v).bloom.size, 1, 10)
+        }
+        if b.views[v].renews(key) { b.views[v].made = bloom_made(core, v, key, mut b.views[v].parts) }
+        core.effects.rows[v].glow = b.views[v].made.image
+    }
+}
+
+pub fn Core.blooms(c: Core, view: u64) -> bool {
+    c.targets[view].finishes && c.targets[view].tone_map != .Light && c.look(view).bloom.strength > 0.0
+}
+
+priv fn bloom_made(c: Core, index: u64, key: BloomKey, mut parts: ViewParts) -> BloomMade needs { bitey.gpu.Gpu } {
+    let target = key.target
+    let shortest = std.num.min(target.width, target.height)
+    let levels: u32 = 1
+    while levels < key.size && (shortest >> (levels + 2)) > 1 { levels += 1 }
+    let image = parts.image(bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc {
+        label: "bloom"
+        width: bitey.gpu.level_size(target.width, 1)
+        height: bitey.gpu.level_size(target.height, 1)
+        mips: levels
+        format: HDR
+        usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+    }))
+    let first = parts.group(bitey.gpu.GroupDesc {
+        label: "bloom first"
+        slots: bloom_first_slots()
+        bindings: [
+            c.effects.uniform(target)
+            bitey.gpu.Binding.texture(target.color)
+            bitey.gpu.Binding.sampler(c.clamp)
+            bitey.gpu.Binding.buffer(key.exposure, 16)
+        ]
+    })
+    let groups: Vec<bitey.gpu.GroupId> = []
+    for level in 0u32..levels { groups.push(parts.group(c.bloom_desc(index, bitey.gpu.Binding.mip(image, level)))) }
+    BloomMade { image, levels, first, groups }
+}
+
+pub fn Core.bloom_desc(c: Core, index: u64, source: bitey.gpu.Binding) -> bitey.gpu.GroupDesc {
+    bitey.gpu.GroupDesc {
+        label: "bloom"
+        slots: bloom_slots()
+        bindings: [c.effects.uniform(c.effects.rows[index].view), source.clone(), bitey.gpu.Binding.sampler(c.clamp)]
+    }
+}
+
+fn BloomPass.record(b: BloomPass, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= b.views.len() || !b.views[view].on() { return }
+    let image = b.views[view].made.image
+    let levels = b.views[view].made.levels
+    effect_pass(mut out, "bloom first", bitey.gpu.Target { texture: image }, b.first, b.views[view].made.first)
+    for level in 1u32..levels {
+        effect_pass(mut out, "bloom down", bitey.gpu.Target { texture: image, mip: level }, b.down, b.views[view].made.groups[level - 1])
+    }
+    let level = levels - 1
+    while level > 0 {
+        effect_pass(mut out, "bloom up", bitey.gpu.Target { texture: image, mip: level - 1 }, b.up, b.views[view].made.groups[level])
+        level -= 1
+    }
+}

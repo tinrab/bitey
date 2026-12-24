@@ -1,0 +1,115 @@
+namespace bitey.content
+
+@derive(std.Eq, std.Json, std.Show) pub enum MapValue {
+    Flag(bool)
+    Whole(i64)
+    Number(f64)
+    Text(str)
+    Color(bitey.Color)
+    File(str)
+    Thing(u32)
+}
+@derive(std.Eq, std.Json, std.Show) pub struct MapField { pub name: str = "", pub value: MapValue = .Flag(false) }
+@derive(std.Eq, Default, std.Json, std.Show) pub struct MapFields { pub all: Vec<MapField> = [] }
+
+pub fn MapFields.get(f: MapFields, name: str) -> Option<MapValue> {
+    for one in f.all { if one.name == name { return .Some(one.value.clone()) } }
+    .None
+}
+pub fn MapFields.has(f: MapFields, name: str) -> bool { f.all.any { one => one.name == name } }
+pub fn MapFields.flag(f: MapFields, name: str) -> Option<bool> {
+    match f.get(name) {
+        .Some(.Flag(on)) => .Some(on)
+        _ => .None
+    }
+}
+pub fn MapFields.number(f: MapFields, name: str) -> Option<f32> {
+    match f.get(name) {
+        .Some(.Number(x)) => .Some(x.to_f32())
+        .Some(.Whole(x)) => .Some(x.to_f32())
+        _ => .None
+    }
+}
+pub fn MapFields.whole(f: MapFields, name: str) -> Option<i64> {
+    match f.get(name) {
+        .Some(.Whole(x)) => .Some(x)
+        _ => .None
+    }
+}
+pub fn MapFields.text(f: MapFields, name: str) -> Option<str> {
+    match f.get(name) {
+        .Some(.Text(x)) => .Some(x.clone())
+        .Some(.File(x)) => .Some(x.clone())
+        _ => .None
+    }
+}
+pub fn MapFields.color(f: MapFields, name: str) -> Option<bitey.Color> {
+    match f.get(name) {
+        .Some(.Color(x)) => .Some(x)
+        _ => .None
+    }
+}
+pub fn MapFields.thing(f: MapFields, name: str) -> Option<u32> {
+    match f.get(name) {
+        .Some(.Thing(x)) => .Some(x)
+        _ => .None
+    }
+}
+
+priv fn map_color(text: str) -> Option<bitey.Color> {
+    let digits = text.replace("#", "")
+    if digits.len() != 6 && digits.len() != 8 { return .None }
+    let value: u32 = 0
+    for k in 0..digits.len() {
+        let c = digits.byte(k)
+        let digit: u32 = if c >= '0' && c <= '9' {
+            (c - '0').to_u32()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u32() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u32() + 10
+        } else {
+            return .None
+        }
+        value = (value << 4) | digit
+    }
+    let color = bitey.Color.hex(value & 0xFF_FFFF)
+    if digits.len() == 8 { color.a = (value >> 24).to_f32() / 255.0 }
+    .Some(color)
+}
+
+priv fn map_fields(n: std.json.DocNode) -> MapFields {
+    let out = MapFields {}
+    let .Some(list) = json_get(n, "properties") else { return out }
+    if !list.is_array() {
+        let it = list.fields()
+        while it.next(list) is .Some(f) { out.all.push(MapField { name: f.key_str(), value: map_plain(json_get(list, f.key_str())) }) }
+        return out
+    }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let kind = json_text(item, "type")
+        let text = json_text(item, "value")
+        let value: MapValue = match kind {
+            "bool" => .Flag(json_flag(item, "value", false))
+            "int" => .Whole(json_whole(item, "value", 0))
+            "float" => .Number(json_real(item, "value", 0.0).to_f64())
+            "color" => if map_color(text) is .Some(c) { .Color(c) } else { .Text(text) }
+            "file" => .File(text)
+            "object" => .Thing(json_size(item, "value", 0))
+            "" => map_plain(json_get(item, "value"))
+            _ => .Text(text)
+        }
+        out.all.push(MapField { name: json_text(item, "name"), value: move value })
+    }
+    out
+}
+
+priv fn map_plain(found: Option<std.json.DocNode>) -> MapValue {
+    let .Some(n) = found else { return .Text("") }
+    if n.as_bool() is .Some(on) { return .Flag(on) }
+    if n.as_i64() is .Some(x) { return .Whole(x) }
+    if n.as_f64() is .Some(x) { return .Number(x) }
+    if n.as_str() is .Some(x) { return .Text(x.clone()) }
+    .Text(std.text.from_utf8_lossy(n.raw_bytes()))
+}

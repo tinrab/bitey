@@ -1,0 +1,427 @@
+namespace bitey.text
+
+const PART_RPHF: u32 = 2
+const PART_HALF: u32 = 4
+const PART_PREF: u32 = 8
+const PART_BLWF: u32 = 16
+const PART_ABVF: u32 = 32
+const PART_PSTF: u32 = 64
+const PART_INIT: u32 = 128
+const PART_CFAR: u32 = 256
+
+priv const WISH_FREE: u32 = 0x8000_0000
+
+priv const FEATURE_KERN: u32 = 0x6B65726E
+priv const FEATURE_MARK: u32 = 0x6D61726B
+priv const FEATURE_ABVM: u32 = 0x6162766D
+priv const FEATURE_BLWM: u32 = 0x626C776D
+
+@derive(Copy, std.Eq) pub enum StageHook { None, First, Last, Reph, Pref }
+
+@derive(Copy) pub struct PlanLookup {
+    pub mask: u32
+    pub value: u32
+    pub kind: u8
+    pub props: u32
+    pub first: u32
+    pub count: u32
+    pub digest: OtDigest
+    pub index: u32
+    pub free: bool = false
+}
+@derive(Copy) pub struct PlanStage {
+    pub first: u32 = 0
+    pub count: u32 = 0
+    pub hook: StageHook = .None
+    pub syllables: bool = false
+    pub joiner: bool = true
+    pub non_joiner: bool = true
+}
+
+pub struct FeatureSet { pub tags: Vec<(u32, u32)> = [], pub language: u32 = 0 }
+
+pub struct ShapePlan {
+    pub script: u32 = 0
+    pub shaper: Shaper = .Plain
+    pub old: bool = false
+    pub stages: Vec<PlanStage> = []
+    pub lookups: Vec<PlanLookup> = []
+    pub subs: Vec<OtSub> = []
+    pub places: PlanStage = PlanStage {}
+    pub kerned: bool = false
+    pub kerns: bool = true
+    pub marked: bool = false
+    pub reph: Vec<u64> = []
+    pub pref: Vec<u64> = []
+    pub below: Vec<u64> = []
+    pub vatu: Vec<u64> = []
+    pub post: Vec<u64> = []
+    pub virama: u32 = 0
+}
+
+priv struct PlanMaker { features: Vec<OtFeature> = [], set: FeatureSet = FeatureSet {}, required: bool = true, used: Vec<u32> = [] }
+
+priv fn plan_value(set: FeatureSet, tag: u32) -> Option<u32> {
+    let out: Option<u32> = .None
+    for (t, v) in set.tags { if t == tag { out = .Some(v) } }
+    out
+}
+
+priv fn plan_lookups(d: [u8], features: Vec<OtFeature>, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let tag = font_tag(name)
+    for f in features {
+        if f.tag != tag { continue }
+        for k in 0..font_u16(d, f.at + 2) { out.push(font_u16(d, f.at + 4 + k * 2)) }
+    }
+    out
+}
+
+fn ShapePlan.stage(
+    mut plan: ShapePlan,
+    d: [u8],
+    start: u64,
+    table: OtTable,
+    mut maker: PlanMaker,
+    wishes: [(str, u32)],
+    last: bool,
+    base: PlanStage,
+) {
+    let found: Vec<(u64, u32, u32)> = []
+    for f in maker.features {
+        let mask: u32 = 0
+        let value: u32 = 1
+        if f.tag == 0 {
+            if maker.required { mask = 1 }
+        } else {
+            for (name, m) in wishes { if font_tag(name) == f.tag { mask |= m } }
+            if plan_value(maker.set, f.tag) is .Some(v) {
+                if v == 0 { mask = 0 } else {
+                    value = v
+                    if mask == 0 && last && !maker.used.contains(f.tag) { mask = WISH_FREE | 1 }
+                }
+            }
+            if mask != 0 { maker.used.push(f.tag) }
+        }
+        if mask == 0 { continue }
+        if table == .Pos && f.tag == FEATURE_KERN { plan.kerned = true }
+        if table == .Pos && (f.tag == FEATURE_MARK || f.tag == FEATURE_ABVM || f.tag == FEATURE_BLWM) { plan.marked = true }
+        for k in 0..font_u16(d, f.at + 2) { found.push((font_u16(d, f.at + 4 + k * 2), mask, value)) }
+    }
+    maker.required = false
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let stage = PlanStage { first: plan.lookups.len().to_u32(), ..base }
+    let i: u64 = 0
+    while i < found.len() {
+        let (index, mask, value) = found[i]
+        i += 1
+        while i < found.len() && found[i].0 == index {
+            mask = (mask | found[i].1) & (0xFFFF_FFFF - WISH_FREE) | mask & found[i].1 & WISH_FREE
+            value = std.num.max(value, found[i].2)
+            i += 1
+        }
+        let lookup = ot_lookup(d, start, index, table.extension())
+        if lookup.at == 0 { continue }
+        let first = plan.subs.len().to_u32()
+        let digest = OtDigest {}
+        for s in 0..lookup.subs {
+            let at = ot_sub(d, lookup, s, table.extension())
+            let own = ot_digest(d, ot_first_coverage(d, at, lookup.kind, table))
+            digest.join(own)
+            plan.subs.push(OtSub { at, kind: lookup.kind, digest: own })
+        }
+        plan.lookups.push(
+            PlanLookup {
+                mask: mask & (0xFFFF_FFFF - WISH_FREE)
+                value
+                kind: lookup.kind
+                props: lookup.props
+                first
+                count: plan.subs.len().to_u32() - first
+                digest
+                index: index.to_u32()
+                free: mask & WISH_FREE != 0
+            },
+        )
+    }
+    stage.count = plan.lookups.len().to_u32() - stage.first
+    if table == .Pos { plan.places = stage } else if stage.count > 0 || stage.hook != .None { plan.stages.push(stage) }
+}
+
+fn ShapePlan.new(face: FaceView, script: u32, set: FeatureSet, rtl: bool) -> ShapePlan {
+    let plan = ShapePlan { script, shaper: script_shaper(script) }
+    let tags = script_tags(script)
+    let g = face.font.gsub.at
+    let p = face.font.gpos.at
+    let own = ot_script(face.bytes, g, tags) ?? OtScript {}
+    let place = ot_script(face.bytes, p, tags) ?? OtScript {}
+    let maker = PlanMaker { features: ot_features(face.bytes, g, own.at, set.language, face.font.coords), set: set.clone() }
+    if own.tag == S_DEFAULT || own.tag == S_DEFAULT_LOW || own.tag == S_LATN || own.tag == 0 {
+        if plan.shaper is .Indic | .Khmer | .Myanmar | .Universal && script != S_LATN { plan.shaper = .Plain }
+    }
+    plan.old = own.tag == script
+    let way: str = if rtl { "rtla" } else { "ltra" }
+    let ways: str = if rtl { "rtlm" } else { "ltrm" }
+    let word = PlanStage { syllables: true, joiner: false, non_joiner: false }
+    plan.stage(face.bytes, g, .Sub, mut maker, [("rvrn", 1)], false, PlanStage {})
+    match plan.shaper {
+        .Arabic => {
+            plan.stage(face.bytes, g, .Sub, mut maker, [("stch", 1)], false, PlanStage {})
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [(way, 1), (ways, 1), ("ccmp", 1), ("locl", 1)],
+                false,
+                PlanStage { non_joiner: false },
+            )
+            let forms: [(str, u32); 7] = [
+                ("isol", JoinForm.mask(.Isolated)),
+                ("fina", JoinForm.mask(.Final)),
+                ("fin2", JoinForm.mask(.Final2)),
+                ("fin3", JoinForm.mask(.Final3)),
+                ("medi", JoinForm.mask(.Medial)),
+                ("med2", JoinForm.mask(.Medial2)),
+                ("init", JoinForm.mask(.Initial)),
+            ]
+            for (name, mask) in forms {
+                plan.stage(face.bytes, g, .Sub, mut maker, [(name.clone(), mask)], false, PlanStage { joiner: false })
+            }
+            plan.stage(face.bytes, g, .Sub, mut maker, [("rlig", 1)], false, PlanStage { joiner: false })
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [("calt", 1), ("rclt", 1), ("liga", 1), ("clig", 1), ("mset", 1)],
+                true,
+                PlanStage { joiner: false },
+            )
+        }
+        .Indic => {
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [(way, 1), (ways, 1), ("locl", 1), ("ccmp", 1)],
+                false,
+                PlanStage { hook: .First, ..word },
+            )
+            let steps: [(str, u32); 10] = [
+                ("nukt", 1), ("akhn", 1), ("rphf", PART_RPHF), ("rkrf", 1), ("pref", PART_PREF), ("blwf", PART_BLWF),
+                ("abvf", PART_ABVF), ("half", PART_HALF), ("pstf", PART_PSTF), ("vatu", 1),
+            ]
+            for (name, mask) in steps {
+                plan.stage(face.bytes, g, .Sub, mut maker, [(name.clone(), mask)], false, word)
+            }
+            plan.stage(face.bytes, g, .Sub, mut maker, [("cjct", 1)], false, PlanStage { hook: .Last, ..word })
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [
+                    ("init", PART_INIT), ("pres", 1), ("abvs", 1), ("blws", 1), ("psts", 1), ("haln", 1),
+                    ("calt", WISH_FREE | 1), ("clig", WISH_FREE | 1), ("rlig", WISH_FREE | 1), ("rclt", WISH_FREE | 1),
+                ],
+                true,
+                word,
+            )
+            plan.reph = plan_lookups(face.bytes, maker.features, "rphf")
+            plan.pref = plan_lookups(face.bytes, maker.features, "pref")
+            plan.below = plan_lookups(face.bytes, maker.features, "blwf")
+            plan.vatu = plan_lookups(face.bytes, maker.features, "vatu")
+            plan.post = plan_lookups(face.bytes, maker.features, "pstf")
+            plan.virama = face.glyph(indic_virama(script))
+        }
+        .Khmer => {
+            plan.stage(face.bytes, g, .Sub, mut maker, [], false, PlanStage { hook: .First })
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [
+                    (way, WISH_FREE | 1), (ways, WISH_FREE | 1), ("locl", 1), ("ccmp", 1), ("pref", PART_PREF),
+                    ("blwf", PART_BLWF), ("abvf", PART_ABVF), ("pstf", PART_PSTF), ("cfar", PART_CFAR),
+                ],
+                false,
+                word,
+            )
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [
+                    ("pres", 1),
+                    ("abvs", 1),
+                    ("blws", 1),
+                    ("psts", 1),
+                    ("calt", WISH_FREE | 1),
+                    ("clig", WISH_FREE | 1),
+                    ("rlig", WISH_FREE | 1),
+                    ("rclt", WISH_FREE | 1),
+                ],
+                true,
+                PlanStage { joiner: false, non_joiner: false },
+            )
+        }
+        .Myanmar => {
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [(way, 1), (ways, 1), ("locl", 1), ("ccmp", 1)],
+                false,
+                PlanStage { hook: .First, syllables: true },
+            )
+            for name in ["rphf", "pref", "blwf", "pstf"] {
+                plan.stage(face.bytes, g, .Sub, mut maker, [(name.clone(), 1)], false, PlanStage { syllables: true, joiner: false })
+            }
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [
+                    ("pres", 1), ("abvs", 1), ("blws", 1), ("psts", 1), ("calt", WISH_FREE | 1),
+                    ("clig", WISH_FREE | 1), ("rlig", WISH_FREE | 1), ("rclt", WISH_FREE | 1), ("liga", WISH_FREE | 1),
+                ],
+                true,
+                PlanStage { joiner: false },
+            )
+        }
+        .Universal => {
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [(way, 1), (ways, 1), ("locl", 1), ("ccmp", 1), ("nukt", 1), ("akhn", 1)],
+                false,
+                PlanStage { syllables: true, joiner: false },
+            )
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [("rphf", PART_RPHF)],
+                false,
+                PlanStage { hook: .Reph, syllables: true, joiner: false },
+            )
+            plan.stage(face.bytes, g, .Sub, mut maker, [("pref", 1)], false, PlanStage { hook: .Pref, syllables: true, joiner: false })
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [("rkrf", 1), ("abvf", 1), ("blwf", 1), ("half", 1), ("pstf", 1), ("vatu", 1), ("cjct", 1)],
+                false,
+                PlanStage { hook: .First, syllables: true, joiner: false },
+            )
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [
+                    ("abvs", 1), ("blws", 1), ("haln", 1), ("pres", 1), ("psts", 1), ("calt", WISH_FREE | 1),
+                    ("clig", WISH_FREE | 1), ("rlig", WISH_FREE | 1), ("rclt", WISH_FREE | 1), ("liga", WISH_FREE | 1),
+                ],
+                true,
+                PlanStage { joiner: false },
+            )
+        }
+        .Hangul => {
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [
+                    (way, 1), (ways, 1), ("locl", 1), ("ccmp", 1), ("ljmo", PART_RPHF), ("vjmo", PART_HALF),
+                    ("tjmo", PART_PREF), ("clig", 1), ("liga", 1), ("rlig", 1), ("rclt", 1),
+                ],
+                true,
+                PlanStage {},
+            )
+        }
+        _ => {
+            plan.stage(
+                face.bytes,
+                g,
+                .Sub,
+                mut maker,
+                [(way, 1), (ways, 1), ("locl", 1), ("ccmp", 1), ("calt", 1), ("clig", 1), ("liga", 1), ("rlig", 1), ("rclt", 1)],
+                true,
+                PlanStage {},
+            )
+        }
+    }
+    maker.features = ot_features(face.bytes, p, place.at, set.language, face.font.coords)
+    maker.required = true
+    maker.used.clear()
+    plan.stage(
+        face.bytes,
+        p,
+        .Pos,
+        mut maker,
+        [("abvm", 1), ("blwm", 1), ("mark", 1), ("mkmk", 1), ("curs", 1), ("dist", 1), ("kern", 1)],
+        true,
+        PlanStage {},
+    )
+    if plan_value(set, FEATURE_KERN) is .Some(0) { plan.kerns = false }
+    plan
+}
+
+priv fn plan_run(face: FaceView, plan: ShapePlan, stage: PlanStage, table: OtTable, mut b: ShapeBuffer) {
+    b.placing = table == .Pos
+    for n in stage.first..stage.first + stage.count {
+        let lookup = plan.lookups[n]
+        b.mask = lookup.mask
+        b.value = lookup.value
+        b.syllables = stage.syllables && !lookup.free
+        b.soft_joiner = stage.joiner || lookup.free
+        b.soft_non_joiner = stage.non_joiner || lookup.free
+        if lookup.kind == 8 && table == .Sub {
+            let i = b.g.len()
+            while i > 0 {
+                i -= 1
+                let _ = plan_try(face, plan, lookup, i, table, mut b)
+            }
+            continue
+        }
+        let i: u64 = 0
+        while i < b.g.len() {
+            i = if plan_try(face, plan, lookup, i, table, mut b) is .Some(next) { next } else { i + 1 }
+            if b.budget == 0 { return }
+        }
+    }
+}
+
+@inline priv fn plan_try(
+    face: FaceView,
+    plan: ShapePlan,
+    lookup: PlanLookup,
+    i: u64,
+    table: OtTable,
+    mut b: ShapeBuffer,
+) -> Option<u64> {
+    let glyph = b.g[i].glyph
+    if !lookup.digest.may(glyph) || b.g[i].mask & lookup.mask == 0 { return .None }
+    if lookup.props != 0 && !ot_passes(face, b.g[i], lookup.props) { return .None }
+    for s in lookup.first..lookup.first + lookup.count {
+        let sub = plan.subs[s]
+        if !sub.digest.may(glyph) { continue }
+        if b.budget == 0 { return .None }
+        b.budget -= 1
+        let next = table.apply(face, mut b, i, sub.kind, sub.at, lookup.props, 0)
+        if next.is_some() { return next }
+    }
+    .None
+}

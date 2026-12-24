@@ -1,0 +1,353 @@
+namespace bitey.tools
+
+@derive(Copy, std.Eq, std.Json) pub struct OrbitKeys {
+    pub turn: bitey.Button = bitey.Button.RIGHT
+    pub pan: bitey.Button = bitey.Button.MIDDLE
+    pub zoom: bitey.Button = bitey.Button { code: 0 }
+    pub pan_with: bitey.Key = bitey.Key.LEFT_SHIFT
+}
+@derive(Copy) pub struct OrbitLimits {
+    pub low: f32 = LOWEST
+    pub high: f32 = STEEPEST
+    pub left: Option<f32> = .None
+    pub right: Option<f32> = .None
+    pub nearest: f32 = 0.05
+    pub farthest: f32 = 5000.0
+    pub inside: Option<bitey.Aabb> = .None
+}
+pub struct OrbitCamera {
+    pub on: bool = true
+    pub anchor: bitey.Vec3 = bitey.Vec3 {}
+    pub at: bitey.Vec3 = bitey.Vec3 { z: 5.0 }
+    pub rotation: bitey.Quat = bitey.Quat {}
+    pub fov: f32 = bitey.QUARTER_PI
+    pub flat: bool = false
+    pub height: f32 = 8.0
+    pub free: bool = false
+    pub through: bool = false
+    pub turns: bool = true
+    pub slides: bool = true
+    pub zooms: bool = true
+    pub sensitivity: bitey.Vec2 = bitey.Vec2 { x: 0.006, y: 0.006 }
+    pub wheel: f32 = 0.15
+    pub momentum: f32 = 9.0
+    pub smooth: f32 = 18.0
+    pub dolly: f32 = 0.6
+    pub limits: OrbitLimits = OrbitLimits {}
+    pub keys: OrbitKeys = OrbitKeys {}
+    pub held: bool = false
+    priv yaw_left: f32 = 0.0
+    priv pitch_left: f32 = 0.0
+    priv zoom_left: f32 = 0.0
+    priv slide: bitey.Vec2 = bitey.Vec2 {}
+    priv turn_speed: bitey.Vec2 = bitey.Vec2 {}
+    priv pan_speed: bitey.Vec2 = bitey.Vec2 {}
+    priv goal: Option<bitey.Quat> = .None
+    priv fingers: u32 = 0
+    priv narrow: Option<f32> = .None
+    priv dollied: Option<f32> = .None
+}
+priv const ORBIT_STILL: f32 = 0.0005
+priv const NARROWEST: f32 = 0.01
+
+pub fn OrbitCamera.new(eye: bitey.Vec3, target: bitey.Vec3) -> OrbitCamera {
+    let c = OrbitCamera {}
+    c.place(eye, target)
+    c
+}
+pub fn OrbitCamera.place(mut c: OrbitCamera, eye: bitey.Vec3, target: bitey.Vec3) {
+    c.at = eye
+    c.anchor = target
+    if eye != target { c.rotation = bitey.Transform.from_translation(eye).looking_at(target, bitey.Vec3.UP).rotation }
+    c.height = eye.distance(target) * 2.0 * (c.lens() * 0.5).tan()
+    c.stop()
+}
+pub fn OrbitCamera.stop(mut c: OrbitCamera) {
+    c.yaw_left = 0.0
+    c.pitch_left = 0.0
+    c.zoom_left = 0.0
+    c.slide = bitey.Vec2 {}
+    c.turn_speed = bitey.Vec2 {}
+    c.pan_speed = bitey.Vec2 {}
+    c.goal = .None
+}
+pub fn OrbitCamera.forward(c: OrbitCamera) -> bitey.Vec3 { c.rotation.rotate(bitey.Vec3 { z: -1.0 }) }
+pub fn OrbitCamera.depth(c: OrbitCamera) -> f32 { std.num.max(c.anchor.sub(c.at).dot(c.forward()), c.limits.nearest) }
+pub fn OrbitCamera.transform(c: OrbitCamera) -> bitey.Transform { bitey.Transform.from_translation(c.at).with_rotation(c.rotation) }
+pub fn OrbitCamera.projection(c: OrbitCamera) -> bitey.render.Projection {
+    if c.flat {
+        .Orthographic { height: c.height, near: 0.1, far: std.num.max(c.limits.farthest, 1.0) * 2.0 }
+    } else {
+        .Perspective { fov_y: c.lens(), near: std.num.min(c.limits.nearest, 0.05) + c.drawn_back() }
+    }
+}
+priv fn OrbitCamera.drawn_back(c: OrbitCamera) -> f32 {
+    if c.narrow.is_none() { return 0.0 }
+    std.num.max(c.depth() * (1.0 - (c.lens() * 0.5).tan() / (c.fov * 0.5).tan()), 0.0)
+}
+pub fn OrbitCamera.lens(c: OrbitCamera) -> f32 { c.narrow ?? c.fov }
+pub fn OrbitCamera.will_be_flat(c: OrbitCamera) -> bool { if c.dollied is .Some(way) { way > 0.0 } else { c.flat } }
+pub fn OrbitCamera.dolly_to(mut c: OrbitCamera, flat: bool) {
+    if flat == c.will_be_flat() { return }
+    if !(c.dolly > 0.0) {
+        c.set_flat(flat)
+        return
+    }
+    if c.flat {
+        c.narrow = .Some(NARROWEST)
+        c.set_flat(false)
+    }
+    c.dollied = .Some(if flat { 1.0 } else { -1.0 })
+}
+priv fn OrbitCamera.move_dolly(mut c: OrbitCamera, span: f32) {
+    let .Some(way) = c.dollied else { return }
+    let tall = c.depth() * 2.0 * (c.lens() * 0.5).tan()
+    let next = c.lens() - way * (c.fov - NARROWEST) * span / c.dolly
+    let done = if way > 0.0 { next <= NARROWEST } else { next >= c.fov }
+    let lens = std.num.clamp(next, NARROWEST, std.num.max(c.fov, NARROWEST))
+    let depth = c.depth()
+    c.narrow = .Some(lens)
+    c.at = c.at.add_scaled(c.forward(), depth - tall / (2.0 * (lens * 0.5).tan()))
+    if !done { return }
+    c.dollied = .None
+    c.narrow = .None
+    if way > 0.0 {
+        c.height = tall
+        c.flat = true
+        c.at = c.at.add_scaled(c.forward(), c.depth() - tall / (2.0 * (c.fov * 0.5).tan()))
+    }
+}
+pub fn OrbitCamera.set_flat(mut c: OrbitCamera, flat: bool) {
+    if flat == c.flat { return }
+    let half = (c.lens() * 0.5).tan()
+    if flat {
+        c.height = c.depth() * 2.0 * half
+    } else {
+        let depth = std.num.clamp(c.height / (2.0 * half), c.limits.nearest, c.limits.farthest)
+        c.at = c.at.add_scaled(c.forward(), c.depth() - depth)
+    }
+    c.flat = flat
+}
+
+pub fn OrbitCamera.grab(mut c: OrbitCamera, on: Option<bitey.Vec3>) {
+    c.anchor = if on is .Some(point) { point } else { c.at.add_scaled(c.forward(), c.depth()) }
+}
+pub fn OrbitCamera.face(mut c: OrbitCamera, direction: bitey.Vec3, up: bitey.Vec3) {
+    c.stop()
+    c.goal = .Some(bitey.Quat.look(direction, up))
+}
+pub fn OrbitCamera.frame(mut c: OrbitCamera, bounds: bitey.Aabb) {
+    let radius = std.num.max(bounds.max.sub(bounds.min).length() * 0.5, c.limits.nearest)
+    let middle = bounds.min.add(bounds.max).scaled(0.5)
+    c.stop()
+    c.anchor = middle
+    c.height = radius * 2.2
+    c.at = middle.add_scaled(c.forward(), -std.num.clamp(radius / (c.lens() * 0.5).sin(), c.limits.nearest, c.limits.farthest))
+}
+
+pub fn OrbitCamera.turn(mut c: OrbitCamera, yaw: f32, pitch: f32) {
+    let around = if c.free { c.rotation.rotate(bitey.Vec3.UP) } else { bitey.Vec3.UP }
+    let (by_yaw, by_pitch) = (yaw, pitch)
+    if !c.free {
+        let (now, tilt, _) = c.rotation.to_euler_yxz()
+        by_pitch = std.num.clamp(tilt + pitch, std.num.max(c.limits.low, -STEEPEST), std.num.min(c.limits.high, STEEPEST)) - tilt
+        if c.limits.left.is_some() || c.limits.right.is_some() {
+            by_yaw = std.num.clamp(now + yaw, c.limits.left ?? -1.0e30, c.limits.right ?? 1.0e30) - now
+        }
+    }
+    let turn = bitey.Quat.from_axis_angle(around, by_yaw).mul(bitey.Quat.from_axis_angle(c.rotation.rotate(bitey.Vec3.X), by_pitch))
+    c.at = c.anchor.add(turn.rotate(c.at.sub(c.anchor)))
+    c.rotation = turn.mul(c.rotation).normalized()
+}
+pub fn OrbitCamera.pan(mut c: OrbitCamera, by: bitey.Vec2, pixels: f32) {
+    let tall = if c.flat { c.height } else { c.depth() * 2.0 * (c.lens() * 0.5).tan() }
+    let step = tall / std.num.max(pixels, 1.0)
+    let move_by = c.rotation.rotate(bitey.Vec3 { x: -by.x * step, y: by.y * step })
+    c.at = c.at.add(move_by)
+    c.anchor = c.anchor.add(move_by)
+    c.hold_inside()
+}
+priv fn OrbitCamera.hold_inside(mut c: OrbitCamera) {
+    let .Some(box) = c.limits.inside else { return }
+    let to = box.closest(c.anchor)
+    c.at = c.at.add(to.sub(c.anchor))
+    c.anchor = to
+}
+pub fn OrbitCamera.zoom(mut c: OrbitCamera, steps: f32) {
+    let part = std.f32.exp(-steps * c.wheel)
+    let off = c.at.sub(c.anchor)
+    if c.flat {
+        let to = std.num.clamp(c.height * part, c.limits.nearest, c.limits.farthest)
+        let kept = to / c.height
+        let along = c.forward().scaled(off.dot(c.forward()))
+        c.height = to
+        c.at = c.anchor.add(along).add(off.sub(along).scaled(kept))
+        return
+    }
+    let far = off.length()
+    if far == 0.0 { return }
+    let to = std.num.min(far * part, c.limits.farthest)
+    if to >= c.limits.nearest || part >= 1.0 {
+        c.at = c.anchor.add(off.scaled(to / far))
+        return
+    }
+    if !c.through {
+        c.at = c.anchor.add(off.scaled(std.num.min(c.limits.nearest, far) / far))
+        return
+    }
+    let step = off.scaled(-(std.num.max(far - to, c.limits.nearest)) / far)
+    c.at = c.at.add(step)
+    c.anchor = c.at.add_scaled(c.forward(), std.num.max(c.limits.nearest * 20.0, 1.0))
+    c.hold_inside()
+}
+
+pub fn OrbitCamera.starts(c: OrbitCamera, input: bitey.Input) -> Option<bitey.Vec2> {
+    if !c.on { return .None }
+    if input.button_pressed(c.keys.turn)
+        || input.button_pressed(c.keys.pan)
+        || (c.keys.zoom.code != 0 && input.button_pressed(c.keys.zoom))
+        || (input.fresh.wheel.y != 0.0 && c.zoom_left.abs() < 0.01) {
+        return .Some(input.pointer)
+    }
+    let fingers = input.touch_count()
+    if fingers == 0 || fingers == c.fingers { return .None }
+    .Some(touch_middle(input))
+}
+priv fn touch_middle(input: bitey.Input) -> bitey.Vec2 {
+    let sum = bitey.Vec2 {}
+    let count: f32 = 0.0
+    for t in input.touches {
+        if t.down {
+            sum = sum.add(t.at)
+            count += 1.0
+        }
+    }
+    if count > 0.0 { sum.scaled(1.0 / count) } else { sum }
+}
+priv fn touch_moves(input: bitey.Input) -> (bitey.Vec2, f32) {
+    let slide = bitey.Vec2 {}
+    let first: Option<bitey.Touch> = .None
+    let second: Option<bitey.Touch> = .None
+    for t in input.touches {
+        if !t.down { continue }
+        if first is .None { first = .Some(t) } else if second is .None { second = .Some(t) }
+    }
+    let .Some(a) = first else { return (slide, 0.0) }
+    let .Some(b) = second else { return (a.by, 0.0) }
+    let now = a.at.sub(b.at).length()
+    let before = a.at.sub(a.by).sub(b.at.sub(b.by)).length()
+    let pinch = if now > 1.0 && before > 1.0 { (now / before).ln() } else { 0.0 }
+    (a.by.add(b.by).scaled(0.5), pinch)
+}
+
+pub fn OrbitCamera.holds_pointer(c: OrbitCamera) -> bool { c.held }
+
+pub fn OrbitCamera.update(mut c: OrbitCamera, engine: bitey.engine.World) {
+    c.steer(engine.input, engine.window.size.y.to_f32(), engine.time.real_delta)
+}
+pub fn OrbitCamera.steer(mut c: OrbitCamera, input: bitey.Input, pixels: f32, seconds: f32) {
+    c.held = false
+    if !c.on || !(seconds >= 0.0) { return }
+    let span = std.num.clamp(seconds, 0.0001, 0.25)
+    c.move_dolly(span)
+    let shifted = input.held(c.keys.pan_with)
+    let panning = c.slides && (input.button_held(c.keys.pan) || (input.button_held(c.keys.turn) && shifted))
+    let turning = c.turns && input.button_held(c.keys.turn) && !shifted
+    let zooming = c.zooms && c.keys.zoom.code != 0 && input.button_held(c.keys.zoom)
+    let fingers = input.touch_count()
+    let (slid, pinch) = touch_moves(input)
+    let settled = fingers == c.fingers
+    c.fingers = fingers
+    c.held = panning || turning || zooming || fingers > 0
+    if turning || (fingers == 1 && settled && c.turns) {
+        let by = if turning { input.fresh.pointer_by } else { slid }
+        c.goal = .None
+        c.turn_speed = bitey.damp(c.turn_speed, by.scaled(1.0 / span), 30.0, span)
+        c.yaw_left -= by.x * c.sensitivity.x
+        c.pitch_left -= by.y * c.sensitivity.y
+    } else if c.momentum > 0.0 && fingers < 2 && !panning {
+        let part = std.f32.exp(-c.momentum * span)
+        c.yaw_left -= c.turn_speed.x * c.sensitivity.x * span
+        c.pitch_left -= c.turn_speed.y * c.sensitivity.y * span
+        c.turn_speed = if c.turn_speed.length() < 2.0 { bitey.Vec2 {} } else { c.turn_speed.scaled(part) }
+    } else { c.turn_speed = bitey.Vec2 {} }
+    if panning || (fingers >= 2 && settled && c.slides) {
+        let by = if panning { input.fresh.pointer_by } else { slid }
+        c.goal = .None
+        c.pan_speed = bitey.damp(c.pan_speed, by.scaled(1.0 / span), 30.0, span)
+        c.slide = c.slide.add(by)
+    } else if c.momentum > 0.0 && !turning && fingers == 0 {
+        let part = std.f32.exp(-c.momentum * span)
+        c.slide = c.slide.add(c.pan_speed.scaled(span))
+        c.pan_speed = if c.pan_speed.length() < 2.0 { bitey.Vec2 {} } else { c.pan_speed.scaled(part) }
+    } else { c.pan_speed = bitey.Vec2 {} }
+    if fingers >= 2 && settled && c.zooms && c.wheel > 0.0 { c.zoom_left += pinch / c.wheel }
+    if zooming { c.zoom_left -= input.fresh.pointer_by.y * 0.05 }
+    if c.zooms { c.zoom_left += input.fresh.wheel.y }
+    let part = if c.smooth > 0.0 { 1.0 - std.f32.exp(-c.smooth * span) } else { 1.0 }
+    let (yaw, pitch, steps) = (c.yaw_left * part, c.pitch_left * part, c.zoom_left * part)
+    let slide = c.slide.scaled(part)
+    if yaw != 0.0 || pitch != 0.0 { c.turn(yaw, pitch) }
+    if slide.length() > 0.0 { c.pan(slide, pixels) }
+    if steps != 0.0 { c.zoom(steps) }
+    c.yaw_left = settle_to(c.yaw_left - yaw)
+    c.pitch_left = settle_to(c.pitch_left - pitch)
+    c.zoom_left = settle_to(c.zoom_left - steps)
+    c.slide = if c.slide.length() < 0.02 { bitey.Vec2 {} } else { c.slide.sub(slide) }
+    let .Some(goal) = c.goal else { return }
+    let far = c.at.distance(c.anchor)
+    c.rotation = bitey.damp(c.rotation, goal, 9.0, span).normalized()
+    c.at = c.anchor.add_scaled(c.forward(), -far)
+    if c.rotation.dot(goal).abs() > 0.999999 {
+        c.rotation = goal
+        c.at = c.anchor.add_scaled(c.forward(), -far)
+        c.goal = .None
+    }
+}
+priv fn settle_to(value: f32) -> f32 { if value.abs() < ORBIT_STILL { 0.0 } else { value } }
+
+pub fn OrbitCamera.show(c: OrbitCamera, mut engine: bitey.engine.World, mut scene: bitey.render.World, eye: u64) {
+    engine.transforms.insert(eye, c.transform())
+    let projection = c.projection()
+    let found = scene.cameras.on(eye)
+    for one in mut found {
+        one.projection = projection
+        one.sky_fov = if c.flat || c.narrow.is_some() { .Some(c.fov) } else if one.sky_fov == .Some(c.fov) { .None } else { one.sky_fov }
+        if one.tone_map == .Auto { one.tone_map = .Curve }
+    }
+}
+
+pub fn OrbitCamera.mark(c: OrbitCamera, engine: bitey.engine.World, mut scene: bitey.render.World) {
+    if !c.held { return }
+    let tall = if c.flat { c.height } else { c.depth() * 2.0 * (c.lens() * 0.5).tan() }
+    let unit = tall / std.num.max(engine.window.size.y.to_f32(), 1.0)
+    let toward = c.forward().neg()
+    let first = scene.lines.all.len()
+    scene.lines.circle(c.anchor, toward, unit * 9.0, bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.6 })
+    scene.lines.circle(c.anchor, toward, unit * 7.5, bitey.Color.hex(0xF2A33A))
+    scene.lines.circle(c.anchor, toward, unit * 1.5, bitey.Color.hex(0xF2A33A))
+    scene.lines.on_top_from(first)
+}
+
+pub fn surface_under_pointer(
+    engine: bitey.engine.World,
+    scene: bitey.render.World,
+    assets: bitey.content.World,
+    eye: u64,
+    pointer: bitey.Vec2,
+) -> Option<bitey.Vec3> {
+    let .Some(view) = bitey.render.camera_view(engine, scene, assets, eye, .Now) else { return .None }
+    let sight = view.sight(engine.window.to_pixels(pointer))
+    let best: Option<bitey.Vec3> = .None
+    let nearest = std.f32.INFINITY
+    let picker = bitey.render.Picker {}
+    for i in scene.meshes.rows().with(engine.globals) {
+        let .Some(hit) = picker.hit(engine, scene, assets, i, sight) else { continue }
+        let far = hit.at.distance(sight.ray.origin)
+        if far < nearest {
+            nearest = far
+            best = .Some(hit.at)
+        }
+    }
+    best
+}

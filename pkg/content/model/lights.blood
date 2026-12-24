@@ -1,0 +1,110 @@
+namespace bitey.content
+
+priv const GLTF_MOST_INSTANCES: u64 = 1_000_000
+
+priv fn gltf_lights(doc: std.json.DocNode, options: ModelOptions) -> Vec<ModelLight> fails { Model.Error } {
+    let out: Vec<ModelLight> = []
+    if !options.lights { return out }
+    let doc_all = gltf_extensions(doc)
+    let .Some(holder) = json_get(doc_all, "KHR_lights_punctual") else { return out }
+    let .Some(list) = gltf_list(holder, "lights")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let kind = gltf_text(item, "type")
+        let light = ModelLight {
+            name: gltf_text(item, "name")
+            color: gltf_tint(item, "color")?
+            intensity: gltf_number(item, "intensity", 1.0)?
+            extras: gltf_raw(item, "extras")
+        }
+        light.kind = match kind {
+            "directional" => .Directional
+            "point" => .Point
+            "spot" => .Spot
+            _ => fail .Malformed { text: "no light of the type '$kind'" }
+        }
+        light.range = above_zero(gltf_number(item, "range", 0.0)? * options.scale)
+        if !(light.kind is .Directional) { light.intensity *= options.scale * options.scale }
+        if json_get(item, "spot") is .Some(spot) {
+            light.inner = gltf_number(spot, "innerConeAngle", 0.0)?
+            light.outer = gltf_number(spot, "outerConeAngle", bitey.QUARTER_PI)?
+        }
+        out.push(move light)
+    }
+    out
+}
+
+priv fn gltf_cameras(doc: std.json.DocNode, options: ModelOptions) -> Vec<ModelCamera> fails { Model.Error } {
+    let out: Vec<ModelCamera> = []
+    if !options.cameras { return out }
+    let .Some(list) = gltf_list(doc, "cameras")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let camera = ModelCamera { name: gltf_text(item, "name"), extras: gltf_raw(item, "extras") }
+        let kind = gltf_text(item, "type")
+        let .Some(from) = json_get(item, kind) else { fail .Malformed { text: "camera ${out.len()} doesn't say how it looks" } }
+        camera.view = match kind {
+            "perspective" => ModelView.Perspective {
+                fov_y: gltf_number(from, "yfov", bitey.QUARTER_PI)?
+                aspect: above_zero(gltf_number(from, "aspectRatio", 0.0)?)
+                near: gltf_number(from, "znear", 0.1)? * options.scale
+                far: above_zero(gltf_number(from, "zfar", 0.0)? * options.scale)
+            }
+            "orthographic" => ModelView.Orthographic {
+                width: gltf_number(from, "xmag", 1.0)? * 2.0 * options.scale
+                height: gltf_number(from, "ymag", 1.0)? * 2.0 * options.scale
+                near: gltf_number(from, "znear", 0.0)? * options.scale
+                far: gltf_number(from, "zfar", 1000.0)? * options.scale
+            }
+            _ => fail .Malformed { text: "no camera of the type '$kind'" }
+        }
+        out.push(move camera)
+    }
+    out
+}
+
+priv fn gltf_instances(n: std.json.DocNode, mut data: GltfData, mut warnings: Vec<str>) -> Vec<bitey.Transform> fails { Model.Error } {
+    let out: Vec<bitey.Transform> = []
+    let n_all = gltf_extensions(n)
+    let .Some(holder) = json_get(n_all, "EXT_mesh_gpu_instancing") else { return out }
+    let .Some(all) = json_get(holder, "attributes") else { return out }
+    if !all.is_object() { fail .Malformed { text: "the instances of a node have no attributes" } }
+    let moved: Vec<bitey.Vec3> = []
+    let turned: Vec<f32> = []
+    let scaled: Vec<bitey.Vec3> = []
+    let count: Option<u64> = .None
+    let it = all.fields()
+    while it.next(all) is .Some(field) {
+        let name = field.key_str()
+        let index = gltf_whole(field.value, name)?
+        let found: u64 = 0
+        if name == "TRANSLATION" {
+            moved = gltf_vec3s(mut data, index)?
+            found = moved.len()
+        } else if name == "ROTATION" {
+            turned = gltf_floats(mut data, index, 4)?
+            found = turned.len() / 4
+        } else if name == "SCALE" {
+            scaled = gltf_vec3s(mut data, index)?
+            found = scaled.len()
+        } else {
+            warnings.push("the value '$name' of instances was left out")
+            continue
+        }
+        if (count ?? found) != found { fail .Malformed { text: "the instances of a node differ in number" } }
+        count = .Some(found)
+    }
+    let many = count ?? 0
+    if many > GLTF_MOST_INSTANCES { fail .Unsupported { text: "a node has $many instances" } }
+    for i in 0..many {
+        let t = bitey.Transform {}
+        if moved.len() > 0 { t.translation = moved[i] }
+        if turned.len() > 0 { t.rotation = gltf_turn(turned[i * 4], turned[i * 4 + 1], turned[i * 4 + 2], turned[i * 4 + 3]) }
+        if scaled.len() > 0 { t.scale = scaled[i] }
+        out.push(t)
+    }
+    if many == 0 { warnings.push("a node with instances has none, and is drawn once") }
+    out
+}
+
+priv fn above_zero(x: f32) -> Option<f32> { if x > 0.0 { .Some(x) } else { .None } }

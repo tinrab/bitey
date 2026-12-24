@@ -1,0 +1,169 @@
+namespace bitey.render
+
+const STACK_LAYERS: u64 = 32
+const STACK_SIDE: u32 = 1024
+
+@derive(Copy) pub struct StackPlace {
+    pub slot: u32 = 0
+    pub kept: bool = false
+    pub crisp: bool = false
+    pub turn: u64 = 0
+    pub drawn: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub version: u32 = 0
+}
+@derive(Copy) pub struct StackJob { pub layer: u32 = 0, pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {} }
+
+pub struct PictureStack {
+    pub texture: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub side: u32 = 0
+    pub layers: u32 = 0
+    pub mips: u32 = 0
+    pub whole: u32 = 0
+    pub sizes: Vec<u32> = []
+    pub format: bitey.gpu.Format = .Rgba8Srgb
+    pub places: Vec<StackPlace> = []
+    pub turn: u64 = 1
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub jobs: Vec<StackJob> = []
+}
+
+pub fn Core.share_picture(mut c: Core, word: u32) { c.stack_picture(word, false) }
+
+pub fn Core.stack_picture(mut c: Core, word: u32, kept: bool) {
+    if !c.binds_pictures || !is_picture(word) { return }
+    let slot = picture_slot(word)
+    let turn = c.pictures.stack.turn
+    let free: Option<u64> = .None
+    let oldest: Option<u64> = .None
+    let least: u64 = std.u64.MAX
+    for k in 0..c.pictures.stack.places.len() {
+        let p = c.pictures.stack.places[k]
+        if p.slot == slot {
+            c.pictures.stack.places[k].turn = turn
+            c.pictures.stack.places[k].kept = p.kept || kept
+            return
+        }
+        if p.slot == 0 {
+            free = .Some(k)
+        } else if !p.kept && p.turn < turn && p.turn < least {
+            least = p.turn
+            oldest = .Some(k)
+        }
+    }
+    let next = StackPlace { slot, kept, turn }
+    c.stale = true
+    if free is .Some(k) {
+        c.pictures.stack.places[k] = next
+    } else if c.pictures.stack.places.len() < STACK_LAYERS {
+        c.pictures.stack.places.push(next)
+    } else if oldest is .Some(k) {
+        c.pictures.stack.places[k] = next
+    } else {
+        c.problem(
+            "this gpu can share $STACK_LAYERS images between decals, lights, and materials with more than $PICTURE_PLACES images, and more are asked for; the rest is white",
+        )
+    }
+}
+
+fn PictureStack.forget(mut s: PictureStack, slot: u32) {
+    for k in 0..s.places.len() { if s.places[k].slot == slot { s.places[k] = StackPlace {} } }
+}
+
+priv fn Core.stack_image(c: Core, slot: u32) -> Option<ImageInfo> {
+    if slot == 0 || slot.to_u64() >= c.slots.len() || c.slots[slot].image == 0 || c.slots[slot].texture.is_none() { return .None }
+    .Some(c.images[c.slots[slot].image - 1])
+}
+
+priv fn holds_light(f: bitey.gpu.Format) -> bool { f == .Rgba16Float || f == .Rg11b10Float || f == .Bc6hFloat }
+
+priv fn Core.fit_stack(mut c: Core) needs { bitey.gpu.Gpu } {
+    let side: u32 = 1
+    let format: bitey.gpu.Format = .Rgba8Srgb
+    for p in c.pictures.stack.places {
+        let .Some(info) = c.stack_image(p.slot) else { continue }
+        while side < STACK_SIDE && side < std.num.max(info.width, info.height) { side *= 2 }
+        if holds_light(info.format) { format = .Rgba16Float }
+    }
+    let layers: u32 = 1
+    while layers.to_u64() < c.pictures.stack.places.len() { layers *= 2 }
+    if c.pictures.stack.texture.is_some()
+        && c.pictures.stack.format == format
+        && c.pictures.stack.side >= side
+        && c.pictures.stack.layers >= layers {
+        return
+    }
+    c.pictures.stack.texture.release()
+    c.pictures.stack.format = format
+    c.pictures.stack.side = std.num.max(side, c.pictures.stack.side)
+    c.pictures.stack.layers = std.num.max(layers, c.pictures.stack.layers)
+    let mips: u32 = 1
+    while c.pictures.stack.side >> mips > 0 { mips += 1 }
+    c.pictures.stack.mips = mips
+    c.pictures.stack.texture = bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc {
+        label: "shared pictures"
+        width: c.pictures.stack.side
+        height: c.pictures.stack.side
+        layers: c.pictures.stack.layers
+        mips
+        format
+        shape: .D2Array
+        usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+    })
+    for one in mut c.pictures.stack.places { one.drawn = bitey.gpu.TextureId {} }
+    c.stale = true
+}
+
+pub fn Core.prepare_stack(mut c: Core) needs { bitey.gpu.Gpu } {
+    if !c.binds_pictures { return }
+    for job in c.pictures.stack.jobs { job.group.release() }
+    c.pictures.stack.jobs.clear()
+    c.pictures.stack.turn += 1
+    c.fit_stack()
+    let whole: u32 = 0
+    let sizes: Vec<u32> = []
+    for _ in 0..STACK_LAYERS { sizes.push(0) }
+    for k in 0..c.pictures.stack.places.len() {
+        let .Some(info) = c.stack_image(c.pictures.stack.places[k].slot) else { continue }
+        if info.mips == 1 { whole |= 1u32 << k.to_u32() }
+        sizes[k] = info.width | info.height << 16
+    }
+    if whole != c.pictures.stack.whole || sizes != c.pictures.stack.sizes { c.stale = true }
+    c.pictures.stack.whole = whole
+    c.pictures.stack.sizes = move sizes
+    for k in 0..c.pictures.stack.places.len() {
+        let p = c.pictures.stack.places[k]
+        let .Some(info) = c.stack_image(p.slot) else { continue }
+        let .Some(texture) = c.slots[p.slot].texture else { continue }
+        let crisp = c.slot_mode(p.slot) >= SMOOTH_MODES
+        if p.drawn == texture && p.version == info.version && p.crisp == crisp && !info.target { continue }
+        let slots: Vec<bitey.gpu.Slot> = [bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.SAMPLER]
+        c.pictures.stack.pipeline = c.screen("bitey::stack", "stack_fragment", slots, c.pictures.stack.format, .Opaque)
+        c.pictures.stack.places[k].drawn = texture
+        c.pictures.stack.places[k].version = info.version
+        c.pictures.stack.places[k].crisp = crisp
+        let sampler = if crisp { c.nearest } else { c.clamp }
+        let group = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc {
+                label: "shared picture"
+                slots
+                bindings: [bitey.gpu.Binding.texture(texture), bitey.gpu.Binding.sampler(sampler)]
+            },
+        )
+        c.pictures.stack.jobs.push(StackJob { layer: k.to_u32(), group })
+    }
+}
+
+pub fn Core.record_stack(c: Core, mut out: Vec<bitey.gpu.Command>) {
+    if c.pictures.stack.pipeline.is_none() { return }
+    for job in c.pictures.stack.jobs {
+        for mip in 0..c.pictures.stack.mips {
+            effect_pass(
+                mut out,
+                "shared picture",
+                bitey.gpu.Target { texture: c.pictures.stack.texture, mip, layer: job.layer },
+                c.pictures.stack.pipeline,
+                job.group,
+            )
+        }
+    }
+}

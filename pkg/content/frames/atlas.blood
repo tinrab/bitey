@@ -1,0 +1,244 @@
+namespace bitey.content
+
+pub enum Atlas.Error { Full { name: str }, Format { name: str } }
+
+pub fn Atlas.Error.message(e: Atlas.Error) -> str {
+    match e {
+        .Full { name } => "atlas has no room for $name"
+        .Format { name } => "$name has no pixels that fit the format of the atlas"
+    }
+}
+
+@derive(Copy, std.Eq, std.Show) pub struct AtlasOptions {
+    pub width: u32 = 256
+    pub height: u32 = 256
+    pub most: u32 = 8192
+    pub padding: u32 = 2
+    pub trim: bool = true
+    pub turn: bool = true
+    pub format: ImageFormat = .Rgba8Srgb
+}
+@derive(Copy, std.Eq) priv struct AtlasRoom { x: u32 = 0, y: u32 = 0, w: u32 = 0, h: u32 = 0 }
+
+pub struct Atlas {
+    pub image: Image
+    pub parts: Vec<FramePart> = []
+    pub names: Map<str, u32> = Map.new()
+    pub options: AtlasOptions = AtlasOptions {}
+    priv free: Vec<AtlasRoom> = []
+    priv sums: Vec<u64> = []
+}
+
+pub fn Atlas.new(options: AtlasOptions = AtlasOptions {}) -> Atlas {
+    let o = options
+    let (across, down) = o.format.block()
+    o.width = std.num.min(atlas_round(std.num.max(o.width, 1), across), IMAGE_MAX_SIDE / across * across)
+    o.height = std.num.min(atlas_round(std.num.max(o.height, 1), down), IMAGE_MAX_SIDE / down * down)
+    o.most = std.num.clamp(o.most, std.num.max(across, down), IMAGE_MAX_SIDE)
+    let both = across
+    while both % down != 0 { both += across }
+    o.padding = atlas_round(o.padding, both)
+    if o.format.is_compressed() {
+        o.trim = false
+        o.turn = false
+    }
+    Atlas { image: Image.new(o.width, o.height, o.format), options: o, free: [AtlasRoom { w: o.width, h: o.height }] }
+}
+
+priv fn atlas_round(x: u32, block: u32) -> u32 { (x + block - 1) / block * block }
+
+priv fn atlas_fit(image: Image, format: ImageFormat) -> Option<Image> {
+    if !image.is_valid() { return .None }
+    let one = Image { width: image.width, height: image.height, format: image.format, bytes: image.layer_bytes(0, 0).to_vec() }
+    if image.format == format { return .Some(move one) }
+    if image.format.to_linear() == format.to_linear() {
+        one.format = format
+        return .Some(move one)
+    }
+    (try one.compressed(format)).ok()
+}
+
+priv fn atlas_edges(image: Image) -> AtlasRoom {
+    let whole = AtlasRoom { w: image.width, h: image.height }
+    let alpha: u64 = match image.format { .Rgba8 | .Rgba8Srgb => 1, .Rgba16 | .Rgba16Float => 2, .Rgba32Float => 4, _ => { return whole } }
+    let size = image.format.block_bytes()
+    let low = bitey.UVec2 { x: image.width, y: image.height }
+    let high = bitey.UVec2 {}
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let at = (y.to_u64() * image.width.to_u64() + x.to_u64() + 1) * size - alpha
+            let seen = false
+            for k in 0..alpha { if image.bytes[at + k] != 0 { seen = true } }
+            if !seen { continue }
+            low = bitey.UVec2 { x: std.num.min(low.x, x), y: std.num.min(low.y, y) }
+            high = bitey.UVec2 { x: std.num.max(high.x, x + 1), y: std.num.max(high.y, y + 1) }
+        }
+    }
+    if high.x == 0 { return AtlasRoom { w: 1, h: 1 } }
+    AtlasRoom { x: low.x, y: low.y, w: high.x - low.x, h: high.y - low.y }
+}
+
+pub fn Atlas.add(mut a: Atlas, name: str, image: Image) -> u32 fails { Atlas.Error } {
+    let sum = std.hash.xxh64(image.bytes, image.width.to_u64() << 32 | image.height.to_u64())
+    if a.names.lookup(name) is .Some(known) && known < a.sums.len() && a.sums[known] == sum { return known }
+    let .Some(fit) = atlas_fit(image, a.options.format) else { fail .Format { name: name.clone() } }
+    let room = if a.options.trim { atlas_edges(fit) } else { AtlasRoom { w: fit.width, h: fit.height } }
+    let (across, down) = a.options.format.block()
+    let pad = a.options.padding
+    let (w, h) = (atlas_round(room.w, across) + pad * 2, atlas_round(room.h, down) + pad * 2)
+    let found: Option<(AtlasRoom, bool)> = a.take(w, h)
+    while found is .None {
+        if !a.grow() { fail .Full { name: name.clone() } }
+        found = a.take(w, h)
+    }
+    let .Some((place, turned)) = found else { fail .Full { name: name.clone() } }
+    if a.options.format.is_compressed() {
+        atlas_blocks(mut a.image, fit, place, pad)
+    } else {
+        atlas_copy(mut a.image, fit, room, place, pad, turned)
+    }
+    let index = a.parts.len().to_u32()
+    a.parts.push(FramePart {
+        name: name.clone(), at: bitey.UVec2 { x: place.x + pad, y: place.y + pad }, size: bitey.UVec2 { x: room.w, y: room.h }, turned
+        inset: bitey.IVec2 { x: room.x.to_i32(), y: room.y.to_i32() }, full: bitey.UVec2 { x: fit.width, y: fit.height }
+    })
+    a.sums.push(sum)
+    a.names.insert(name.clone(), index)
+    index
+}
+
+pub fn Atlas.pack(mut a: Atlas, images: [(str, Image)]) -> Vec<u32> fails { Atlas.Error } {
+    let order: Vec<u64> = [k for k in 0..images.len()]
+    order.sort_by_key { k =>
+        std.u64.MAX - std.num.max(images[k].1.width, images[k].1.height).to_u64() * 65536 - std.num.min(
+            images[k].1.width,
+            images[k].1.height,
+        ).to_u64()
+    }
+    let out: Vec<u32> = [0u32 for _ in 0..images.len()]
+    for k in order { out[k] = a.add(images[k].0, images[k].1)? }
+    out
+}
+
+priv fn Atlas.take(mut a: Atlas, w: u32, h: u32) -> Option<(AtlasRoom, bool)> {
+    let best: Option<(AtlasRoom, bool)> = .None
+    let least = std.u64.MAX
+    for room in a.free {
+        for turned in [false, true] {
+            if turned && (!a.options.turn || w == h) { continue }
+            let (x, y) = if turned { (h, w) } else { (w, h) }
+            if room.w < x || room.h < y { continue }
+            let waste = std.num.min(room.w - x, room.h - y).to_u64() * 65536 + std.num.max(room.w - x, room.h - y).to_u64()
+            if waste >= least { continue }
+            least = waste
+            best = .Some((AtlasRoom { x: room.x, y: room.y, w: x, h: y }, turned))
+        }
+    }
+    let .Some((place, _)) = best else { return .None }
+    let left: Vec<AtlasRoom> = []
+    for r in a.free {
+        if place.x >= r.x + r.w || place.x + place.w <= r.x || place.y >= r.y + r.h || place.y + place.h <= r.y {
+            left.push(r)
+            continue
+        }
+        if place.x > r.x { left.push(AtlasRoom { w: place.x - r.x, ..r }) }
+        if place.x + place.w < r.x + r.w { left.push(AtlasRoom { x: place.x + place.w, w: r.x + r.w - place.x - place.w, ..r }) }
+        if place.y > r.y { left.push(AtlasRoom { h: place.y - r.y, ..r }) }
+        if place.y + place.h < r.y + r.h { left.push(AtlasRoom { y: place.y + place.h, h: r.y + r.h - place.y - place.h, ..r }) }
+    }
+    a.free = atlas_prune(left)
+    best
+}
+
+priv fn atlas_prune(rooms: [AtlasRoom]) -> Vec<AtlasRoom> {
+    let out: Vec<AtlasRoom> = []
+    for i in 0..rooms.len() {
+        let r = rooms[i]
+        let covered = for k in 0..rooms.len() {
+            if k == i || (rooms[k] == r && k > i) { continue }
+            let o = rooms[k]
+            if r.x >= o.x && r.y >= o.y && r.x + r.w <= o.x + o.w && r.y + r.h <= o.y + o.h { break true }
+        } else { false }
+        if !covered { out.push(r) }
+    }
+    out
+}
+
+priv fn Atlas.grow(mut a: Atlas) -> bool {
+    let old = bitey.UVec2 { x: a.image.width, y: a.image.height }
+    let next = old
+    if old.x <= old.y && old.x < a.options.most {
+        next.x = std.num.min(old.x * 2, a.options.most)
+    } else if old.y < a.options.most {
+        next.y = std.num.min(old.y * 2, a.options.most)
+    } else if old.x < a.options.most {
+        next.x = std.num.min(old.x * 2, a.options.most)
+    } else {
+        return false
+    }
+    let (across, down) = a.options.format.block()
+    next = bitey.UVec2 { x: next.x / across * across, y: next.y / down * down }
+    if next == old { return false }
+    let image = Image.new(next.x, next.y, a.options.format)
+    let row = a.options.format.row_bytes(old.x)
+    let wide = a.options.format.row_bytes(next.x)
+    for y in 0..(old.y / down).to_u64() { image.bytes.copy_from_slice(y * wide, a.image.bytes.view_of(), y * row, row) }
+    a.image = move image
+    for r in mut a.free {
+        if r.x + r.w == old.x { r.w = next.x - r.x }
+        if r.y + r.h == old.y { r.h = next.y - r.y }
+    }
+    if next.x > old.x { a.free.push(AtlasRoom { x: old.x, w: next.x - old.x, h: next.y }) }
+    if next.y > old.y { a.free.push(AtlasRoom { y: old.y, w: next.x, h: next.y - old.y }) }
+    let rooms = std.mem.take(mut a.free)
+    a.free = atlas_prune(rooms)
+    true
+}
+
+priv fn atlas_copy(mut to: Image, from: Image, room: AtlasRoom, place: AtlasRoom, pad: u32, turned: bool) {
+    let size = to.format.block_bytes()
+    for y in 0..place.h {
+        for x in 0..place.w {
+            let (u, v) = if turned { (y, place.w - 1 - x) } else { (x, y) }
+            let sx = room.x + std.num.min(std.num.max(u, pad) - pad, room.w - 1)
+            let sy = room.y + std.num.min(std.num.max(v, pad) - pad, room.h - 1)
+            let s = (sy.to_u64() * from.width.to_u64() + sx.to_u64()) * size
+            let d = ((place.y + y).to_u64() * to.width.to_u64() + (place.x + x).to_u64()) * size
+            for k in 0..size { to.bytes[d + k] = from.bytes[s + k] }
+        }
+    }
+}
+
+priv fn atlas_blocks(mut to: Image, from: Image, place: AtlasRoom, pad: u32) {
+    let size = to.format.block_bytes()
+    let (across, down) = to.format.block()
+    let wide = to.width / across
+    let have = bitey.UVec2 { x: (from.width + across - 1) / across, y: (from.height + down - 1) / down }
+    let edge = bitey.UVec2 { x: pad / across, y: pad / down }
+    for y in 0..place.h / down {
+        for x in 0..place.w / across {
+            let sx = std.num.min(std.num.max(x, edge.x) - edge.x, have.x - 1)
+            let sy = std.num.min(std.num.max(y, edge.y) - edge.y, have.y - 1)
+            let s = (sy.to_u64() * have.x.to_u64() + sx.to_u64()) * size
+            let d = ((place.y / down + y).to_u64() * wide.to_u64() + (place.x / across + x).to_u64()) * size
+            to.bytes.copy_from_slice(d, from.bytes.view_of(), s, size)
+        }
+    }
+}
+
+pub fn Atlas.find(a: Atlas, name: str) -> Option<u32> { a.names.lookup(name) }
+
+pub fn Atlas.len(a: Atlas) -> u32 { a.parts.len().to_u32() }
+
+pub fn Atlas.frames(a: Atlas, move image: bitey.Handle<Image>) -> Frames {
+    let out = Frames {
+        image: move image
+        size: bitey.UVec2 { x: a.image.width, y: a.image.height }
+        parts: a.parts.clone()
+        names: a.names.clone()
+    }
+    frame_clips(mut out)
+    out
+}
+
+pub fn Atlas.finish(move a: Atlas) -> Image { move a.image }

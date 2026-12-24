@@ -1,0 +1,499 @@
+namespace bitey.content
+
+priv struct BasisCodes { counts: [u32; 17] = [0; 17], symbols: Vec<u32> = [] }
+priv struct BasisBook {
+    ends: Vec<[u8; 4]> = []
+    picks: Vec<u32> = []
+    guesses: BasisCodes = BasisCodes {}
+    steps: BasisCodes = BasisCodes {}
+    choices: BasisCodes = BasisCodes {}
+    runs: BasisCodes = BasisCodes {}
+    history: u32 = 0
+}
+@derive(Copy) priv struct BasisCell { color: [u8; 4] = [0; 4], picks: u32 = 0, end: u32 = 0 }
+@derive(Copy) priv struct BasisPlan {
+    width: u32 = 0
+    height: u32 = 0
+    layers: u32 = 1
+    depth: u32 = 1
+    mips: u32 = 1
+    cube: bool = false
+    srgb: bool = true
+    alpha: bool = false
+    video: bool = false
+}
+@derive(Copy) priv struct BasisSpan { at: u64 = 0, len: u64 = 0 }
+
+priv const BASIS_ORDER: [u8; 21] = [17, 18, 19, 20, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15, 16]
+
+priv fn basis_take(bytes: [u8], mut b: u64, count: u32) -> u32 fails { ImageBroken } {
+    if b + count.to_u64() > bytes.len() * 8 { fail ImageBroken {} }
+    bitey.low_bits(bytes, mut b, count.to_u64()).to_u32()
+}
+
+priv fn basis_long(bytes: [u8], mut b: u64, chunk: u32) -> u32 fails { ImageBroken } {
+    let value: u32 = 0
+    let shift: u32 = 0
+    loop {
+        let part = basis_take(bytes, mut b, chunk + 1)?
+        if shift >= 28 { fail ImageBroken {} }
+        value = value | (part & (1u32 << chunk) - 1) << shift
+        if part >> chunk == 0 { return value }
+        shift += chunk
+    }
+}
+
+priv fn basis_codes(lengths: [u8]) -> BasisCodes fails { ImageBroken } {
+    let out = BasisCodes {}
+    for n in lengths { out.counts[n.to_u32()] += 1 }
+    out.counts[0] = 0
+    let room: u32 = 1
+    let used: u32 = 0
+    for size in 1..17u32 {
+        room = room * 2
+        if out.counts[size] > room { fail ImageBroken {} }
+        room -= out.counts[size]
+        used += out.counts[size]
+    }
+    if used == 0 { return out }
+    for size in 1..17u8 {
+        for k in 0..lengths.len() { if lengths[k] == size { out.symbols.push(k.to_u32()) } }
+    }
+    out
+}
+
+priv fn basis_symbol(bytes: [u8], mut b: u64, codes: BasisCodes) -> u32 fails { ImageBroken } {
+    let code: u32 = 0
+    let first: u32 = 0
+    let index: u32 = 0
+    for size in 1..17u32 {
+        code = code | basis_take(bytes, mut b, 1)?
+        let count = codes.counts[size]
+        if code < first + count { return codes.symbols[index + code - first] }
+        index += count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    fail ImageBroken {}
+}
+
+priv fn basis_read_codes(bytes: [u8], mut b: u64) -> BasisCodes fails { ImageBroken } {
+    let total = basis_take(bytes, mut b, 14)?
+    if total == 0 { return BasisCodes {} }
+    let listed = basis_take(bytes, mut b, 5)?
+    if listed == 0 || listed > 21 { fail ImageBroken {} }
+    let small: Vec<u8> = Vec.filled(21, 0)
+    for k in 0..listed { small[BASIS_ORDER[k].to_u64()] = basis_take(bytes, mut b, 3)?.to_u8() }
+    let inner = basis_codes(small)?
+    let lengths: Vec<u8> = Vec.with_capacity(total.to_u64())
+    while lengths.len() < total.to_u64() {
+        let symbol = basis_symbol(bytes, mut b, inner)?
+        if symbol <= 16 {
+            lengths.push(symbol.to_u8())
+            continue
+        }
+        let last: u8 = if lengths.is_empty() { 0 } else { lengths[lengths.len() - 1] }
+        if symbol >= 19 && last == 0 { fail ImageBroken {} }
+        let (count, value) = match symbol {
+            17 => (basis_take(bytes, mut b, 3)? + 3, 0u8)
+            18 => (basis_take(bytes, mut b, 7)? + 11, 0u8)
+            19 => (basis_take(bytes, mut b, 2)? + 3, last)
+            _ => (basis_take(bytes, mut b, 7)? + 7, last)
+        }
+        if lengths.len() + count.to_u64() > total.to_u64() { fail ImageBroken {} }
+        for _ in 0..count { lengths.push(value) }
+    }
+    basis_codes(lengths)?
+}
+
+priv fn basis_book(ends: [u8], end_count: u32, picks: [u8], pick_count: u32, tables: [u8]) -> BasisBook fails { ImageBroken } {
+    let out = BasisBook {}
+    let b: u64 = 0
+    let dark = basis_read_codes(ends, mut b)?
+    let middle = basis_read_codes(ends, mut b)?
+    let bright = basis_read_codes(ends, mut b)?
+    let strength = basis_read_codes(ends, mut b)?
+    let gray = basis_take(ends, mut b, 1)? == 1
+    let last: [u32; 3] = [16, 16, 16]
+    let step: u32 = 0
+    for _ in 0..end_count {
+        step = (step + basis_symbol(ends, mut b, strength)?) & 7
+        for c in 0..(if gray { 1u32 } else { 3u32 }) {
+            let delta = if last[c] <= 9 {
+                basis_symbol(ends, mut b, dark)?
+            } else if last[c] <= 21 {
+                basis_symbol(ends, mut b, middle)?
+            } else {
+                basis_symbol(ends, mut b, bright)?
+            }
+            last[c] = (last[c] + delta) & 31
+        }
+        if gray { last = [last[0], last[0], last[0]] }
+        out.ends.push([last[0].to_u8(), last[1].to_u8(), last[2].to_u8(), step.to_u8()])
+    }
+    let p: u64 = 0
+    if basis_take(picks, mut p, 2)? != 0 { fail ImageBroken {} }
+    if basis_take(picks, mut p, 1)? == 1 {
+        for _ in 0..pick_count { out.picks.push(basis_take(picks, mut p, 32)?) }
+    } else {
+        let codes = basis_read_codes(picks, mut p)?
+        let word: u32 = 0
+        for k in 0..pick_count {
+            if k == 0 {
+                word = basis_take(picks, mut p, 32)?
+            } else {
+                for row in 0..4u32 { word = word ^ (basis_symbol(picks, mut p, codes)? & 255) << (row * 8) }
+            }
+            out.picks.push(word)
+        }
+    }
+    let t: u64 = 0
+    out.guesses = basis_read_codes(tables, mut t)?
+    out.steps = basis_read_codes(tables, mut t)?
+    out.choices = basis_read_codes(tables, mut t)?
+    out.runs = basis_read_codes(tables, mut t)?
+    out.history = basis_take(tables, mut t, 13)?
+    if out.ends.is_empty() || out.picks.is_empty() { fail ImageBroken {} }
+    out
+}
+
+priv fn basis_slice(
+    book: BasisBook,
+    bytes: [u8],
+    columns: u32,
+    rows: u32,
+    video: bool,
+    before: [BasisCell],
+) -> Vec<BasisCell> fails { ImageBroken } {
+    let out: Vec<BasisCell> = Vec.with_capacity(std.num.min<u64>(columns.to_u64() * rows.to_u64(), bytes.len() * 512))
+    let b: u64 = 0
+    let ends_count = book.ends.len().to_u32()
+    let picks_count = book.picks.len().to_u32()
+    let recent: Vec<u32> = Vec.filled(book.history.to_u64(), 0)
+    let rover = book.history / 2
+    let above: Vec<u32> = Vec.filled(columns.to_u64(), 0)
+    let here: Vec<u32> = Vec.filled(columns.to_u64(), 0)
+    let lower: Vec<u32> = Vec.filled((columns.to_u64() + 1) / 2, 0)
+    let last_end: u32 = 0
+    let last_guess: u32 = 0
+    let same_guess: u32 = 0
+    let same_pick: u32 = 0
+    for y in 0..rows {
+        let guess: u32 = 0
+        for x in 0..columns {
+            if x & 1 == 0 {
+                if y & 1 == 0 {
+                    if same_guess > 0 {
+                        same_guess -= 1
+                        guess = last_guess
+                    } else {
+                        guess = basis_symbol(bytes, mut b, book.guesses)?
+                        if guess == 256 {
+                            same_guess = basis_long(bytes, mut b, 4)? + 2
+                            guess = last_guess
+                        } else {
+                            last_guess = guess
+                        }
+                    }
+                    lower[x / 2] = guess >> 4
+                } else {
+                    guess = lower[x / 2]
+                }
+            }
+            let how = guess & 3
+            guess = guess >> 2
+            let end: u32 = 0
+            if how == 2 && video {
+                if before.is_empty() { fail ImageBroken {} }
+                let cell = before[out.len()]
+                here[x] = cell.end
+                last_end = cell.end
+                out.push(cell)
+                continue
+            }
+            if how == 0 {
+                if x == 0 { fail ImageBroken {} }
+                end = last_end
+            } else if how == 1 {
+                if y == 0 { fail ImageBroken {} }
+                end = above[x]
+            } else if how == 2 {
+                if y == 0 || x == 0 { fail ImageBroken {} }
+                end = above[x - 1]
+            } else {
+                end = last_end + basis_symbol(bytes, mut b, book.steps)?
+                if end >= ends_count { end -= ends_count }
+            }
+            if end >= ends_count { fail ImageBroken {} }
+            here[x] = end
+            last_end = end
+            let pick: u32 = 0
+            if same_pick > 0 {
+                same_pick -= 1
+                pick = picks_count
+            } else {
+                pick = basis_symbol(bytes, mut b, book.choices)?
+                if pick == picks_count + book.history {
+                    let run = basis_symbol(bytes, mut b, book.runs)?
+                    same_pick = (if run == 63 { basis_long(bytes, mut b, 7)? } else { run }) + 2
+                    pick = picks_count
+                }
+            }
+            if pick >= picks_count {
+                let place = pick - picks_count
+                if place >= book.history { fail ImageBroken {} }
+                pick = recent[place]
+                if place > 0 {
+                    recent[place] = recent[place / 2]
+                    recent[place / 2] = pick
+                }
+            } else if book.history > 0 {
+                recent[rover] = pick
+                rover += 1
+                if rover == book.history { rover = book.history / 2 }
+            }
+            if pick >= picks_count { fail ImageBroken {} }
+            out.push(BasisCell { color: book.ends[end], picks: book.picks[pick], end })
+        }
+        std.mem.swap(mut above, mut here)
+    }
+    out
+}
+
+priv fn basis_word(cell: BasisCell) -> u64 {
+    let word: u64 = 1u64 << 33 | cell.color[3].to_u64() << 37 | cell.color[3].to_u64() << 34
+    for c in 0..3u32 { word = word | cell.color[c].to_u64() << (59 - c * 8) }
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let pick: u64 = [3u64, 2, 0, 1][cell.picks >> (y * 8 + x * 2) & 3]
+            let bit = x * 4 + y
+            word = word | (pick >> 1) << (16 + bit) | (pick & 1) << bit
+        }
+    }
+    word
+}
+
+priv fn basis_texels(cell: BasisCell, mut out: [u8]) {
+    let steps = ETC_STEPS[cell.color[3].to_u64()]
+    let four: [i32; 4] = [-steps[1], -steps[0], steps[0], steps[1]]
+    let base: [i32; 3] = [etc_five(cell.color[0].to_u32()), etc_five(cell.color[1].to_u32()), etc_five(cell.color[2].to_u32())]
+    for i in 0..16u32 {
+        let step = four[cell.picks >> (i * 2) & 3]
+        for c in 0..3u32 { out[i * 4 + c] = block_byte(base[c] + step) }
+        out[i * 4 + 3] = 255
+    }
+}
+
+priv fn basis_target(p: BasisPlan, reads: ImageReads, fine: bool) -> ImageFormat {
+    let whole = p.width % 4 == 0 && p.height % 4 == 0
+    let found: ImageFormat = if !whole {
+        .Rgba8
+    } else if reads.astc && (fine || !reads.etc2) && (p.depth == 1 || reads.astc_volume) {
+        .Astc(.T4x4)
+    } else if reads.etc2 && p.depth == 1 {
+        if p.alpha { .Etc2Alpha } else { .Etc2 }
+    } else if reads.bc && (p.depth == 1 || reads.bc_volume) {
+        if fine { .Bc7 } else if p.alpha { .Bc3 } else { .Bc1 }
+    } else {
+        .Rgba8
+    }
+    if p.srgb { found.to_srgb() } else { found }
+}
+
+priv fn basis_image(p: BasisPlan, format: ImageFormat) -> Image {
+    Image {
+        width: p.width
+        height: p.height
+        layers: p.layers
+        depth: p.depth
+        mips: p.mips
+        format
+        cube: p.cube
+        bytes: std.Vec.zeroed_u8(image_total_bytes(format, p.width, p.height, p.layers, p.mips, p.depth))
+    }
+}
+
+priv fn basis_place(mut i: Image, mip: u32, slice: u64, column: u32, row: u32, texels: [u8]) {
+    let ImageLevel { at: from, size, width, height } = i.level(mip)
+    for y in 0..std.num.min<u32>(4, height - row * 4) {
+        let count = std.num.min<u32>(4, width - column * 4).to_u64() * 4
+        let at = from + slice * size + ((row * 4 + y).to_u64() * width.to_u64() + column.to_u64() * 4) * 4
+        i.bytes.copy_from_slice(at, texels, (y * 16).to_u64(), count)
+    }
+}
+
+priv fn basis_small(
+    book: BasisBook,
+    p: BasisPlan,
+    reads: ImageReads,
+    bytes: [u8],
+    colors: [BasisSpan],
+    alphas: [BasisSpan],
+) -> Image fails { ImageBroken } {
+    let format = basis_target(p, reads, false)
+    let out = basis_image(p, format)
+    let flat: Vec<u16> = if format.is_bc() { bc1_flat_table() } else { [] }
+    let tables = if format.is_astc() { astc_tables() } else { AstcTables { trits: [], quints: [], near: [], grids: [] } }
+    let size = format.block_bytes()
+    let at: u64 = 0
+    let texels: [u8; 64] = [0; 64]
+    let clear: [u8; 64] = [0; 64]
+    for mip in 0..p.mips {
+        let ImageLevel { at: from, size: slice_size, width, height } = out.level(mip)
+        let columns = (width + 3) / 4
+        let rows = (height + 3) / 4
+        let cells: Vec<BasisCell> = []
+        let holes: Vec<BasisCell> = []
+        for slice in 0..image_slices(p.layers, p.depth, mip) {
+            let c = colors[at]
+            let shown = basis_slice(book, bytes[c.at..c.at + c.len], columns, rows, p.video, cells)?
+            cells = move shown
+            if p.alpha && alphas[at].len > 0 {
+                let clearer = basis_slice(book, bytes[alphas[at].at..alphas[at].at + alphas[at].len], columns, rows, p.video, holes)?
+                holes = move clearer
+            } else {
+                holes.clear()
+            }
+            at += 1
+            for row in 0..rows {
+                for column in 0..columns {
+                    let k = row.to_u64() * columns.to_u64() + column.to_u64()
+                    basis_texels(cells[k], mut texels)
+                    if k < holes.len() {
+                        basis_texels(holes[k], mut clear)
+                        for i in 0..16u32 { texels[i * 4 + 3] = clear[i * 4 + 1] }
+                    }
+                    if !format.is_compressed() {
+                        basis_place(mut out, mip, slice, column, row, texels)
+                        continue
+                    }
+                    let place = from + slice * slice_size + k * size
+                    match format {
+                        .Etc2 | .Etc2Srgb => etc_store(mut out.bytes.slice_mut(place, place + 8), basis_word(cells[k]))
+                        .Etc2Alpha | .Etc2AlphaSrgb => {
+                            eac_encode(texels, 3, false, mut out.bytes.slice_mut(place, place + 8))
+                            etc_store(mut out.bytes.slice_mut(place + 8, place + 16), basis_word(cells[k]))
+                        }
+                        .Bc1 | .Bc1Srgb => bc1_encode(texels, flat, mut out.bytes.slice_mut(place, place + 8))
+                        .Bc3 | .Bc3Srgb => {
+                            bc4_encode(texels, 3, mut out.bytes.slice_mut(place, place + 8))
+                            bc1_encode(texels, flat, mut out.bytes.slice_mut(place + 8, place + 16))
+                        }
+                        _ => astc_store(uastc_encode(texels, tables, p.srgb), tables, mut out.bytes.slice_mut(place, place + 16))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn basis_fine(p: BasisPlan, reads: ImageReads, bytes: [u8], spans: [BasisSpan]) -> Image fails { ImageBroken } {
+    let format = basis_target(p, reads, true)
+    let out = basis_image(p, format)
+    let tables = astc_tables()
+    let size = format.block_bytes()
+    let texels: [u8; 64] = [0; 64]
+    let at: u64 = 0
+    for mip in 0..p.mips {
+        let ImageLevel { at: from, size: slice_size, width, height } = out.level(mip)
+        let columns = (width + 3) / 4
+        let rows = (height + 3) / 4
+        for slice in 0..image_slices(p.layers, p.depth, mip) {
+            let span = spans[at]
+            at += 1
+            if span.len < columns.to_u64() * rows.to_u64() * 16 { fail ImageBroken {} }
+            for row in 0..rows {
+                for column in 0..columns {
+                    let k = row.to_u64() * columns.to_u64() + column.to_u64()
+                    let .Some(u) = uastc_read(bytes[span.at + k * 16..span.at + k * 16 + 16]) else { fail ImageBroken {} }
+                    let place = from + slice * slice_size + k * size
+                    if format.is_astc() {
+                        astc_store(u, tables, mut out.bytes.slice_mut(place, place + 16))
+                        continue
+                    }
+                    uastc_texels(u, p.srgb, mut texels)
+                    match format {
+                        .Bc7 | .Bc7Srgb => bc7_encode(
+                            texels,
+                            UASTC_MODES[u.mode].subsets > 1 || UASTC_MODES[u.mode].planes > 1,
+                            mut out.bytes.slice_mut(place, place + 16),
+                        )
+                        .Etc2 | .Etc2Srgb => etc2_encode(texels, false, mut out.bytes.slice_mut(place, place + 8))
+                        .Etc2Alpha | .Etc2AlphaSrgb => {
+                            eac_encode(texels, 3, false, mut out.bytes.slice_mut(place, place + 8))
+                            etc2_encode(texels, false, mut out.bytes.slice_mut(place + 8, place + 16))
+                        }
+                        _ => basis_place(mut out, mip, slice, column, row, texels)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn image_is_basis(bytes: [u8]) -> bool {
+    bytes.len() >= 77 && bytes[0] == 's' && bytes[1] == 'B' && std.bytes.load_u16_le(bytes, 4) == 77
+}
+
+priv fn basis_three(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() | bytes[at + 1].to_u64() << 8 | bytes[at + 2].to_u64() << 16 }
+
+priv fn image_decode_basis(bytes: [u8], path: str, linear: bool, reads: ImageReads) -> Image fails { Image.Error } {
+    try { basis_file(bytes, path, linear, reads)? } catch {
+        ImageBroken { .. } => fail image_malformed(path, "the basis file is damaged")
+        _ => ?
+    }
+}
+
+priv fn basis_file(bytes: [u8], path: str, linear: bool, reads: ImageReads) -> Image fails { Image.Error, ImageBroken } {
+    let slices = basis_three(bytes, 14)
+    let images = basis_three(bytes, 17)
+    let fine = bytes[20] == 1
+    if bytes[20] > 1 { fail image_unsupported(path, "the basis texture format ${bytes[20]} isn't supported") }
+    let flags = std.bytes.load_u16_le(bytes, 21)
+    let kind = bytes[23]
+    let list = std.bytes.load_u32_le(bytes, 65).to_u64()
+    let table = file_part(bytes, list, slices * 23)?
+    if slices == 0 || images == 0 || images > IMAGE_MAX_LAYERS.to_u64() { fail ImageBroken {} }
+    let plan = BasisPlan {
+        width: std.bytes.load_u16_le(table, 5).to_u32()
+        height: std.bytes.load_u16_le(table, 7).to_u32()
+        srgb: !linear
+        alpha: flags & 4 != 0
+        video: kind == 3
+    }
+    if plan.width == 0 || plan.height == 0 { fail ImageBroken {} }
+    let most: u64 = 0
+    for k in 0..slices { most = std.num.max<u64>(most, table[k * 23 + 3].to_u64()) }
+    plan.mips = std.num.min<u32>(most.to_u32() + 1, image_mip_count(plan.width, plan.height))
+    if kind == 4 { plan.depth = images.to_u32() } else { plan.layers = images.to_u32() }
+    plan.cube = kind == 2 && images % 6 == 0 && plan.width == plan.height
+    if plan.depth > 1 { plan.mips = 1 }
+    image_check_size(path, .Rgba8, plan.width, plan.height, plan.layers, plan.mips, plan.depth)?
+    let count = plan.mips.to_u64() * images
+    let colors: Vec<BasisSpan> = Vec.filled(count, BasisSpan {})
+    let alphas: Vec<BasisSpan> = Vec.filled(count, BasisSpan {})
+    for k in 0..slices {
+        let at = k * 23
+        let image = basis_three(table, at)
+        let mip = table[at + 3].to_u64()
+        if image >= images || mip >= plan.mips.to_u64() { continue }
+        let span = BasisSpan { at: std.bytes.load_u32_le(table, at + 13).to_u64(), len: std.bytes.load_u32_le(table, at + 17).to_u64() }
+        let _ = file_part(bytes, span.at, span.len)?
+        let wide = image_mip_side(plan.width, mip.to_u32())
+        let high = image_mip_side(plan.height, mip.to_u32())
+        if std.bytes.load_u16_le(table, at + 9).to_u32() != (wide + 3) / 4
+            || std.bytes.load_u16_le(table, at + 11).to_u32() != (high + 3) / 4 {
+            fail image_unsupported(path, "the images of the basis file differ in size")
+        }
+        if table[at + 4] & 1 != 0 && !fine { alphas[mip * images + image] = span } else { colors[mip * images + image] = span }
+    }
+    for c in colors { if c.len == 0 { fail ImageBroken {} } }
+    if fine { return basis_fine(plan, reads, bytes, colors)? }
+    let ends = file_part(bytes, std.bytes.load_u32_le(bytes, 41).to_u64(), basis_three(bytes, 45))?
+    let picks = file_part(bytes, std.bytes.load_u32_le(bytes, 50).to_u64(), basis_three(bytes, 54))?
+    let tables = file_part(bytes, std.bytes.load_u32_le(bytes, 57).to_u64(), std.bytes.load_u32_le(bytes, 61).to_u64())?
+    let book = basis_book(ends, std.bytes.load_u16_le(bytes, 39).to_u32(), picks, std.bytes.load_u16_le(bytes, 48).to_u32(), tables)?
+    basis_small(book, plan, reads, bytes, colors, alphas)?
+}

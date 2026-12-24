@@ -1,0 +1,602 @@
+namespace bitey.host
+
+fn Rig.create_buffer(mut r: Rig, desc: bitey.gpu.BufferDesc) -> bitey.gpu.BufferId needs { webgpu.Live } {
+    if !r.open { return bitey.gpu.BufferId {} }
+    let s = bitey.host.c.Scratch.new(512)
+    defer bitey.host.c.Scratch.drop(move s)
+    let size = std.num.max((desc.size + 3) / 4 * 4, 4)
+    let made = webgpu.Api.device_create_buffer(
+        r.device,
+        webgpu.BufferDescriptor {
+            label: gpu_label(desc.label, mut s)
+            usage: gpu_buffer_usage(bitey.gpu.BufferUsage { rays: desc.usage.rays && r.limits.rays, ..desc.usage })
+            size
+        },
+    )
+    let .Some(raw) = made else {
+        r.note("buffer ${desc.label} could not be created")
+        return bitey.gpu.BufferId {}
+    }
+    r.buffers.add(GpuBuffer { raw, size })
+}
+
+fn Rig.create_texture(mut r: Rig, desc: bitey.gpu.TextureDesc) -> bitey.gpu.TextureId needs { webgpu.Live } {
+    if !r.open { return bitey.gpu.TextureId {} }
+    if desc.width == 0 || desc.height == 0 {
+        r.note("texture ${desc.label} has no pixels")
+        return bitey.gpu.TextureId {}
+    }
+    if desc.format == .R64Uint && !r.limits.texture_atomics64 {
+        r.note("texture ${desc.label} holds 64-bit numbers, which this device can't do")
+        return bitey.gpu.TextureId {}
+    }
+    let s = bitey.host.c.Scratch.new(512)
+    defer bitey.host.c.Scratch.drop(move s)
+    let layers = match desc.shape { .Cube | .CubeArray => std.num.max(desc.layers, 6), _ => std.num.max(desc.layers, 1) }
+    let mips = std.num.max(desc.mips, 1)
+    let made = webgpu.Api.device_create_texture(r.device, webgpu.TextureDescriptor {
+        label: gpu_label(desc.label, mut s)
+        usage: gpu_texture_usage(bitey.gpu.TextureUsage { atomic: desc.usage.atomic && r.limits.texture_atomics, ..desc.usage })
+        dimension: if desc.shape == .D3 { webgpu.TextureDimension._3D } else { webgpu.TextureDimension._2D }
+        size: webgpu.Extent3D { width: desc.width, height: desc.height, depth_or_array_layers: layers }
+        format: gpu_format(desc.format)
+        mip_level_count: mips
+        sample_count: std.num.max(desc.samples, 1)
+    })
+    let .Some(raw) = made else {
+        r.note("texture ${desc.label} could not be created")
+        return bitey.gpu.TextureId {}
+    }
+    r.textures.add(
+        GpuTexture {
+            raw
+            width: desc.width
+            height: desc.height
+            layers
+            mips
+            format: desc.format
+            shape: desc.shape
+            samples: std.num.max(desc.samples, 1)
+        },
+    )
+}
+
+priv fn gpu_wrap(wrap: bitey.gpu.Wrap, borders: bool) -> webgpu.AddressMode {
+    match wrap {
+        .Repeat => webgpu.AddressMode.Repeat
+        .Mirror => webgpu.AddressMode.MirrorRepeat
+        .Clamp => webgpu.AddressMode.ClampToEdge
+        .Border => if borders { webgpu.AddressMode.ClampToBorder } else { webgpu.AddressMode.ClampToEdge }
+    }
+}
+
+priv fn gpu_stages(stages: bitey.gpu.Stages, mesh: bool) -> webgpu.ShaderStage {
+    let bits: u64 = 0
+    if stages.vertex { bits |= webgpu.ShaderStage.Vertex.bits | (if mesh { MESH_STAGES } else { 0 }) }
+    if stages.fragment { bits |= webgpu.ShaderStage.Fragment.bits }
+    if stages.compute { bits |= webgpu.ShaderStage.Compute.bits }
+    webgpu.ShaderStage { bits }
+}
+
+fn Rig.create_sampler(mut r: Rig, desc: bitey.gpu.SamplerDesc) -> bitey.gpu.SamplerId needs { webgpu.Live } {
+    if !r.open { return bitey.gpu.SamplerId {} }
+    if r.sampler_ids.lookup(desc) is .Some(id) { return id }
+    let filter = if desc.filter == .Linear { webgpu.FilterMode.Linear } else { webgpu.FilterMode.Nearest }
+    let near = desc.near ?? desc.filter
+    let wrap = gpu_wrap(desc.wrap, r.borders)
+    let smooth = desc.filter == .Linear && near == .Linear && desc.mips == .Linear
+    let full = webgpu.SamplerDescriptor {
+        address_mode_u: wrap
+        address_mode_v: gpu_wrap(desc.wrap_y ?? desc.wrap, r.borders)
+        address_mode_w: wrap
+        mag_filter: if near == .Linear { webgpu.FilterMode.Linear } else { webgpu.FilterMode.Nearest }
+        min_filter: filter
+        mipmap_filter: if desc.mips == .Linear { webgpu.MipmapFilterMode.Linear } else { webgpu.MipmapFilterMode.Nearest }
+        lod_min_clamp: desc.first_mip.to_f32()
+        lod_max_clamp: std.num.max(desc.last_mip, desc.first_mip).to_f32()
+        compare: match desc.compare { .Some(c) => gpu_compare(c), .None => webgpu.CompareFunction.Undefined }
+        max_anisotropy: if smooth { std.num.clamp(desc.anisotropy, 1, 16) } else { 1 }
+    }
+    let s = bitey.host.c.Scratch.new(256)
+    defer bitey.host.c.Scratch.drop(move s)
+    if r.borders && (desc.wrap == .Border || desc.wrap_y == .Some(.Border)) {
+        let color = match desc.border {
+            .Clear => webgpu.SamplerBorderColor.TransparentBlack
+            .Black => webgpu.SamplerBorderColor.OpaqueBlack
+            .White => webgpu.SamplerBorderColor.OpaqueWhite
+        }
+        full.next_in_chain = webgpu.SamplerDescriptorExtras {
+            chain: webgpu.ChainedStruct { s_type: webgpu.SType.SamplerDescriptorExtras }
+            sampler_border_color: color
+        }.put(mut s).chain()
+    }
+    let made = webgpu.Api.device_create_sampler(r.device, .Some(full))
+    let .Some(raw) = made else {
+        r.note("a sampler could not be created")
+        return bitey.gpu.SamplerId {}
+    }
+    let id = r.samplers.add(raw)
+    r.sampler_ids.insert(desc, id)
+    id
+}
+
+priv fn gpu_layout_entry(
+    slot: bitey.gpu.Slot,
+    binding: u32,
+    mesh: bool,
+    mut s: bitey.host.c.Scratch,
+) -> webgpu.BindGroupLayoutEntry needs { webgpu.Live } {
+    let every = webgpu.ShaderStage {
+        bits: webgpu.ShaderStage.Vertex.bits | webgpu.ShaderStage.Fragment.bits | webgpu.ShaderStage.Compute.bits | (
+            if mesh { MESH_STAGES } else { 0 }
+        )
+    }
+    let writers = webgpu.ShaderStage { bits: webgpu.ShaderStage.Fragment.bits | webgpu.ShaderStage.Compute.bits }
+    let blank = webgpu.BindGroupLayoutEntry {
+        binding
+        visibility: every
+        buffer: webgpu.BufferBindingLayout { type_: webgpu.BufferBindingType.BindingNotUsed }
+        sampler: webgpu.SamplerBindingLayout { type_: webgpu.SamplerBindingType.BindingNotUsed }
+        texture: webgpu.TextureBindingLayout { sample_type: webgpu.TextureSampleType.BindingNotUsed }
+        storage_texture: webgpu.StorageTextureBindingLayout { access: webgpu.StorageTextureAccess.BindingNotUsed }
+    }
+    match slot {
+        .Uniform => webgpu.BindGroupLayoutEntry { buffer: webgpu.BufferBindingLayout { type_: webgpu.BufferBindingType.Uniform }, ..blank }
+        .UniformAt => webgpu.BindGroupLayoutEntry {
+            buffer: webgpu.BufferBindingLayout { type_: webgpu.BufferBindingType.Uniform, has_dynamic_offset: 1 }
+            ..blank
+        }
+        .Read { stages } => webgpu.BindGroupLayoutEntry {
+            visibility: gpu_stages(stages, mesh)
+            buffer: webgpu.BufferBindingLayout { type_: webgpu.BufferBindingType.ReadOnlyStorage }
+            ..blank
+        }
+        .Samplers { count } => webgpu.BindGroupLayoutEntry {
+            next_in_chain: webgpu.BindGroupLayoutEntryExtras {
+                chain: webgpu.ChainedStruct { s_type: webgpu.SType.BindGroupLayoutEntryExtras }
+                count
+            }.put(mut s).chain()
+            visibility: every
+            sampler: webgpu.SamplerBindingLayout { type_: webgpu.SamplerBindingType.Filtering }
+            ..blank
+        }
+        .Storage { writable } => webgpu.BindGroupLayoutEntry {
+            visibility: if writable { writers } else { every }
+            buffer: webgpu.BufferBindingLayout {
+                type_: if writable { webgpu.BufferBindingType.Storage } else { webgpu.BufferBindingType.ReadOnlyStorage }
+            }
+            ..blank
+        }
+        .Texture { shape, depth, filterable } => webgpu.BindGroupLayoutEntry {
+            texture: webgpu.TextureBindingLayout {
+                sample_type: if depth { webgpu.TextureSampleType.Depth } else if filterable { webgpu.TextureSampleType.Float } else {
+                    webgpu.TextureSampleType.UnfilterableFloat
+                }
+                view_dimension: gpu_dimension(shape)
+            }
+            ..blank
+        }
+        .Numbers { shape } => webgpu.BindGroupLayoutEntry {
+            texture: webgpu.TextureBindingLayout { sample_type: webgpu.TextureSampleType.Uint, view_dimension: gpu_dimension(shape) }
+            ..blank
+        }
+        .Textures { count } => webgpu.BindGroupLayoutEntry {
+            next_in_chain: webgpu.BindGroupLayoutEntryExtras {
+                chain: webgpu.ChainedStruct { s_type: webgpu.SType.BindGroupLayoutEntryExtras }
+                count
+            }.put(mut s).chain()
+            visibility: every
+            texture: webgpu.TextureBindingLayout {
+                sample_type: webgpu.TextureSampleType.Float
+                view_dimension: webgpu.TextureViewDimension._2D
+            }
+            ..blank
+        }
+        .Samples { depth } => webgpu.BindGroupLayoutEntry {
+            texture: webgpu.TextureBindingLayout {
+                sample_type: if depth { webgpu.TextureSampleType.Depth } else { webgpu.TextureSampleType.UnfilterableFloat }
+                view_dimension: webgpu.TextureViewDimension._2D
+                multisampled: 1
+            }
+            ..blank
+        }
+        .ReadWrite { format, shape } => webgpu.BindGroupLayoutEntry {
+            visibility: writers
+            storage_texture: webgpu.StorageTextureBindingLayout {
+                access: webgpu.StorageTextureAccess.ReadWrite
+                format: gpu_format(format)
+                view_dimension: gpu_dimension(shape)
+            }
+            ..blank
+        }
+        .Atomic { .. } | .Scene | .SceneVertices => blank
+        .Writable { format, shape } => webgpu.BindGroupLayoutEntry {
+            visibility: writers
+            storage_texture: webgpu.StorageTextureBindingLayout {
+                access: webgpu.StorageTextureAccess.WriteOnly
+                format: gpu_format(format)
+                view_dimension: gpu_dimension(shape)
+            }
+            ..blank
+        }
+        .Sampler { compare } => webgpu.BindGroupLayoutEntry {
+            sampler: webgpu.SamplerBindingLayout {
+                type_: if compare { webgpu.SamplerBindingType.Comparison } else { webgpu.SamplerBindingType.Filtering }
+            }
+            ..blank
+        }
+    }
+}
+
+priv fn gpu_extra_slot(slot: bitey.gpu.Slot, binding: u32, mesh: bool) -> Option<webgpu.BiteySlot> {
+    let writers = webgpu.ShaderStage.Fragment.bits | webgpu.ShaderStage.Compute.bits
+    let every = webgpu.ShaderStage { bits: writers | webgpu.ShaderStage.Vertex.bits | (if mesh { MESH_STAGES } else { 0 }) }
+    match slot {
+        .Scene => .Some(webgpu.BiteySlot { binding, kind: webgpu.BiteySlotKind.Scene, visibility: every })
+        .SceneVertices => .Some(webgpu.BiteySlot { binding, kind: webgpu.BiteySlotKind.SceneWithVertices, visibility: every })
+        .Atomic { format } => .Some(
+            webgpu.BiteySlot {
+                binding
+                kind: webgpu.BiteySlotKind.AtomicTexture
+                visibility: webgpu.ShaderStage { bits: writers }
+                format: gpu_format(format)
+            },
+        )
+        _ => .None
+    }
+}
+
+fn Rig.missing(r: Rig, slots: Vec<bitey.gpu.Slot>) -> Option<str> {
+    for slot in slots {
+        match slot {
+            .Scene => if !r.limits.rays { return .Some("a scene for rays") }
+            .SceneVertices => if !r.limits.ray_vertices { return .Some("a scene that returns the vertices of a hit") }
+            .Atomic { format } => {
+                let able = if format == .R64Uint { r.limits.texture_atomics64 } else { r.limits.texture_atomics }
+                if !able { return .Some("an atomic texture") }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+fn Rig.layout(mut r: Rig, slots: Vec<bitey.gpu.Slot>) -> Option<webgpu.BindGroupLayout> needs { webgpu.Live } {
+    if r.layouts.lookup(slots) is .Some(found) { return .Some(found) }
+    let s = bitey.host.c.Scratch.new(1024 + slots.len() * 256)
+    defer bitey.host.c.Scratch.drop(move s)
+    let entries: Vec<webgpu.BindGroupLayoutEntry> = Vec.with_capacity(slots.len())
+    if r.missing(slots) is .Some(what) {
+        r.note("a layout holds $what, which this device can't do")
+        return .None
+    }
+    let more: Vec<webgpu.BiteySlot> = []
+    for i in 0..slots.len() {
+        let binding = i.to_u32()
+        match gpu_extra_slot(slots[i], binding, r.limits.mesh_shaders) {
+            .Some(slot) => more.push(slot)
+            .None => entries.push(gpu_layout_entry(slots[i], binding, r.limits.mesh_shaders, mut s))
+        }
+    }
+    let before = r.errors.head().count
+    let desc = webgpu.BindGroupLayoutDescriptor { entry_count: entries.len(), entries: webgpu.BindGroupLayoutEntry.put_all(entries, mut s) }
+    let made = if more.is_empty() {
+        webgpu.Api.device_create_bind_group_layout(r.device, desc)
+    } else {
+        webgpu.Extension.device_create_bind_group_layout(r.device, desc, std.ffi.CSize.from_u64(more.len()), more)
+    }
+    let .Some(raw) = made else { return .None }
+    if r.errors.head().count != before { return .Some(raw) }
+    r.layouts.insert(slots.clone(), raw)
+    .Some(raw)
+}
+
+fn Rig.view(mut r: Rig, index: u32, key: GpuViewKey) -> Option<webgpu.TextureView> needs { webgpu.Live } {
+    for v in r.textures.rows[index].views { if v.key == key { return .Some(v.raw) } }
+    let made = webgpu.Api.texture_create_view(r.textures.rows[index].raw, .Some(webgpu.TextureViewDescriptor {
+        dimension: gpu_dimension(key.shape)
+        base_mip_level: key.mip
+        mip_level_count: key.mips
+        base_array_layer: key.layer
+        array_layer_count: key.layers
+        aspect: if key.depth_only { webgpu.TextureAspect.DepthOnly } else { webgpu.TextureAspect.All }
+    }))
+    let .Some(raw) = made else { return .None }
+    r.textures.rows[index].views.push(GpuView { key, raw })
+    .Some(raw)
+}
+
+fn Rig.whole_view(
+    mut r: Rig,
+    id: bitey.gpu.TextureId,
+    shape: bitey.gpu.Shape,
+    mip: Option<u32>,
+    layer: Option<u32>,
+) -> Option<webgpu.TextureView> needs { webgpu.Live } {
+    if !r.textures.has(id) { return .None }
+    let mips = r.textures.rows[id.index].mips
+    let layers = r.textures.rows[id.index].layers
+    let first = layer ?? 0
+    let count: u32 = match shape {
+        .D2 | .D3 => 1
+        .Cube => 6
+        .D2Array | .CubeArray => if layer.is_some() { if shape == .CubeArray { 6 } else { 1 } } else { layers }
+    }
+    let key = GpuViewKey {
+        shape
+        mip: mip ?? 0
+        mips: if mip.is_some() { 1 } else { mips }
+        layer: if shape == .D3 { 0 } else { first }
+        layers: count
+        depth_only: r.textures.rows[id.index].format.has_stencil()
+    }
+    r.view(id.index, key)
+}
+
+fn Rig.unfilterable(r: Rig, id: bitey.gpu.TextureId) -> bool {
+    if r.limits.float_filter || !r.textures.has(id) { return false }
+    match r.textures.rows[id.index].format { .R32Float | .Rgba32Float => true, _ => false }
+}
+
+fn Rig.stale_group(mut r: Rig, desc: bitey.gpu.GroupDesc, at: u64, what: str) -> bitey.gpu.GroupId {
+    r.note("group ${desc.label} binds a stale $what at $at")
+    bitey.gpu.GroupId {}
+}
+
+fn Rig.group_entry(
+    mut r: Rig,
+    desc: bitey.gpu.GroupDesc,
+    at: u64,
+    mut s: bitey.host.c.Scratch,
+) -> Option<webgpu.BindGroupEntry> needs { webgpu.Live } {
+    match desc.bindings[at] {
+        .Buffer { id, offset, size } => r.buffer_entry(desc, at, id, offset, size)
+        .Texture { id, mip, layer } => r.texture_entry(desc, at, id, mip, layer)
+        .Textures { ids } => r.textures_entry(desc, at, ids, mut s)
+        .Samplers { ids } => r.samplers_entry(desc, at, ids, mut s)
+        .Sampler { id } => {
+            if !r.samplers.has(id) {
+                let _ = r.stale_group(desc, at, "sampler")
+                return .None
+            }
+            .Some(webgpu.BindGroupEntry { sampler: r.samplers.rows[id.index] })
+        }
+        .Scene { .. } => .None
+    }
+}
+
+fn Rig.buffer_entry(
+    mut r: Rig,
+    desc: bitey.gpu.GroupDesc,
+    at: u64,
+    id: bitey.gpu.BufferId,
+    offset: u64,
+    size: u64,
+) -> Option<webgpu.BindGroupEntry> {
+    if !r.buffers.has(id) {
+        let _ = r.stale_group(desc, at, "buffer")
+        return .None
+    }
+    let whole = r.buffers.rows[id.index].size
+    let rest = if offset < whole { whole - offset } else { 0 }
+    if rest == 0 || size > rest {
+        r.note("group ${desc.label} binds $size bytes at $offset past a buffer of $whole at $at")
+        return .None
+    }
+    .Some(webgpu.BindGroupEntry { buffer: r.buffers.rows[id.index].raw, offset, size: if size == 0 { rest } else { size } })
+}
+
+fn Rig.texture_entry(
+    mut r: Rig
+    desc: bitey.gpu.GroupDesc
+    at: u64
+    id: bitey.gpu.TextureId
+    mip: Option<u32>
+    layer: Option<u32>
+) -> Option<webgpu.BindGroupEntry> needs { webgpu.Live } {
+    let slot = desc.slots[at]
+    let shape: bitey.gpu.Shape = match slot {
+        .Texture { shape, .. } => shape
+        .Writable { shape, .. } => shape
+        .ReadWrite { shape, .. } => shape
+        .Numbers { shape } => shape
+        _ => .D2
+    }
+    if slot is .Texture { filterable: true, depth: false, .. } && r.unfilterable(id) {
+        r.note("group ${desc.label} filters a 32-bit float texture at $at, which this device can't do")
+    }
+    let level: Option<u32> = if slot is (.Writable { .. } | .ReadWrite { .. } | .Atomic { .. }) { .Some(mip ?? 0) } else { mip }
+    let .Some(texture_view) = r.whole_view(id, shape, level, layer) else {
+        let _ = r.stale_group(desc, at, "texture")
+        return .None
+    }
+    .Some(webgpu.BindGroupEntry { texture_view })
+}
+
+fn Rig.textures_entry(
+    mut r: Rig
+    desc: bitey.gpu.GroupDesc
+    at: u64
+    ids: Vec<bitey.gpu.TextureId>
+    mut s: bitey.host.c.Scratch
+) -> Option<webgpu.BindGroupEntry> needs { webgpu.Live } {
+    let count: u64 = match desc.slots[at] { .Textures { count } => count.to_u64(), _ => 0 }
+    let white = r.white
+    let .Some(blank) = r.whole_view(white, .D2, .None, .None) else { return .None }
+    let views: Vec<webgpu.TextureView> = Vec.with_capacity(count)
+    for id in ids {
+        if views.len() >= count { break }
+        let coarse = r.unfilterable(id)
+        if coarse { r.note("group ${desc.label} filters a 32-bit float texture, which this device can't do; it shows white") }
+        views.push(if coarse { blank } else { r.whole_view(id, .D2, .None, .None) ?? blank })
+    }
+    if ids.len() > count { r.note("group ${desc.label} binds ${ids.len()} textures to $count places") }
+    while views.len() == 0 || (!r.partial && views.len() < count) { views.push(blank) }
+    let extras = webgpu.BindGroupEntryExtras {
+        chain: webgpu.ChainedStruct { s_type: webgpu.SType.BindGroupEntryExtras }
+        texture_views: webgpu.TextureView.put_all(views, mut s)
+        texture_view_count: views.len()
+    }.put(mut s)
+    .Some(webgpu.BindGroupEntry { next_in_chain: extras.chain() })
+}
+
+fn Rig.samplers_entry(
+    mut r: Rig
+    desc: bitey.gpu.GroupDesc
+    at: u64
+    ids: Vec<bitey.gpu.SamplerId>
+    mut s: bitey.host.c.Scratch
+) -> Option<webgpu.BindGroupEntry> needs { webgpu.Live } {
+    let all: Vec<webgpu.Sampler> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if !r.samplers.has(id) {
+            let _ = r.stale_group(desc, at, "sampler")
+            return .None
+        }
+        all.push(r.samplers.rows[id.index])
+    }
+    let extras = webgpu.BindGroupEntryExtras {
+        chain: webgpu.ChainedStruct { s_type: webgpu.SType.BindGroupEntryExtras }
+        samplers: webgpu.Sampler.put_all(all, mut s)
+        sampler_count: all.len()
+    }.put(mut s)
+    .Some(webgpu.BindGroupEntry { next_in_chain: extras.chain() })
+}
+
+fn Rig.create_group(mut r: Rig, desc: bitey.gpu.GroupDesc) -> bitey.gpu.GroupId needs { webgpu.Live } {
+    if !r.open { return bitey.gpu.GroupId {} }
+    if desc.slots.len() != desc.bindings.len() {
+        r.note("group ${desc.label} has ${desc.slots.len()} slots and ${desc.bindings.len()} bindings")
+        return bitey.gpu.GroupId {}
+    }
+    let .Some(layout) = r.layout(desc.slots) else {
+        r.note("group ${desc.label} has no layout")
+        return bitey.gpu.GroupId {}
+    }
+    let many: u64 = 0
+    for slot in desc.slots {
+        match slot {
+            .Textures { count } => { many += count.to_u64() }
+            .Samplers { count } => { many += count.to_u64() }
+            _ => {}
+        }
+    }
+    let s = bitey.host.c.Scratch.new(1024 + desc.slots.len() * 256 + many * 8)
+    defer bitey.host.c.Scratch.drop(move s)
+    let entries: Vec<webgpu.BindGroupEntry> = Vec.with_capacity(desc.slots.len())
+    let scenes: Vec<webgpu.BiteySceneEntry> = []
+    for i in 0..desc.slots.len() {
+        if desc.bindings[i] is .Scene { id } {
+            if !r.scenes.has(id) { return r.stale_group(desc, i, "scene") }
+            scenes.push(webgpu.BiteySceneEntry { binding: i.to_u32(), scene: r.scenes.rows[id.index] })
+            continue
+        }
+        let .Some(entry) = r.group_entry(desc, i, mut s) else { return bitey.gpu.GroupId {} }
+        entries.push(webgpu.BindGroupEntry { binding: i.to_u32(), ..entry })
+    }
+    let label = gpu_label(desc.label, mut s)
+    let whole = webgpu.BindGroupDescriptor {
+        label
+        layout
+        entry_count: entries.len()
+        entries: webgpu.BindGroupEntry.put_all(entries, mut s)
+    }
+    let made = if scenes.is_empty() {
+        webgpu.Api.device_create_bind_group(r.device, whole)
+    } else {
+        webgpu.Extension.device_create_bind_group(r.device, whole, std.ffi.CSize.from_u64(scenes.len()), scenes)
+    }
+    let .Some(raw) = made else {
+        r.note("group ${desc.label} could not be created")
+        return bitey.gpu.GroupId {}
+    }
+    r.groups.add(raw)
+}
+
+fn Rig.write_buffer(mut r: Rig, id: bitey.gpu.BufferId, offset: u64, words: [u32]) needs { webgpu.Live } {
+    if !r.open || words.len() == 0 { return }
+    if !r.buffers.has(id) {
+        r.note("a write to a stale buffer")
+        return
+    }
+    let size = r.buffers.rows[id.index].size
+    if offset % 4 != 0 || offset > size || words.len() * 4 > size - offset {
+        r.note("a write of ${words.len() * 4} bytes at $offset into a buffer of $size")
+        return
+    }
+    webgpu.write_u32(r.queue, r.buffers.rows[id.index].raw, offset, words)
+}
+
+fn Rig.write_texture(mut r: Rig, id: bitey.gpu.TextureId, at: bitey.gpu.TextureRegion, bytes: [u8]) needs { webgpu.Live } {
+    if !r.open || at.width == 0 || at.height == 0 { return }
+    if !r.textures.has(id) {
+        r.note("a write to a stale texture")
+        return
+    }
+    let format = r.textures.rows[id.index].format
+    let (across, down) = format.block()
+    let rows = (at.height + down - 1) / down
+    let columns = (at.width + across - 1) / across
+    let row_bytes = columns * format.bytes_per_block()
+    let want = row_bytes.to_u64() * rows.to_u64()
+    if bytes.len() < want {
+        r.note("a texture write of ${at.width} by ${at.height} needs $want bytes and got ${bytes.len()}")
+        return
+    }
+    webgpu.Api.queue_write_texture(
+        r.queue
+        webgpu.TexelCopyTextureInfo {
+            texture: r.textures.rows[id.index].raw
+            mip_level: at.mip
+            origin: webgpu.Origin3D { x: at.x, y: at.y, z: at.layer }
+            aspect: webgpu.TextureAspect.All
+        }
+        bytes[0..want]
+        webgpu.TexelCopyBufferLayout { offset: 0, bytes_per_row: row_bytes, rows_per_image: rows }
+        webgpu.Extent3D { width: columns * across, height: rows * down, depth_or_array_layers: 1 }
+    )
+}
+
+fn Rig.release_buffer(mut r: Rig, id: bitey.gpu.BufferId) needs { webgpu.Live } {
+    if !r.buffers.has(id) { return }
+    webgpu.Api.buffer_release(r.buffers.rows[id.index].raw)
+    r.buffers.remove(id)
+}
+
+priv fn gpu_release_texture(texture: GpuTexture) needs { webgpu.Live } {
+    for v in texture.views { webgpu.Api.texture_view_release(v.raw) }
+    if !texture.raw.is_null() { webgpu.Api.texture_release(texture.raw) }
+}
+
+fn Rig.drop_views(mut r: Rig, index: u32) needs { webgpu.Live } {
+    for v in r.textures.rows[index].views { webgpu.Api.texture_view_release(v.raw) }
+    r.textures.rows[index].views.clear()
+}
+
+fn Rig.release_texture(mut r: Rig, id: bitey.gpu.TextureId) needs { webgpu.Live } {
+    if !r.textures.has(id) || id == r.white || id == r.screen.id || r.is_side_texture(id) { return }
+    gpu_release_texture(r.textures.rows[id.index])
+    r.textures.rows[id.index].views.clear()
+    r.textures.remove(id)
+}
+
+fn Rig.release_group(mut r: Rig, id: bitey.gpu.GroupId) needs { webgpu.Live } {
+    if !r.groups.has(id) { return }
+    webgpu.Api.bind_group_release(r.groups.rows[id.index])
+    r.groups.remove(id)
+}
+
+priv fn gpu_release_pipeline(p: GpuPipeline) needs { webgpu.Live } {
+    match p {
+        .Render { raw, .. } => webgpu.Api.render_pipeline_release(raw)
+        .Compute { raw, .. } => webgpu.Api.compute_pipeline_release(raw)
+        .Making { work, .. } => webgpu.Extension.work_release(work)
+        .Refused | .Shaders => {}
+    }
+}
+
+fn Rig.release_pipeline(mut r: Rig, id: bitey.gpu.PipelineId) needs { webgpu.Live } {
+    if !r.pipelines.has(id) { return }
+    gpu_release_pipeline(r.pipelines.rows[id.index])
+    r.pipelines.remove(id)
+}

@@ -1,0 +1,44 @@
+namespace bitey
+
+pub trait Crew { fn work(c: Self, p: u64) }
+pub trait Gather { fn gather(mut into: Self, move part: Self) }
+
+pub struct Packet<J> { pub p: u64, pub job: J }
+pub linear struct Slots<J> { priv all: Vec<std.sync.Mutex<Vec<Packet<J>>>> }
+pub struct LentSlots<J> { priv all: view Vec<std.sync.Mutex<Vec<Packet<J>>>> }
+pub fn Slots.lend<J: std.Portable + std.Storable>(s: Slots<J>) -> LentSlots<J> { LentSlots<J> { all: s.all } }
+pub fn Slots.new<J: std.Portable + std.Storable>() -> Slots<J> { Slots<J> { all: Vec.new_linear() } }
+pub fn Slots.put<J: std.Portable + std.Storable>(mut s: Slots<J>, p: u64, move job: J) {
+    s.all.push_linear(std.sync.Mutex.new([Packet<J> { p, job: move job }]))
+}
+priv fn slots_empty<J: std.Portable + std.Storable>(slot: std.sync.Mutex<Vec<Packet<J>>>) -> Vec<Packet<J>> {
+    slot.try_with { mut held => std.mem.take(mut held) } ?? []
+}
+pub fn LentSlots.hold<J: std.Portable + std.Storable>(s: LentSlots<J>, p: u64) -> Vec<Packet<J>> { slots_empty(s.all[p]) }
+pub fn LentSlots.give<J: std.Portable + std.Storable>(s: LentSlots<J>, p: u64, move held: Vec<Packet<J>>) {
+    let bag = std.sync.Mutex.new(move held)
+    let _ = s.all[p].try_with { mut slot =>
+        if (bag.try_with { mut b => std.mem.take(mut b) }) is .Some(all) { slot = move all }
+    }
+    let _ = std.sync.Mutex.into_inner(move bag)
+}
+pub fn Slots.close<J: std.Portable + std.Storable>(move s: Slots<J>) -> Vec<Packet<J>> {
+    let out: Vec<Packet<J>> = []
+    match s { Slots { all } => for one in move all { out.append_move(std.sync.Mutex.into_inner(move one)) } }
+    out
+}
+
+pub const WORTH: u64 = 50_000
+pub const CHUNK_WORK: u64 = 12_000
+pub fn Derived.chunk_pages(pages: u64, rows: u64, cost: u64) -> u64 needs { std.tasks.Tasks } {
+    if pages < 2 || rows * cost < WORTH || std.tasks.Tasks.width() < 2 { return 0 }
+    let each = std.num.max(rows * cost / pages, 1)
+    std.num.max((CHUNK_WORK + each - 1) / each, 1)
+}
+pub fn Derived.share_out<C: Crew + std.Shareable>(c: C, pages: u64, chunk: u64) needs { std.tasks.Tasks } {
+    std.tasks.parallel_for((pages + chunk - 1) / chunk) { k => for p in (k * chunk)..shorter(k * chunk + chunk, pages) { Crew.work(c, p) } }
+}
+pub fn Derived.append_events<T: std.Storable>(mut c: bitey.Events<T>, mut part: Vec<T>) { c.now.append_move(std.mem.take(mut part)) }
+pub fn Derived.gather_part<T: Gather + Default + std.Storable>(mut into: T, mut part: T) { Gather.gather(mut into, std.mem.take(mut part)) }
+
+@inline pub fn Derived.shorter(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

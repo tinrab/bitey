@@ -1,0 +1,393 @@
+namespace bitey.content
+
+priv const MESHOPT_GROUP: u64 = 16
+priv const MESHOPT_BLOCK_BYTES: u64 = 8192
+priv const MESHOPT_BLOCK_MOST: u64 = 256
+priv const MESHOPT_GROUP_REACH: u64 = 24
+priv const MESHOPT_BITS: [u32; 5] = [0, 1, 2, 4, 8]
+
+priv fn meshopt_broken<T>(what: str) -> T fails { Model.Error } { fail .Malformed { text: "a compressed buffer view $what" } }
+
+priv fn meshopt_group(bytes: [u8], at: u64, bits: u32, mut out: [u8], to: u64) -> u64 {
+    if bits == 0 {
+        for i in 0..MESHOPT_GROUP { out[to + i] = 0 }
+        return at
+    }
+    if bits == 8 {
+        for i in 0..MESHOPT_GROUP { out[to + i] = bytes[at + i] }
+        return at + MESHOPT_GROUP
+    }
+    let each = (8 / bits).to_u64()
+    let sentinel: u32 = (1u32 << bits) - 1
+    let spare = at + MESHOPT_GROUP / each
+    for i in 0..MESHOPT_GROUP {
+        let byte = bytes[at + i / each].to_u32()
+        let place = (i % each).to_u32()
+        let shift = if bits == 1 { place } else { 8 - bits * (place + 1) }
+        let value = (byte >> shift) & sentinel
+        if value == sentinel {
+            out[to + i] = bytes[spare]
+            spare += 1
+        } else {
+            out[to + i] = value.to_u8()
+        }
+    }
+    spare
+}
+
+priv fn meshopt_bytes(
+    bytes: [u8],
+    from: u64,
+    first_width: u64,
+    version: u32,
+    mut out: [u8],
+    to: u64,
+    count: u64,
+) -> u64 fails { Model.Error } {
+    let header = from
+    let at = from + (count / MESHOPT_GROUP + 3) / 4
+    if at > bytes.len() { return meshopt_broken("ends early")? }
+    for g in 0..count / MESHOPT_GROUP {
+        if bytes.len() - at < MESHOPT_GROUP_REACH { return meshopt_broken("ends early")? }
+        let code = ((bytes[header + g / 4].to_u32() >> ((g % 4) * 2).to_u32()) & 3).to_u64()
+        let bits: u32 = if version == 0 { if code == 0 { 0 } else { MESHOPT_BITS[code + 1] } } else { MESHOPT_BITS[first_width + code] }
+        at = meshopt_group(bytes, at, bits, mut out, to + g * MESHOPT_GROUP)
+    }
+    at
+}
+
+priv fn meshopt_turned(v: u32, by: u32) -> u32 {
+    let r = by & 31
+    if r == 0 { v } else { (v << r) | (v >> (32 - r)) }
+}
+
+priv fn meshopt_attributes(bytes: [u8], count: u64, stride: u64) -> Vec<u8> fails { Model.Error } {
+    if stride == 0 || stride > 256 || stride % 4 != 0 { return meshopt_broken("has a stride of $stride")? }
+    if bytes.len() < 1 || bytes[0] & 0xF0 != 0xA0 { return meshopt_broken("is not a list of vertices")? }
+    let version = (bytes[0] & 15).to_u32()
+    if version > 1 { fail .Unsupported { text: "its vertices are compressed by version $version" } }
+    let controls: u64 = if version == 0 { 0 } else { stride / 4 }
+    let tail = stride + controls
+    let padded = std.num.max<u64>(tail, if version == 0 { 32 } else { 24 })
+    if bytes.len() - 1 < padded { return meshopt_broken("ends early")? }
+    let tail_at = bytes.len() - tail
+    let last: Vec<u8> = bytes[tail_at..tail_at + stride].to_vec()
+    let out: Vec<u8> = std.Vec.zeroed_u8(count * stride)
+    let most = std.num.min<u64>(MESHOPT_BLOCK_BYTES / stride / 16 * 16, MESHOPT_BLOCK_MOST)
+    let planes: Vec<u8> = std.Vec.zeroed_u8(MESHOPT_BLOCK_MOST * 4)
+    let at: u64 = 1
+    let done: u64 = 0
+    while done < count {
+        let block = std.num.min<u64>(most, count - done)
+        let aligned = (block + 15) / 16 * 16
+        let control = at
+        at += controls
+        if at > bytes.len() { return meshopt_broken("ends early")? }
+        for word in 0..stride / 4 {
+            let modes: u32 = if version == 0 { 0 } else { bytes[control + word].to_u32() }
+            for j in 0..4 {
+                let mode = ((modes >> (j * 2).to_u32()) & 3).to_u64()
+                let plane = j * MESHOPT_BLOCK_MOST
+                if mode == 3 {
+                    if bytes.len() - at < block { return meshopt_broken("ends early")? }
+                    for i in 0..block { planes[plane + i] = bytes[at + i] }
+                    at += block
+                } else if mode == 2 {
+                    for i in 0..block { planes[plane + i] = 0 }
+                } else {
+                    at = meshopt_bytes(bytes, at, mode, version, mut planes.view_of_mut(), plane, aligned)?
+                }
+            }
+            let channel: u32 = if version == 0 { 0 } else { bytes[tail_at + stride + word].to_u32() }
+            meshopt_deltas(planes, channel, block, stride, word * 4, done, last, mut out)?
+        }
+        done += block
+        for b in 0..stride { last[b] = out[(done - 1) * stride + b] }
+    }
+    if bytes.len() - at != padded { return meshopt_broken("has bytes left over")? }
+    out
+}
+
+priv fn meshopt_deltas(
+    planes: [u8],
+    channel: u32,
+    block: u64,
+    stride: u64,
+    first: u64,
+    done: u64,
+    last: [u8],
+    mut out: [u8],
+) fails { Model.Error } {
+    let kind = channel & 3
+    if kind == 3 { return meshopt_broken("has an unknown channel")? }
+    let size: u64 = if kind == 0 { 1 } else if kind == 1 { 2 } else { 4 }
+    let mask: u32 = if size == 4 { 0xFFFF_FFFF } else if size == 2 { 0xFFFF } else { 0xFF }
+    let turn = (32 - (channel >> 4)) & 31
+    let k: u64 = 0
+    while k < 4 {
+        let before: u32 = 0
+        for b in 0..size { before = before | (last[first + k + b].to_u32() << (b * 8).to_u32()) }
+        for i in 0..block {
+            let v: u32 = 0
+            for b in 0..size { v = v | (planes[(k + b) * MESHOPT_BLOCK_MOST + i].to_u32() << (b * 8).to_u32()) }
+            if kind == 2 {
+                v = meshopt_turned(v, turn) ^ before
+            } else {
+                v = ((v >> 1) ^ (0u32).wrapping_sub(v & 1)).wrapping_add(before) & mask
+            }
+            for b in 0..size { out[(done + i) * stride + first + k + b] = ((v >> (b * 8).to_u32()) & 0xFF).to_u8() }
+            before = v
+        }
+        k += size
+    }
+}
+
+priv struct MeshoptReader { priv at: u64 = 0, priv end: u64 = 0, priv last: u32 = 0 }
+
+priv fn MeshoptReader.number(mut r: MeshoptReader, bytes: [u8]) -> u32 fails { Model.Error } {
+    let out: u32 = 0
+    for k in 0..5 {
+        if r.at >= bytes.len() { return meshopt_broken("ends early")? }
+        let byte = bytes[r.at].to_u32()
+        r.at += 1
+        out = out | ((byte & 127) << (k * 7).to_u32())
+        if byte < 128 { break }
+    }
+    out
+}
+
+priv fn meshopt_signed(v: u32) -> u32 { (v >> 1) ^ (0u32).wrapping_sub(v & 1) }
+
+priv fn MeshoptReader.index(mut r: MeshoptReader, bytes: [u8]) -> u32 fails { Model.Error } {
+    let step = meshopt_signed(r.number(bytes)?)
+    r.last = r.last.wrapping_add(step)
+    r.last
+}
+
+priv struct MeshoptRecent {
+    priv corners: [u32; 16] = [0xFFFF_FFFF; 16]
+    priv from: [u32; 16] = [0xFFFF_FFFF; 16]
+    priv to: [u32; 16] = [0xFFFF_FFFF; 16]
+    priv corner: u64 = 0
+    priv edge: u64 = 0
+}
+priv fn MeshoptRecent.push(mut m: MeshoptRecent, v: u32) {
+    m.corners[m.corner] = v
+    m.corner = (m.corner + 1) & 15
+}
+priv fn MeshoptRecent.push_edge(mut m: MeshoptRecent, a: u32, b: u32) {
+    m.from[m.edge] = a
+    m.to[m.edge] = b
+    m.edge = (m.edge + 1) & 15
+}
+priv fn MeshoptRecent.back(m: MeshoptRecent, by: u32) -> u32 { m.corners[(m.corner + 16 - (by & 15).to_u64()) & 15] }
+
+priv fn meshopt_triangles(bytes: [u8], count: u64) -> Vec<u32> fails { Model.Error } {
+    if count % 3 != 0 { return meshopt_broken("holds a part of a triangle")? }
+    if bytes.len() < 17 + count / 3 { return meshopt_broken("ends early")? }
+    if bytes[0] & 0xF0 != 0xE0 { return meshopt_broken("is not a list of triangles")? }
+    let version = (bytes[0] & 15).to_u32()
+    if version > 1 { fail .Unsupported { text: "its triangles are compressed by version $version" } }
+    let near: u32 = if version == 0 { 15 } else { 13 }
+    let table = bytes.len() - 16
+    let r = MeshoptReader { at: 1 + count / 3 }
+    let m = MeshoptRecent {}
+    let next: u32 = 0
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for t in 0..count / 3 {
+        if r.at > table { return meshopt_broken("ends early")? }
+        let code = bytes[1 + t].to_u32()
+        let (a, b, c): (u32, u32, u32) = (0, 0, 0)
+        if code < 0xF0 {
+            let slot = (m.edge + 15 - (code >> 4).to_u64()) & 15
+            a = m.from[slot]
+            b = m.to[slot]
+            let low = code & 15
+            if low == 0 {
+                c = next
+                next = next.wrapping_add(1)
+                m.push(c)
+            } else if low < near {
+                c = m.back(low + 1)
+            } else {
+                if low == 15 { c = r.index(bytes)? } else {
+                    c = if low == 13 { r.last.wrapping_sub(1) } else { r.last.wrapping_add(1) }
+                    r.last = c
+                }
+                m.push(c)
+            }
+            m.push_edge(c, b)
+            m.push_edge(a, c)
+        } else {
+            let far = code == 0xFF
+            let more = if code < 0xFE { bytes[table + (code & 15).to_u64()].to_u32() } else {
+                let found = bytes[r.at].to_u32()
+                r.at += 1
+                if found == 0 { next = 0 }
+                found
+            }
+            let plain = code < 0xFE
+            let high = more >> 4
+            let low = more & 15
+            if !far {
+                a = next
+                next = next.wrapping_add(1)
+            }
+            if high == 0 {
+                b = next
+                next = next.wrapping_add(1)
+            } else { b = m.back(high) }
+            if low == 0 {
+                c = next
+                next = next.wrapping_add(1)
+            } else { c = m.back(low) }
+            if far { a = r.index(bytes)? }
+            if !plain && high == 15 { b = r.index(bytes)? }
+            if !plain && low == 15 { c = r.index(bytes)? }
+            m.push(a)
+            if high == 0 || (!plain && high == 15) { m.push(b) }
+            if low == 0 || (!plain && low == 15) { m.push(c) }
+            m.push_edge(b, a)
+            m.push_edge(c, b)
+            m.push_edge(a, c)
+        }
+        out.push(a)
+        out.push(b)
+        out.push(c)
+    }
+    if r.at != table { return meshopt_broken("has bytes left over")? }
+    out
+}
+
+priv fn meshopt_sequence(bytes: [u8], count: u64) -> Vec<u32> fails { Model.Error } {
+    if bytes.len() < 5 + count { return meshopt_broken("ends early")? }
+    if bytes[0] & 0xF0 != 0xD0 { return meshopt_broken("is not a list of indices")? }
+    if bytes[0] & 15 > 1 { fail .Unsupported { text: "its indices are compressed by version ${(bytes[0] & 15).to_u32()}" } }
+    let end = bytes.len() - 4
+    let r = MeshoptReader { at: 1 }
+    let lasts: [u32; 2] = [0; 2]
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        if r.at >= end { return meshopt_broken("ends early")? }
+        let v = r.number(bytes)?
+        let which = (v & 1).to_u64()
+        lasts[which] = lasts[which].wrapping_add(meshopt_signed(v >> 1))
+        out.push(lasts[which])
+    }
+    if r.at != end { return meshopt_broken("has bytes left over")? }
+    out
+}
+
+priv fn meshopt_store(values: Vec<u32>, stride: u64) -> Vec<u8> fails { Model.Error } {
+    if stride != 2 && stride != 4 { return meshopt_broken("has indices of $stride bytes")? }
+    let out: Vec<u8> = Vec.with_capacity(values.len() * stride)
+    for v in values {
+        if stride == 4 { out.push_u32_le(v) } else {
+            out.push((v & 0xFF).to_u8())
+            out.push(((v >> 8) & 0xFF).to_u8())
+        }
+    }
+    out
+}
+
+priv fn meshopt_load(bytes: [u8], at: u64, wide: bool) -> i32 {
+    if wide { std.bytes.load_i16_le(bytes, at).to_i32() } else { bytes[at].to_i8().to_i32() }
+}
+priv fn meshopt_write(mut bytes: [u8], at: u64, wide: bool, v: i32) {
+    let word = v.to_u32()
+    bytes[at] = (word & 0xFF).to_u8()
+    if wide { bytes[at + 1] = ((word >> 8) & 0xFF).to_u8() }
+}
+priv fn meshopt_round(x: f32) -> i32 { (if x >= 0.0 { x + 0.5 } else { x - 0.5 }).trunc().to_i32() }
+
+priv fn meshopt_octahedral(mut bytes: [u8], count: u64, stride: u64) fails { Model.Error } {
+    if stride != 4 && stride != 8 { return meshopt_broken("has directions of $stride bytes")? }
+    let wide = stride == 8
+    let size = stride / 4
+    let top: f32 = if wide { 32767.0 } else { 127.0 }
+    for i in 0..count {
+        let at = i * stride
+        let x = meshopt_load(bytes, at, wide).to_f32()
+        let y = meshopt_load(bytes, at + size, wide).to_f32()
+        let z = meshopt_load(bytes, at + size * 2, wide).to_f32() - x.abs() - y.abs()
+        let fold = std.f32.min(z, 0.0)
+        x += if x >= 0.0 { fold } else { -fold }
+        y += if y >= 0.0 { fold } else { -fold }
+        let length = (x * x + y * y + z * z).sqrt()
+        let scale = if length > 0.0 { top / length } else { 0.0 }
+        meshopt_write(mut bytes, at, wide, meshopt_round(x * scale))
+        meshopt_write(mut bytes, at + size, wide, meshopt_round(y * scale))
+        meshopt_write(mut bytes, at + size * 2, wide, meshopt_round(z * scale))
+    }
+}
+
+priv fn meshopt_quaternion(mut bytes: [u8], count: u64, stride: u64) fails { Model.Error } {
+    if stride != 8 { return meshopt_broken("has rotations of $stride bytes")? }
+    for i in 0..count {
+        let at = i * 8
+        let packed = meshopt_load(bytes, at + 6, true)
+        let scale = 0.70710678 / (packed | 3).to_f32()
+        let x = meshopt_load(bytes, at, true).to_f32() * scale
+        let y = meshopt_load(bytes, at + 2, true).to_f32() * scale
+        let z = meshopt_load(bytes, at + 4, true).to_f32() * scale
+        let w = std.f32.max(1.0 - x * x - y * y - z * z, 0.0).sqrt()
+        let most = (packed & 3).to_u64()
+        let parts: [f32; 4] = [w, x, y, z]
+        for k in 0..4 {
+            let v = std.f32.clamp(parts[k] * 32767.0, -32767.0, 32767.0)
+            meshopt_write(mut bytes, at + ((most + k) & 3) * 2, true, meshopt_round(v))
+        }
+    }
+}
+
+priv fn meshopt_exponential(mut bytes: [u8]) {
+    for i in 0..bytes.len() / 4 {
+        let word = std.bytes.load_u32_le(bytes, i * 4)
+        let part = (word << 8).to_i32() >> 8
+        let power = word.to_i32() >> 24
+        let value = (part.to_f64() * std.f64.from_bits((power + 1023).to_u64() << 52)).to_f32()
+        let bits = value.to_bits()
+        for b in 0..4 { bytes[i * 4 + b] = ((bits >> (b * 8).to_u32()) & 0xFF).to_u8() }
+    }
+}
+
+priv fn meshopt_color(mut bytes: [u8], count: u64, stride: u64) fails { Model.Error } {
+    if stride != 4 && stride != 8 { return meshopt_broken("has colors of $stride bytes")? }
+    let wide = stride == 8
+    let size = stride / 4
+    let top: u32 = if wide { 0xFFFF } else { 0xFF }
+    for i in 0..count {
+        let at = i * stride
+        let y = (meshopt_load(bytes, at, wide).to_u32() & top).to_i32()
+        let co = meshopt_load(bytes, at + size, wide)
+        let cg = meshopt_load(bytes, at + size * 2, wide)
+        let alpha = meshopt_load(bytes, at + size * 3, wide).to_u32() & top
+        let span = alpha
+        for shift in [1u32, 2u32, 4u32, 8u32] { span = span | (span >> shift) }
+        let shown = ((alpha << 1) & span) | (alpha & 1)
+        let scale = if span == 0 { 0.0 } else { top.to_f32() / span.to_f32() }
+        let parts: [f32; 4] = [(y + co - cg).to_f32(), (y + cg).to_f32(), (y - co - cg).to_f32(), shown.to_f32()]
+        for k in 0..4 {
+            let v = std.f32.clamp(parts[k] * scale + 0.5, 0.0, top.to_f32()).trunc().to_i32()
+            meshopt_write(mut bytes, at + size * k, wide, v)
+        }
+    }
+}
+
+priv fn meshopt_unpack(bytes: [u8], mode: str, filter: str, count: u64, stride: u64) -> Vec<u8> fails { Model.Error } {
+    let out: Vec<u8> = match mode {
+        "ATTRIBUTES" => meshopt_attributes(bytes, count, stride)?
+        "TRIANGLES" => meshopt_store(meshopt_triangles(bytes, count)?, stride)?
+        "INDICES" => meshopt_store(meshopt_sequence(bytes, count)?, stride)?
+        _ => fail .Malformed { text: "no compression mode '$mode'" }
+    }
+    match filter {
+        "" | "NONE" => {}
+        "OCTAHEDRAL" => meshopt_octahedral(mut out.view_of_mut(), count, stride)?
+        "QUATERNION" => meshopt_quaternion(mut out.view_of_mut(), count, stride)?
+        "EXPONENTIAL" => meshopt_exponential(mut out.view_of_mut())
+        "COLOR" => meshopt_color(mut out.view_of_mut(), count, stride)?
+        _ => fail .Malformed { text: "no compression filter '$filter'" }
+    }
+    out
+}

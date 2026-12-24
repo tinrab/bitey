@@ -1,0 +1,323 @@
+namespace bitey.gpu
+
+@derive(Copy, std.Eq) priv enum Pass { None, Render, Compute }
+
+@derive(Copy) priv enum BufferNeed { Index, Indirect, Rays }
+priv fn BufferNeed.met(n: BufferNeed, usage: BufferUsage) -> bool {
+    match n {
+        .Index => usage.index
+        .Indirect => usage.indirect
+        .Rays => usage.rays
+    }
+}
+
+priv struct Replay {
+    pub pass: Pass = .None
+    pub pipeline: Option<PipelineId> = .None
+    pub groups: [Option<GroupId>; 4] = [.None; 4]
+    pub indexed: bool = false
+    pub samples: u32 = 1
+    pub problems: Vec<str> = []
+}
+
+priv fn record_submit(mut r: Recording, commands: [Command]) {
+    let replay = Replay {}
+    for i in 0..commands.len() {
+        let before = replay.problems.len()
+        replay_command(mut r, mut replay, commands[i])
+        for k in before..replay.problems.len() {
+            let problem: view str = replay.problems[k]
+            r.errors.push("submit: command $i: $problem")
+        }
+    }
+    if replay.pass != .None { r.errors.push("submit: a pass was not ended") }
+    r.submits.push(commands.to_vec())
+}
+
+priv fn replay_command(mut r: Recording, mut replay: Replay, command: Command) {
+    match command {
+        .BeginRender { label, colors, depth } => {
+            if replay.pass != .None { replay.problems.push("$label begins inside another pass") }
+            replay_begin(mut replay, .Render)
+            for color in colors {
+                check_target(r, mut replay, label, color.texture, color.mip, color.layer)
+                if color.resolve is .Some(to) {
+                    check_target(r, mut replay, label, to, 0, 0)
+                    if r.textures.has(to) && r.textures.rows[to.index].desc.samples > 1 {
+                        replay.problems.push("$label resolves into a texture with samples")
+                    }
+                    if r.textures.has(color.texture) && r.textures.rows[color.texture.index].desc.samples == 1 {
+                        replay.problems.push("$label resolves a texture without samples")
+                    }
+                }
+            }
+            let counts: Vec<u32> = []
+            for color in colors { if r.textures.has(color.texture) { counts.push(r.textures.rows[color.texture.index].desc.samples) } }
+            if depth is .Some(d) { if r.textures.has(d.texture) { counts.push(r.textures.rows[d.texture.index].desc.samples) } }
+            for count in counts {
+                if count != counts[0] { replay.problems.push("$label mixes targets of ${counts[0]} and $count samples") }
+            }
+            replay.samples = if counts.len() > 0 { counts[0] } else { 1 }
+            if depth is .Some(d) {
+                check_target(r, mut replay, label, d.texture, 0, d.layer)
+                if r.textures.has(d.texture) && !r.textures.rows[d.texture.index].desc.format.is_depth() {
+                    replay.problems.push("$label has a depth target without a depth format")
+                }
+                if r.textures.has(d.texture) && d.stencil != r.textures.rows[d.texture.index].desc.format.has_stencil() {
+                    replay.problems.push("$label must name the stencil of its depth target when there is one")
+                }
+            }
+            if colors.len() == 0 && depth.is_none() { replay.problems.push("$label has no target") }
+        }
+        .EndRender => replay_end(mut replay, .Render)
+        .BeginCompute { label } => {
+            if replay.pass != .None { replay.problems.push("$label begins inside another pass") }
+            replay_begin(mut replay, .Compute)
+        }
+        .EndCompute => replay_end(mut replay, .Compute)
+        .SetPipeline { id } => {
+            if !r.pipelines.has(id) {
+                replay.problems.push("stale pipeline ${id.index}")
+                return
+            }
+            let fits = match r.pipelines.rows[id.index] {
+                .Render { desc } => replay.pass == .Render && desc.samples == replay.samples
+                .Mesh { desc } => replay.pass == .Render && desc.samples == replay.samples
+                .Compute { .. } => replay.pass == .Compute
+            }
+            if !fits { replay.problems.push("pipeline ${id.index} does not fit this pass") }
+            replay.pipeline = .Some(id)
+        }
+        .SetGroup { index, id } => {
+            if replay.pass == .None { replay.problems.push("a group outside a pass") }
+            if !r.groups.has(id) { replay.problems.push("stale group ${id.index}") }
+            if index >= 4 { replay.problems.push("group index $index is above 3") } else { replay.groups[index] = .Some(id) }
+        }
+        .SetGroupAt { index, id, offset } => {
+            if offset % 256 != 0 { replay.problems.push("group offset $offset is not a multiple of 256") }
+            replay_command(mut r, mut replay, .SetGroup { index, id })
+        }
+        .SetIndex { id } => {
+            if replay.pass != .Render { replay.problems.push("an index buffer outside a render pass") }
+            let _ = check_buffer(r, mut replay, id, .Some(.Index), 0, 0)
+            replay.indexed = true
+        }
+        .SetViewport { width, height, .. } => {
+            if replay.pass != .Render { replay.problems.push("a viewport outside a render pass") }
+            if !(width > 0.0 && height > 0.0) { replay.problems.push("an empty viewport") }
+        }
+        .SetScissor { .. } => {
+            if replay.pass != .Render { replay.problems.push("a scissor outside a render pass") }
+        }
+        .SetStencil { .. } => {
+            if replay.pass != .Render { replay.problems.push("a stencil value outside a render pass") }
+        }
+        .Draw { .. } => check_draw(r, mut replay, false)
+        .DrawIndexed { .. } => check_draw(r, mut replay, true)
+        .DrawIndexedIndirect { id, offset, count } => {
+            check_draw(r, mut replay, true)
+            let _ = check_buffer(r, mut replay, id, .Some(.Indirect), offset, count.to_u64() * 20)
+        }
+        .DrawIndexedIndirectCount { id, offset, count_id, count_offset, most } => {
+            check_draw(r, mut replay, true)
+            let _ = check_buffer(r, mut replay, id, .Some(.Indirect), offset, most.to_u64() * 20)
+            let _ = check_buffer(r, mut replay, count_id, .Some(.Indirect), count_offset, 4)
+        }
+        .DrawMeshTasks { .. } => check_mesh_draw(r, mut replay)
+        .DrawMeshTasksIndirect { id, offset, count } => {
+            check_mesh_draw(r, mut replay)
+            let _ = check_buffer(r, mut replay, id, .Some(.Indirect), offset, count.to_u64() * 12)
+        }
+        .DrawMeshTasksIndirectCount { id, offset, count_id, count_offset, most } => {
+            check_mesh_draw(r, mut replay)
+            let _ = check_buffer(r, mut replay, id, .Some(.Indirect), offset, most.to_u64() * 12)
+            let _ = check_buffer(r, mut replay, count_id, .Some(.Indirect), count_offset, 4)
+        }
+        .Dispatch { .. } => check_dispatch(r, mut replay)
+        .DispatchIndirect { id, offset } => {
+            check_dispatch(r, mut replay)
+            let _ = check_buffer(r, mut replay, id, .Some(.Indirect), offset, 12)
+        }
+        .CopyBuffer { from, from_offset, to, to_offset, size } => {
+            if replay.pass != .None { replay.problems.push("a copy inside a pass") }
+            let ready = check_buffer(r, mut replay, from, .None, from_offset, size)
+                && check_buffer(r, mut replay, to, .None, to_offset, size)
+            if from == to { replay.problems.push("a copy from buffer ${from.index} to itself") }
+            if ready && from != to {
+                let words = r.buffers.rows[from.index].words.slice(from_offset / 4, (from_offset + size) / 4)
+                copy_words(mut r.buffers.rows[to.index].words, to_offset / 4, words)
+            }
+        }
+        .CopyTexture { from, to, width, height } => {
+            if replay.pass != .None { replay.problems.push("a copy inside a pass") }
+            if !r.textures.has(from) || !r.textures.has(to) {
+                replay.problems.push("a copy with a stale texture")
+                return
+            }
+            for id in [from, to] {
+                let desc: view TextureDesc = r.textures.rows[id.index].desc
+                if width > desc.width || height > desc.height { replay.problems.push("a copy outside texture ${desc.label}") }
+                if !desc.usage.copied { replay.problems.push("texture ${desc.label} was not made for copies") }
+            }
+            if r.textures.rows[from.index].desc.format != r.textures.rows[to.index].desc.format {
+                replay.problems.push("a copy between formats")
+            }
+        }
+        .ClearTexture { id } => {
+            if replay.pass != .None { replay.problems.push("a clear inside a pass") }
+            if !r.textures.has(id) {
+                replay.problems.push("a clear of stale texture ${id.index}")
+            } else {
+                r.textures.rows[id.index].writes.clear()
+            }
+        }
+        .BuildRayMesh { id, parts, update } => {
+            if replay.pass != .None { replay.problems.push("a build inside a pass") }
+            if !r.ray_meshes.has(id) {
+                replay.problems.push("a build of stale ray mesh ${id.index}")
+                return
+            }
+            let wanted = r.ray_meshes.rows[id.index].desc.parts.clone()
+            if update && !r.ray_meshes.rows[id.index].desc.updates { replay.problems.push("ray mesh ${id.index} was not made for updates") }
+            if update && r.ray_meshes.rows[id.index].builds == 0 {
+                replay.problems.push("ray mesh ${id.index} is updated before it is built")
+            }
+            if parts.len() != wanted.len() {
+                replay.problems.push("ray mesh ${id.index} has ${wanted.len()} parts and gets ${parts.len()}")
+            }
+            for i in 0..std.num.min(parts.len(), wanted.len()) {
+                let part = parts[i]
+                let _ = check_buffer(
+                    r,
+                    mut replay,
+                    part.vertices,
+                    .Some(.Rays),
+                    part.first_vertex.to_u64() * part.stride,
+                    (wanted[i].vertices.to_u64() - 1) * part.stride + 12,
+                )
+                if wanted[i].indices > 0 {
+                    let _ = check_buffer(
+                        r,
+                        mut replay,
+                        part.indices,
+                        .Some(.Rays),
+                        part.first_index.to_u64() * 4,
+                        wanted[i].indices.to_u64() * 4,
+                    )
+                }
+            }
+            r.ray_meshes.rows[id.index].builds += 1
+        }
+        .BuildScene { id, instances } => {
+            if replay.pass != .None { replay.problems.push("a build inside a pass") }
+            if !r.scenes.has(id) {
+                replay.problems.push("a build of stale scene ${id.index}")
+                return
+            }
+            if instances.len() > r.scenes.rows[id.index].desc.instances.to_u64() {
+                replay.problems.push("${instances.len()} instances in a scene for ${r.scenes.rows[id.index].desc.instances}")
+            }
+            for instance in instances {
+                if !r.ray_meshes.has(instance.mesh) {
+                    replay.problems.push("an instance of stale ray mesh ${instance.mesh.index}")
+                } else if r.ray_meshes.rows[instance.mesh.index].builds == 0 {
+                    replay.problems.push("an instance of ray mesh ${instance.mesh.index}, which is not built")
+                }
+            }
+            r.scenes.rows[id.index].instances = instances.clone()
+            r.scenes.rows[id.index].builds += 1
+        }
+        .Timestamp { index } => {
+            if index >= TIMESTAMPS {
+                replay.problems.push("timestamp $index is above ${TIMESTAMPS - 1}")
+                return
+            }
+            while r.times.len() <= index.to_u64() { r.times.push(0) }
+            r.times[index] = r.submits.len() * 1000000 + index.to_u64() * 1000
+        }
+        .ClearBuffer { id, offset, size } => {
+            if replay.pass != .None { replay.problems.push("a clear inside a pass") }
+            if check_buffer(r, mut replay, id, .None, offset, size) {
+                for i in (offset / 4)..((offset + size) / 4) { r.buffers.rows[id.index].words[i] = 0 }
+            }
+        }
+    }
+}
+
+priv fn replay_begin(mut replay: Replay, pass: Pass) {
+    replay.pass = pass
+    replay.pipeline = .None
+    replay.groups = [.None; 4]
+    replay.indexed = false
+}
+
+priv fn replay_end(mut replay: Replay, pass: Pass) {
+    if replay.pass != pass { replay.problems.push("an end without its beginning") }
+    replay.pass = .None
+}
+
+priv fn check_target(r: Recording, mut replay: Replay, label: str, id: TextureId, mip: u32, layer: u32) {
+    if !r.textures.has(id) {
+        replay.problems.push("$label draws to stale texture ${id.index}")
+        return
+    }
+    let desc: view TextureDesc = r.textures.rows[id.index].desc
+    if !desc.usage.target { replay.problems.push("$label draws to ${desc.label}, which is no target") }
+    if mip >= desc.mips || layer >= desc.layers { replay.problems.push("$label draws outside ${desc.label}") }
+}
+
+priv fn check_buffer(r: Recording, mut replay: Replay, id: BufferId, need: Option<BufferNeed>, offset: u64, size: u64) -> bool {
+    if !r.buffers.has(id) {
+        replay.problems.push("stale buffer ${id.index}")
+        return false
+    }
+    let desc: view BufferDesc = r.buffers.rows[id.index].desc
+    if need is .Some(wanted) && !wanted.met(desc.usage) { replay.problems.push("buffer ${desc.label} was made for another use") }
+    if offset % 4 != 0 || size % 4 != 0 || offset + size > desc.size {
+        replay.problems.push("$size bytes at $offset do not fit buffer ${desc.label}")
+        return false
+    }
+    true
+}
+
+priv fn check_groups(r: Recording, mut replay: Replay) {
+    let .Some(id) = replay.pipeline else {
+        replay.problems.push("no pipeline is set")
+        return
+    }
+    let wanted = match r.pipelines.rows[id.index] {
+        .Render { desc } => desc.groups.clone()
+        .Compute { desc } => desc.groups.clone()
+        .Mesh { desc } => desc.groups.clone()
+    }
+    for i in 0..wanted.len() {
+        if i >= 4 { break }
+        let .Some(group) = replay.groups[i] else {
+            replay.problems.push("group $i is not set")
+            continue
+        }
+        if !r.groups.has(group) { continue }
+        if r.groups.rows[group.index].slots != wanted[i] { replay.problems.push("group $i has other slots than pipeline ${id.index}") }
+    }
+}
+
+priv fn check_draw(r: Recording, mut replay: Replay, indexed: bool) {
+    if replay.pass != .Render { replay.problems.push("a draw outside a render pass") }
+    if indexed && !replay.indexed { replay.problems.push("no index buffer is set") }
+    check_groups(r, mut replay)
+}
+
+priv fn check_mesh_draw(r: Recording, mut replay: Replay) {
+    if replay.pass != .Render { replay.problems.push("a mesh draw outside a render pass") }
+    if replay.pipeline is .Some(id) {
+        if !(r.pipelines.rows[id.index] is .Mesh { .. }) {
+            replay.problems.push("a mesh draw with pipeline ${id.index}, which has no mesh function")
+        }
+    }
+    check_groups(r, mut replay)
+}
+
+priv fn check_dispatch(r: Recording, mut replay: Replay) {
+    if replay.pass != .Compute { replay.problems.push("a dispatch outside a compute pass") }
+    check_groups(r, mut replay)
+}

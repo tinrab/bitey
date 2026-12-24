@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+cd "$(dirname "$0")/../.."
+
+list() {
+	git ls-files --cached --others --exclude-standard --deduplicate -- "$@" | while IFS= read -r file; do
+		if [ -f "$file" ]; then printf '%s\n' "$file"; fi
+	done | sort
+}
+
+mapfile -t manifests < <(list 'package.blood' '*/package.blood')
+mapfile -t sources < <(list '*.blood' | grep -vE '(^|/)(package|workspace)\.blood$')
+
+awk '
+function fail(text) {
+	print text
+	failures++
+}
+
+function layer_of(name, folder) {
+	if (name in listed) return listed[name]
+	return folder ~ /^pkg\// ? 0 : last
+}
+
+function owner_of(path,    folder) {
+	folder = path
+	while (sub(/\/[^\/]*$/, "", folder)) if (folder in package_at) return package_at[folder]
+	return ""
+}
+
+function used_by(word,    name) {
+	name = word
+	while (1) {
+		if (name in rank) return name
+		if (!sub(/\.[^.]*$/, "", name)) return ""
+	}
+}
+
+function check_edge(place, from, to) {
+	if (rank[from] && rank[to] > rank[from]) fail(place ": " from " (" title[rank[from]] ") uses " to " from a later layer (" title[rank[to]] ")")
+}
+
+FILENAME == "AGENTS.md" {
+	if ($0 ~ /^\| *Layer +\| *Package/) { table = 1; next }
+	if ($0 !~ /^\|/) { table = 0; next }
+	if (!table || $0 ~ /^\| *-/) next
+	split($0, cell, "|")
+	last++
+	title[last] = cell[2]
+	gsub(/^ +| +$/, "", title[last])
+	rest = cell[3]
+	while (match(rest, /`[^`]+`/)) {
+		listed[substr(rest, RSTART + 1, RLENGTH - 2)] = last
+		rest = substr(rest, RSTART + RLENGTH)
+	}
+	next
+}
+
+FILENAME ~ /(^|\/)package\.blood$/ {
+	if (FNR == 1) {
+		folder = FILENAME
+		sub(/\/?package\.blood$/, "", folder)
+		in_deps = 0
+	}
+	line = $0
+	if (line ~ /deps *:/) in_deps = 1
+	while (match(line, /name *: *"[^"]*"/)) {
+		name = substr(line, RSTART, RLENGTH)
+		gsub(/^name *: *"|"$/, "", name)
+		if (in_deps) {
+			edges++
+			edge_place[edges] = FILENAME ":" FNR
+			edge_from[edges] = package_at[folder]
+			edge_to[edges] = name
+		} else {
+			package_at[folder] = name
+			rank[name] = layer_of(name, folder)
+			if (!rank[name]) fail(FILENAME ":" FNR ": " name " is in no layer; add it to the table in AGENTS.md")
+		}
+		line = substr(line, RSTART + RLENGTH)
+	}
+	next
+}
+
+!ready {
+	ready = 1
+	if (!last) fail("AGENTS.md: found no layer table")
+	for (i = 1; i <= edges; i++) if (edge_to[i] in rank) check_edge(edge_place[i], edge_from[i], edge_to[i])
+}
+
+FNR == 1 {
+	from = owner_of(FILENAME)
+	host = FILENAME ~ /^pkg\/host\//
+	outside = host || FILENAME ~ /^pkg\/web\//
+}
+
+{
+	line = $0
+	gsub(/\047"\047/, "", line)
+	gsub(/"([^"\\]|\\.)*"/, "\"\"", line)
+	place = FILENAME ":" FNR
+	if (line ~ /(^|[^A-Za-z0-9_])Unsafe([^A-Za-z0-9_]|$)/) fail(place ": std.Unsafe is not allowed")
+	if (!outside && line ~ /(^|[^A-Za-z0-9_])extern +service([^A-Za-z0-9_]|$)/) fail(place ": only pkg/host and pkg/web may have an extern service")
+	while (match(line, /[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+/)) {
+		word = substr(line, RSTART, RLENGTH)
+		before = RSTART > 1 ? substr(line, RSTART - 1, 1) : ""
+		line = substr(line, RSTART + RLENGTH)
+		if (before == "." || word !~ /^bitey\./) continue
+		if (!host && word ~ /^bitey\.host\.(webgpu|sdl|c)(\.|$)/) fail(place ": only pkg/host may name " word)
+		to = used_by(word)
+		if (from != "" && to != "" && to != from) check_edge(place, from, to)
+	}
+}
+
+END {
+	if (failures) {
+		print failures " layer problems"
+		exit 1
+	}
+	print "layers are clean"
+}
+' AGENTS.md "${manifests[@]}" "${sources[@]}"

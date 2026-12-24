@@ -1,0 +1,206 @@
+namespace bitey.render
+
+const MESHLET_CULL_SLOTS: [bitey.gpu.Slot; 9] = [
+    .Uniform
+    .Storage { writable: false }
+    .Storage { writable: false }
+    .Storage { writable: false }
+    .Storage { writable: false }
+    .Storage { writable: true }
+    .Storage { writable: true }
+    .Storage { writable: true }
+    .Storage { writable: false }
+]
+const MESHLET_FILL_SLOTS: [bitey.gpu.Slot; 3] = [.Uniform, .Storage { writable: true }, .Storage { writable: true }]
+const MESHLET_DRAW_SLOTS: [bitey.gpu.Slot; 3] = [.Storage { writable: false }, .Storage { writable: false }, .Storage { writable: false }]
+const MESHLET_RASTER_SLOTS: [bitey.gpu.Slot; 4] = [
+    .Storage { writable: false },
+    .Storage { writable: false },
+    .Storage { writable: false },
+    .Storage { writable: true },
+]
+const MESHLET_RESOLVE_SLOTS: [bitey.gpu.Slot; 1] = [.Storage { writable: false }]
+const MESHLET_KIND_SLOTS: [bitey.gpu.Slot; 2] = [.Storage { writable: false }, .Numbers { shape: .D2 }]
+
+fn meshlet_shade_slots() -> Vec<bitey.gpu.Slot> {
+    [.Storage { writable: false }, .Storage { writable: false }, .Numbers { shape: .D2 }, .Uniform, .Storage { writable: false }]
+}
+
+priv fn meshlet_step(mut core: Core, shader: str, entry: str, slots: [bitey.gpu.Slot]) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    core.compute(shader, [], bitey.gpu.ComputeDesc { label: "meshlets", entry: entry.clone(), groups: [slots.to_vec()] })
+}
+
+@derive(Copy, std.Eq) priv enum MeshletTarget { View, Shadow }
+@derive(Copy) priv struct MeshletDraw {
+    sides: bitey.content.Sides
+    target: MeshletTarget
+    mesh_shaders: bool
+}
+
+priv fn meshlet_draw(mut core: Core, how: MeshletDraw) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let both = how.sides == .Both
+    let shadow = how.target == .Shadow
+    let flags: Vec<str> = if shadow { ["DEPTH", "SHADOW"] } else { [] }
+    let label = if shadow { "meshlet shadow" } else { "meshlets" }
+    let colors: Vec<bitey.gpu.ColorDesc> = if shadow { [] } else { [bitey.gpu.ColorDesc { format: .R32Uint }] }
+    let depth = bitey.gpu.DepthDesc {}
+    let cull: bitey.gpu.Cull = if both { .None } else { .Back }
+    let groups: Vec<Vec<bitey.gpu.Slot>> = [core.slots(), MESHLET_DRAW_SLOTS.to_vec()]
+    if how.mesh_shaders {
+        let fragment: Option<str> = if shadow { .None } else { .Some("cluster_mesh_fragment") }
+        flags.push(if both { "BOTH" } else { "SINGLE" })
+        return core.mesh_pipeline("bitey::cluster_mesh", flags, bitey.gpu.MeshDesc {
+            label
+            mesh: "cluster_mesh_mesh"
+            fragment
+            groups
+            colors
+            depth: .Some(depth)
+            cull
+        })
+    }
+    let fragment: Option<str> = if shadow { .None } else { .Some("cluster_draw_fragment") }
+    core.pipeline("bitey::cluster_draw", flags, bitey.gpu.RenderDesc {
+        label
+        vertex: "cluster_draw_vertex"
+        fragment
+        groups
+        colors
+        depth: .Some(depth)
+        cull
+    })
+}
+
+fn MeshletDraws.fetch(mut f: MeshletDraws, mut core: Core, settings: MeshletSettings) needs { bitey.gpu.Gpu } {
+    let cull = "bitey::cluster_cull"
+    let fill = "bitey::cluster_fill"
+    let meshes = settings.mesh_shaders && core.limits.mesh_shaders
+    let p = MeshletPipelines {
+        start: meshlet_step(mut core, cull, "start", MESHLET_CULL_SLOTS)
+        nodes: meshlet_step(mut core, cull, "nodes", MESHLET_CULL_SLOTS)
+        meshlets: meshlet_step(mut core, cull, "clusters", MESHLET_CULL_SLOTS)
+        begin: meshlet_step(mut core, fill, "begin", MESHLET_FILL_SLOTS)
+        deeper: meshlet_step(mut core, fill, "deeper", MESHLET_FILL_SLOTS)
+        again: meshlet_step(mut core, fill, "again", MESHLET_FILL_SLOTS)
+        gather: meshlet_step(mut core, fill, "gather", MESHLET_FILL_SLOTS)
+        finish: meshlet_step(mut core, fill, "finish", MESHLET_FILL_SLOTS)
+        draw: meshlet_draw(mut core, MeshletDraw { sides: .Front, target: .View, mesh_shaders: meshes })
+        draw_both: meshlet_draw(mut core, MeshletDraw { sides: .Both, target: .View, mesh_shaders: meshes })
+        shadow: meshlet_draw(mut core, MeshletDraw { sides: .Front, target: .Shadow, mesh_shaders: meshes })
+        shadow_both: meshlet_draw(mut core, MeshletDraw { sides: .Both, target: .Shadow, mesh_shaders: meshes })
+        meshes
+        pyramid: PyramidPipelines.new(mut core)
+    }
+    if meshes && (p.draw.is_none() || p.draw_both.is_none() || p.shadow.is_none() || p.shadow_both.is_none()) {
+        p.draw = meshlet_draw(mut core, MeshletDraw { sides: .Front, target: .View, mesh_shaders: false })
+        p.draw_both = meshlet_draw(mut core, MeshletDraw { sides: .Both, target: .View, mesh_shaders: false })
+        p.shadow = meshlet_draw(mut core, MeshletDraw { sides: .Front, target: .Shadow, mesh_shaders: false })
+        p.shadow_both = meshlet_draw(mut core, MeshletDraw { sides: .Both, target: .Shadow, mesh_shaders: false })
+        p.meshes = false
+    }
+    p.kind = core.pipeline("bitey::cluster_kind", [], bitey.gpu.RenderDesc {
+        label: "meshlet kinds"
+        vertex: "cluster_kind_vertex"
+        fragment: .Some("cluster_kind_fragment")
+        groups: [core.slots(), MESHLET_KIND_SLOTS.to_vec()]
+        depth: .Some(bitey.gpu.DepthDesc { compare: .Always })
+        cull: .None
+    })
+    f.small = settings.compute && core.limits.atomics64
+    if f.small {
+        p.raster = core.compute(
+            "bitey::cluster_raster",
+            [],
+            bitey.gpu.ComputeDesc {
+                label: "small meshlets"
+                entry: "cluster_raster_compute"
+                groups: [core.slots(), MESHLET_RASTER_SLOTS.to_vec()]
+            },
+        )
+        p.resolve = core.pipeline("bitey::cluster_resolve", [], bitey.gpu.RenderDesc {
+            label: "small meshlets"
+            vertex: "cluster_resolve_vertex"
+            fragment: .Some("cluster_resolve_fragment")
+            groups: [core.slots(), MESHLET_RESOLVE_SLOTS.to_vec()]
+            colors: [bitey.gpu.ColorDesc { format: .R32Uint }]
+            depth: .Some(bitey.gpu.DepthDesc {})
+            cull: .None
+        })
+        f.small = p.raster.is_some() && p.resolve.is_some()
+    }
+    f.pipelines = p
+}
+
+fn MeshletPipelines.ready(p: MeshletPipelines) -> bool {
+    for id in [
+        p.start, p.nodes, p.meshlets, p.begin, p.deeper, p.again, p.gather, p.finish, p.draw, p.draw_both, p.shadow,
+        p.shadow_both, p.kind, p.pyramid.first, p.pyramid.next,
+    ] {
+        if id.is_none() { return false }
+    }
+    true
+}
+
+priv fn meshlet_shade(
+    materials: MaterialPasses,
+    mut core: Core,
+    key: BatchKey,
+    pass: MeshletPass,
+    show: MeshletShow,
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let stage: MaterialPass = if pass is .Surfaces { .Surfaces } else { .Scene }
+    let flags = materials.shader_flags(key, stage, if pass is (.Scene | .Surfaces) { core.pipelines.features } else { 0 })
+    flags.push("CLUSTERS")
+    if pass is (.Normals | .Looks) { flags.push("NORMALS") }
+    if pass is (.Motion | .Looks) { flags.push("MOTIONS") }
+    if pass is .Scene && show != .Never {
+        flags.push("SHOWS")
+        flags.push(match show { .Triangles => "SHOW_TRIANGLES", .Levels => "SHOW_LEVELS", _ => "SHOW_CLUSTERS" })
+    }
+    let desc = materials.material_desc(core, key, stage)
+    desc.label = match pass {
+        .Scene => "meshlet shading"
+        .Surfaces => "meshlet surfaces"
+        .Normals => "meshlet normals"
+        .Motion => "meshlet motion"
+        .Looks => "meshlet normals and motion"
+    }
+    desc.vertex = "cluster_vertex"
+    desc.fragment = .Some("cluster_fragment")
+    desc.groups[3] = meshlet_shade_slots()
+    match pass {
+        .Normals => { desc.colors = [bitey.gpu.ColorDesc { format: NORMALS }] }
+        .Motion => { desc.colors = [bitey.gpu.ColorDesc { format: MOTION }] }
+        .Looks => { desc.colors = [bitey.gpu.ColorDesc { format: NORMALS }, bitey.gpu.ColorDesc { format: MOTION }] }
+        _ => {}
+    }
+    desc.depth = .Some(bitey.gpu.DepthDesc { write: false, compare: .Equal })
+    desc.cull = .None
+    let made = core.pipeline(kind_module(key.kind), flags, move desc)
+    if made.is_some() || key.kind == 0 { return made }
+    meshlet_shade(materials, mut core, BatchKey { kind: 0, ..key }, pass, show)
+}
+
+fn MeshletDraws.fetch_shades(mut f: MeshletDraws, materials: MaterialPasses, mut core: Core, show: MeshletShow) needs { bitey.gpu.Gpu } {
+    let held = false
+    let normals = false
+    let motion = false
+    let looks = false
+    for v in 0..core.cameras {
+        if is_deferred(core.views[v]) { held = true }
+        let wants = core.targets[v].wants
+        if wants.normals && wants.motion { looks = true } else if wants.normals { normals = true } else if wants.motion { motion = true }
+    }
+    for one in mut f.shades {
+        let key = one.key
+        let old = f.drawn.lookup(key) ?? bitey.gpu.PipelineId {}
+        core.pipelines.later = core.builds_later(old)
+        let made = meshlet_shade(materials, mut core, key, .Scene, show)
+        one.scene = core.swapped(old, made)
+        f.drawn.insert(key, one.scene)
+        if held && key.is_held() { one.surfaces = meshlet_shade(materials, mut core, key, .Surfaces, .Never) }
+        if normals { one.normals = meshlet_shade(materials, mut core, key, .Normals, .Never) }
+        if motion { one.motion = meshlet_shade(materials, mut core, key, .Motion, .Never) }
+        if looks { one.looks = meshlet_shade(materials, mut core, key, .Looks, .Never) }
+    }
+}

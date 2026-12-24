@@ -1,0 +1,120 @@
+namespace inspector.local_inspector
+
+@derive(Copy, std.Eq, std.Json) pub enum Mood { Calm, Restless { hops: u32 = 2 }, Proud { height: f32 = 0.4 } }
+@derive(std.Json) pub struct Critter {
+    @bitey.Saved(tip: "what it does when nobody looks") pub mood: Mood = .Calm
+    @bitey.Saved(range: "0..4", unit: "turns/s") pub speed: f32 = 0.4
+    @bitey.Saved(angle: true, range: "-0.8..0.8") pub lean: f32 = 0.0
+    pub follows: Option<bitey.Entity> = .None
+    pub snacks: Vec<str> = ["apple"]
+    @bitey.Saved(fixed: true, tip: "how long it has been awake") pub awake: f32 = 0.0
+}
+@derive(Copy, std.Eq, std.Json) pub enum Trick { Leap { height: f32 = 0.8 }, Rest }
+@derive(Copy, Default, std.Json) pub struct Poke { @bitey.Saved(tip: "which critter is poked") pub who: bitey.Entity = bitey.Entity {} }
+impl Default for Critter { fn default() -> Critter { Critter {} } }
+
+@derive(bitey.World, bitey.Saved, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    @bitey.Saved(label: "critter", tip: "a shape with a mind of its own") pub critters: bitey.Column<Critter>
+    pub tricks: bitey.Column<bitey.On<Trick>>
+    pub trick_dates: bitey.Dated<bitey.On<Trick>>
+    @bitey.Saved(send: true) pub pokes: bitey.Events<Poke>
+    @bitey.Saved(skip: true) pub tools: Tools
+}
+pub struct Tools { pub inspector: bitey.tools.Inspector = bitey.tools.Inspector {} }
+impl Default for Tools { fn default() -> Tools { Tools {} } }
+
+@derive(bitey.Each) pub fn wake(mut critter: Critter, @bitey.Each(is: .Shared) time: bitey.Time) { critter.awake += time.delta }
+@derive(bitey.Each) pub fn turn(mut at: bitey.Transform, critter: Critter, @bitey.Each(is: .Shared) time: bitey.Time) {
+    let angle = time.elapsed.to_f32() * critter.speed * std.f32.TAU
+    at.rotation = bitey.Quat.from_euler_yxz(angle, 0.0, critter.lean)
+}
+@derive(bitey.Each) pub fn hop(mut at: bitey.Transform, critter: Critter, @bitey.Each(is: .Shared) time: bitey.Time) {
+    at.translation.y = match critter.mood {
+        .Calm => 0.7
+        .Restless { hops } => 0.7 + (time.elapsed.to_f32() * hops.to_f32() * std.f32.PI).sin().abs() * 0.6
+        .Proud { height } => 0.7 + height
+    }
+}
+
+pub fn leap(mut w: World, at: bitey.At, event: Poke, height: f32) -> bool {
+    let .Some(row) = at.row else { return false }
+    w.critters.edit(row) { mut c => c.mood = .Proud { height } }
+    true
+}
+pub fn rest(mut w: World, at: bitey.At, event: Poke) -> bool {
+    let .Some(row) = at.row else { return false }
+    w.critters.edit(row) { mut c => c.mood = .Calm }
+    true
+}
+@derive(bitey.Acts)
+pub service Tricks {
+    fn world(mut w: World, act: Trick, event: Poke)
+    @bitey.act(call: leap) fn leap(mut w: World, at: bitey.At, event: Poke, height: f32) -> bool
+    @bitey.act(call: rest) fn rest(mut w: World, at: bitey.At, event: Poke) -> bool
+}
+@derive(bitey.System) pub fn poke(mut w: World) {
+    let all = w.pokes.now.clone()
+    for one in all { if w.engine.entities.row(one.who) is .Some(i) { let _ = Tricks.tell(mut w, i, one) } }
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: poke) fn poke(p: poke.Inputs)
+    @bitey.add(call: wake.each) fn wake(p: wake.Inputs)
+    @bitey.add(call: turn.each) fn turn(p: turn.Inputs)
+    @bitey.add(call: hop.each) fn hop(p: hop.Inputs)
+}
+
+priv fn add(mut w: World, mut s: show.Stage, name: str, shape: str, color: u32, x: f32, critter: Critter) {
+    let mesh = s.assets.load_mesh("shape:$shape")
+    let paint = s.assets.materials.add_named("$name paint", bitey.content.Material { color: bitey.Color.hex(color), roughness: 0.4 })
+    let i = w.spawn_mesh(mesh, paint, bitey.Transform { scale: bitey.Vec3.splat(1.4), ..bitey.Transform.new(x, 0.7, 0.0) })
+    w.engine.names.insert(i, bitey.Name { text: name.clone() })
+    w.critters.insert(i, critter.clone())
+    w.tricks.insert(i, bitey.On.one(if x < 0.0 { Trick.Rest } else { Trick.Leap { height: 0.5 + x * 0.1 } }))
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.engine.names.insert(s.eye, bitey.Name { text: "camera" })
+        w.engine.names.insert(s.sun, bitey.Name { text: "sun" })
+        let floor = s.assets.materials.add_named("floor", bitey.content.Material { color: bitey.Color.hex(0x39404C), roughness: 0.9 })
+        let ground = w.spawn_mesh(
+            s.assets.load_mesh("shape:plane"),
+            floor,
+            bitey.Transform { scale: bitey.Vec3 { x: 12.0, y: 1.0, z: 8.0 }, ..bitey.Transform {} },
+        )
+        w.engine.names.insert(ground, bitey.Name { text: "ground" })
+        add(mut w, mut s, "crate", "cube", 0xE4572E, -3.0, Critter {})
+        add(mut w, mut s, "ball", "sphere", 0xF3A712, 0.0, Critter { mood: .Proud { height: 0.4 } })
+        add(mut w, mut s, "ring", "torus", 0x3A86C8, 3.0, Critter { mood: .Restless { hops: 2 }, lean: 0.4 })
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        show.click(bitey.Button.LEFT, frame, 12, bitey.Vec2 { x: 605.0, y: 320.0 })
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        w.tricks.date(mut w.trick_dates, w.engine.entities, w.engine.time.tick)
+        let entries = w.tools.inspector.steps(Tick.entries(), mut w.engine.time)
+        for e in entries { Tick.run(e.id, mut w) }
+    }
+    fn frame(mut w: World, mut s: show.Stage) { w.tools.inspector.edit(mut w.engine, mut w.scene, mut s.assets, s.ui) }
+    fn ui(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.F12) { w.tools.inspector.on = !w.tools.inspector.on }
+        let tools = std.mem.take(mut w.tools)
+        tools.inspector.show(mut s.ui, mut w, mut s.assets)
+        w.tools = move tools
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { x: 0.0, y: 3.2, z: 8.5 }, target: bitey.Vec3 { y: 0.6 } }
+            escape: false
+            ..show.solid("Local inspector")
+        },
+    )
+}

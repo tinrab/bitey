@@ -1,0 +1,254 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub enum Unit {
+    Bare
+    Percent
+    Degrees
+    Turns
+    Meters
+    Centimeters
+    Millimeters
+    Kilometers
+    Seconds
+    Milliseconds
+    Kilograms
+    Own(u32)
+}
+@derive(Copy, std.Eq, std.Show) pub enum Kind { Bare, Share, Angle, Length, Time, Mass, Own(u32) }
+pub struct OwnUnit { pub name: str = "", pub scale: f64 = 1.0 }
+@derive(Copy) priv struct Measured { kind: Kind, base: f64 }
+priv struct Sum { text: str, at: u64 = 0, unit: Unit, scale: f64, kind: Kind, own: Vec<OwnUnit>, bad: bool = false, deep: u32 = 0 }
+
+const FULL_TURN: f64 = std.f64.TAU
+
+pub fn Ui.unit(mut u: Ui, name: str, scale: f64) -> Unit {
+    for i in 0..u.keep.units.len() {
+        if u.keep.units[i].name == name {
+            u.keep.units[i].scale = scale
+            return .Own(i.to_u32())
+        }
+    }
+    u.keep.units.push(OwnUnit { name: name.clone(), scale })
+    .Own((u.keep.units.len() - 1).to_u32())
+}
+
+priv fn unit_scale(unit: Unit, own: [OwnUnit]) -> f64 {
+    match unit {
+        .Percent => 100.0
+        .Degrees => 360.0 / FULL_TURN
+        .Turns => 1.0 / FULL_TURN
+        .Centimeters => 100.0
+        .Millimeters => 1000.0
+        .Kilometers => 0.001
+        .Milliseconds => 1000.0
+        .Own(i) => if i.to_u64() < own.len() { own[i].scale } else { 1.0 }
+        _ => 1.0
+    }
+}
+
+priv fn unit_kind(unit: Unit) -> Kind {
+    match unit {
+        .Bare => .Bare
+        .Percent => .Share
+        .Degrees | .Turns => .Angle
+        .Meters | .Centimeters | .Millimeters | .Kilometers => .Length
+        .Seconds | .Milliseconds => .Time
+        .Kilograms => .Mass
+        .Own(i) => .Own(i)
+    }
+}
+
+priv fn unit_text(unit: Unit, own: [OwnUnit]) -> str {
+    match unit {
+        .Bare => ""
+        .Percent => "%"
+        .Degrees => "°"
+        .Turns => " turns"
+        .Meters => " m"
+        .Centimeters => " cm"
+        .Millimeters => " mm"
+        .Kilometers => " km"
+        .Seconds => " s"
+        .Milliseconds => " ms"
+        .Kilograms => " kg"
+        .Own(i) => if i.to_u64() < own.len() { " ${own[i].name}" } else { "" }
+    }
+}
+
+priv fn unit_named(name: str, own: [OwnUnit]) -> Option<Measured> {
+    for i in 0..own.len() { if own[i].name == name { return .Some(Measured { kind: .Own(i.to_u32()), base: 1.0 / own[i].scale }) } }
+    match name {
+        "%" => .Some(Measured { kind: .Share, base: 0.01 })
+        "deg" | "°" | "degrees" => .Some(Measured { kind: .Angle, base: FULL_TURN / 360.0 })
+        "rad" => .Some(Measured { kind: .Angle, base: 1.0 })
+        "turn" | "turns" => .Some(Measured { kind: .Angle, base: FULL_TURN })
+        "m" => .Some(Measured { kind: .Length, base: 1.0 })
+        "cm" => .Some(Measured { kind: .Length, base: 0.01 })
+        "mm" => .Some(Measured { kind: .Length, base: 0.001 })
+        "km" => .Some(Measured { kind: .Length, base: 1000.0 })
+        "s" => .Some(Measured { kind: .Time, base: 1.0 })
+        "ms" => .Some(Measured { kind: .Time, base: 0.001 })
+        "min" => .Some(Measured { kind: .Time, base: 60.0 })
+        "h" => .Some(Measured { kind: .Time, base: 3600.0 })
+        "kg" => .Some(Measured { kind: .Mass, base: 1.0 })
+        "g" => .Some(Measured { kind: .Mass, base: 0.001 })
+        _ => .None
+    }
+}
+
+priv fn number_read(text: str, now: f64, unit: Unit, own: [OwnUnit]) -> Option<f64> {
+    let clean = text.trim().replace(",", ".").replace("×", "*").replace("÷", "/").replace("−", "-")
+    if clean.len() == 0 { return .None }
+    let way = clean.byte(0)
+    let more = clean.len() > 1 && clean.byte(1) == '='
+    let relative = way == '*' || way == '/' || (more && (way == '+' || way == '-'))
+    let rest = if relative { clean[(if more { 2 } else { 1 })..].clone() } else { clean.clone() }
+    let s = Sum {
+        text: move rest
+        unit
+        scale: unit_scale(unit, own)
+        kind: unit_kind(unit)
+        own: [OwnUnit { name: o.name.clone(), scale: o.scale } for o in own]
+    }
+    if way == '*' || way == '/' {
+        s.unit = .Bare
+        s.scale = 1.0
+        s.kind = .Bare
+    }
+    let v = sum_all(mut s)
+    sum_skip(mut s)
+    if s.bad || s.at < s.text.len() { return .None }
+    let out = if !relative {
+        v
+    } else if way == '*' {
+        now * v
+    } else if way == '/' {
+        now / v
+    } else if way == '+' {
+        now + v
+    } else {
+        now - v
+    }
+    if !out.is_finite() || std.f64.abs(out) > 1.0e30 { .None } else { .Some(out) }
+}
+
+priv fn sum_skip(mut s: Sum) { while s.at < s.text.len() && (s.text.byte(s.at) == ' ' || s.text.byte(s.at) == '\t') { s.at += 1 } }
+
+priv fn sum_next(mut s: Sum) -> u8 {
+    sum_skip(mut s)
+    if s.at < s.text.len() { s.text.byte(s.at) } else { 0 }
+}
+
+priv fn sum_all(mut s: Sum) -> f64 {
+    let v = sum_term(mut s)
+    while !s.bad {
+        let c = sum_next(mut s)
+        if c != '+' && c != '-' { break }
+        s.at += 1
+        let b = sum_term(mut s)
+        v = if c == '+' { v + b } else { v - b }
+    }
+    v
+}
+
+priv fn sum_term(mut s: Sum) -> f64 {
+    let v = sum_signed(mut s)
+    while !s.bad {
+        let c = sum_next(mut s)
+        if c != '*' && c != '/' { break }
+        s.at += 1
+        let b = sum_signed(mut s)
+        v = if c == '*' { v * b } else { v / b }
+    }
+    v
+}
+
+priv fn sum_signed(mut s: Sum) -> f64 {
+    let c = sum_next(mut s)
+    if s.deep > 60 { s.bad = true }
+    if s.bad { return 0.0 }
+    s.deep += 1
+    if c == '-' || c == '+' {
+        s.at += 1
+        let v = sum_signed(mut s)
+        s.deep -= 1
+        return if c == '-' { -v } else { v }
+    }
+    let v = sum_atom(mut s)
+    if !s.bad && sum_next(mut s) == '^' {
+        s.at += 1
+        let by = sum_signed(mut s)
+        v = std.f64.pow(v, by)
+    }
+    s.deep -= 1
+    v
+}
+
+priv fn sum_atom(mut s: Sum) -> f64 {
+    let c = sum_next(mut s)
+    if c == '(' {
+        s.at += 1
+        let v = sum_all(mut s)
+        if sum_next(mut s) != ')' { s.bad = true } else { s.at += 1 }
+        return sum_measured(mut s, v)
+    }
+    if (c >= '0' && c <= '9') || c == '.' {
+        let from = s.at
+        while s.at < s.text.len() {
+            let d = s.text.byte(s.at)
+            let digit = (d >= '0' && d <= '9') || d == '.'
+            let power = (d == 'e' || d == 'E') && s.at + 1 < s.text.len() && sum_powers(s.text, s.at + 1)
+            if power { s.at += 1 } else if !digit { break }
+            s.at += 1
+        }
+        let v = try { std.num.parse_f64(s.text[from..s.at])? } catch { std.Malformed { .. } => {
+            s.bad = true
+            0.0
+        } }
+        return sum_measured(mut s, v)
+    }
+    let name = sum_name(mut s)
+    if name == "pi" { return FULL_TURN * 0.5 }
+    if name == "tau" { return FULL_TURN }
+    s.bad = true
+    0.0
+}
+
+priv fn sum_powers(text: str, at: u64) -> bool {
+    let c = text.byte(at)
+    if c >= '0' && c <= '9' { return true }
+    (c == '-' || c == '+') && at + 1 < text.len() && text.byte(at + 1) >= '0' && text.byte(at + 1) <= '9'
+}
+
+priv fn sum_name(mut s: Sum) -> str {
+    sum_skip(mut s)
+    let from = s.at
+    if s.at < s.text.len() && s.text.byte(s.at) == '%' {
+        s.at += 1
+        return "%"
+    }
+    while s.at < s.text.len() {
+        let c = s.text.byte(s.at)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128 { s.at += 1 } else { break }
+    }
+    s.text[from..s.at].clone()
+}
+
+priv fn sum_measured(mut s: Sum, v: f64) -> f64 {
+    let back = s.at
+    let name = sum_name(mut s)
+    if name.len() == 0 {
+        s.at = back
+        return v
+    }
+    if name == "pi" { return v * FULL_TURN * 0.5 }
+    if name == "tau" { return v * FULL_TURN }
+    let .Some(m) = unit_named(name, s.own) else {
+        s.bad = true
+        return 0.0
+    }
+    if m.kind == s.kind { return v * m.base * s.scale }
+    if m.kind is .Share || s.kind is .Bare { return v * m.base }
+    s.bad = true
+    0.0
+}

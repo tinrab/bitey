@@ -1,0 +1,213 @@
+namespace asset.streamed_land
+
+const SIZE: f64 = 1024.0
+const CELLS: u32 = 64
+const PIXELS: u32 = 128
+const LONG: i32 = 48
+const SIDE: i32 = 2
+const AHEAD: i32 = 5
+const DEEP: f64 = 256.0
+const EDGE: u32 = 67
+const SPEED: f64 = 320.0
+
+pub struct Tile {
+    pub x: i32
+    pub z: i32
+    pub group: bitey.content.Group
+    pub ground: bitey.Handle<bitey.content.Image>
+    pub heights: bitey.Handle<bitey.content.Image>
+    pub row: Option<u64> = .None
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub tiles: Vec<Tile> = []
+    pub water: bitey.Handle<bitey.content.Material>
+    pub sea: bitey.Handle<bitey.content.Mesh>
+    pub flown: f64 = 0.0
+    pub freed: u64 = 0
+}
+
+fn wave(x: f64, z: f64, along: f64, across: f64, bend: f64) -> f64 {
+    std.f64.sin((x * along + z * across) * std.f64.TAU / (LONG.to_f64() * SIZE) + bend)
+}
+
+fn height(x: f64, z: f64) -> f64 {
+    let broad = wave(x, z, 5.0, 9.0, 0.7) + wave(x, z, 8.0, -13.0, 2.1)
+    let hills = wave(x, z, 23.0, 31.0, broad * 1.3) * wave(x, z, -37.0, 21.0, broad)
+    let ridges = 1.0 - 2.0 * std.f64.abs(wave(x, z, 71.0, -53.0, hills * 2.0 + broad))
+    let rough = wave(x, z, 211.0, 173.0, ridges * 2.0) * wave(x, z, -157.0, 239.0, hills * 3.0)
+    let fine = wave(x, z, 569.0, -431.0, rough * 2.0) * wave(x, z, 397.0, 613.0, ridges)
+    broad * 48.0 + 14.0 + hills * 52.0 + ridges * 24.0 + rough * 9.0 + fine * 2.5
+}
+
+fn paint(up: f64, steep: f64) -> bitey.Color {
+    let sand = bitey.Color.hex(0xD9C58F).lerp(bitey.Color.hex(0x6E9A4B), bitey.smoothstep(4.0, 14.0, up.to_f32()))
+    let rock = sand.lerp(bitey.Color.hex(0x7D766C), bitey.smoothstep(0.45, 0.8, steep.to_f32()))
+    rock.lerp(bitey.Color.hex(0xF2F4F5), bitey.smoothstep(105.0, 130.0, up.to_f32() - steep.to_f32() * 20.0))
+}
+
+fn ground_file(x: i32, z: i32) -> Vec<u8> {
+    let image = bitey.content.Image.new(PIXELS, PIXELS, .Rgba8Srgb)
+    let step = SIZE / PIXELS.to_f64()
+    for j in 0..PIXELS { for i in 0..PIXELS {
+        let (px, pz) = (x.to_f64() * SIZE + (i.to_f64() + 0.5) * step, z.to_f64() * SIZE + (j.to_f64() + 0.5) * step)
+        let up = height(px, pz)
+        let steep = (std.f64.abs(height(px + step, pz) - up) + std.f64.abs(height(px, pz + step) - up)) / step
+        image.set_pixel(i, j, paint(up, steep))
+    } }
+    bitey.content.encode_png(PIXELS, PIXELS, image.bytes)
+}
+
+fn heights_file(x: i32, z: i32) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity((EDGE * EDGE * 4).to_u64())
+    let step = SIZE / CELLS.to_f64()
+    for j in 0..EDGE { for i in 0..EDGE {
+        let up = height(x.to_f64() * SIZE + (i.to_f64() - 1.0) * step, z.to_f64() * SIZE + (j.to_f64() - 1.0) * step)
+        let kept = (std.f64.clamp(up / DEEP * 0.5 + 0.5, 0.0, 1.0) * 65535.0).to_u32()
+        bytes.push((kept / 256).to_u8())
+        bytes.push((kept % 256).to_u8())
+        bytes.push(0)
+        bytes.push(255)
+    } }
+    bitey.content.encode_png(EDGE, EDGE, bytes)
+}
+
+fn height_in(image: bitey.content.Image, i: u64, j: u64) -> f32 {
+    let at = (j * EDGE.to_u64() + i) * 4
+    let kept = image.bytes[at].to_f32() * 256.0 + image.bytes[at + 1].to_f32()
+    (kept / 65535.0 * 2.0 - 1.0) * DEEP.to_f32()
+}
+
+fn surface(image: bitey.content.Image) -> bitey.content.Mesh {
+    let m = bitey.content.Mesh.plane(SIZE.to_f32(), CELLS - 1)
+    let across = CELLS.to_u64() + 1
+    let step = SIZE.to_f32() / CELLS.to_f32()
+    for k in 0..m.vertex_count() {
+        let (i, j) = (k % across + 1, k / across + 1)
+        let p = m.position(k)
+        m.set_position(k, bitey.Vec3 { x: p.x, y: height_in(image, i, j), z: p.z })
+        let slope = bitey.Vec3 {
+            x: height_in(image, i - 1, j) - height_in(image, i + 1, j)
+            y: step * 2.0
+            z: height_in(image, i, j - 1) - height_in(image, i, j + 1)
+        }
+        m.set_normal(k, slope.normalized())
+    }
+    m.finish()
+    m
+}
+
+fn middle(x: i32, z: i32) -> bitey.DVec3 { bitey.DVec3 { x: (x.to_f64() + 0.5) * SIZE, z: (z.to_f64() + 0.5) * SIZE } }
+
+fn over(flown: f64) -> bitey.DVec3 { bitey.DVec3 { x: flown, y: 235.0, z: 512.0 + std.f64.sin(flown * 0.0007) * 420.0 } }
+
+fn World.ask(mut w: World, mut assets: bitey.content.World, x: i32, z: i32, far: f64) {
+    let name = "${(x % LONG + LONG) % LONG}_${z + SIDE}"
+    let priority = -far.to_f32()
+    let group = assets.new_group()
+    let (heights, ground) = assets.in_group(group) { mut a =>
+        (
+            a.load_image("heights_$name.png", linear: true, mips: false, priority: priority),
+            a.load_image("ground_$name.png", wrap: .Clamp, keep: false, priority: priority),
+        )
+    }
+    w.tiles.push(Tile { x, z, group, ground, heights })
+}
+
+fn World.stand(mut w: World, mut assets: bitey.content.World, k: u64) -> bool {
+    let tile = w.tiles[k].clone()
+    if !assets.images.ready(tile.ground) { return false }
+    let shape = bitey.content.Mesh {}
+    if assets.images.get(tile.heights) is .Some(image) { shape = surface(image) } else { return false }
+    let (mesh, material) = assets.in_group(tile.group) { mut a =>
+        (a.meshes.add(shape.clone()), a.materials.add(bitey.content.Material { color_image: tile.ground, roughness: 0.95 }))
+    }
+    let _ = assets.images.remove(tile.heights)
+    let row = w.spawn_mesh(mesh, material, bitey.Transform {})
+    w.engine.set_whole(row, middle(tile.x, tile.z))
+    let sea = bitey.render.spawn_mesh(mut w.engine, mut w.scene, w.sea, w.water, bitey.Transform {})
+    w.engine.children.attach(sea, row)
+    w.tiles[k].row = .Some(row)
+    true
+}
+
+fn World.stream(mut w: World, mut assets: bitey.content.World, at: bitey.DVec3) {
+    let here = std.f64.floor(at.x / SIZE).to_i32()
+    let k: u64 = 0
+    while k < w.tiles.len() {
+        if w.tiles[k].x >= here - 2 && w.tiles[k].x <= here + AHEAD + 1 {
+            k += 1
+            continue
+        }
+        if w.tiles[k].row is .Some(row) { w.engine.entities.despawn(row) }
+        w.freed += assets.release_group(w.tiles[k].group)
+        let last = w.tiles.len() - 1
+        w.tiles.swap(k, last)
+        let _ = w.tiles.try_pop()
+    }
+    for x in here - 1..=here + AHEAD { for z in 0 - SIDE..=SIDE {
+        if w.tiles.any({ t => t.x == x && t.z == z }) { continue }
+        w.ask(mut assets, x, z, middle(x, z).distance(at))
+    } }
+    let built: u64 = 0
+    for k in 0..w.tiles.len() {
+        if w.tiles[k].row.is_some() { continue }
+        let far = -middle(w.tiles[k].x, w.tiles[k].z).distance(at).to_f32()
+        let _ = assets.prefer(w.tiles[k].heights, far)
+        let _ = assets.prefer(w.tiles[k].ground, far)
+        if built < 2 && w.stand(mut assets, k) { built += 1 }
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        s.assets.upload_most = .Some(800000)
+        w.sea = s.assets.meshes.add(bitey.content.Mesh.plane(SIZE.to_f32(), 1))
+        w.water = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x2F6F93), roughness: 0.2 })
+        w.scene.settings.look.fog = bitey.render.Fog { color: s.options.clear, density: 0.00075 }
+        w.engine.origin.follow = w.engine.entities.at(s.eye)
+        w.engine.set_whole(s.eye, over(0.0))
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        w.flown += SPEED * w.engine.time.delta.to_f64()
+        let at = over(w.flown)
+        w.engine.set_whole(s.eye, at)
+        let toward = over(w.flown + 400.0).sub(at).to_vec()
+        let look = bitey.Transform.from_translation(bitey.Vec3 {}).looking_to(bitey.Vec3 { y: -110.0, ..toward }, bitey.Vec3.UP)
+        w.engine.transforms.edit(s.eye) { mut t => t.rotation = look.rotation }
+        w.stream(mut s.assets, at)
+    }
+    fn posed(mut w: World, mut s: show.Stage) {
+        let shown: u64 = 0
+        for t in w.tiles { if t.row.is_some() { shown += 1 } }
+        s.note("${(w.flown / 1000.0).to_i64()} km flown, the origin is in cell ${w.engine.origin.cell.x}")
+        s.note("$shown of ${LONG * (2 * SIDE + 1)} tiles are here, ${w.tiles.len() - shown} on their way")
+        s.note("${w.freed} assets freed behind the camera")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    try {
+        std.r#test.with_temp_dir("land") { folder =>
+            let places: Vec<bitey.IVec2> = []
+            for x in 0..LONG { for z in 0 - SIDE..=SIDE { places.push(bitey.IVec2 { x, y: z }) } }
+            let grounds = std.tasks.par_map_dynamic(places, 4) { p => ground_file(p.x, p.y) }
+            let heights = std.tasks.par_map_dynamic(places, 4) { p => heights_file(p.x, p.y) }
+            for k in 0..places.len() {
+                let name = "${places[k].x}_${places[k].y + SIDE}"
+                std.sys.Fs.write("$folder/ground_$name.png", grounds[k])?
+                std.sys.Fs.write("$folder/heights_$name.png", heights[k])?
+            }
+            show.run<World>(show.Options {
+                assets: folder
+                view: .Solid { eye: bitey.Vec3 { y: 235.0 }, target: bitey.Vec3 { x: 400.0, y: 125.0 } }
+                clear: bitey.Color.hex(0xB9D3E4)
+                drawn: 60
+                help: "Only the ground near the camera is loaded; after 48 km the same files come round again"
+                ..show.solid("A streamed land")
+            })
+        }?
+    } catch { e => asset.failed(e) }
+}

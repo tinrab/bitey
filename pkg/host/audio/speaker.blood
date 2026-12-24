@@ -1,0 +1,105 @@
+namespace bitey.host
+
+priv const PLAYBACK: sdl.AudioDeviceID = sdl.AudioDeviceID { bits: 0xFFFF_FFFF }
+priv const SPEAKER_CHANNELS: u64 = 2
+priv const FRAME_BYTES: u64 = 8
+priv const PATIENCE: u64 = 1_000_000_000
+
+@derive(Copy)
+priv struct SpeakerState {
+    ready: bool = false
+    told: bool = false
+    woken: u64 = 0
+    tried: u64 = 0
+    asked: u64 = 0
+    stream: Option<sdl.AudioStream> = .None
+    empty_at: u64 = 0
+    behind: u64 = 0
+}
+
+pub layer SdlSpeaker: bitey.audio.Speaker needs { Extra, sdl.Api, std.sys.Clock, std.sys.Stdio } {
+    let state: std.sync.Mutex<SpeakerState> = std.sync.Mutex.new(SpeakerState {})
+    defer speaker_release(move state)
+    fn wake() { state.with { mut s => speaker_wake(mut s) } }
+    fn queued() -> u64 {
+        state.with { mut s =>
+            match s.stream {
+                .Some(stream) => std.num.max(sdl.Api.get_audio_stream_queued(stream), 0).to_u64() / FRAME_BYTES
+                .None => silent_queued(s.empty_at, std.sys.Clock.now())
+            }
+        }
+    }
+    fn behind() -> u64 { state.with { mut s => s.behind } }
+    fn push(samples: [f32]) { state.with { mut s => speaker_play(mut s, samples) } }
+}
+
+priv fn silent_queued(empty_at: u64, now: u64) -> u64 {
+    if empty_at <= now { 0 } else { (empty_at - now) * bitey.audio.RATE.to_u64() / 1_000_000_000 }
+}
+
+priv fn speaker_tell(mut s: SpeakerState, text: str) needs { std.sys.Stdio } {
+    if s.told { return }
+    s.told = true
+    std.sys.Stdio.eprintln("audio: $text, playing into silence until one appears")
+}
+
+priv fn speaker_wake(mut s: SpeakerState) needs { sdl.Api, std.sys.Clock, std.sys.Stdio } {
+    if s.ready { return }
+    let now = std.sys.Clock.now()
+    if s.woken != 0 && now < s.woken + PATIENCE { return }
+    s.woken = std.num.max(now, 1)
+    s.ready = sdl.Api.init_sub_system(PART_AUDIO)
+    if !s.ready { speaker_tell(mut s, "no sound output (${sdl_error()})") }
+}
+
+priv fn speaker_play(mut s: SpeakerState, samples: [f32]) needs { Extra, sdl.Api, std.sys.Clock, std.sys.Stdio } {
+    if samples.len() == 0 { return }
+    let now = std.sys.Clock.now()
+    if s.stream.is_none() && s.ready && (s.tried == 0 || now >= s.tried + PATIENCE) { speaker_open(mut s, now) }
+    match s.stream {
+        .Some(stream) => {
+            if s.asked == 0 || now >= s.asked + PATIENCE {
+                s.asked = std.num.max(now, 1)
+                s.behind = speaker_behind(stream)
+            }
+            speaker_push(stream, samples)
+        }
+        .None => s.empty_at = std.num.max(s.empty_at, now) + samples.len() * 1_000_000_000 / (SPEAKER_CHANNELS * bitey.audio.RATE.to_u64())
+    }
+}
+
+priv fn speaker_push(stream: sdl.AudioStream, samples: [f32]) needs { Extra } {
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min(at + 1_000_000, samples.len())
+        let _ = Extra.put_samples(stream, samples[at..end], ((end - at) * 4).to_i32())
+        at = end
+    }
+}
+
+priv fn speaker_behind(stream: sdl.AudioStream) -> u64 needs { sdl.Api } {
+    let spec = sdl.AudioSpec {}
+    let frames: [i32; 1] = [0]
+    if !sdl.Api.get_audio_device_format(sdl.Api.get_audio_stream_device(stream), mut spec, mut frames) { return 0 }
+    let rate = std.num.max(spec.freq, 1).to_u64()
+    std.num.max(frames[0], 0).to_u64() * bitey.audio.RATE.to_u64() / rate
+}
+
+priv fn speaker_open(mut s: SpeakerState, now: u64) needs { sdl.Api, std.sys.Stdio } {
+    s.tried = std.num.max(now, 1)
+    let spec = sdl.AudioSpec { format: sdl.AudioFormat.AUDIO_F32LE, channels: SPEAKER_CHANNELS.to_i32(), freq: bitey.audio.RATE.to_i32() }
+    let .Some(stream) = sdl.Api.open_audio_device_stream(PLAYBACK, spec, .None, 0) else {
+        speaker_tell(mut s, "no sound device (${sdl_error()})")
+        return
+    }
+    if !sdl.Api.resume_audio_stream_device(stream) { std.sys.Stdio.eprintln("audio: the sound device stays paused: ${sdl_error()}") }
+    s.stream = .Some(stream)
+    s.told = false
+    s.asked = 0
+}
+
+priv fn speaker_release(move state: std.sync.Mutex<SpeakerState>) needs { sdl.Api } {
+    let s = std.sync.Mutex.into_inner(move state)
+    if s.stream is .Some(stream) { sdl.Api.destroy_audio_stream(stream) }
+    if s.ready { sdl.Api.quit_sub_system(PART_AUDIO) }
+}

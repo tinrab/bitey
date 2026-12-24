@@ -1,0 +1,90 @@
+namespace window.persisting_window_settings
+
+@derive(Copy, std.Eq, Default, std.Json, bitey.Saved) pub struct Place {
+    pub known: bool = false
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 1280
+    pub height: u32 = 720
+    pub maximized: bool = false
+    pub fullscreen: bool = false
+}
+
+@derive(Default, bitey.World, bitey.render.Staged) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub place: Place
+    pub path: str = ""
+}
+
+fn Place.follow(mut p: Place, w: bitey.Window) {
+    p.known = true
+    p.maximized = w.state == .Maximized
+    p.fullscreen = w.fullscreen
+    if p.maximized || p.fullscreen || w.state == .Minimized { return }
+    p.x = w.at.x
+    p.y = w.at.y
+    p.width = w.size.x
+    p.height = w.size.y
+}
+
+fn Place.apply(p: Place, mut w: bitey.Window) {
+    if !p.known { return }
+    w.size = bitey.UVec2 { x: std.num.max(p.width, 320), y: std.num.max(p.height, 200) }
+    w.place = .At { at: bitey.IVec2 { x: p.x, y: p.y } }
+    w.state = if p.maximized { .Maximized } else { .Normal }
+    w.fullscreen = p.fullscreen
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) { if !s.off_screen { w.place.apply(mut w.engine.window) } }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        match frame {
+            5 => [.Moved { at: bitey.IVec2 { x: 240, y: 130 } }]
+            10 => [.Resized { size: bitey.UVec2 { x: 1024, y: 576 }, scale: 1.25, pixels: bitey.UVec2 { x: 1280, y: 720 } }]
+            _ => []
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.F11) { w.engine.window.fullscreen = !w.engine.window.fullscreen }
+        w.place.follow(w.engine.window)
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let p = w.place
+        s.ui.col(1, bitey.ui.Box.full().aligned(.Center, .Center)) { u =>
+            u.panel(1, .Col, bitey.ui.Box { w: .Fixed(460.0), ..u.theme.panel() }.pad(24.0, 20.0)) { u =>
+                u.heading("What the next start will use")
+                u.label("Place: ${p.x}, ${p.y}")
+                u.label("Size: ${p.width} x ${p.height}")
+                u.label("Maximized: ${p.maximized}, fullscreen: ${p.fullscreen}")
+                u.divider()
+                u.paragraph("Kept in ${w.path}")
+            }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let folders = if show.takes_picture() {
+        bitey.Folders.inside("build/examples")
+    } else {
+        bitey.Folders.of("bitey-window") ?? bitey.Folders.inside("build/examples")
+    }
+    let settings = bitey.Settings.open<Place>(std.path.join(folders.config, "window.json"))
+    let g = show.open(
+        World { place: settings.value, path: settings.path.clone(), ..World.default() },
+        show.Options {
+            help: "Move and resize the window, F11 fills the screen, then close it and start again"
+            ..show.screen("A window that remembers")
+        },
+    )
+    bitey.app.beside() {
+        while g.next() {
+            settings.value = g.l.w.place
+            try { let _ = settings.settle(g.l.w.engine.time.real_delta)? } catch { e => g.l.stage.ui.toast(e.message(), .Danger) }
+            g.draw()
+        }
+    }
+    try { let _ = settings.save()? } catch { e => std.sys.Stdio.eprintln(e.message()) }
+    g.close()
+}

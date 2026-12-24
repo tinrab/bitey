@@ -1,0 +1,78 @@
+namespace bitey.text
+
+priv const DRAWINGS_KEPT: u64 = 16
+priv const DRAWING_UNPACKED: u64 = 33_554_432
+priv const DRAWING_MOST_ELEMENTS: u64 = 262_144
+
+priv struct LetterDrawing { file: u32, at: u64, drawing: bitey.content.Drawing }
+
+priv fn drawing_span(face: FaceView, glyph: u64) -> Option<FontTable> {
+    let list = face.font.svg.at + font_u32(face.bytes, face.font.svg.at + 2)
+    for i in 0..font_u16(face.bytes, list) {
+        let row = list + 2 + i * 12
+        if glyph < font_u16(face.bytes, row) || glyph > font_u16(face.bytes, row + 2) { continue }
+        let at = list + font_u32(face.bytes, row + 4)
+        let size = font_u32(face.bytes, row + 8)
+        return if at + size > face.bytes.len() { .None } else { .Some(FontTable { at, size }) }
+    }
+    .None
+}
+
+priv fn drawing_read(d: [u8], span: FontTable) -> bitey.content.Drawing {
+    let packed: [u8] = d[span.at..span.at + span.size]
+    let options = bitey.content.SvgOptions { color: bitey.Color.WHITE, most_elements: DRAWING_MOST_ELEMENTS }
+    if packed.len() < 3 || packed[0] != 0x1F || packed[1] != 0x8B {
+        return (try bitey.content.parse_svg(packed, options)).ok() ?? bitey.content.Drawing {}
+    }
+    let .Some(plain) = (try std.compress.gzip.decompress(packed, DRAWING_UNPACKED)).ok() else { return bitey.content.Drawing {} }
+    (try bitey.content.parse_svg(plain, options)).ok() ?? bitey.content.Drawing {}
+}
+
+priv fn drawing_is_copy(d: bitey.content.Drawing, i: u32) -> bool {
+    let at = d.elements[i].up
+    while at is .Some(k) {
+        if d.elements[k].tag == "use" { return true }
+        at = d.elements[k].up
+    }
+    false
+}
+
+priv fn drawing_letter(d: bitey.content.Drawing, glyph: u32) -> Option<u32> {
+    let name = "glyph$glyph"
+    for i in 0..d.elements.len() { if d.elements[i].id == name && !drawing_is_copy(d, i.to_u32()) { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn fonts_open_drawing(mut fonts: Fonts, font: u32, glyph: u32) {
+    if font < FONT_FIRST || font >= SHEET_FIRST { return }
+    let i = (font - FONT_FIRST).to_u64()
+    if fonts.faces[i].paint != .Drawings { return }
+    let file = fonts.faces[i].file
+    let .Some(span) = drawing_span(fonts.view_of(i), glyph.to_u64()) else { return }
+    if fonts.drawings.any({ p => p.file == file && p.at == span.at }) { return }
+    let drawing = drawing_read(fonts.files[file], span)
+    if fonts.drawings.len() >= DRAWINGS_KEPT { fonts.drawings.drop_front(1) }
+    fonts.drawings.push(LetterDrawing { file, at: span.at, drawing: move drawing })
+}
+
+priv fn fonts_drawing_raster(fonts: Fonts, i: u64, glyph: u32, size: f32) -> Option<Bitmap> {
+    let face = fonts.view_of(i)
+    let .Some(span) = drawing_span(face, glyph.to_u64()) else { return .None }
+    for k in 0..fonts.drawings.len() {
+        if fonts.drawings[k].file != face.font.file || fonts.drawings[k].at != span.at { continue }
+        let drawing: view bitey.content.Drawing = fonts.drawings[k].drawing
+        let .Some(letter) = drawing_letter(drawing, glyph) else { return .None }
+        let room = color_room(face, glyph, size)
+        let scale = size / face.font.em
+        let place = bitey.Affine2 {
+            x: bitey.Vec2 { x: scale }
+            y: bitey.Vec2 { y: scale }
+            at: bitey.Vec2 { x: -room.left, y: -room.top }
+        }
+        let picture = drawing.alone(letter).picture_at(place, room.width.to_u32(), room.height.to_u32())
+        let whole = raster_bitmap(room, color_bytes(picture))
+        whole.colored = true
+        return .Some(bitmap_cropped(whole))
+    }
+    .None
+}

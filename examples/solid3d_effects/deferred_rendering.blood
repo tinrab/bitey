@@ -1,0 +1,267 @@
+namespace solid3d_effects.deferred_rendering
+
+priv const LAMP_GROUP: u64 = 3
+const LAMPS: u64 = 140
+const PARTS: str = """
+#import bitey::core
+#import bitey::screen
+#import bitey::gbuffer
+
+@group(1) @binding(0) var part_base: texture_2d<f32>;
+@group(1) @binding(1) var part_normals: texture_2d<f32>;
+@group(1) @binding(2) var part_owner: texture_2d<u32>;
+@group(1) @binding(3) var part_depth: texture_depth_2d;
+
+fn part_color(index: u32, at: vec2i) -> vec3f {
+    let base = textureLoad(part_base, at, 0);
+    let normals = textureLoad(part_normals, at, 0);
+    let owner = textureLoad(part_owner, at, 0).rg;
+    if textureLoad(part_depth, at, 0) <= 0.0 {
+        return vec3f(0.02);
+    }
+    switch index {
+        case 0u: { return base.rgb; }
+        case 1u: { return octahedral(normals.xy) * 0.5 + 0.5; }
+        case 2u: { return vec3f(normals.b * normals.b, held_metallic(owner), 0.05); }
+        case 3u: { return vec3f(vec3u(owner.x * 97u, owner.x * 57u, owner.x * 23u) % vec3u(255u)) / 255.0; }
+        default: { return vec3f(0.5, 0.2, 0.05) * normals.a; }
+    }
+}
+
+@fragment
+fn fs(in: ScreenOut) -> @location(0) vec4f {
+    let place = vec2f(in.uv.x * 5.0, (in.uv.y - 0.8) * 5.0);
+    if place.y < 0.0 || any(fract(place) < vec2f(0.012)) {
+        discard;
+    }
+    return vec4f(part_color(u32(place.x), vec2i(vec2f(0.4 + fract(place.x) * 0.4, fract(place.y) * 0.6 + 0.3) * view.size)), 1.0);
+}
+"""
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub parts_pass: bitey.render.PassId
+    pub lamps: Vec<u64> = []
+    pub spins: bitey.Column<f32>
+    pub cels: Vec<bitey.Handle<bitey.content.Material>> = []
+    pub other: u64 = 0
+    pub parts: bool = false
+}
+
+fn lamp_place(k: u64, time: f32) -> bitey.Vec3 {
+    let ring = k % 5
+    let turn = k.to_f32() * 2.399 + time * (0.1 + ring.to_f32() * 0.05) * (if ring % 2 == 0 { 1.0f32 } else { -1.0 })
+    let away = 1.4 + (k.to_f32() / LAMPS.to_f32()).sqrt() * 7.5
+    bitey.Vec3 { x: turn.cos() * away, y: 0.3 + 0.35 * ring.to_f32() + 0.15 * (time * 1.3 + k.to_f32()).sin(), z: turn.sin() * away }
+}
+
+fn add_lamps(mut w: World, mut s: show.Stage) {
+    let bulb = s.assets.meshes.add(bitey.content.Mesh.sphere(0.05, 8, 12))
+    let paints: Vec<bitey.Handle<bitey.content.Material>> = []
+    for n in 0..7u64 {
+        let color = bitey.Color.oklch(0.78, 0.17, n.to_f32() * 51.4)
+        paints.push(
+            s.assets.materials.add(
+                bitey.content.Material {
+                    color
+                    emissive: bitey.Vec3 { x: color.r * 5.0, y: color.g * 5.0, z: color.b * 5.0 }
+                    unlit: true
+                },
+            ),
+        )
+    }
+    for k in 0..LAMPS {
+        let i = w.spawn_mesh(bulb, paints[k % 7], bitey.Transform.from_translation(lamp_place(k, 0.0)))
+        w.scene.visibility.insert(i, bitey.render.Visibility { shadows: false })
+        w.scene.lights.insert(
+            i,
+            bitey.render.Light { color: bitey.Color.oklch(0.78, 0.17, (k % 7).to_f32() * 51.4), intensity: 16.0, range: 3.2 },
+        )
+        w.lamps.push(i)
+    }
+}
+
+fn add_statues(mut w: World, mut s: show.Stage) {
+    let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(0.5, 48, 96))
+    let ring = s.assets.meshes.add(bitey.content.Mesh.torus(0.46, 0.17, 32, 96))
+    let post = s.assets.meshes.add(bitey.content.Mesh.cylinder(0.5, 0.5, 48))
+    let stone = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x6E6A73), roughness: 0.7 })
+    for k in 0..12u64 {
+        let turn = k.to_f32() / 12.0 * std.f32.TAU
+        let at = bitey.Vec3 { x: turn.cos() * 4.3, z: turn.sin() * 4.3 }
+        let _ = w.spawn_mesh(post, stone, bitey.Transform.from_translation(at.add(bitey.Vec3 { y: 0.25 })))
+        let color = bitey.Color.oklch(0.7, 0.13, k.to_f32() * 30.0)
+        let paint = bitey.content.Material {
+            color
+            roughness: 0.12 + (k % 4).to_f32() * 0.2
+            metallic: if k % 3 == 0 { 1.0 } else { 0.0 }
+        }
+        if k % 3 == 1 {
+            paint.color = bitey.Color.linear(0.85, 0.95, 1.0)
+            paint.transmission = 0.95
+            paint.roughness = 0.04
+        }
+        let known = s.assets.materials.add(move paint)
+        if k % 3 == 2 { w.cels.push(known) }
+        let i = w.spawn_mesh(
+            if k % 2 == 0 { ring } else { ball },
+            known,
+            bitey.Transform.from_translation(at.add(bitey.Vec3 { y: 1.12 })),
+        )
+        w.spins.insert(i, 0.3 + k.to_f32() * 0.05)
+        if k == 6 { w.scene.meshes.insert(i, bitey.render.MeshInstance { mesh: ring, material: known, forward: true }) }
+    }
+}
+
+fn add_decals(mut w: World, mut s: show.Stage) {
+    let shape = solid3d_effects.kit.star(7)
+    let raised = s.assets.images.add(solid3d_effects.kit.edges(shape, 1.2))
+    let picture = s.assets.images.add(move shape)
+    let gold = s.assets.materials.add(
+        bitey.content.Material {
+            color: bitey.Color.hex(0xE9B44C)
+            color_image: picture
+            normal_image: raised
+            metallic: 1.0
+            roughness: 0.25
+            surface: .Alpha
+        },
+    )
+    let glow = s.assets.materials.add(
+        bitey.content.Material {
+            color: bitey.Color.hex(0x1D3557)
+            color_image: picture
+            emissive: bitey.Vec3 { x: 0.1, y: 0.8, z: 1.2 }
+            roughness: 0.5
+            surface: .Alpha
+        },
+    )
+    for k in 0..16u64 {
+        let turn = k.to_f32() / 16.0 * std.f32.TAU + 0.2
+        let away: f32 = if k % 2 == 0 { 2.7 } else { 6.0 }
+        let i = w.engine.entities.spawn_in(LAMP_GROUP)
+        let at = bitey.Vec3 { x: turn.cos() * away, z: turn.sin() * away }
+        w.engine.transforms.insert(
+            i,
+            bitey.Transform.from_translation(at).looking_to(bitey.Vec3 { y: -1.0 }, bitey.Vec3.Z).with_scale(
+                bitey.Vec3 { x: 1.5, y: 1.5, z: 0.8 },
+            ),
+        )
+        w.scene.decals.insert(i, bitey.render.Decal { material: if k % 2 == 0 { gold } else { glow }, order: k.to_f32() })
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        s.surround(mut w.scene, show.Sky {})
+        w.scene.settings.look.environment.strength = 0.18
+        w.scene.settings.look.bloom.strength = 0.12
+        let floor = solid3d_effects.kit.tiles()
+        let bumps = s.assets.images.add(solid3d_effects.kit.edges(floor, 0.5))
+        for y in 0..512u32 { for x in 0..512u32 { floor.set_pixel(x, y, floor.pixel(x, y).with_alpha(1.0)) } }
+        floor.build_mips()
+        let picture = s.assets.images.add(move floor)
+        let ground = bitey.content.Mesh.plane(24.0, 1)
+        solid3d_effects.kit.spread(mut ground, 4.0)
+        let mesh = s.assets.meshes.add(move ground)
+        let stone = s.assets.materials.add(bitey.content.Material { color_image: picture, normal_image: bumps, roughness: 0.35 })
+        let _ = w.spawn_mesh(mesh, stone, bitey.Transform.IDENTITY)
+        add_statues(mut w, mut s)
+        add_decals(mut w, mut s)
+        add_lamps(mut w, mut s)
+        let model = solid3d_effects.kit.arm_model(mut s.assets)
+        for k in 0..7u64 {
+            let turn = k.to_f32() * 0.9
+            let away: f32 = if k == 0 { 0.0 } else { 0.9 }
+            let _ = bitey.render.spawn_model(
+                mut w.engine,
+                mut w.scene,
+                s.assets,
+                model,
+                bitey.Transform.new(away * turn.cos(), 0.0, away * turn.sin()),
+            )
+        }
+        w.scene.lights.edit(s.sun) { mut l => l.intensity = 0.7 }
+        w.other = w.spawn_camera(
+            bitey.render.Camera {},
+            bitey.Transform.from_translation(bitey.Vec3 { y: 4.0 }).looking_at(bitey.Vec3 {}, bitey.Vec3.UP),
+        )
+        for k in 0..2u64 {
+            let left = k == 0
+            let part = bitey.Rect.sized(bitey.Vec2.new(if left { 0.0 } else { 0.501 }, 0.0), bitey.Vec2.new(0.499, 1.0))
+            w.scene.cameras.insert(if left { s.eye } else { w.other }, bitey.render.Camera {
+                viewport: .Some(part)
+                order: k.to_i32()
+                clear: .Some(bitey.Color.hex(0x0A0D16))
+                path: if left { .Forward } else { .Deferred }
+            })
+        }
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let kind = r.add_kind_of<solid3d_effects.kit.CelLook>(
+            bitey.render.MaterialKind { name: "cel", shade: .Some(solid3d_effects.kit.CEL) },
+        )
+        for k in 0..w.cels.len() {
+            let paint = bitey.content.Material { color: bitey.Color.oklch(0.72, 0.16, k.to_f32() * 85.0 + 20.0) }
+            bitey.render.use_kind(mut paint, kind, solid3d_effects.kit.CelLook {})
+            let _ = s.assets.materials.set(w.cels[k], move paint)
+        }
+        w.parts_pass = r.add_pass(bitey.render.GamePass {
+            shader: PARTS
+            scene: true
+            camera: .Some(w.other)
+            binds: [.Surface { part: .Base }, .Surface { part: .Normals }, .Surface { part: .Owner }, .Depth]
+            on: w.parts
+            ..bitey.render.GamePass.new("parts", .Overlay, .Screen)
+        })
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.SPACE) { w.parts = !w.parts }
+        let time = w.engine.time.elapsed.to_f32()
+        for k in 0..w.lamps.len() { w.engine.transforms.insert(w.lamps[k], bitey.Transform.from_translation(lamp_place(k, time))) }
+        for i in w.spins.rows() {
+            let speed: f32 = 0.0
+            if w.spins.get(i) is .Some(v) { speed = v.to_owned() }
+            let turn = bitey.Quat.from_euler_yxz(time * speed, 0.5, 0.0)
+            w.engine.transforms.edit(i) { mut t => t.rotation = turn }
+        }
+        let around = 1.1 + time * 0.12
+        let eye = bitey.Vec3 { x: around.cos() * 7.6, y: 4.2, z: around.sin() * 7.6 }
+        for i in [s.eye, w.other] {
+            w.engine.transforms.insert(i, bitey.Transform.from_translation(eye).looking_at(bitey.Vec3 { y: 0.5 }, bitey.Vec3.UP))
+        }
+    }
+    fn posed(mut w: World, mut s: show.Stage) {
+        let time = w.engine.time.elapsed.to_f32()
+        for i in w.scene.rigs.rows() {
+            let .Some(rig) = w.scene.rigs.get(i) else { continue }
+            for j in 1..rig.nodes.len() {
+                let .Some(row) = w.engine.entities.row(rig.nodes[j]) else { continue }
+                let wave = time * 1.6 - j.to_f32() * 0.7 + i.to_f32() * 0.5
+                let turn = bitey.Quat.from_euler_yxz(0.0, 0.2 * (wave * 0.7).cos(), 0.28 * wave.sin())
+                w.engine.transforms.edit(row) { mut t => t.rotation = turn }
+            }
+        }
+        bitey.render.write_poses(w.engine, mut w.scene, s.assets)
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        for k in 0..2u64 {
+            let x = k.to_f32() * w.engine.window.size.x.to_f32() * 0.5 + 16.0
+            s.ui.float(bitey.ui.key("path $k"), bitey.Vec2 { x, y: 14.0 }) { u =>
+                u.heading(if k == 0 { "Forward" } else { "Deferred" })
+            }
+        }
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) { r.set_pass_on(w.parts_pass, w.parts) }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.play(
+        World { parts: show.wants("parts"), ..World.default() },
+        show.Options {
+            help: "Space shows what the deferred camera keeps for each pixel: color, normal, roughness and metal, owner, and kind"
+            ..show.solid("The same scene, lit while drawing and lit afterwards")
+        },
+    )
+}

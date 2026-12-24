@@ -1,0 +1,165 @@
+namespace bitey.content
+
+priv const ETC_STEPS: [[i32; 2]; 8] = [[2, 8], [5, 17], [9, 29], [13, 42], [18, 60], [24, 80], [33, 106], [47, 183]]
+priv const ETC_REACH: [i32; 8] = [3, 6, 11, 16, 23, 32, 41, 64]
+priv const EAC_STEPS: [[i32; 8]; 16] = [
+    [-3, -6, -9, -15, 2, 5, 8, 14], [-3, -7, -10, -13, 2, 6, 9, 12], [-2, -5, -8, -13, 1, 4, 7, 12], [-2, -4, -6, -13, 1, 3, 5, 12]
+    [-3, -6, -8, -12, 2, 5, 7, 11], [-3, -7, -9, -11, 2, 6, 8, 10], [-4, -7, -8, -11, 3, 6, 7, 10], [-3, -5, -8, -11, 2, 4, 7, 10]
+    [-2, -6, -8, -10, 1, 5, 7, 9], [-2, -5, -8, -10, 1, 4, 7, 9], [-2, -4, -8, -10, 1, 3, 7, 9], [-2, -5, -7, -10, 1, 4, 6, 9]
+    [-3, -4, -7, -10, 2, 3, 6, 9], [-1, -2, -3, -10, 0, 1, 2, 9], [-4, -6, -8, -9, 3, 5, 7, 8], [-3, -5, -7, -9, 2, 4, 6, 8]
+]
+
+priv fn etc_bits(word: u64, from: u32, count: u32) -> u32 { (word >> from & ((1u64 << count) - 1)).to_u32() }
+
+priv fn etc_four(x: u32) -> i32 { (x * 17).to_i32() }
+priv fn etc_five(x: u32) -> i32 { ((x << 3) | (x >> 2)).to_i32() }
+priv fn etc_six(x: u32) -> i32 { ((x << 2) | (x >> 4)).to_i32() }
+priv fn etc_seven(x: u32) -> i32 { ((x << 1) | (x >> 6)).to_i32() }
+
+priv fn etc_put(mut out: [u8], x: u32, y: u32, color: [i32; 3], alpha: u8) {
+    let at = (y * 4 + x) * 4
+    for c in 0..3u32 { out[at + c] = block_byte(color[c]) }
+    out[at + 3] = alpha
+}
+
+priv fn etc_pick(word: u64, x: u32, y: u32) -> u32 {
+    let k = x * 4 + y
+    etc_bits(word, 16 + k, 1) << 1 | etc_bits(word, k, 1)
+}
+
+priv fn etc2_paint(word: u64, paints: [[i32; 3]; 4], holes: bool, mut out: [u8]) {
+    for x in 0..4u32 {
+        for y in 0..4u32 {
+            let pick = etc_pick(word, x, y)
+            if holes && pick == 2 { etc_put(mut out, x, y, [0, 0, 0], 0) } else { etc_put(mut out, x, y, paints[pick], 255) }
+        }
+    }
+}
+
+priv fn etc2_shifted(color: [i32; 3], by: i32) -> [i32; 3] { [color[0] + by, color[1] + by, color[2] + by] }
+
+priv fn etc2_decode(block: [u8], mask: bool, mut out: [u8]) {
+    let word: u64 = 0
+    for k in 0..8u64 { word = word << 8 | block[k].to_u64() }
+    let relative = etc_bits(word, 33, 1) == 1
+    let holes = mask && !relative
+    let bases: [[i32; 3]; 2] = [[0; 3]; 2]
+    if relative || mask {
+        let past: [bool; 3] = [false; 3]
+        for c in 0..3u32 {
+            let from = 59 - c * 8
+            let base = etc_bits(word, from, 5)
+            let step = etc_bits(word, from - 3, 3).to_i32()
+            let other = base.to_i32() + (if step > 3 { step - 8 } else { step })
+            past[c] = other < 0 || other > 31
+            bases[0][c] = etc_five(base)
+            if !past[c] { bases[1][c] = etc_five(other.to_u32()) }
+        }
+        if past[0] {
+            let r = etc_bits(word, 59, 2) << 2 | etc_bits(word, 56, 2)
+            let a: [i32; 3] = [etc_four(r), etc_four(etc_bits(word, 52, 4)), etc_four(etc_bits(word, 48, 4))]
+            let b: [i32; 3] = [etc_four(etc_bits(word, 44, 4)), etc_four(etc_bits(word, 40, 4)), etc_four(etc_bits(word, 36, 4))]
+            let reach = ETC_REACH[etc_bits(word, 34, 2) << 1 | etc_bits(word, 32, 1)]
+            etc2_paint(word, [a, etc2_shifted(b, reach), b, etc2_shifted(b, -reach)], holes, mut out)
+            return
+        }
+        if past[1] {
+            let first = [
+                etc_bits(word, 59, 4),
+                etc_bits(word, 56, 3) << 1 | etc_bits(word, 52, 1),
+                etc_bits(word, 51, 1) << 3 | etc_bits(word, 47, 3),
+            ]
+            let second = [etc_bits(word, 43, 4), etc_bits(word, 39, 4), etc_bits(word, 35, 4)]
+            let whole = first[0] << 8 | first[1] << 4 | first[2]
+            let other = second[0] << 8 | second[1] << 4 | second[2]
+            let order: u32 = if whole >= other { 1 } else { 0 }
+            let reach = ETC_REACH[etc_bits(word, 34, 1) << 2 | etc_bits(word, 32, 1) << 1 | order]
+            let a: [i32; 3] = [etc_four(first[0]), etc_four(first[1]), etc_four(first[2])]
+            let b: [i32; 3] = [etc_four(second[0]), etc_four(second[1]), etc_four(second[2])]
+            etc2_paint(
+                word,
+                [etc2_shifted(a, reach), etc2_shifted(a, -reach), etc2_shifted(b, reach), etc2_shifted(b, -reach)],
+                holes,
+                mut out,
+            )
+            return
+        }
+        if past[2] {
+            let origin: [i32; 3] = [
+                etc_six(etc_bits(word, 57, 6)),
+                etc_seven(etc_bits(word, 56, 1) << 6 | etc_bits(word, 49, 6)),
+                etc_six(etc_bits(word, 48, 1) << 5 | etc_bits(word, 43, 2) << 3 | etc_bits(word, 39, 3)),
+            ]
+            let right: [i32; 3] = [
+                etc_six(etc_bits(word, 34, 5) << 1 | etc_bits(word, 32, 1)),
+                etc_seven(etc_bits(word, 25, 7)),
+                etc_six(etc_bits(word, 19, 6)),
+            ]
+            let below: [i32; 3] = [etc_six(etc_bits(word, 13, 6)), etc_seven(etc_bits(word, 6, 7)), etc_six(etc_bits(word, 0, 6))]
+            for y in 0..4u32 {
+                for x in 0..4u32 {
+                    let color: [i32; 3] = [0; 3]
+                    for c in 0..3u32 {
+                        color[c] = (x.to_i32() * (right[c] - origin[c]) + y.to_i32() * (below[c] - origin[c]) + 4 * origin[c] + 2) >> 2
+                    }
+                    etc_put(mut out, x, y, color, 255)
+                }
+            }
+            return
+        }
+    } else {
+        for c in 0..3u32 {
+            bases[0][c] = etc_four(etc_bits(word, 60 - c * 8, 4))
+            bases[1][c] = etc_four(etc_bits(word, 56 - c * 8, 4))
+        }
+    }
+    let tables: [u32; 2] = [etc_bits(word, 37, 3), etc_bits(word, 34, 3)]
+    let flat = etc_bits(word, 32, 1) == 1
+    for x in 0..4u32 {
+        for y in 0..4u32 {
+            let half: u32 = if (if flat { y } else { x }) < 2 { 0 } else { 1 }
+            let pick = etc_pick(word, x, y)
+            if holes && pick == 2 {
+                etc_put(mut out, x, y, [0, 0, 0], 0)
+                continue
+            }
+            let step = if holes && pick & 1 == 0 { 0 } else { ETC_STEPS[tables[half]][pick & 1] }
+            etc_put(mut out, x, y, etc2_shifted(bases[half], if pick & 2 != 0 { -step } else { step }), 255)
+        }
+    }
+}
+
+priv fn eac_word(block: [u8]) -> u64 {
+    let word: u64 = 0
+    for k in 0..8u64 { word = word << 8 | block[k].to_u64() }
+    word
+}
+
+priv fn eac_alpha_decode(block: [u8], mut out: [u8]) {
+    let word = eac_word(block)
+    let base = etc_bits(word, 56, 8).to_i32()
+    let by = etc_bits(word, 52, 4).to_i32()
+    let steps = EAC_STEPS[etc_bits(word, 48, 4)]
+    for x in 0..4u32 {
+        for y in 0..4u32 { out[(y * 4 + x) * 4 + 3] = block_byte(base + by * steps[etc_bits(word, 45 - (x * 4 + y) * 3, 3)]) }
+    }
+}
+
+priv fn eac_wide_decode(block: [u8], signed: bool, parts: u32, part: u32, mut out: [u8]) {
+    let word = eac_word(block)
+    let raw = etc_bits(word, 56, 8).to_i32()
+    let by = etc_bits(word, 52, 4).to_i32()
+    let steps = EAC_STEPS[etc_bits(word, 48, 4)]
+    for x in 0..4u32 {
+        for y in 0..4u32 {
+            let step = steps[etc_bits(word, 45 - (x * 4 + y) * 3, 3)] * (if by == 0 { 1 } else { by * 8 })
+            let value: f32 = if signed {
+                let base = std.num.max<i32>(if raw > 127 { raw - 256 } else { raw }, -127)
+                std.num.clamp<i32>(base * 8 + step, -1023, 1023).to_f32() / 1023.0
+            } else {
+                std.num.clamp<i32>(raw * 8 + 4 + step, 0, 2047).to_f32() / 2047.0
+            }
+            std.bytes.store_u16_le_slice(mut out, (((y * 4 + x) * parts + part) * 2).to_u64(), image_to_half(value))
+        }
+    }
+}

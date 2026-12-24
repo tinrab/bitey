@@ -1,0 +1,109 @@
+namespace async_tasks.async_compute
+
+const SIDE: u64 = 128
+const ISLANDS: u64 = 6
+const APART: f32 = 40.0
+const SIGHT: f32 = 60.0
+
+@derive(Copy) pub struct Grow { pub number: u64 }
+@derive(Default) pub struct Island { pub number: u64 = 0, pub heights: Vec<f32> = [], pub highest: f32 = 0.0, pub land: u64 = 0 }
+
+priv fn wave(x: f32, y: f32) -> f32 { (x * 1.7 + (y * 1.3).cos()).sin() * (y * 0.9 - x * 0.4).cos() }
+
+impl bitey.Job<Island> for Grow {
+    fn run(move job: Grow) -> Island {
+        let island = Island { number: job.number }
+        let shift = job.number.to_f32() * 17.0
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let p = bitey.Vec2 { x: x.to_f32() / SIDE.to_f32() - 0.5, y: y.to_f32() / SIDE.to_f32() - 0.5 }
+                let height = 0.8 - p.length() * 2.4
+                let size: f32 = 6.0
+                let share: f32 = 0.3
+                for _ in 0..8 {
+                    height += wave(p.x * size + shift, p.y * size) * share
+                    size *= 2.0
+                    share *= 0.5
+                }
+                island.highest = std.num.max(island.highest, height)
+                if height > 0.0 { island.land += 1 }
+                island.heights.push(height)
+            }
+        }
+        island
+    }
+}
+
+@derive(bitey.World, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub grows: bitey.Jobs<Grow, Island>
+    pub boat: Boat
+    pub sea: Sea
+}
+@derive(Copy, Default) pub struct Boat { pub x: f32 = 0.0, pub busy: u64 = 0 }
+@derive(Default) pub struct Sea { pub asked: u64 = 0, pub islands: Vec<Island> = [] }
+
+@derive(bitey.System)
+pub fn sail(mut boat: Boat, grows: bitey.Jobs<Grow, Island>, time: bitey.Time) {
+    boat.x += 90.0 * time.delta
+    if grows.waiting_count() > 0 { boat.busy += 1 }
+}
+@derive(bitey.System)
+pub fn look_ahead(boat: Boat, mut grows: bitey.Jobs<Grow, Island>, mut sea: Sea) {
+    while sea.asked < ISLANDS && boat.x + SIGHT > sea.asked.to_f32() * APART {
+        let _ = grows.start(Grow { number: sea.asked })
+        sea.asked += 1
+    }
+}
+@derive(bitey.System)
+pub fn discover(mut grows: bitey.Jobs<Grow, Island>, mut sea: Sea) {
+    for answer in move grows.take() { sea.islands.push(std.mem.take(mut answer.value)) }
+}
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: discover) fn discover(p: discover.Inputs)
+    @bitey.add(call: sail) fn sail(p: sail.Inputs)
+    @bitey.add(call: look_ahead) fn look_ahead(p: look_ahead.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn run_alone() needs { std.sys.Clock, std.sys.Stdio } {
+    let w = World.default()
+    w.grows.strict = true
+    let inbox: bitey.Inbox<Island> = bitey.Inbox.new()
+    while w.sea.islands.len() < ISLANDS {
+        bitey.step_frame(mut w.engine, bitey.TICK, [])
+        while bitey.begin_tick(mut w.engine) {
+            w.grows.work_now(mut inbox, w.engine.time.tick)
+            Tick.step(mut w)
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    report(w)
+}
+
+pub fn run() needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let w = World.default()
+    w.grows.strict = true
+    bitey.with_workers<Grow, Island>(2) { workers =>
+        while w.sea.islands.len() < ISLANDS {
+            bitey.step_frame(mut w.engine, bitey.TICK, [])
+            while bitey.begin_tick(mut w.engine) {
+                w.grows.exchange(mut workers, w.engine.time.tick)
+                Tick.step(mut w)
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    report(w)
+}
+
+priv fn report(w: World) needs { std.sys.Stdio } {
+    for island in w.sea.islands {
+        show.print(
+            "island ${island.number}: ${island.heights.len()} heights, ${island.land * 100 / island.heights.len()} percent land, ${island.highest} at the top",
+        )
+    }
+    show.print("the boat ${if w.boat.busy > 0 { "sailed on" } else { "had to stop" }} while they grew")
+}

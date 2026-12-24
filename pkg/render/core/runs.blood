@@ -1,0 +1,119 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Show) pub enum RunKind { Meshes, Sprites, Particles, Grids, Wires, Lines, LinesOnTop }
+
+@derive(Copy) pub struct Run {
+    pub order: f32 = 0.0
+    pub depth: f32 = 0.0
+    pub kind: RunKind = .Meshes
+    pub first: u32 = 0
+    pub count: u32 = 0
+}
+
+@derive(Copy) pub struct GlassRun { pub run: Run = Run {}, pub looks: bool = false }
+
+@derive(Copy) pub struct RunStream { pub view: u32, pub kind: RunKind, pub first: u32, pub at: u64, pub count: u64 }
+
+@derive(Default) pub struct Runs {
+    pub loose: Vec<Run> = []
+    pub loose_views: Vec<u32> = []
+    pub keys: Vec<u64> = []
+    pub streams: Vec<RunStream> = []
+    pub views: Vec<Vec<Run>> = []
+}
+
+fn run_key(order: f32, depth: f32) -> u64 { (flat_float_key(order).to_u64() << 32) | flat_float_key(depth).to_u64() }
+fn run_float(key: u32) -> f32 { f32.from_bits(if key & 0x8000_0000 != 0 { key ^ 0x8000_0000 } else { key ^ 0xFFFF_FFFF }) }
+
+fn Runs.clear(mut r: Runs) {
+    r.loose.clear()
+    r.loose_views.clear()
+    r.keys.clear()
+    r.streams.clear()
+    r.views.clear()
+}
+
+fn Runs.has(r: Runs, view: u64) -> bool {
+    for s in r.streams { if s.view.to_u64() == view { return true } }
+    for v in r.loose_views { if v.to_u64() == view { return true } }
+    false
+}
+
+pub fn Core.push_run(mut c: Core, view: u64, run: Run) {
+    if run.count == 0 { return }
+    c.runs.loose.push(run)
+    c.runs.loose_views.push(view.to_u32())
+}
+
+pub fn Core.push_sorted(mut c: Core, view: u64, kind: RunKind, first: u32, keys: Vec<u64>) {
+    if keys.len() == 0 { return }
+    c.runs.streams.push(RunStream { view: view.to_u32(), kind, first, at: c.runs.keys.len(), count: keys.len() })
+    c.runs.keys.append_copy(keys)
+}
+
+pub fn Core.sort_runs(mut c: Core) {
+    for v in 0..c.cameras {
+        let runs = c.runs.merged(v.to_u32())
+        c.runs.views.push(move runs)
+    }
+}
+
+priv fn Runs.merged(r: Runs, view: u32) -> Vec<Run> {
+    let streams: Vec<RunStream> = []
+    for s in r.streams { if s.view == view { streams.push(s) } }
+    let keys: Vec<u64> = []
+    let picks: Vec<u32> = []
+    for k in 0..r.loose.len() {
+        if r.loose_views[k] != view { continue }
+        keys.push(run_key(r.loose[k].order, r.loose[k].depth))
+        picks.push(k.to_u32())
+    }
+    flat_sort(mut keys, mut picks)
+    let next: Vec<u64> = [0u64 for _ in 0..streams.len()]
+    let loose: u64 = 0
+    let out: Vec<Run> = []
+    while true {
+        let best = streams.len()
+        for s in 0..streams.len() {
+            if next[s] < streams[s].count
+                && (best == streams.len() || r.keys[streams[s].at + next[s]] < r.keys[streams[best].at + next[best]]) {
+                best = s
+            }
+        }
+        let low = if best < streams.len() { r.keys[streams[best].at + next[best]] } else { std.u64.MAX }
+        if loose < keys.len() && (best == streams.len() || keys[loose] < low) {
+            out.push(r.loose[picks[loose]])
+            loose += 1
+            continue
+        }
+        if best == streams.len() { break }
+        let from = next[best]
+        let to = streams[best].count
+        if loose < keys.len() { to = r.reach(streams[best], from, to, keys[loose], true) }
+        for s in 0..streams.len() {
+            if s != best && next[s] < streams[s].count { to = r.reach(streams[best], from, to, r.keys[streams[s].at + next[s]], s > best) }
+        }
+        out.push(
+            Run {
+                order: run_float((low >> 32).to_u32())
+                depth: run_float((low & 0xFFFF_FFFF).to_u32())
+                kind: streams[best].kind
+                first: streams[best].first + from.to_u32()
+                count: (to - from).to_u32()
+            },
+        )
+        next[best] = to
+    }
+    out
+}
+
+priv fn Runs.reach(r: Runs, s: RunStream, from: u64, to: u64, key: u64, same: bool) -> u64 {
+    let low = from + 1
+    let high = to
+    while low < high {
+        let middle = (low + high) / 2
+        let here = r.keys[s.at + middle]
+        if here < key || (same && here == key) { low = middle + 1 } else { high = middle }
+    }
+    low
+}

@@ -1,0 +1,475 @@
+namespace bitey.render
+
+@derive(Default, std.Eq, std.Json, bitey.content.Refers) pub enum MotionSource {
+    @std.Default(default) Rest
+    Clip { clip: bitey.Handle<bitey.content.Clip> }
+    State { state: u32 }
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show, Default) pub enum Repeat { @std.Default(default) Forever, Once, Times { times: f32 } }
+
+@derive(Copy, Default) pub struct Play {
+    pub fade: f32 = 0.0
+    pub repeat: Repeat = .Forever
+    pub layer: u64 = 0
+    pub speed: f32 = 1.0
+    pub phase: f32 = 0.0
+}
+
+@derive(Default, bitey.content.Refers, std.Json) pub struct Motion {
+    pub source: MotionSource = .Rest
+    pub phase: f32 = 0.0
+    pub speed: f32 = 1.0
+    pub repeat: Repeat = .Forever
+    pub loops: u32 = 0
+    pub played: f32 = 0.0
+    pub finished: bool = false
+    pub fade: f32 = 0.0
+    pub faded: f32 = 1.0
+}
+
+@derive(Default, bitey.content.Refers, std.Json) pub struct AnimationLayer {
+    pub name: str = ""
+    pub weight: f32 = 1.0
+    pub additive: bool = false
+    pub mask: Vec<f32> = []
+    pub motions: Vec<Motion> = []
+}
+
+@derive(Default, bitey.content.Refers, std.Json) pub struct Player {
+    pub graph: bitey.Handle<bitey.content.Graph> = bitey.Handle {}
+    pub layers: Vec<AnimationLayer> = []
+    pub values: Vec<f32> = []
+    pub speed: f32 = 1.0
+    pub paused: bool = false
+    pub root: Option<RootMotion> = .None
+}
+
+pub struct Moment {
+    pub entity: bitey.Entity = bitey.Entity {}
+    pub layer: u32 = 0
+    pub kind: MomentKind = .Event
+    pub name: str = ""
+    pub value: f32 = 0.0
+    pub text: str = ""
+}
+@derive(Copy, std.Eq, std.Show) pub enum MomentKind { Event, Finished }
+
+const MOST_MOTIONS: u64 = 8
+
+pub fn Player.of(clip: bitey.Handle<bitey.content.Clip>) -> Player {
+    let player = Player {}
+    player.play(clip)
+    move player
+}
+pub fn Player.with_graph(graph: bitey.Handle<bitey.content.Graph>) -> Player { Player { graph: graph } }
+
+priv fn Player.begin(mut player: Player, layer: u64, move motion: Motion, seconds: f32) {
+    while player.layers.len() <= layer { player.layers.push(AnimationLayer {}) }
+    motion.fade = seconds
+    motion.faded = 0.0
+    player.layers[layer].motions.push(move motion)
+}
+pub fn Player.start(mut player: Player, clip: bitey.Handle<bitey.content.Clip>, play: Play = Play {}) {
+    let phase = bitey.saturate(play.phase)
+    if play.repeat is .Once && play.speed * player.speed < 0.0 && phase == 0.0 { phase = 1.0 }
+    player.begin(play.layer, Motion { source: .Clip { clip: clip }, speed: play.speed, repeat: play.repeat, phase }, play.fade)
+}
+pub fn Player.play(mut player: Player, clip: bitey.Handle<bitey.content.Clip>) { player.fade_to(clip, 0.0) }
+pub fn Player.restart(mut player: Player, clip: bitey.Handle<bitey.content.Clip>) { player.start(clip, Play {}) }
+pub fn Player.fade_to(mut player: Player, clip: bitey.Handle<bitey.content.Clip>, seconds: f32) {
+    if player.playing(clip, 0) { return }
+    player.start(clip, Play { fade: seconds })
+}
+pub fn Player.go(mut player: Player, state: u32, seconds: f32, layer: u64 = 0) {
+    player.begin(layer, Motion { source: .State { state } }, seconds)
+}
+pub fn Player.stop(mut player: Player, seconds: f32, layer: u64 = 0) {
+    if layer < player.layers.len() && player.layers[layer].motions.len() > 0 { player.begin(layer, Motion {}, seconds) }
+}
+pub fn Player.playing(player: Player, clip: bitey.Handle<bitey.content.Clip>, layer: u64 = 0) -> bool {
+    if layer >= player.layers.len() { return false }
+    let n = player.layers[layer].motions.len()
+    if n == 0 { return false }
+    match player.layers[layer].motions[n - 1].source {
+        .Clip { clip: now } => now.eq(clip)
+        _ => false
+    }
+}
+pub fn Player.state(player: Player, layer: u64 = 0) -> Option<u32> {
+    if layer >= player.layers.len() { return .None }
+    let n = player.layers[layer].motions.len()
+    if n == 0 { return .None }
+    match player.layers[layer].motions[n - 1].source {
+        .State { state } => .Some(state)
+        _ => .None
+    }
+}
+pub fn Player.finished(player: Player, layer: u64 = 0) -> bool {
+    if layer >= player.layers.len() { return true }
+    let n = player.layers[layer].motions.len()
+    n == 0 || player.layers[layer].motions[n - 1].finished
+}
+pub fn Player.seek(mut player: Player, phase: f32, layer: u64 = 0) {
+    if layer >= player.layers.len() || player.layers[layer].motions.len() == 0 || !std.f32.is_finite(phase) { return }
+    let last = player.layers[layer].motions.len() - 1
+    player.layers[layer].motions[last].phase = std.f32.clamp(phase, 0.0, 1.0)
+    player.layers[layer].motions[last].finished = false
+    player.layers[layer].motions[last].played = 0.0
+}
+pub fn Player.add_layer(mut player: Player, move layer: AnimationLayer) -> u64 {
+    player.layers.push(move layer)
+    player.layers.len() - 1
+}
+pub fn Player.layer(player: Player, name: str) -> Option<u64> { player.layers.find_index { l => l.name == name } }
+
+pub fn Player.set(mut player: Player, parameter: bitey.content.Parameter.Id, value: f32) {
+    while player.values.len() <= parameter.index.to_u64() { player.values.push(std.f32.NAN) }
+    player.values[parameter.index.to_u64()] = value
+}
+pub fn Player.flag(mut player: Player, parameter: bitey.content.Parameter.Id, on: bool) {
+    player.set(parameter, if on { 1.0 } else { 0.0 })
+}
+pub fn Player.trigger(mut player: Player, parameter: bitey.content.Parameter.Id) { player.set(parameter, 1.0) }
+pub fn Player.value(player: Player, parameter: bitey.content.Parameter.Id) -> f32 {
+    bitey.content.parameter_at(player.values, .Some(parameter), 0.0)
+}
+
+pub struct TimedLeaf {
+    pub layer: u64
+    pub clip: bitey.Handle<bitey.content.Clip>
+    pub time: f32
+    pub weight: f32
+    pub additive: bool
+    pub mask: Vec<f32>
+    pub speed: f32 = 1.0
+    pub step: MotionStep = MotionStep {}
+}
+
+pub fn Player.fit(mut player: Player, graph: bitey.content.Graph) {
+    for k in 0..graph.parameters.len() {
+        if k >= player.values.len() {
+            player.values.push(graph.parameters[k].value)
+        } else if std.f32.is_nan(player.values[k]) {
+            player.values[k] = graph.parameters[k].value
+        }
+    }
+    for l in 0..graph.layers.len() {
+        let from: view bitey.content.GraphLayer = graph.layers[l]
+        if l >= player.layers.len() {
+            player.layers.push(
+                AnimationLayer { name: from.name.clone(), weight: from.weight, additive: from.additive, mask: from.mask.clone() },
+            )
+        }
+        if player.layers[l].motions.len() == 0 && from.states.len() > 0 {
+            player.layers[l].motions.push(Motion { source: .State { state: from.start } })
+        }
+    }
+}
+
+pub fn AnimationLayer.settle(mut layer: AnimationLayer) {
+    let keep: u64 = 0
+    for m in 0..layer.motions.len() { if layer.motions[m].faded >= 1.0 { keep = m } }
+    if layer.motions.len() - keep > MOST_MOTIONS { keep = layer.motions.len() - MOST_MOTIONS }
+    layer.motions.drop_front(keep)
+    if layer.motions.len() == 1 && layer.motions[0].faded >= 1.0 && layer.motions[0].is_rest() { layer.motions.clear() }
+}
+
+priv fn cross_fade(motions: [Motion], first: u64, ends: [u64], mut out: Vec<TimedLeaf>) {
+    let left: f32 = 1.0
+    let m = motions.len()
+    while m > 0 {
+        m -= 1
+        let t = motions[m].faded
+        let share = t * t * (3.0 - t * 2.0)
+        let from = if m == 0 { first } else { ends[m - 1] }
+        for k in from..ends[m] { out[k].weight *= left * share }
+        left *= 1.0 - share
+    }
+}
+
+pub fn Player.advance(
+    mut player: Player,
+    seconds: f32,
+    nodes: u64,
+    entity: bitey.Entity,
+    assets: bitey.content.World,
+    mut moments: bitey.Events<Moment>,
+) -> Vec<TimedLeaf> {
+    let out: Vec<TimedLeaf> = []
+    let nothing = bitey.content.Graph {}
+    let handle = player.graph
+    let graph: view bitey.content.Graph = if assets.graphs.get(handle) is .Some(g) { g } else { nothing }
+    player.fit(graph)
+    let span = if player.paused || !(seconds > 0.0) { 0.0 } else { seconds }
+    let speed = player.speed
+    for l in 0..player.layers.len() {
+        player.layers[l].settle()
+        let count = player.layers[l].motions.len()
+        if count == 0 { continue }
+        if l < graph.layers.len() && !player.paused {
+            let old = player.layers[l].motions[count - 1].clone()
+            if old.source is .State { state } {
+                if graph.layers[l].leave(state, old.loops.to_f32() + old.phase, mut player.values.view_of_mut()) is .Some(taken) {
+                    player.begin(
+                        l,
+                        Motion { source: .State { state: taken.to }, phase: if taken.matched { old.phase } else { 0.0 } },
+                        taken.fade,
+                    )
+                }
+            }
+        }
+        count = player.layers[l].motions.len()
+        let first = out.len()
+        let ends: Vec<u64> = []
+        for m in 0..count {
+            let motion = player.layers[l].motions[m].clone()
+            let leaves: Vec<bitey.content.Leaf> = []
+            let name = ""
+            let source = motion.source.clone()
+            match source {
+                .Rest => {}
+                .State { state } => {
+                    let at = state.to_u64()
+                    if l < graph.layers.len() && at < graph.layers[l].states.len() {
+                        graph.layers[l].states[at].blend.leaves(player.values, nodes, 1.0, mut leaves)
+                        motion.speed = graph.layers[l].states[at].speed
+                        motion.repeat = if graph.layers[l].states[at].looped { .Forever } else { .Once }
+                        name = graph.layers[l].states[at].name.clone()
+                    }
+                }
+                .Clip { clip: played } => {
+                    if played.is_some() { leaves.push(bitey.content.Leaf { clip: played }) }
+                    if assets.clips.get(played) is .Some(clip) { name = clip.name.clone() }
+                }
+            }
+            let duration = animation_duration(leaves, assets)
+            let step = motion.step(span * speed * motion.speed, duration)
+            if motion.faded < 1.0 {
+                motion.faded = if motion.fade > 0.0 { std.f32.min(motion.faded + span / motion.fade, 1.0) } else { 1.0 }
+            }
+            if m + 1 == count && leaves.len() > 0 {
+                animation_events(leaves, step, assets, entity, l.to_u32(), mut moments)
+                if step.ended { moments.send(Moment { entity, layer: l.to_u32(), kind: .Finished, name: move name }) }
+            }
+            for leaf in leaves {
+                let length = if assets.clips.get(leaf.clip) is .Some(clip) { clip.length } else { 0.0 }
+                out.push(
+                    TimedLeaf {
+                        layer: l
+                        clip: leaf.clip
+                        time: leaf_time(leaf.speed, motion.phase, length)
+                        weight: leaf.weight
+                        additive: leaf.additive
+                        mask: leaf.mask.clone()
+                        speed: leaf.speed
+                        step
+                    },
+                )
+            }
+            ends.push(out.len())
+            player.layers[l].motions[m] = move motion
+        }
+        cross_fade(player.layers[l].motions, first, ends, mut out)
+    }
+    move out
+}
+
+fn leaf_time(speed: f32, phase: f32, length: f32) -> f32 { if speed < 0.0 { (1.0 - phase) * length } else { phase * length } }
+
+priv fn animation_duration(leaves: [bitey.content.Leaf], assets: bitey.content.World) -> f32 {
+    let (sum, total, extra, extra_total): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    for leaf in leaves {
+        let .Some(clip) = assets.clips.get(leaf.clip) else { continue }
+        let rate = std.f32.max(leaf.speed.abs(), 1.0e-4f32)
+        if leaf.additive {
+            extra += clip.length / rate * leaf.weight
+            extra_total += leaf.weight
+        } else {
+            sum += clip.length / rate * leaf.weight
+            total += leaf.weight
+        }
+    }
+    if total > 0.0 { sum / total } else if extra_total > 0.0 { extra / extra_total } else { 0.0 }
+}
+
+@derive(Copy, Default) pub struct MotionStep {
+    pub from: f32 = 0.0
+    pub to: f32 = 0.0
+    pub wraps: u32 = 0
+    pub backward: bool = false
+    pub ended: bool = false
+}
+
+priv fn Motion.is_rest(motion: Motion) -> bool {
+    match motion.source {
+        .Rest => true
+        .Clip { clip } => !clip.is_some()
+        .State { .. } => false
+    }
+}
+
+fn Motion.step(mut motion: Motion, seconds: f32, duration: f32) -> MotionStep {
+    let from = motion.phase
+    let once = motion.repeat is .Once
+    let by = if duration > 0.0 { seconds / duration } else if seconds == 0.0 || !once { 0.0 } else { seconds * std.f32.INFINITY }
+    if std.f32.is_nan(by) { by = 0.0 }
+    by = std.f32.clamp(by, -1000.0, 1000.0)
+    let backward = by < 0.0
+    if by == 0.0 { return MotionStep { from, to: from } }
+    if once {
+        let to = std.f32.clamp(from + by, 0.0, 1.0)
+        let ended = !motion.finished && if backward { to <= 0.0 } else { to >= 1.0 }
+        if motion.finished && to == from { return MotionStep { from, to, backward } }
+        motion.phase = to
+        motion.finished = if backward { to <= 0.0 } else { to >= 1.0 }
+        return MotionStep { from, to, backward, ended }
+    }
+    let last = false
+    if motion.repeat is .Times { times: limit } {
+        let times = std.f32.max(limit, 0.0)
+        if motion.finished { return MotionStep { from, to: from, backward } }
+        let left = std.f32.max(times - motion.played, 0.0)
+        if by.abs() >= left {
+            by = if backward { -left } else { left }
+            last = true
+        }
+        motion.played += by.abs()
+    }
+    let raw = from + by
+    let whole = std.f32.floor(raw)
+    if last {
+        motion.finished = true
+        let seam = std.f32.round(raw)
+        if (raw - seam).abs() < 0.0001f32 {
+            let laps = std.f32.max(if backward { -seam } else { seam - 1.0 }, 0.0).to_u32()
+            motion.phase = if backward || seam <= 0.0 { 0.0 } else { 1.0 }
+            motion.loops = motion.loops.wrapping_add(laps)
+            return MotionStep { from, to: motion.phase, wraps: laps, backward, ended: true }
+        }
+    }
+    let wraps = whole.abs().to_u32()
+    motion.phase = std.f32.min(raw - whole, 0.99999994)
+    motion.loops = motion.loops.wrapping_add(wraps)
+    MotionStep { from, to: motion.phase, wraps, backward, ended: last }
+}
+
+priv fn leaf_reach(leaf: bitey.content.Leaf) -> f32 {
+    if leaf.mask.len() == 0 { return leaf.weight }
+    let sum: f32 = 0.0
+    for share in leaf.mask { sum += share }
+    leaf.weight * sum / leaf.mask.len().to_f32()
+}
+
+priv fn animation_events(
+    leaves: [bitey.content.Leaf],
+    step: MotionStep,
+    assets: bitey.content.World,
+    entity: bitey.Entity,
+    layer: u32,
+    mut moments: bitey.Events<Moment>,
+) {
+    if step.from == step.to && step.wraps == 0 && !step.ended { return }
+    let best: u64 = 0
+    for k in 1..leaves.len() { if leaf_reach(leaves[k]) > leaf_reach(leaves[best]) && !leaves[k].additive { best = k } }
+    let .Some(clip) = assets.clips.get(leaves[best].clip) else { return }
+    if clip.events.len() == 0 { return }
+    let speed = leaves[best].speed
+    let (start, end): (f32, f32) = if step.backward { (1.0, 0.0) } else { (0.0, 1.0) }
+    if step.wraps == 0 {
+        animation_fire(clip, speed, step.from, step.to, step.ended, entity, layer, mut moments)
+        return
+    }
+    animation_fire(clip, speed, step.from, end, true, entity, layer, mut moments)
+    for _ in 1..std.num.min(step.wraps, 4) { animation_fire(clip, speed, start, end, true, entity, layer, mut moments) }
+    animation_fire(clip, speed, start, step.to, step.ended, entity, layer, mut moments)
+}
+
+priv fn animation_fire(
+    clip: bitey.content.Clip,
+    speed: f32,
+    from: f32,
+    to: f32,
+    closed: bool,
+    entity: bitey.Entity,
+    layer: u32,
+    mut moments: bitey.Events<Moment>,
+) {
+    let (a, b) = (leaf_time(speed, from, clip.length), leaf_time(speed, to, clip.length))
+    if a <= b {
+        for e in clip.events {
+            if e.time >= a && (e.time < b || closed && e.time <= b) {
+                moments.send(Moment { entity, layer, name: e.name.clone(), value: e.value, text: e.text.clone() })
+            }
+        }
+    } else {
+        let k = clip.events.len()
+        while k > 0 {
+            k -= 1
+            let time = clip.events[k].time
+            if time <= a && (time > b || closed && time >= b) {
+                moments.send(
+                    Moment {
+                        entity
+                        layer
+                        name: clip.events[k].name.clone()
+                        value: clip.events[k].value
+                        text: clip.events[k].text.clone()
+                    },
+                )
+            }
+        }
+    }
+}
+
+pub fn blend_layers(
+    leaves: [TimedLeaf],
+    layers: [AnimationLayer],
+    assets: bitey.content.World,
+    mut mix: bitey.content.PoseMix,
+    mut pose: bitey.content.Pose,
+) {
+    mix.reset(pose)
+    let k: u64 = 0
+    while k < leaves.len() {
+        let l = leaves[k].layer
+        let end = k
+        while end < leaves.len() && leaves[end].layer == l { end += 1 }
+        let amount = std.f32.clamp(layers[l].weight, 0.0, 1.0)
+        if !layers[l].additive {
+            for leaf in leaves[k..end] {
+                if leaf.additive { continue }
+                let .Some(clip) = assets.clips.get(leaf.clip) else { continue }
+                if leaf.mask.len() == 0 || layers[l].mask.len() == 0 {
+                    mix.gather(
+                        pose,
+                        clip,
+                        leaf.time,
+                        leaf.weight,
+                        if leaf.mask.len() == 0 { layers[l].mask.view_of() } else { leaf.mask.view_of() },
+                    )
+                } else { mix.gather(pose, clip, leaf.time, leaf.weight, animation_masks(leaf.mask, layers[l].mask)) }
+            }
+            mix.settle(mut pose, amount)
+        }
+        for leaf in leaves[k..end] {
+            if !leaf.additive && !layers[l].additive { continue }
+            let .Some(clip) = assets.clips.get(leaf.clip) else { continue }
+            if leaf.mask.len() == 0 || layers[l].mask.len() == 0 {
+                mix.add(
+                    clip,
+                    leaf.time,
+                    leaf.weight * layers[l].weight,
+                    if leaf.mask.len() == 0 { layers[l].mask.view_of() } else { leaf.mask.view_of() },
+                    mut pose,
+                )
+            } else { mix.add(clip, leaf.time, leaf.weight * layers[l].weight, animation_masks(leaf.mask, layers[l].mask), mut pose) }
+        }
+        k = end
+    }
+}
+priv fn animation_masks(a: [f32], b: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for n in 0..std.num.min(a.len(), b.len()) { out.push(a[n] * b[n]) }
+    out
+}

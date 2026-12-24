@@ -1,0 +1,74 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, Default, std.Json) pub struct VisibleRange {
+    pub near: f32 = 0.0
+    pub near_fade: f32 = 0.0
+    pub far: f32 = 1.0e30
+    pub far_fade: f32 = 0.0
+    pub center: Option<bitey.Entity> = .None
+}
+@derive(Copy) pub struct RangeRow { pub range: VisibleRange = VisibleRange {}, pub center: bitey.Vec3 = bitey.Vec3 {} }
+
+const RANGE_GONE: u32 = 0xFFFF_FFFF
+const RANGE_STEPS: f32 = 32.0
+priv const RANGE_WHOLE: u32 = 32
+priv const RANGE_HALF: u32 = 16
+const RANGE_SHIFT: u32 = 26
+
+fn range_distance(view: View, at: bitey.Vec3) -> f32 {
+    if view.is_orthographic() { return 2.414214 / std.num.max(view.view_to_clip.y.y.abs(), 0.000001) }
+    at.sub(view.eye).length()
+}
+
+fn range_step(range: VisibleRange, away: f32) -> u32 {
+    if away < range.near || away >= range.far + std.num.max(range.far_fade, 0.0) { return RANGE_GONE }
+    if away > range.far {
+        let kept = range_kept((away - range.far) / range.far_fade)
+        return if kept == 0 { RANGE_GONE } else if kept >= RANGE_WHOLE { 0 } else { kept }
+    }
+    if away < range.near + range.near_fade {
+        let other = range_kept((away - range.near) / range.near_fade)
+        return if other == 0 { 0 } else if other >= RANGE_WHOLE { RANGE_GONE } else { RANGE_WHOLE + other }
+    }
+    0
+}
+priv fn range_kept(part: f32) -> u32 { (std.num.clamp(1.0 - part, 0.0, 1.0) * RANGE_STEPS + 0.5).to_u32() }
+
+fn range_casts(step: u32) -> bool {
+    step == 0 || (step < RANGE_WHOLE && step >= RANGE_HALF) || (step >= RANGE_WHOLE && step < RANGE_WHOLE + RANGE_HALF)
+}
+
+pub fn range_model(engine: bitey.engine.World, mut scene: World, root: u64, range: VisibleRange) {
+    let whole = VisibleRange { center: if range.center.is_some() { range.center } else { .Some(engine.entities.at(root)) }, ..range }
+    for i in meshes_below(engine, scene, root) { scene.ranges.insert(i, whole) }
+}
+
+pub fn Core.range_view(c: Core, v: u64) -> View {
+    let view = c.views[v]
+    if v < c.cameras { return view }
+    let best = v
+    for k in 0..c.cameras {
+        if c.views[k].entity == view.entity { return c.views[k] }
+        if best == v && c.views[k].layers != 0 && c.views[k].image.is_none() { best = k }
+    }
+    if best == v && c.cameras > 0 { best = 0 }
+    c.views[best]
+}
+
+pub fn VisibleRange.center_of(range: VisibleRange, engine: bitey.engine.World, at: bitey.Vec3) -> bitey.Vec3 {
+    let .Some(e) = range.center else { return at }
+    let .Some(row) = engine.entities.row(e) else { return at }
+    if !engine.globals.has(row) { return at }
+    shown_at(engine, row, engine.time.overstep).at
+}
+
+fn extract_range(mut frame: Frame, engine: bitey.engine.World, scene: World, i: u64, at: bitey.Vec3) -> u32 {
+    let flags: u32 = 0
+    if scene.ranges.get(i) is .Some(range) {
+        let center = range.center_of(engine, at)
+        while frame.ranges.len() <= i { frame.ranges.push(RangeRow {}) }
+        frame.ranges[i] = RangeRow { range: range.to_owned(), center }
+        flags |= InstanceFlags.RANGED
+    }
+    flags
+}

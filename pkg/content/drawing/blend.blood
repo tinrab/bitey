@@ -1,0 +1,89 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum BlendShape {
+    Line { from: bitey.Vec2, to: bitey.Vec2 }
+    Circle { center: bitey.Vec2, radius: f32, focus: bitey.Vec2, focus_radius: f32 }
+}
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Spread { Hold, Mirror, Repeat }
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct BlendStop { pub at: f32 = 0.0, pub color: bitey.Color = bitey.Color {} }
+
+@derive(std.Eq, std.Json, std.Show) pub struct ColorBlend {
+    pub shape: BlendShape = .Line { from: bitey.Vec2 {}, to: bitey.Vec2 { x: 1.0 } }
+    pub stops: Vec<BlendStop> = []
+    pub spread: Spread = .Hold
+    pub place: bitey.Affine2 = bitey.Affine2 {}
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Mixing {
+    Normal
+    Multiply
+    Screen
+    Overlay
+    Darken
+    Lighten
+    Dodge
+    Burn
+    HardLight
+    SoftLight
+    Difference
+    Exclusion
+    Hue
+    Saturation
+    Color
+    Luminosity
+}
+
+priv fn blend_span(b: ColorBlend, p: bitey.Vec2) -> f32 {
+    match b.shape {
+        .Line { from, to } => {
+            let way = to.sub(from)
+            let l = way.length_squared()
+            if l <= 0.0 { 1.0 } else { p.sub(from).dot(way) / l }
+        }
+        .Circle { center, radius, focus, focus_radius } => {
+            let c = center.sub(focus)
+            let q = p.sub(focus)
+            let grow = radius - focus_radius
+            let a = c.length_squared() - grow * grow
+            let h = q.dot(c) + focus_radius * grow
+            let k = q.length_squared() - focus_radius * focus_radius
+            if a.abs() < 0.0000001f32 { return if h.abs() < 0.0000001f32 { 1.0 } else { k / (2.0 * h) } }
+            let root = h * h - a * k
+            if root < 0.0 { return 1.0 }
+            let s = root.sqrt()
+            let t = std.f32.max((h + s) / a, (h - s) / a)
+            if focus_radius + t * grow < 0.0 { 1.0 } else { t }
+        }
+    }
+}
+
+priv fn blend_mix(a: bitey.Vec4, b: bitey.Vec4, t: f32) -> bitey.Vec4 {
+    bitey.Vec4 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t, w: a.w + (b.w - a.w) * t }
+}
+
+pub fn ColorBlend.wrapped(b: ColorBlend, t: f32) -> f32 {
+    match b.spread {
+        .Hold => bitey.saturate(t)
+        .Repeat => t - t.floor()
+        .Mirror => {
+            let k = t * 0.5 - (t * 0.5).floor()
+            1.0 - (k * 2.0 - 1.0).abs()
+        }
+    }
+}
+
+pub fn ColorBlend.shade(b: ColorBlend, t: f32) -> bitey.Vec4 {
+    let n = b.stops.len()
+    if n == 0 { return bitey.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+    if t <= b.stops[0].at { return b.stops[0].color.to_srgb() }
+    for i in 1..n {
+        let to = b.stops[i]
+        if t > to.at { continue }
+        let from = b.stops[i - 1]
+        let span = to.at - from.at
+        return blend_mix(from.color.to_srgb(), to.color.to_srgb(), if span > 0.0 { (t - from.at) / span } else { 1.0 })
+    }
+    b.stops[n - 1].color.to_srgb()
+}
+
+pub fn ColorBlend.at(b: ColorBlend, p: bitey.Vec2) -> bitey.Vec4 { b.shade(b.wrapped(blend_span(b, b.place.inverse().point(p)))) }

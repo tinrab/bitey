@@ -1,0 +1,152 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Framing {
+    Height
+    Width { width: f32 }
+    Least { width: f32 }
+    Most { width: f32 }
+    Stretch { width: f32 }
+    Pixels { size: f32 }
+}
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum BlendSpace { Linear, Srgb, Oklab }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct PixelGrid {
+    pub height: u32 = 180
+    pub width: u32 = 0
+    pub unit: f32 = 1.0
+    pub whole: bool = true
+    pub bars: bool = true
+    pub color: bitey.Color = bitey.Color { r: 0.0, g: 0.0, b: 0.0 }
+}
+
+@derive(Copy, std.Eq, Default) pub struct Framed {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32 = 1
+    pub height: u32 = 1
+    pub shown: bitey.UVec2 = bitey.UVec2 {}
+    pub art: f32 = 0.0
+    pub wide: f32 = 1.0
+    pub high: f32 = 1.0
+    pub unit: f32 = 0.0
+}
+
+pub fn Framing.area(f: Framing, height: f32, size: bitey.Vec2) -> bitey.Vec2 {
+    let aspect = size.x / size.y
+    let by_height = bitey.Vec2 { x: height * aspect, y: height }
+    match f {
+        .Height => by_height
+        .Width { width } => bitey.Vec2 { x: width, y: width / aspect }
+        .Least { width } => if height * aspect >= width { by_height } else { bitey.Vec2 { x: width, y: width / aspect } }
+        .Most { width } => if height * aspect <= width { by_height } else { bitey.Vec2 { x: width, y: width / aspect } }
+        .Stretch { width } => bitey.Vec2 { x: width, y: height }
+        .Pixels { size: pixels } => size.scaled(1.0 / std.num.max(pixels, 0.0001))
+    }
+}
+
+pub fn PixelGrid.framed(g: PixelGrid, x: u32, y: u32, shown: bitey.UVec2) -> Framed {
+    let (w, h) = (shown.x.to_f32(), shown.y.to_f32())
+    let high = std.num.max(g.height, 1)
+    let wide = g.width
+    let scale = h / high.to_f32()
+    if wide != 0 { scale = std.num.min(scale, w / wide.to_f32()) }
+    if g.whole { scale = std.num.max(scale.floor(), 1.0) }
+    scale = std.num.max(scale, 0.0001)
+    let fill = bitey.UVec2 { x: std.num.max((w / scale).ceil().to_u32(), 1), y: std.num.max((h / scale).ceil().to_u32(), 1) }
+    let unit = std.num.max(g.unit, 0.0001)
+    if !g.bars {
+        return Framed {
+            x
+            y
+            width: fill.x
+            height: fill.y
+            shown
+            art: scale
+            wide: fill.x.to_f32() * unit
+            high: fill.y.to_f32() * unit
+            unit
+        }
+    }
+    let width = std.num.min(if wide == 0 { fill.x } else { wide }, fill.x)
+    let height = std.num.min(high, fill.y)
+    let size = bitey.UVec2 {
+        x: std.num.min((width.to_f32() * scale + 0.5).to_u32(), shown.x)
+        y: std.num.min((height.to_f32() * scale + 0.5).to_u32(), shown.y)
+    }
+    Framed {
+        x: x + (shown.x - size.x) / 2
+        y: y + (shown.y - size.y) / 2
+        width
+        height
+        shown: size
+        art: scale
+        wide: width.to_f32() * unit
+        high: height.to_f32() * unit
+        unit
+    }
+}
+
+pub fn Camera.framed(c: Camera, x: u32, y: u32, shown: bitey.UVec2) -> Framed {
+    let .Orthographic { height, .. } = c.projection else { return Framed { x, y, width: shown.x, height: shown.y, shown } }
+    let whole = bitey.Vec2 { x: shown.x.to_f32(), y: shown.y.to_f32() }
+    if c.part is .Some(piece) {
+        whole = bitey.Vec2 {
+            x: whole.x / std.num.max(piece.max.x - piece.min.x, 0.0001)
+            y: whole.y / std.num.max(piece.max.y - piece.min.y, 0.0001)
+        }
+    } else if c.snap is .Some(grid) {
+        return grid.framed(x, y, shown)
+    }
+    let area = c.framing.area(std.num.max(height, 0.0001), whole)
+    Framed { x, y, width: shown.x, height: shown.y, shown, wide: std.num.max(area.x, 0.0001), high: std.num.max(area.y, 0.0001) }
+}
+
+pub fn Framed.clip(f: Framed, origin: bitey.Vec2, near: f32, far: f32) -> bitey.Mat4 {
+    let (left, low) = (-f.wide * origin.x, -f.high * origin.y)
+    bitey.Mat4.orthographic(left, left + f.wide, low, low + f.high, near, if far > near { far } else { near + 1.0 })
+}
+
+pub fn Framed.settle(f: Framed, origin: bitey.Vec2, at: bitey.Affine3) -> bitey.Vec3 {
+    if f.unit <= 0.0 { return at.at }
+    let edge_x = at.at.dot(at.x) - f.wide * origin.x
+    let edge_y = at.at.dot(at.y) - f.high * origin.y
+    let shift_x = (edge_x / f.unit + 0.5).floor() * f.unit - edge_x
+    let shift_y = (edge_y / f.unit + 0.5).floor() * f.unit - edge_y
+    at.at.add(at.x.scaled(shift_x)).add(at.y.scaled(shift_y))
+}
+
+pub fn View.local(v: View, point: bitey.Vec2) -> bitey.Vec2 {
+    let at = bitey.Vec2 { x: point.x - v.x.to_f32(), y: point.y - v.y.to_f32() }
+    if v.art <= 0.0 { return bitey.Vec2 { x: at.x / v.shown_width.to_f32(), y: at.y / v.shown_height.to_f32() } }
+    let edge = v.art_edge()
+    bitey.Vec2 { x: (at.x - edge.x) / (v.art * v.width.to_f32()), y: (at.y - edge.y) / (v.art * v.height.to_f32()) }
+}
+
+pub fn View.on_output(v: View, local: bitey.Vec2) -> bitey.Vec2 {
+    let (x, y) = (v.x.to_f32(), v.y.to_f32())
+    if v.art <= 0.0 { return bitey.Vec2 { x: x + local.x * v.shown_width.to_f32(), y: y + local.y * v.shown_height.to_f32() } }
+    let edge = v.art_edge()
+    bitey.Vec2 { x: x + edge.x + local.x * v.art * v.width.to_f32(), y: y + edge.y + local.y * v.art * v.height.to_f32() }
+}
+
+priv fn View.art_edge(v: View) -> bitey.Vec2 {
+    bitey.Vec2 {
+        x: ((v.shown_width.to_f32() - v.width.to_f32() * v.art) * 0.5).floor()
+        y: ((v.shown_height.to_f32() - v.height.to_f32() * v.art) * 0.5).floor()
+    }
+}
+
+pub fn View.cleared(v: View) -> Option<bitey.Color> {
+    let .Some(c) = v.clear else { return .None }
+    match v.blending {
+        .Linear => .Some(c)
+        .Srgb => {
+            let p = c.to_srgb()
+            .Some(bitey.Color { r: p.x, g: p.y, b: p.z, a: c.a })
+        }
+        .Oklab => {
+            let p = c.to_oklab()
+            .Some(bitey.Color { r: p.x, g: p.y, b: p.z, a: c.a })
+        }
+    }
+}

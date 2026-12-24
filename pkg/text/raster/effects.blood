@@ -1,0 +1,90 @@
+namespace bitey.text
+
+@derive(Copy) pub struct Effect { pub grow: f32 = 0.0, pub soft: f32 = 0.0, pub crisp: bool = false, pub fitted: bool = false }
+
+@derive(Copy) priv struct EffectSteps { grow: u32 = 0, soft: u32 = 0, crisp: bool = false, fitted: bool = false }
+
+pub fn Fonts.effect(mut fonts: Fonts, g: Glyph, size: f32, shift: u32, e: Effect) -> Slot {
+    let quarters = std.num.max((std.f32.min(size, TEXT_SHARPEST) * 4.0 + 0.5).to_u32(), 4)
+    let steps = EffectSteps {
+        grow: (std.f32.clamp(e.grow, 0.0, 31.75) * 4.0 + 0.5).to_u32()
+        soft: (std.f32.clamp(e.soft, 0.0, 63.5) * 2.0 + 0.5).to_u32()
+        crisp: e.crisp
+        fitted: e.fitted
+    }
+    let key = key_dressed(g.font, g.glyph, quarters, shift & 3, steps)
+    if fonts.slots.lookup(key) is .Some(s) { return s }
+    fonts_open_drawing(mut fonts, g.font, g.glyph)
+    let made = fonts_dressed(fonts, g.font, g.glyph, quarters.to_f32() * 0.25, (shift & 3).to_f32() * 0.25, steps)
+    fonts_keep_slot(mut fonts, key, made)
+}
+
+priv fn fonts_dressed(fonts: Fonts, font: u32, glyph: u32, size: f32, shift: f32, e: EffectSteps) -> Bitmap {
+    let grow = e.grow.to_f32() * 0.25
+    let soft = e.soft.to_f32() * 0.5
+    let made = Bitmap {}
+    if grow > 0.0 {
+        let over: u64 = if size < 48.0 { 4 } else if size < 96.0 { 2 } else { 1 }
+        made = fonts_raster_with(
+            fonts,
+            font,
+            glyph,
+            size * over.to_f32(),
+            shift * over.to_f32(),
+            if e.fitted { over.to_f32() } else { 0.0 },
+        ).covered().grown(grow, over)
+    } else {
+        made = fonts_raster_with(fonts, font, glyph, size, shift, if e.fitted { 1.0 } else { 0.0 }).covered()
+    }
+    if e.crisp { made = made.hardened() }
+    if soft > 0.0 { made = made.softened(soft) }
+    made
+}
+
+pub fn Bitmap.covered(b: Bitmap) -> Bitmap {
+    if !b.colored { return b.clone() }
+    let count = b.width.to_u64() * b.height.to_u64()
+    let bytes = Vec.zeroed_u8(count)
+    for i in 0..count { bytes[i] = b.bytes[i * 4 + 3] }
+    Bitmap { left: b.left, top: b.top, width: b.width, height: b.height, bytes: move bytes }
+}
+
+pub fn Bitmap.grown(b: Bitmap, by: f32, over: u64) -> Bitmap {
+    if b.width == 0 || b.height == 0 { return Bitmap {} }
+    let step = over.to_i64()
+    let reach = std.f32.ceil(by).to_i64() + 1
+    let left = field_floor(b.left.to_i64(), step) - reach
+    let top = field_floor(b.top.to_i64(), step) - reach
+    let right = field_floor(b.left.to_i64() + b.width.to_i64() + step - 1, step) + reach
+    let bottom = field_floor(b.top.to_i64() + b.height.to_i64() + step - 1, step) + reach
+    let width = (right - left).to_u64()
+    let height = (bottom - top).to_u64()
+    let wide = width * over
+    let tall = height * over
+    let from_x = (b.left.to_i64() - left * step).to_u64()
+    let from_y = (b.top.to_i64() - top * step).to_u64()
+    let grid: Vec<f32> = Vec.filled(wide * tall, FIELD_FAR)
+    for y in 0..b.height.to_u64() {
+        for x in 0..b.width.to_u64() {
+            let cover = b.bytes[y * b.width.to_u64() + x]
+            if cover == 0 { continue }
+            let past = std.f32.max(0.5 - cover.to_f32() / 255.0, 0.0)
+            grid[(y + from_y) * wide + x + from_x] = past * past
+        }
+    }
+    let work = FieldWork { outside: [], inside: [], row: [], next: [], low: [], edge: [] }
+    field_distances(mut grid, wide, tall, mut work)
+    let edge = by * over.to_f32() + 0.5
+    let share = 255.0 / (over * over).to_f32()
+    let bytes = Vec.zeroed_u8(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            let sum: f32 = 0.0
+            for dy in 0..over {
+                for dx in 0..over { sum += std.f32.clamp(edge - grid[(y * over + dy) * wide + x * over + dx].sqrt(), 0.0, 1.0) }
+            }
+            bytes[y * width + x] = std.f32.min(sum * share + 0.5, 255.0).to_u8()
+        }
+    }
+    Bitmap { left: left.to_i32(), top: top.to_i32(), width: width.to_u32(), height: height.to_u32(), bytes: move bytes }
+}

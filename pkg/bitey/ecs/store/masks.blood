@@ -1,0 +1,101 @@
+namespace bitey
+
+@derive(Copy) pub struct With<T> {}
+@derive(Copy) pub struct Without<T> {}
+@derive(Copy) pub struct Alive {}
+
+pub trait Mask {
+    fn word(c: Self, w: u64) -> u64
+    fn width(c: Self) -> u64
+}
+impl<T> bitey.Mask for bitey.Column<T> {
+    @inline fn word(c: bitey.Column<T>, w: u64) -> u64 {
+        let p = w / WORDS
+        if p < c.pages.len() { c.pages[p].marks.bits[w % WORDS] } else { 0 }
+    }
+    fn width(c: bitey.Column<T>) -> u64 { c.pages.len() * WORDS }
+}
+impl<T> bitey.Mask for bitey.Sparse<T> {
+    @inline fn word(c: bitey.Sparse<T>, w: u64) -> u64 {
+        let p = w / WORDS
+        if p < c.pages.len() { c.pages[p].marks.bits[w % WORDS] } else { 0 }
+    }
+    fn width(c: bitey.Sparse<T>) -> u64 { c.pages.len() * WORDS }
+}
+impl<T> bitey.Mask for bitey.Tree<T> {
+    @inline fn word(c: bitey.Tree<T>, w: u64) -> u64 { if w < c.bits.len() { c.bits[w] } else { 0 } }
+    fn width(c: bitey.Tree<T>) -> u64 { c.bits.len() }
+}
+impl<T> bitey.Mask for bitey.Links<T> {
+    @inline fn word(c: bitey.Links<T>, w: u64) -> u64 { bitey.Mask.word(c.tree, w) }
+    fn width(c: bitey.Links<T>) -> u64 { bitey.Mask.width(c.tree) }
+}
+impl bitey.Mask for bitey.Entities {
+    @inline fn word(c: bitey.Entities, w: u64) -> u64 { c.living_word(w) }
+    fn width(c: bitey.Entities) -> u64 { c.slots() / 64 }
+}
+
+priv fn mask_words<M: bitey.Mask>(c: M) -> Vec<u64> { [bitey.Mask.word(c, w) for w in 0..bitey.Mask.width(c)] }
+
+pub fn Rows.with<M: bitey.Mask>(move r: Rows, c: M) -> Rows { r.masked(c, 0) }
+pub fn Rows.without<M: bitey.Mask>(move r: Rows, c: M) -> Rows { r.masked(c, std.u64.MAX) }
+pub fn Rows.living(move r: Rows, entities: bitey.Entities) -> Rows { r.masked(entities, 0) }
+priv fn Rows.masked<M: bitey.Mask>(move r: Rows, c: M, flip: u64) -> Rows {
+    for k in 0..r.words.len() { r.words[k] &= bitey.Mask.word(c, r.at[k].to_u64()) ^ flip }
+    r.left = if r.words.len() > 0 { r.words[0] } else { 0 }
+    move r
+}
+pub fn Rows.or<M: bitey.Mask>(move r: Rows, c: M) -> Rows {
+    let (words, at): (Vec<u64>, Vec<u32>) = ([], [])
+    let k: u64 = 0
+    for w in 0..bitey.Mask.width(c) {
+        let here = w.to_u32()
+        while k < r.at.len() && r.at[k] < here {
+            words.push(r.words[k])
+            at.push(r.at[k])
+            k += 1
+        }
+        let bits = bitey.Mask.word(c, w)
+        if k < r.at.len() && r.at[k] == here {
+            bits |= r.words[k]
+            k += 1
+        }
+        if bits != 0 {
+            words.push(bits)
+            at.push(here)
+        }
+    }
+    while k < r.at.len() {
+        words.push(r.words[k])
+        at.push(r.at[k])
+        k += 1
+    }
+    Rows.of(move words, move at)
+}
+
+pub struct Part { pub bits: [u64; 16] = [0; 16], pub live: u64 = 0 }
+pub fn Derived.part<M: bitey.Mask>(c: M, p: u64) -> Part {
+    let out = Part {}
+    for k in 0..WORDS {
+        let word = bitey.Mask.word(c, p * WORDS + k)
+        out.bits[k] = word
+        out.live += word.popcount()
+    }
+    out
+}
+
+pub fn Rows.meet(move r: bitey.Rows, other: bitey.Rows) -> bitey.Rows {
+    let (words, at): (Vec<u64>, Vec<u32>) = ([], [])
+    let k: u64 = 0
+    for j in 0..r.at.len() {
+        while k < other.at.len() && other.at[k] < r.at[j] { k += 1 }
+        if k >= other.at.len() { break }
+        if other.at[k] != r.at[j] { continue }
+        let both = r.words[j] & other.words[k]
+        if both != 0 {
+            words.push(both)
+            at.push(r.at[j])
+        }
+    }
+    bitey.Rows.of(move words, move at)
+}

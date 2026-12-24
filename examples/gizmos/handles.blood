@@ -1,0 +1,95 @@
+namespace gizmos.handles
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub handles: bitey.render.Handles = bitey.render.Handles.new(.Move)
+    pub things: bitey.Column<bitey.Color>
+    pub chosen: u64 = 0
+}
+
+fn round(x: f32) -> f32 { std.f32.round(x * 100.0) / 100.0 }
+
+fn choose(mut w: World, view: bitey.render.View) {
+    let ray = view.ray(bitey.render.handle_input(w.engine).pointer)
+    let nearest = std.f32.INFINITY
+    for i in w.things.rows().with(w.engine.globals) {
+        let .Some(place) = w.engine.globals.get(i) else { continue }
+        let local = ray.transformed(place.affine.inverse())
+        if local.aabb(bitey.Aabb.from_center(bitey.Vec3.ZERO, bitey.Vec3.ONE)) is .Some(far) {
+            if far < nearest {
+                nearest = far
+                w.chosen = i
+            }
+        }
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let cube = s.assets.meshes.add(bitey.content.Mesh.cube(1.0))
+        let colors = [0xE4572Eu32, 0xF3A712, 0x3A86C8]
+        for i in 0u64..3 {
+            let paint = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(colors[i]), roughness: 0.6 })
+            let at = bitey.Transform.new(i.to_f32() * 2.6 - 2.6, 0.5, 0.0).with_rotation(bitey.Quat.from_rotation_y(i.to_f32() * 0.4))
+            let row = w.spawn_mesh(cube, paint, at)
+            w.things.insert(row, bitey.Color.hex(colors[i]))
+            if i == 1 { w.chosen = row }
+        }
+        let ground = w.engine.entities.spawn()
+        w.engine.transforms.insert(ground, bitey.Transform {})
+        w.scene.grids.insert(ground, bitey.render.Grid.ground(1.0))
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> { drag(frame) }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let input = w.engine.input
+        if input.pressed(bitey.Key.DIGIT_1) { w.handles.mode = .Move }
+        if input.pressed(bitey.Key.DIGIT_2) { w.handles.mode = .Turn }
+        if input.pressed(bitey.Key.DIGIT_3) { w.handles.mode = .Size }
+        if input.pressed(bitey.Key.X) { w.handles.space = if w.handles.space is .World { .Local } else { .World } }
+        if input.pressed(bitey.Key.R) {
+            w.handles.in_world = !w.handles.in_world
+            w.handles.size = if w.handles.in_world { 1.4 } else { bitey.render.Handles.new(w.handles.mode).size }
+        }
+        if input.pressed(bitey.Key.C) { w.handles.confine = !w.handles.confine }
+        let view = s.view(w.engine, w.scene)
+        let _ = w.handles.run(mut w.engine, view, w.chosen)
+        if input.button_pressed(bitey.Button.LEFT) && !w.handles.busy() { choose(mut w, view) }
+        w.handles.show(w.engine, view, w.chosen, mut w.scene.lines)
+        let own = w.handles.mode is .Size || w.handles.space is .Local
+        let doing = match w.handles.mode { .Move => "Moves", .Turn => "Turns", .Size => "Sizes" }
+        let space = if own { "its own" } else { "the world's" }
+        s.note("$doing along $space axes")
+        if w.engine.transforms.get(w.chosen) is .Some(t) {
+            s.note(
+                "at ${round(t.translation.x)}, ${round(t.translation.y)}, ${round(t.translation.z)}, sized ${round(t.scale.x)}, ${round(t.scale.y)}, ${round(t.scale.z)}",
+            )
+        }
+    }
+}
+
+fn slide(frame: u64, first: u64, last: u64, from: bitey.Vec2, to: bitey.Vec2) -> Vec<bitey.Event> {
+    if frame == first { return [bitey.Event.button_down(bitey.Button.LEFT, from)] }
+    if frame == last { return [bitey.Event.button_up(bitey.Button.LEFT, to)] }
+    if frame < first || frame > last { return [] }
+    let at = from.lerp(to, (frame - first).to_f32() / (last - first - 1).to_f32())
+    [bitey.Event.PointerMoved { at, by: bitey.Vec2 {} }]
+}
+
+fn drag(frame: u64) -> Vec<bitey.Event> {
+    if frame == 38 { return [bitey.Event.key_down(bitey.Key.DIGIT_2)] }
+    if frame == 79 { return [bitey.Event.key_down(bitey.Key.DIGIT_3)] }
+    if frame < 40 { return slide(frame, 5, 36, bitey.Vec2 { x: 690.0, y: 369.0 }, bitey.Vec2 { x: 774.0, y: 383.4 }) }
+    if frame < 80 { return slide(frame, 44, 76, bitey.Vec2 { x: 722.0, y: 418.0 }, bitey.Vec2 { x: 794.0, y: 391.0 }) }
+    slide(frame, 84, 112, bitey.Vec2 { x: 807.0, y: 391.0 }, bitey.Vec2 { x: 855.0, y: 400.0 })
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3.new(3.0, 4.0, 7.0), target: bitey.Vec3.new(0.0, 0.5, 0.0) }
+            help: "Click a box; 1 moves, 2 turns, 3 sizes, X changes the axes, R gives the handles a size in the world, C keeps the pointer in the window, Ctrl snaps, Escape takes it back"
+            ..show.solid("Handles")
+        },
+    )
+}

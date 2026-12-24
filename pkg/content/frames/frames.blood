@@ -1,0 +1,329 @@
+namespace bitey.content
+
+@derive(std.Eq, std.Json, std.Show) pub struct FramePart {
+    pub name: str = ""
+    pub at: bitey.UVec2 = bitey.UVec2 {}
+    pub size: bitey.UVec2 = bitey.UVec2 {}
+    pub turned: bool = false
+    pub inset: bitey.IVec2 = bitey.IVec2 {}
+    pub full: bitey.UVec2 = bitey.UVec2 {}
+    pub seconds: f32 = 0.1
+    pub anchor: Option<bitey.Vec2> = .None
+    pub event: str = ""
+}
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum FrameWay { Forward, Back, PingPong, PingPongBack }
+@derive(std.Eq, std.Json, std.Show) pub struct FrameClip {
+    pub name: str = ""
+    pub frames: Vec<u32> = []
+    pub way: FrameWay = .Forward
+    pub times: Option<u32> = .None
+}
+@derive(std.Eq, std.Json, std.Show) pub struct FrameSlice {
+    pub name: str = ""
+    pub frame: u32 = 0
+    pub area: bitey.Rect = bitey.Rect {}
+    pub center: Option<bitey.Rect> = .None
+    pub pivot: Option<bitey.Vec2> = .None
+}
+@derive(Default) pub struct Frames {
+    pub image: bitey.Handle<Image> = bitey.Handle {}
+    pub size: bitey.UVec2 = bitey.UVec2 { x: 1, y: 1 }
+    pub parts: Vec<FramePart> = []
+    pub clips: Vec<FrameClip> = []
+    pub slices: Vec<FrameSlice> = []
+    pub names: Map<str, u32> = Map.new()
+}
+pub struct LoadedFrames { pub frames: Frames = Frames {}, pub picture: LoadedImage }
+
+pub fn FramePart.stored(p: FramePart) -> bitey.UVec2 { if p.turned { bitey.UVec2 { x: p.size.y, y: p.size.x } } else { p.size } }
+
+pub fn FramePart.whole(p: FramePart) -> bitey.UVec2 { if p.full.x == 0 || p.full.y == 0 { p.size } else { p.full } }
+
+pub fn Frames.len(f: Frames) -> u32 { f.parts.len().to_u32() }
+
+pub fn Frames.find(f: Frames, name: str) -> Option<u32> { f.names.lookup(name) }
+
+pub fn Frames.clip(f: Frames, name: str) -> Option<u32> {
+    for k in 0..f.clips.len() { if f.clips[k].name == name { return .Some(k.to_u32()) } }
+    .None
+}
+
+pub fn Frames.uv(f: Frames, index: u32) -> bitey.Rect {
+    if index.to_u64() >= f.parts.len() { return bitey.Rect {} }
+    let at = f.parts[index].at
+    let size = f.parts[index].stored()
+    let w = std.num.max(f.size.x, 1).to_f32()
+    let h = std.num.max(f.size.y, 1).to_f32()
+    bitey.Rect {
+        min: bitey.Vec2 { x: at.x.to_f32() / w, y: at.y.to_f32() / h }
+        max: bitey.Vec2 { x: (at.x + size.x).to_f32() / w, y: (at.y + size.y).to_f32() / h }
+    }
+}
+
+pub fn Frames.place(f: Frames, index: u32, anchor: bitey.Vec2) -> (bitey.Vec2, bitey.Vec2) {
+    if index.to_u64() >= f.parts.len() { return (bitey.Vec2 {}, anchor) }
+    let size = f.parts[index].size
+    let full = f.parts[index].whole()
+    let inset = f.parts[index].inset
+    let w = std.num.max(size.x, 1).to_f32()
+    let h = std.num.max(size.y, 1).to_f32()
+    let low = full.y.to_f32() - inset.y.to_f32() - h
+    (
+        bitey.Vec2 { x: w, y: h },
+        bitey.Vec2 { x: (anchor.x * full.x.to_f32() - inset.x.to_f32()) / w, y: (anchor.y * full.y.to_f32() - low) / h },
+    )
+}
+
+pub fn FrameClip.order(c: FrameClip) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = c.frames.len()
+    if c.way is .Forward | .PingPong { for k in 0..n { out.push(c.frames[k]) } } else { for k in 0..n { out.push(c.frames[n - 1 - k]) } }
+    if c.way is .PingPong | .PingPongBack && n > 2 { for k in 1..n - 1 { out.push(out[n - 1 - k]) } }
+    out
+}
+
+pub fn Frames.add_clip(mut f: Frames, name: str, frames: Vec<u32>, way: FrameWay) -> u32 {
+    f.clips.push(FrameClip { name: name.clone(), frames: frames.clone(), way })
+    (f.clips.len() - 1).to_u32()
+}
+
+pub fn Frames.grid(move image: bitey.Handle<Image>, size: bitey.UVec2, tile: bitey.UVec2, margin: u32, gap: u32) -> Frames {
+    let out = Frames { image: move image, size }
+    if tile.x == 0 || tile.y == 0 { return out }
+    let y = margin
+    while y + tile.y <= size.y {
+        let x = margin
+        while x + tile.x <= size.x {
+            out.parts.push(FramePart { at: bitey.UVec2 { x, y }, size: tile, full: tile })
+            x += tile.x + gap
+        }
+        y += tile.y + gap
+    }
+    out
+}
+
+fn Frames.index_names(mut f: Frames) {
+    f.names.clear()
+    for k in 0..f.parts.len() {
+        if f.parts[k].name.len() == 0 { continue }
+        let name = f.parts[k].name.clone()
+        if f.names.contains(name) { continue }
+        f.names.insert(move name, k.to_u32())
+    }
+}
+
+priv fn frame_stem(name: str) -> str {
+    let end = name.len()
+    let slash: u64 = 0
+    for k in 0..name.len() {
+        if name.byte(k) == '/' { slash = k + 1 }
+        if name.byte(k) == '.' && k > slash { end = k }
+    }
+    while end > 0 && name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9' { end -= 1 }
+    while end > 0 && (name.byte(end - 1) == '_' || name.byte(end - 1) == '-' || name.byte(end - 1) == ' ') { end -= 1 }
+    name[0..end].clone()
+}
+
+priv fn frame_clips(mut f: Frames) {
+    if f.clips.len() > 0 || f.parts.len() < 2 { return }
+    let stems: Map<str, u32> = Map.new()
+    for k in 0..f.parts.len() {
+        let stem = frame_stem(f.parts[k].name)
+        if stems.lookup(stem) is .Some(c) { f.clips[c].frames.push(k.to_u32()) } else {
+            stems.insert(stem.clone(), f.clips.len().to_u32())
+            f.clips.push(FrameClip { name: move stem, frames: [k.to_u32()] })
+        }
+    }
+    f.clips.retain { c => c.frames.len() > 1 }
+}
+
+priv fn frame_way(name: str) -> FrameWay {
+    match name { "reverse" => .Back, "pingpong" => .PingPong, "pingpong_reverse" => .PingPongBack, _ => .Forward }
+}
+
+priv fn frame_point(n: std.json.DocNode, key: str, x: str, y: str) -> bitey.IVec2 {
+    if json_get(n, key) is .Some(p) { bitey.IVec2 { x: json_place(p, x), y: json_place(p, y) } } else { bitey.IVec2 {} }
+}
+priv fn frame_size(n: std.json.DocNode, key: str) -> bitey.UVec2 {
+    if json_get(n, key) is .Some(p) { bitey.UVec2 { x: json_size(p, "w", 0), y: json_size(p, "h", 0) } } else { bitey.UVec2 {} }
+}
+priv fn frame_corner(at: bitey.IVec2) -> bitey.UVec2 {
+    bitey.UVec2 { x: std.num.max(at.x, 0).to_u32(), y: std.num.max(at.y, 0).to_u32() }
+}
+
+priv fn frame_part(n: std.json.DocNode, name: str) -> FramePart {
+    let size = frame_size(n, "frame")
+    let part = FramePart {
+        name: name.clone(), at: frame_corner(frame_point(n, "frame", "x", "y")), size, turned: json_flag(n, "rotated", false)
+        inset: frame_point(n, "spriteSourceSize", "x", "y"), full: frame_size(n, "sourceSize"), seconds: json_real(n, "duration", 100.0) / 1000.0
+        event: json_text(n, "event")
+    }
+    if json_get(n, "pivot") is .Some(p) { part.anchor = .Some(bitey.Vec2 { x: json_real(p, "x", 0.5), y: 1.0 - json_real(p, "y", 0.5) }) }
+    part
+}
+
+priv fn frame_json(bytes: [u8], path: str) -> LoadedFrames fails { FormatError } {
+    let doc = try { std.json.Doc.parse_bytes(bytes)? } catch { e => fail map_broken("its json is broken: ${e.format()}") }
+    let n = doc.root()
+    let sheet = n
+    if json_get(n, "textures") is .Some(list) { if list.at(0) is .Some(first) { sheet = first } }
+    let .Some(list) = json_get(sheet, "frames") else { fail map_broken("it has no frames") }
+    let out = Frames {}
+    if list.is_array() {
+        let it = list.elems()
+        while it.next(list) is .Some(item) { out.parts.push(frame_part(item, json_text(item, "filename"))) }
+    } else {
+        let it = list.fields()
+        while it.next(list) is .Some(f) { if json_get(list, f.key_str()) is .Some(item) { out.parts.push(frame_part(item, f.key_str())) } }
+    }
+    let file = json_text(sheet, "image")
+    out.size = frame_size(sheet, "size")
+    if json_get(n, "meta") is .Some(meta) {
+        if file.len() == 0 { file = json_text(meta, "image") }
+        if out.size.x == 0 { out.size = frame_size(meta, "size") }
+        frame_meta(meta, mut out)
+    }
+    if json_get(n, "animations") is .Some(all) { frame_named_clips(all, mut out) }
+    if file.len() == 0 { fail map_broken("it names no image") }
+    out.index_names()
+    frame_clips(mut out)
+    LoadedFrames { frames: move out, picture: LoadedImage { path: map_beside(path, file)? } }
+}
+
+priv fn frame_named_clips(all: std.json.DocNode, mut out: Frames) {
+    if !all.is_object() { return }
+    out.index_names()
+    let it = all.fields()
+    while it.next(all) is .Some(f) {
+        let .Some(names) = json_get(all, f.key_str()) else { continue }
+        let clip = FrameClip { name: f.key_str() }
+        let each = names.elems()
+        while each.next(names) is .Some(name) { if out.names.lookup(name.as_str() ?? "") is .Some(k) { clip.frames.push(k) } }
+        if clip.frames.len() > 0 { out.clips.push(move clip) }
+    }
+}
+
+priv fn frame_times(count: u32) -> Option<u32> { if count > 0 { .Some(count) } else { .None } }
+
+priv fn frame_meta(meta: std.json.DocNode, mut out: Frames) {
+    if json_get(meta, "frameTags") is .Some(tags) {
+        let it = tags.elems()
+        while it.next(tags) is .Some(tag) {
+            let from = json_size(tag, "from", 0)
+            let to = std.num.min(json_size(tag, "to", 0).to_u64(), out.parts.len().saturating_sub(1)).to_u32()
+            let clip = FrameClip {
+                name: json_text(tag, "name")
+                way: frame_way(json_text(tag, "direction"))
+                times: frame_times(json_size(tag, "repeat", 0))
+            }
+            for k in from..to + 1 { clip.frames.push(k) }
+            if clip.frames.len() > 0 { out.clips.push(move clip) }
+        }
+    }
+    if json_get(meta, "layers") is .Some(layers) {
+        let it = layers.elems()
+        while it.next(layers) is .Some(layer) {
+            let .Some(cels) = json_get(layer, "cels") else { continue }
+            let each = cels.elems()
+            while each.next(cels) is .Some(cel) {
+                let k = json_size(cel, "frame", 0).to_u64()
+                let data = json_text(cel, "data")
+                if k < out.parts.len() && data.len() > 0 { out.parts[k].event = move data }
+            }
+        }
+    }
+    let .Some(slices) = json_get(meta, "slices") else { return }
+    let it = slices.elems()
+    while it.next(slices) is .Some(slice) {
+        let .Some(keys) = json_get(slice, "keys") else { continue }
+        let each = keys.elems()
+        while each.next(keys) is .Some(key) {
+            let one = FrameSlice {
+                name: json_text(slice, "name")
+                frame: json_size(key, "frame", 0)
+                area: frame_rect(key, "bounds") ?? bitey.Rect {}
+                center: frame_rect(key, "center")
+            }
+            if json_get(key, "pivot") is .Some(p) {
+                one.pivot = .Some(bitey.Vec2 { x: json_real(p, "x", 0.0), y: json_real(p, "y", 0.0) })
+            }
+            out.slices.push(move one)
+        }
+    }
+}
+
+priv fn frame_rect(n: std.json.DocNode, key: str) -> Option<bitey.Rect> {
+    let .Some(r) = json_get(n, key) else { return .None }
+    .Some(
+        bitey.Rect.sized(
+            bitey.Vec2.new(json_real(r, "x", 0.0), json_real(r, "y", 0.0)),
+            bitey.Vec2.new(json_real(r, "w", 0.0), json_real(r, "h", 0.0)),
+        ),
+    )
+}
+
+priv fn frame_xml(bytes: [u8], path: str) -> LoadedFrames fails { FormatError } {
+    let tree = xml_tree(bytes)?
+    let .Some(root) = xml_child(tree, 0, "TextureAtlas") else { fail map_broken("it has no TextureAtlas") }
+    let .Some(file) = xml_attr(tree, root, "imagePath") else { fail map_broken("it names no image") }
+    let out = Frames { size: bitey.UVec2 { x: xml_size(tree, root, "width")?, y: xml_size(tree, root, "height")? } }
+    for k in tree.nodes[root].kids {
+        let name = tree.nodes[k].tag.clone()
+        if name != "SubTexture" && name != "sprite" { continue }
+        let short = name == "sprite"
+        let turned = (xml_attr(tree, k, "rotated") ?? "") == "true" || (xml_attr(tree, k, "r") ?? "") == "y"
+        let size = bitey.UVec2 {
+            x: xml_size(tree, k, if short { "w" } else { "width" })?
+            y: xml_size(tree, k, if short { "h" } else { "height" })?
+        }
+        if turned { size = bitey.UVec2 { x: size.y, y: size.x } }
+        let full = bitey.UVec2 {
+            x: xml_size(tree, k, if short { "oW" } else { "frameWidth" })?
+            y: xml_size(tree, k, if short { "oH" } else { "frameHeight" })?
+        }
+        let inset = if short {
+            bitey.IVec2 { x: xml_whole(tree, k, "oX")?, y: xml_whole(tree, k, "oY")? }
+        } else {
+            bitey.IVec2 { x: -xml_whole(tree, k, "frameX")?, y: -xml_whole(tree, k, "frameY")? }
+        }
+        out.parts.push(FramePart {
+            name: xml_attr(tree, k, if short { "n" } else { "name" }) ?? "", at: bitey.UVec2 {
+                x: xml_size(tree, k, "x")?
+                y: xml_size(tree, k, "y")?
+            }
+            size, turned, inset, full
+        })
+    }
+    out.index_names()
+    frame_clips(mut out)
+    LoadedFrames { frames: move out, picture: LoadedImage { path: map_beside(path, file)? } }
+}
+
+priv fn xml_whole(t: XmlTree, k: u64, name: str) -> i32 fails { FormatError } {
+    let text = xml_attr(t, k, name) ?? "0"
+    let value = std.num.parse_f64(text) catch { std.Malformed { .. } => fail map_broken("'$name' holds '$text', which isn't a number") }
+    if !value.is_finite() { fail map_broken("'$name' holds '$text', which is no size") }
+    std.num.clamp(value, -1.0e9, 1.0e9).to_i32()
+}
+priv fn xml_size(t: XmlTree, k: u64, name: str) -> u32 fails { FormatError } { std.num.max(xml_whole(t, k, name)?, 0).to_u32() }
+
+pub fn decode_frames(bytes: [u8], path: str) -> LoadedFrames fails { FormatError } {
+    if frame_is_ase(bytes) { return ase_read(bytes)? }
+    if map_is_xml(bytes) { return frame_xml(bytes, path)? }
+    frame_json(bytes, path)?
+}
+
+pub fn World.load_frames(mut w: World, path: str, options: LoadOptions = LoadOptions {}) -> bitey.Handle<Frames> {
+    asset_want(mut w.frames, path, .Frames, options.priority, mut w.work, mut w.troubles)
+}
+
+pub fn World.add_frames(mut w: World, path: str, move loaded: LoadedFrames) -> bitey.Handle<Frames> {
+    let groups: Vec<Group> = [w.work.group]
+    if w.frames.find(path) is .Some(h) { groups = w.frames.items[h.index].groups.clone() }
+    let pictures: Vec<LoadedImage> = [std.mem.take(mut loaded.picture)]
+    let images = asset_pictures(mut w, path, move pictures, groups)
+    let frames = std.mem.take(mut loaded.frames)
+    frames.image = images[0]
+    if path.len() == 0 { return w.frames.add(move frames) }
+    w.frames.put(path, move frames, groups)
+}

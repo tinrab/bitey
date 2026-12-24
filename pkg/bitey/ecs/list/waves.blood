@@ -1,0 +1,89 @@
+namespace bitey
+
+pub struct LentJob<L> { pub id: u64, pub writes: Vec<u64>, pub own: L }
+pub struct Wave<L> { pub jobs: Vec<LentJob<L>> = [], pub inline: bool = false }
+pub struct Waving<L> { pub waves: Vec<Wave<L>>, pub base: L }
+pub fn Waving.size<L>(w: Waving<L>) -> u64 { w.waves.len() }
+pub fn Waving.jobs<L>(w: Waving<L>, k: u64) -> u64 { w.waves[k].jobs.len() }
+pub trait Loan {
+    fn fresh() -> Self
+    fn swap(mut from: Self, mut to: Self, lo: u64)
+    fn lent(id: u64, all: Self, mut own: Self)
+}
+
+priv fn asks_own(e: bitey.Entry) -> bool {
+    for x in e.access { for y in e.access { if x.write && !y.write && x.lo < y.hi && y.lo < x.hi { return true } } }
+    false
+}
+pub fn waves(entries: Vec<bitey.Entry>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let solo: Vec<bool> = []
+    let at: Vec<u64> = []
+    for j in 0..entries.len() {
+        let first: u64 = 0
+        for i in 0..j { if entries[i].clashes(entries[j]) { first = std.num.max(first, at[i] + 1) } }
+        if !entries[j].alone && !asks_own(entries[j]) {
+            let place = for k in first..out.len() { if !solo[k] { break k } } else { out.len() }
+            if place == out.len() {
+                out.push([])
+                solo.push(false)
+            }
+            out[place].push(j)
+            at.push(place)
+            continue
+        }
+        let next: Vec<Vec<u64>> = []
+        let next_solo: Vec<bool> = []
+        for k in 0..out.len() {
+            if k == first {
+                next.push([j])
+                next_solo.push(true)
+            }
+            next.push(out[k].clone())
+            next_solo.push(solo[k])
+        }
+        if first == out.len() {
+            next.push([j])
+            next_solo.push(true)
+        }
+        for i in 0..at.len() { if at[i] >= first { at[i] += 1 } }
+        at.push(first)
+        out = move next
+        solo = move next_solo
+    }
+    out
+}
+pub const WAVE_WORTH: u64 = 5_000
+pub fn Derived.stage<L: bitey.Loan>(entries: Vec<bitey.Entry>) -> Waving<L> {
+    let out = Waving<L> { waves: [], base: Loan.fresh() }
+    for wave in bitey.waves(entries) {
+        let (sum, most): (u64, u64) = (0, 0)
+        for i in wave {
+            sum += entries[i].cost
+            most = std.num.max(most, entries[i].cost)
+        }
+        let next = Wave<L> { jobs: [], inline: wave.len() == 1 || sum - most < WAVE_WORTH }
+        for i in wave {
+            next.jobs.push(LentJob<L> { id: entries[i].id, writes: [a.lo for a in entries[i].access if a.write], own: Loan.fresh() })
+        }
+        out.waves.push(move next)
+    }
+    out
+}
+priv fn lend_writes<L: bitey.Loan>(mut all: L, mut jobs: Vec<LentJob<L>>) {
+    for j in mut jobs {
+        for k in 0..j.writes.len() {
+            let lo = j.writes[k]
+            Loan.swap(mut all, mut j.own, lo)
+        }
+    }
+}
+pub fn Derived.run_wave<L: bitey.Loan + std.Portable + std.Shareable>(mut all: L, mut wave: Wave<L>) needs { std.tasks.Tasks } {
+    lend_writes(mut all, mut wave.jobs)
+    if std.tasks.Tasks.width() < 2 {
+        for j in mut wave.jobs { Loan.lent(j.id, all, mut j.own) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut wave.jobs.view_of_mut(), 1) { _, mut c => Loan.lent(c[0].id, all, mut c[0].own) }
+    }
+    lend_writes(mut all, mut wave.jobs)
+}

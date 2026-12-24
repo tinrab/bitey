@@ -1,0 +1,198 @@
+namespace bitey.render
+
+const BEFORE_WORDS: u64 = 16
+priv const BEFORE_COPY: u32 = 1
+priv const BEFORE_FRESH: u32 = 2
+priv const BEFORE_PATIENCE: u64 = 8
+
+@derive(Copy) pub struct BeforeSpan {
+    pub at: u32 = 0
+    pub count: u32 = 0
+    pub first_vertex: u32 = 0
+    pub frame: u64 = 0
+    pub turn: u64 = 0
+}
+@derive(Copy) pub struct BeforeKept { pub first: u32 = 0, pub mode: u32 = 0 }
+
+pub struct Before {
+    pub tracking: bool = false
+    pub frame: u64 = 0
+    pub turn: u64 = 0
+    pub same: bool = false
+    pub known: Vec<bool> = []
+    pub poses: Vec<bitey.Affine3> = []
+    pub moved: Vec<u32> = []
+    pub rows: bitey.gpu.Mirror = bitey.gpu.Mirror.new("instances before", bitey.gpu.BufferUsage.STORAGE)
+    pub positions: bitey.gpu.Pool = bitey.gpu.Pool.new("positions before", bitey.gpu.BufferUsage.STORAGE)
+    pub spans: Map<u32, BeforeSpan> = Map.new()
+    pub ranges: bitey.gpu.Ranges = bitey.gpu.Ranges {}
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub bound: Vec<bitey.gpu.BufferId> = []
+    pub sky: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+fn before_slots() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Storage { writable: false }, bitey.gpu.Slot.Storage { writable: false }] }
+
+priv fn Before.write(mut b: Before, i: u32, at: bitey.Affine3) {
+    let words: Vec<u32> = Vec.with_capacity(12)
+    bitey.gpu.push_affine(mut words, at)
+    b.rows.set(i.to_u64() * BEFORE_WORDS, words)
+}
+
+priv fn Before.keep_row(mut b: Before, i: u32, first: u32, kept: u32) {
+    let at = i.to_u64() * BEFORE_WORDS + 12
+    if at + 1 < b.rows.words.len() && b.rows.words[at] == first && b.rows.words[at + 1] == kept { return }
+    b.rows.set(at, [first, kept, 0, 0])
+}
+
+fn Before.prepare(mut b: Before, core: Core, frame: Frame) {
+    let wanted = false
+    for v in 0..core.cameras { if core.targets[v].wants.motion { wanted = true } }
+    if !wanted {
+        b.tracking = false
+        return
+    }
+    let now = frame.time.frame
+    let fresh = !b.tracking || now < b.frame || now > b.frame + 4
+    b.same = !fresh && now == b.frame
+    b.tracking = true
+    b.frame = now
+    if !b.same { b.turn += 1 }
+    if fresh {
+        b.known.clear()
+        b.poses.clear()
+        b.moved.clear()
+        for i in 0..frame.instances.len() {
+            b.known.push(frame.instances[i].layers != 0)
+            b.poses.push(frame.instances[i].now)
+            if frame.instances[i].layers != 0 { b.write(i.to_u32(), frame.instances[i].now) }
+        }
+        for entity in b.spans.keys() {
+            let span = b.spans.lookup(entity) ?? BeforeSpan {}
+            b.spans.insert(entity, BeforeSpan { turn: 0, ..span })
+        }
+        return
+    }
+    if !b.same {
+        for i in std.mem.take(mut b.moved) { b.write(i, b.poses[i]) }
+    }
+    while b.poses.len() < frame.instances.len() {
+        b.known.push(false)
+        b.poses.push(bitey.Affine3 {})
+    }
+    for i in frame.changed {
+        let one = frame.instances[i]
+        let last = shifted_pose(b.poses[i], one.now, frame.shift)
+        if one.layers != 0 && b.known[i] && last != b.poses[i] { b.write(i, last) }
+        b.poses[i] = last
+        if one.layers != 0 {
+            if !b.known[i] { b.write(i, one.now) } else if b.poses[i] != one.now && !b.same { b.moved.push(i) }
+        }
+        b.known[i] = one.layers != 0
+        b.poses[i] = one.now
+    }
+}
+
+fn Before.keep(mut b: Before, entity: u32, first_vertex: u32, vertices: u32) -> BeforeKept {
+    if !b.tracking { return BeforeKept {} }
+    let old = b.spans.lookup(entity) ?? BeforeSpan {}
+    let span = old
+    if old.count != vertices {
+        let _ = b.ranges.release(old.at, old.count)
+        span = BeforeSpan { at: b.ranges.alloc(vertices), count: vertices }
+    }
+    let follows = span.turn != 0 && span.first_vertex == first_vertex && span.turn + 1 >= b.turn
+    let mode = if !follows { BEFORE_FRESH } else if span.turn == b.turn { 0 } else { BEFORE_COPY }
+    b.spans.insert(entity, BeforeSpan { first_vertex, turn: b.turn, frame: b.frame, ..span })
+    b.keep_row(entity, span.at, 1)
+    BeforeKept { first: span.at, mode }
+}
+
+fn Before.rests(mut b: Before, entity: u32, first_vertex: u32) -> bool {
+    if !b.tracking { return true }
+    let .Some(span) = b.spans.lookup(entity) else { return false }
+    if span.turn == 0 || span.first_vertex != first_vertex || span.turn + 1 < b.turn { return false }
+    b.spans.insert(entity, BeforeSpan { turn: b.turn, frame: b.frame, ..span })
+    true
+}
+
+pub fn Core.prepass_of(c: Core, view: u64) -> Wants {
+    let wants = c.targets[view].wants
+    if is_deferred(c.views[view]) && c.views[view].draws == .Everything { wants.normals = false }
+    wants
+}
+
+fn Before.finish(mut b: Before, mut core: Core) needs { bitey.gpu.Gpu } {
+    if !b.tracking { return }
+    let gone: Vec<u32> = []
+    for entity in b.spans.keys() {
+        let span = b.spans.lookup(entity) ?? BeforeSpan {}
+        if span.turn + BEFORE_PATIENCE < b.turn {
+            gone.push(entity)
+        } else if span.turn != b.turn && entity.to_u64() * BEFORE_WORDS < b.rows.words.len() {
+            b.keep_row(entity, 0, 0)
+        }
+    }
+    for entity in gone {
+        if b.spans.remove(entity) is .Some(span) { let _ = b.ranges.release(span.at, span.count) }
+    }
+    if b.rows.words.len() == 0 { b.rows.set(0, [0u32; 16]) }
+    let _ = b.rows.flush()
+    if b.positions.id.is_none() { let _ = b.positions.reserve(4) }
+    let bound: Vec<bitey.gpu.BufferId> = [b.rows.pool.id, b.positions.id]
+    if b.bound != bound || b.group.is_none() {
+        regroup(
+            mut b.group,
+            bitey.gpu.GroupDesc { label: "before", slots: before_slots(), bindings: [b.rows.pool.binding(), b.positions.binding()] },
+        )
+        b.bound = move bound
+    }
+    let moves = false
+    for v in 0..core.cameras { if core.prepass_of(v).motion { moves = true } }
+    if !moves { return }
+    b.sky = core.pipeline("bitey::prepass_sky", ["DEPTH", "MOTION"], bitey.gpu.RenderDesc {
+        label: "motion behind"
+        vertex: "sky_vertex"
+        fragment: .Some("sky_fragment")
+        groups: [core.slots(), [], before_slots()]
+        colors: [bitey.gpu.ColorDesc { format: MOTION }]
+        depth: .Some(bitey.gpu.DepthDesc { write: false })
+        cull: .None
+    })
+}
+
+fn prepass_colors(wants: Wants) -> Vec<bitey.gpu.ColorDesc> {
+    let out: Vec<bitey.gpu.ColorDesc> = []
+    if wants.normals { out.push(bitey.gpu.ColorDesc { format: NORMALS }) }
+    if wants.motion { out.push(bitey.gpu.ColorDesc { format: MOTION }) }
+    out
+}
+
+pub fn Core.begin_prepass(c: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let t = c.targets[view]
+    let colors: Vec<bitey.gpu.Target> = []
+    let wants = c.prepass_of(view)
+    if wants.normals { colors.push(bitey.gpu.Target { texture: t.normals }) }
+    if wants.motion { colors.push(bitey.gpu.Target { texture: t.motion }) }
+    out.push(.BeginRender { label: "prepass", colors, depth: .Some(bitey.gpu.DepthTarget { texture: t.depth }) })
+    c.whole(view, mut out)
+}
+
+fn Before.record_sky(b: Before, core: Core, blank: bitey.gpu.GroupId, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if !core.prepass_of(view).motion || b.sky.is_none() { return }
+    let t = core.targets[view]
+    out.push(
+        .BeginRender {
+            label: "motion behind"
+            colors: [bitey.gpu.Target { texture: t.motion }]
+            depth: .Some(bitey.gpu.DepthTarget { texture: t.depth, read_only: true })
+        },
+    )
+    core.whole(view, mut out)
+    out.push(.SetPipeline { id: b.sky })
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 1, id: blank })
+    out.push(.SetGroup { index: 2, id: b.group })
+    out.push(.Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 })
+    out.push(.EndRender)
+}

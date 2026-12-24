@@ -1,0 +1,459 @@
+namespace showcase.tidepool
+
+const WIDE: i32 = 9
+const DEEP: i32 = 7
+const WANTED: u32 = 12
+
+@derive(Copy, Default, std.Eq) pub enum Phase { @std.Default(default) Playing, Won, Lost }
+@derive(Copy) pub enum Level { Up, Shaking { left: f32 }, Down { left: f32 } }
+@derive(Copy) pub struct Stone { pub level: Level = .Up, pub row: u64 = 0, pub height: f32 = 0.0 }
+@derive(Copy, Default) pub struct Crab {
+    pub row: u64 = 0
+    pub at: bitey.IVec2 = bitey.IVec2 {}
+    pub from: bitey.IVec2 = bitey.IVec2 {}
+    pub hop: f32 = 1.0
+    pub facing: f32 = 0.0
+    pub stayed: f32 = 0.0
+    pub sinking: f32 = 0.0
+}
+@derive(Copy, Default) pub struct Pearl { pub row: u64 = 0, pub at: bitey.IVec2 = bitey.IVec2 {}, pub left: f32 = 8.0 }
+@derive(Default) pub struct Kit {
+    pub stones: Vec<bitey.Handle<bitey.content.Mesh>> = []
+    pub sand: Vec<bitey.Handle<bitey.content.Material>> = []
+    pub weeds: Vec<bitey.Handle<bitey.content.Material>> = []
+    pub ball: bitey.Handle<bitey.content.Mesh> = bitey.Handle {}
+    pub water: bitey.Handle<bitey.content.Mesh> = bitey.Handle {}
+    pub shell: bitey.Handle<bitey.content.Material> = bitey.Handle {}
+    pub white: bitey.Handle<bitey.content.Material> = bitey.Handle {}
+    pub ink: bitey.Handle<bitey.content.Material> = bitey.Handle {}
+    pub pearl: bitey.Handle<bitey.content.Material> = bitey.Handle {}
+    pub sea: bitey.Handle<bitey.content.Material> = bitey.Handle {}
+    pub floor: bitey.Handle<bitey.content.Material> = bitey.Handle {}
+    pub hop: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub chime: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub rumble: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub splash: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub won: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub stones: Vec<Stone> = []
+    pub crab: Crab
+    pub pearl: Pearl
+    pub path: Vec<bitey.IVec2> = []
+    pub kit: Kit
+    pub found: u32 = 0
+    pub wave: f32 = 3.0
+    pub phase: Phase = .Playing
+    pub careless: bool = false
+    pub again: bool = false
+}
+
+fn slot(at: bitey.IVec2) -> Option<u64> {
+    if at.x < 0 || at.y < 0 || at.x >= WIDE || at.y >= DEEP { .None } else { .Some((at.y * WIDE + at.x).to_u64()) }
+}
+fn spot(at: bitey.IVec2) -> bitey.Vec3 {
+    bitey.Vec3 { x: at.x.to_f32() - (WIDE - 1).to_f32() * 0.5, y: 0.0, z: at.y.to_f32() - (DEEP - 1).to_f32() * 0.5 }
+}
+fn firm(w: World, at: bitey.IVec2) -> bool {
+    let .Some(k) = slot(at) else { return false }
+    !(w.stones[k].level is .Down { .. })
+}
+
+fn build(mut w: World, keep: u64, sun: u64) {
+    let stale: Vec<u64> = [i for i in w.engine.entities.rows() if i != keep && i != sun]
+    for i in stale { w.engine.entities.despawn(i) }
+    w.stones.clear()
+    w.path.clear()
+    w.found = 0
+    w.wave = 3.0
+    w.phase = .Playing
+    let _ = bitey.render.spawn_mesh(mut w.engine, mut w.scene, w.kit.water, w.kit.sea, bitey.Transform.new(0.0, -0.32, 0.0))
+    let _ = bitey.render.spawn_mesh(mut w.engine, mut w.scene, w.kit.water, w.kit.floor, bitey.Transform.new(0.0, -2.4, 0.0))
+    for k in 0..70 {
+        let at = bitey.Vec3 { x: w.engine.random.range(-9.0, 9.0), y: -2.35, z: w.engine.random.range(-8.0, 5.0) }
+        let size = w.engine.random.range(0.08, 0.34)
+        let material = w.kit.weeds[k % w.kit.weeds.len()]
+        let _ = bitey.render.spawn_mesh(
+            mut w.engine,
+            mut w.scene,
+            w.kit.ball,
+            material,
+            bitey.Transform.from_translation(at).with_scale(
+                bitey.Vec3 { x: size, y: if k % 3 == 0 { size * 4.0 } else { size * 0.6 }, z: size },
+            ),
+        )
+    }
+    for k in 0..(WIDE * DEEP).to_u64() {
+        let at = bitey.IVec2 { x: k.to_i32() % WIDE, y: k.to_i32() / WIDE }
+        let turn = bitey.Quat.from_rotation_y(w.engine.random.angle())
+        let mesh = w.kit.stones[w.engine.random.below(w.kit.stones.len())]
+        let sand = w.kit.sand[w.engine.random.below(w.kit.sand.len())]
+        let row = w.spawn_mesh(mesh, sand, bitey.Transform.from_translation(spot(at)).with_rotation(turn))
+        w.stones.push(Stone { row, height: w.engine.random.range(-0.05, 0.05) })
+    }
+    for _ in 0..12 {
+        let k = w.engine.random.below(w.stones.len())
+        if k != 31 { w.stones[k].level = .Down { left: w.engine.random.range(3.0, 14.0) } }
+    }
+    let middle = bitey.IVec2 { x: 4, y: 3 }
+    let row = bitey.render.spawn_mesh(mut w.engine, mut w.scene, w.kit.ball, w.kit.shell, bitey.Transform.new(0.0, 0.3, 0.0))
+    w.crab = Crab { row, at: middle, from: middle }
+    for side in [-1.0f32, 1.0] {
+        part(mut w, row, w.kit.white, bitey.Vec3 { x: side * 0.24, y: 0.52, z: -0.5 }, bitey.Vec3 { x: 0.24, y: 0.36, z: 0.2 })
+        part(mut w, row, w.kit.ink, bitey.Vec3 { x: side * 0.24, y: 0.6, z: -0.66 }, bitey.Vec3 { x: 0.12, y: 0.18, z: 0.1 })
+        part(mut w, row, w.kit.shell, bitey.Vec3 { x: side * 0.95, y: 0.2, z: -0.72 }, bitey.Vec3 { x: 0.42, y: 0.5, z: 0.5 })
+        part(mut w, row, w.kit.shell, bitey.Vec3 { x: side * 0.8, y: 0.35, z: -1.12 }, bitey.Vec3 { x: 0.16, y: 0.3, z: 0.4 })
+        for leg in 0..3 {
+            part(
+                mut w,
+                row,
+                w.kit.shell,
+                bitey.Vec3 { x: side * 1.05, y: -0.5, z: leg.to_f32() * 0.42 - 0.15 },
+                bitey.Vec3 { x: 0.34, y: 0.42, z: 0.14 },
+            )
+        }
+    }
+    w.pearl.row = bitey.render.spawn_mesh(
+        mut w.engine,
+        mut w.scene,
+        w.kit.ball,
+        w.kit.pearl,
+        bitey.Transform.new(0.0, 0.5, 0.0).with_scale(bitey.Vec3.splat(0.2)),
+    )
+    move_pearl(mut w)
+}
+
+fn part(mut w: World, parent: u64, material: bitey.Handle<bitey.content.Material>, at: bitey.Vec3, size: bitey.Vec3) {
+    let i = bitey.render.spawn_mesh(
+        mut w.engine,
+        mut w.scene,
+        w.kit.ball,
+        material,
+        bitey.Transform.from_translation(at).with_scale(size),
+    )
+    w.engine.children.attach(i, parent)
+}
+
+fn move_pearl(mut w: World) {
+    for _ in 0..80 {
+        let at = bitey.IVec2 { x: w.engine.random.range_i32(0, WIDE - 1), y: w.engine.random.range_i32(0, DEEP - 1) }
+        if !firm(w, at) || at == w.crab.at || at == w.pearl.at { continue }
+        w.pearl.at = at
+        w.pearl.left = 9.0
+        return
+    }
+}
+
+fn way(w: World, to: bitey.IVec2) -> Vec<bitey.IVec2> {
+    let from: Vec<u64> = Vec.filled(w.stones.len(), 999)
+    let .Some(goal) = slot(to) else { return [] }
+    let .Some(start) = slot(w.crab.at) else { return [] }
+    let queue: Vec<bitey.IVec2> = [w.crab.at]
+    from[start] = start
+    let next: u64 = 0
+    while next < queue.len() && from[goal] == 999 {
+        let at = queue[next]
+        next += 1
+        for by in [bitey.IVec2 { x: 1 }, bitey.IVec2 { x: -1 }, bitey.IVec2 { y: 1 }, bitey.IVec2 { y: -1 }] {
+            let there = at.add(by)
+            let .Some(k) = slot(there) else { continue }
+            if from[k] != 999 || !(w.stones[k].level is .Up) { continue }
+            from[k] = (at.y * WIDE + at.x).to_u64()
+            queue.push(there)
+        }
+    }
+    let back: Vec<bitey.IVec2> = []
+    if from[goal] == 999 { return back }
+    let k = goal
+    while k != start {
+        back.push(bitey.IVec2 { x: k.to_i32() % WIDE, y: k.to_i32() / WIDE })
+        k = from[k]
+    }
+    back.reverse()
+    back
+}
+
+fn hop(mut w: World, mut s: show.Stage, to: bitey.IVec2) {
+    if !firm(w, to) {
+        w.path.clear()
+        return
+    }
+    if slot(w.crab.at) is .Some(k) && w.stones[k].level is .Up { w.stones[k].level = .Shaking { left: 0.45 } }
+    let by = to.sub(w.crab.at)
+    w.crab.from = w.crab.at
+    w.crab.at = to
+    w.crab.hop = 0.0
+    w.crab.stayed = 0.0
+    w.crab.facing = std.f32.atan2(-by.x.to_f32(), -by.y.to_f32())
+    s.play(w.kit.hop, 0.5, w.engine.random.range(0.9, 1.2))
+}
+
+fn steer(mut w: World, mut s: show.Stage) {
+    let input = w.engine.input
+    if input.button_pressed(bitey.Button.LEFT) {
+        let ray = s.pointer_ray(w.engine, w.scene)
+        if ray.plane(bitey.Plane { normal: bitey.Vec3.Y }) is .Some(d) {
+            let p = ray.at(d)
+            let at = bitey.Vec2 { x: p.x + (WIDE - 1).to_f32() * 0.5 + 0.5, y: p.z + (DEEP - 1).to_f32() * 0.5 + 0.5 }.to_ivec()
+            w.path = way(w, at)
+        }
+    }
+    let by = bitey.IVec2 {}
+    if input.held(bitey.Key.LEFT) || input.held(bitey.Key.A) { by = bitey.IVec2 { x: -1 } }
+    if input.held(bitey.Key.RIGHT) || input.held(bitey.Key.D) { by = bitey.IVec2 { x: 1 } }
+    if input.held(bitey.Key.UP) || input.held(bitey.Key.W) { by = bitey.IVec2 { y: -1 } }
+    if input.held(bitey.Key.DOWN) || input.held(bitey.Key.S) { by = bitey.IVec2 { y: 1 } }
+    if w.crab.hop < 1.0 { return }
+    if by != (bitey.IVec2 {}) {
+        w.path.clear()
+        hop(mut w, mut s, w.crab.at.add(by))
+    } else if w.path.len() > 0 {
+        let to = w.path[0]
+        w.path = w.path.slice(1, w.path.len())
+        hop(mut w, mut s, to)
+    }
+}
+
+fn sink(mut w: World, mut s: show.Stage) {
+    let dt = w.engine.time.delta
+    w.wave -= dt
+    if w.wave <= 0.0 {
+        w.wave = std.num.max(2.0 - w.found.to_f32() * 0.1, 0.7)
+        let k = w.engine.random.below(w.stones.len())
+        if w.stones[k].level is .Up { w.stones[k].level = .Shaking { left: 1.6 } }
+    }
+    w.crab.stayed += dt
+    let here = slot(w.crab.at) ?? 0
+    if w.crab.stayed > 3.0 && w.stones[here].level is .Up {
+        w.stones[here].level = .Shaking { left: 1.2 }
+        s.play(w.kit.rumble, 0.7, 1.0)
+    }
+    for k in 0..w.stones.len() {
+        match w.stones[k].level {
+            .Up => {}
+            .Shaking { left } => w.stones[k].level = if left > dt { .Shaking { left: left - dt } } else {
+                .Down { left: w.engine.random.range(5.0, 9.0) }
+            }
+            .Down { left } => w.stones[k].level = if left > dt { .Down { left: left - dt } } else { .Up }
+        }
+    }
+}
+
+fn pose(mut w: World) {
+    let now = w.engine.time.elapsed.to_f32()
+    let dt = w.engine.time.delta
+    for k in 0..w.stones.len() {
+        let stone = w.stones[k]
+        w.engine.transforms.edit(stone.row) { mut t =>
+            let goal: f32 = if stone.level is .Down { .. } { -2.6 } else { stone.height + 0.03 * (now * 1.4 + k.to_f32()).sin() }
+            t.translation.y = bitey.damp(t.translation.y, goal, if goal < -1.0 { 2.6 } else { 3.6 }, dt)
+            let shake = if stone.level is .Shaking { .. } { 0.07 * (now * 46.0 + k.to_f32()).sin() } else { 0.0 }
+            let flat = spot(bitey.IVec2 { x: k.to_i32() % WIDE, y: k.to_i32() / WIDE })
+            t.translation.x = flat.x + shake
+            t.translation.z = flat.z + shake * 0.6
+        }
+    }
+    w.crab.hop = std.num.min(w.crab.hop + dt / 0.2, 1.0)
+    if w.phase is .Lost { w.crab.sinking += dt }
+    let at = spot(w.crab.from).lerp(spot(w.crab.at), bitey.Ease.InOutSine.at(w.crab.hop))
+    let squash = 1.0 + 0.05 * (now * 7.0).sin() + 0.3 * (w.crab.hop * std.f32.PI).sin()
+    let facing = w.crab.facing
+    let sinking = w.crab.sinking
+    let hop = w.crab.hop
+    w.engine.transforms.edit(w.crab.row) { mut t =>
+        t.translation = bitey.Vec3 { x: at.x, y: 0.42 + 0.55 * (hop * std.f32.PI).sin() - std.num.min(sinking * 1.6, 3.0), z: at.z }
+        t.rotation = t.rotation.slerp(bitey.Quat.from_rotation_y(facing + sinking * 5.0), 0.25)
+        t.scale = bitey.Vec3 { x: 0.36, y: 0.24 * squash, z: 0.28 }
+    }
+    let ps = w.engine.transforms.on(w.pearl.row)
+    let size = 0.2 * bitey.saturate(w.pearl.left * 2.0) * bitey.Ease.OutBack.at(bitey.saturate((9.0 - w.pearl.left) * 3.0))
+    for t in mut ps {
+        t.translation = spot(w.pearl.at).add(bitey.Vec3 { x: 0.0, y: 0.52 + 0.08 * (now * 3.0).sin(), z: 0.0 })
+        t.scale = bitey.Vec3.splat(size)
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.kit = kit(mut s.assets)
+        w.scene.settings.look.ambient = bitey.Color.linear(0.3, 0.38, 0.46)
+        w.scene.settings.look.bloom.strength = 0.06
+        w.scene.settings.look.occlusion.strength = 0.7
+        build(mut w, s.eye, s.sun)
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        if w.careless || !(w.phase is .Playing) || w.path.len() > 0 { return [] }
+        let goal = if way(w, w.pearl.at).len() > 0 { w.pearl.at } else {
+            let best = w.crab.at
+            for by in [bitey.IVec2 { x: 1 }, bitey.IVec2 { x: -1 }, bitey.IVec2 { y: 1 }, bitey.IVec2 { y: -1 }] {
+                if slot(w.crab.at.add(by)) is .Some(k) && w.stones[k].level is .Up && w.crab.stayed > 0.5 { best = w.crab.at.add(by) }
+            }
+            best
+        }
+        if s.view(w.engine, w.scene).project(spot(goal)) is .Some(p) { return show.click(bitey.Button.LEFT, frame, frame / 8 * 8 + 2, p) }
+        []
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        if w.again {
+            w.again = false
+            build(mut w, s.eye, s.sun)
+            return
+        }
+        if w.phase is .Playing {
+            steer(mut w, mut s)
+            sink(mut w, mut s)
+            w.pearl.left -= w.engine.time.delta
+            if w.crab.at == w.pearl.at && w.crab.hop > 0.6 {
+                w.found += 1
+                s.play(w.kit.chime, 0.8, 1.0 + w.found.to_f32() * 0.06)
+                burst(mut w, spot(w.pearl.at))
+                move_pearl(mut w)
+                if w.found == WANTED {
+                    w.phase = .Won
+                    s.play(w.kit.won, 0.9, 1.0)
+                }
+            } else if w.pearl.left <= 0.0 || !firm(w, w.pearl.at) {
+                move_pearl(mut w)
+            }
+            if !firm(w, w.crab.at) && w.crab.hop >= 1.0 {
+                w.phase = .Lost
+                s.play(w.kit.splash, 1.0, 1.0)
+            }
+        }
+        pose(mut w)
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let pearl = s.ui.look(bitey.render.QuadLook { fill: bitey.ui.ink(0xFFF4E4), radius: 9.0, shadow: 0x5000_0000, shadow_size: 6.0 })
+        let gap = s.ui.look(bitey.render.QuadLook { fill: bitey.ui.ink_alpha(0x07323C, 110), radius: 9.0 })
+        s.ui.pin(1, bitey.Vec2 { x: 0.5, y: 0.0 }, bitey.Vec2 { x: 0.0, y: 20.0 }, .Row, gap: 8.0) { u =>
+            for k in 0..WANTED { u.rect(.Fixed(18.0), .Fixed(18.0), if k < w.found { pearl } else { gap }) }
+        }
+        if w.phase is .Playing { return }
+        let won = w.phase is .Won
+        if show.widgets.banner(
+            mut s.ui,
+            if won { "A necklace of twelve" } else { "Off with the tide" },
+            if won {
+                "The crab has all its pearls before high water."
+            } else {
+                "${w.found} of $WANTED pearls. Keep moving: a stone sinks when you stay."
+            },
+            "Back to the rocks",
+        ) {
+            w.again = true
+        }
+    }
+}
+
+fn burst(mut w: World, at: bitey.Vec3) {
+    let i = w.pearl.row
+    w.scene.emitters.insert(
+        i,
+        bitey.render.Emitter {
+            rate: 0.0
+            burst: 20 + w.found
+            life: .around(0.7, 0.3)
+            speed: .around(2.2, 0.2)
+            cone: 1.4
+            gravity: 3.0
+            size: .over(0.09, 0.0)
+            color: .over(bitey.Color.hex(0xFFF0D0), bitey.Color { a: 0.0 })
+            glow: 0.6
+        },
+    )
+}
+
+fn kit(mut assets: bitey.content.World) -> Kit {
+    let kit = Kit {}
+    let random = bitey.Random.seeded(3)
+    for sides in [7u32, 8, 9] {
+        let mesh = bitey.content.Mesh.cylinder(0.47, 0.5, sides)
+        for i in 0..mesh.vertex_count() {
+            let p = mesh.position(i)
+            mesh.set_position(
+                i,
+                bitey.Vec3 {
+                    x: p.x * (if p.y > 0.0 { 0.96 } else { 1.12 })
+                    y: p.y - 0.25
+                    z: p.z * (if p.y > 0.0 { 0.96 } else { 1.12 })
+                },
+            )
+        }
+        mesh.split_faces()
+        mesh.compute_flat_normals()
+        mesh.finish()
+        kit.stones.push(assets.meshes.add(move mesh))
+    }
+    for _ in 0..5 {
+        kit.sand.push(
+            assets.materials.add(
+                bitey.content.Material {
+                    color: bitey.Color.hsv(random.range(24.0, 40.0), random.range(0.18, 0.34), random.range(0.7, 0.92))
+                    roughness: 0.85
+                },
+            ),
+        )
+    }
+    for color in [0xE86A5Cu32, 0x2E8B57, 0xF0B04A, 0x9A6BD0, 0x3E9E6A] {
+        kit.weeds.push(assets.materials.add(bitey.content.Material { color: bitey.Color.hex(color), roughness: 0.6 }))
+    }
+    kit.ball = assets.meshes.add(bitey.content.Mesh.sphere(1.0, 16, 24))
+    kit.water = assets.meshes.add(bitey.content.Mesh.plane(60.0, 1))
+    kit.shell = assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xF2563A), roughness: 0.35 })
+    kit.white = assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xFFFFFF), roughness: 0.3 })
+    kit.ink = assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x101418), roughness: 0.2 })
+    kit.pearl = assets.materials.add(
+        bitey.content.Material {
+            color: bitey.Color.hex(0xFFF1E6)
+            roughness: 0.12
+            metallic: 0.2
+            emissive: bitey.Vec3 { x: 0.35, y: 0.28, z: 0.24 }
+        },
+    )
+    kit.sea = assets.materials.add(
+        bitey.content.Material { color: bitey.Color.hex(0x1FA6A8).with_alpha(0.62), roughness: 0.08, surface: .Alpha },
+    )
+    kit.floor = assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x2E7F8C), roughness: 1.0 })
+    kit.hop = assets.sounds.add(
+        bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.07, from: 330.0, to: 520.0, grit: 0.2, volume: 0.4 }),
+    )
+    kit.chime = assets.sounds.add(
+        bitey.audio.Sound.tune(
+            [bitey.audio.Tone { hertz: 783.99, seconds: 0.25 }, bitey.audio.Tone { from: 0.07, hertz: 1174.66, seconds: 0.5 }],
+        ),
+    )
+    kit.rumble = assets.sounds.add(
+        bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.8, from: 70.0, to: 45.0, grit: 0.6, volume: 0.7 }),
+    )
+    kit.splash = assets.sounds.add(
+        bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.9, from: 500.0, to: 80.0, grit: 0.85, volume: 0.8 }),
+    )
+    kit.won = assets.sounds.add(
+        bitey.audio.Sound.tune(
+            [
+                bitey.audio.Tone { hertz: 523.25 },
+                bitey.audio.Tone { from: 0.14, hertz: 659.25 },
+                bitey.audio.Tone { from: 0.28, hertz: 783.99 },
+                bitey.audio.Tone { from: 0.42, hertz: 1046.5, seconds: 1.2 },
+            ],
+        ),
+    )
+    kit
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let w = World { careless: show.wants("lose"), ..World.default() }
+    w.engine.random = bitey.Random.seeded(11)
+    show.play(
+        move w,
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { x: 0.0, y: 8.6, z: 7.4 }, target: bitey.Vec3 { x: 0.0, y: 0.0, z: 0.4 } }
+            clear: bitey.Color.hex(0x2E7F8C)
+            help: "Arrows or WASD hop, a click walks there. Collect twelve pearls."
+            ..show.solid("Low Tide")
+        },
+    )
+}

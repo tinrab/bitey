@@ -1,0 +1,241 @@
+namespace bitey.tests.units
+
+@derive(Copy, Default) pub struct Pos { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+@derive(Copy, Default) pub struct Vel { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+@derive(Copy, Default) pub struct Time { pub delta: f32 = 0.01 }
+
+@derive(bitey.Each)
+pub fn movement(mut pos: Pos, vel: Vel, @bitey.Each(is: .Shared) time: Time) {
+    pos.x += vel.x * time.delta
+    pos.y += vel.y * time.delta
+    pos.z += vel.z * time.delta
+}
+
+@derive(Copy, Default) pub struct Frozen {}
+@derive(bitey.Each)
+pub fn cool(mut heat: Heat, armor: Option<view Armor>, _on: bitey.With<Pos>, _off: bitey.Without<Frozen>, @bitey.Each(is: .Row) i: u64) {
+    heat.now = heat.now * 0.5 + (i % 11).to_f32() + if armor is .Some(a) { a.plate } else { 0.0 }
+}
+@derive(Copy, Default) pub struct Armor { pub plate: f32 = 2.0 }
+
+@derive(bitey.Each)
+pub fn steer(mut pos: Pos, mut vel: Vel, heat: Heat, @bitey.Each(is: .Shared) time: Time) {
+    let d = pos.x * pos.x + pos.y * pos.y + pos.z * pos.z + 1.0
+    let k = heat.now * time.delta / d.sqrt()
+    vel.x -= pos.x * k; vel.y -= pos.y * k; vel.z -= pos.z * k
+    pos.x += vel.x * time.delta; pos.y += vel.y * time.delta; pos.z += vel.z * time.delta
+}
+@derive(Copy, Default) pub struct Heat { pub now: f32 = 1.0 }
+
+@derive(Copy, Default) pub struct Life { pub left: u32 = 5 }
+@derive(Copy, Default) pub struct Before { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+@derive(bitey.Each) pub fn remember(mut before: Before, pos: Pos) {
+    before.x = pos.x
+    before.y = pos.y
+    before.z = pos.z
+}
+pub struct Name { pub text: str }
+@derive(Copy) pub struct Fell { pub who: bitey.Entity }
+@derive(Copy, Default) pub struct Score { pub fell: u64 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities,
+    pub pos: bitey.Column<Pos>,
+    pub before: bitey.Column<Before>,
+    pub vel: bitey.Column<Vel>,
+    pub heat: bitey.Column<Heat>,
+    pub armor: bitey.Column<Armor>,
+    pub frozen: bitey.Column<Frozen>,
+    pub life: bitey.Column<Life>,
+    pub name: bitey.Sparse<Name>,
+    pub fell: bitey.Events<Fell>,
+    pub time: Time,
+    pub score: Score,
+}
+
+@derive(bitey.System)
+pub fn age(mut life: bitey.Column<Life>, frozen: bitey.Column<Frozen>, mut entities: bitey.Entities, mut fell: bitey.Events<Fell>) {
+    for i in life.rows().without(frozen) {
+        let l = life.on(i)
+        l[0].left -= 1
+        if l[0].left == 0 {
+            fell.send(Fell { who: entities.at(i) })
+            entities.despawn(i)
+        }
+    }
+}
+@derive(bitey.System) pub fn tally(mut score: Score, fell: bitey.Events<Fell>) { score.fell += fell.now.len() }
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: remember.each) fn remember(p: remember.Inputs)
+    @bitey.add(call: movement.each) fn movement(p: movement.Inputs)
+    @bitey.add(call: steer.each) fn steer(p: steer.Inputs)
+    @bitey.add(call: cool.each) fn cool(p: cool.Inputs)
+    @bitey.add(call: age) fn age(p: age.Inputs)
+    @bitey.add(call: tally) fn tally(p: tally.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+@derive(bitey.Systems)
+pub service Threads {
+    fn world(mut w: World)
+    @bitey.add(call: remember.par) fn remember(p: remember.Inputs)
+    @bitey.add(call: movement.par) fn movement(p: movement.Inputs)
+    @bitey.add(call: steer.par) fn steer(p: steer.Inputs)
+    @bitey.add(call: cool.par) fn cool(p: cool.Inputs)
+    @bitey.add(call: age) fn age(p: age.Inputs)
+    @bitey.add(call: tally) fn tally(p: tally.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+pub fn tick(mut w: World) { Tick.step(mut w) }
+pub fn tick_threads(mut w: World) needs { std.tasks.Tasks } { Threads.step(mut w) }
+
+pub fn soldier(mut w: World, k: u64, group: u64) -> u64 {
+    let i = w.entities.spawn_in(group)
+    w.pos.insert(i, Pos { x: (k % 97).to_f32(), y: 1.0 })
+    w.before.insert(i, Before { x: (k % 97).to_f32(), y: 1.0 })
+    w.vel.insert(i, Vel { x: 1.0, z: (k % 13).to_f32() })
+    w.heat.insert(i, Heat { now: (k % 7).to_f32() })
+    if k % 3 == 0 { w.armor.insert(i, Armor { plate: k.to_f32() }) }
+    if k % 4 == 0 { w.frozen.insert(i, Frozen {}) }
+    w.life.insert(i, Life { left: (k % 9).to_u32() + 2 })
+    if k % 50 == 0 { w.name.insert(i, Name { text: "s$k" }) }
+    i
+}
+pub fn rock(mut w: World, k: u64, group: u64) -> u64 {
+    let i = w.entities.spawn_in(group)
+    w.heat.insert(i, Heat { now: k.to_f32() })
+    i
+}
+pub fn sum(w: World) -> u64 {
+    let h = std.hash.FNV_BASIS
+    for i in w.pos.rows() {
+        if w.pos.get(i) is .Some(p) { h = bitey.hash_mix(h, i ^ p.x.to_bits().to_u64() ^ (p.z.to_bits().to_u64() << 20)) }
+    }
+    for i in w.heat.rows() { if w.heat.get(i) is .Some(p) { h = bitey.hash_mix(h, i ^ p.now.to_bits().to_u64()) } }
+    for i in w.vel.rows() { if w.vel.get(i) is .Some(p) { h = bitey.hash_mix(h, i ^ p.x.to_bits().to_u64()) } }
+    h ^ w.score.fell ^ (w.life.count() << 32)
+}
+
+@derive(Copy, Default) pub struct Row { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub on: f32 = 0.0 }
+pub struct Mirror {
+    pub rows: Vec<Row> = []
+    pub seen: bitey.Seen<Mirror> = bitey.Seen {}
+    pub moving: Vec<u32> = []
+    pub last: Vec<u32> = []
+    pub sent: u64 = 0
+}
+
+pub fn Mirror.after_tick(mut m: Mirror, pos: bitey.Column<Pos>) {
+    let fresh = pos.news_words(mut m.seen)
+    m.moving = fresh.clone()
+    let k: u64 = 0
+    for w in m.last {
+        while k < fresh.len() && fresh[k] < w { k += 1 }
+        if k == fresh.len() || fresh[k] != w { m.moving.push(w) }
+    }
+    m.last = move fresh
+}
+pub fn Mirror.frame(mut m: Mirror, pos: bitey.Column<Pos>, before: bitey.Column<Before>, t: f32) {
+    m.sent = 0
+    while m.rows.len() < pos.pages.len() * bitey.PAGE { m.rows.push(Row {}) }
+    for word in m.moving {
+        let w = word.to_u64()
+        let (p, k) = (w / bitey.WORDS, w % bitey.WORDS)
+        let bits = pos.page(p).marks.bits[k]
+        send(mut m.rows[w * 64..w * 64 + 64], pos.page(p), before.page(p), bits, k * 64, t)
+        m.sent += 64
+    }
+}
+fn send(mut out: [Row], pos: bitey.Page<Pos>, before: bitey.Page<Before>, bits: u64, from: u64, t: f32) {
+    for r in 0..64 {
+        if (bits >> r) & 1 == 0 {
+            out[r] = Row {}
+            continue
+        }
+        let (a, b) = (before.at[from + r], pos.at[from + r])
+        out[r] = Row { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t, on: 1.0 }
+    }
+}
+
+test "one list on one thread and on many gives one world, while units die and are born" {
+    let (a, b) = (World.default(), World.default())
+    provide { std.tasks.PoolTasks } {
+        for k in 0..20000 {
+            let _ = soldier(mut a, k, k % 3)
+            let _ = soldier(mut b, k, k % 3)
+        }
+        for t in 0..12 {
+            tick(mut a)
+            tick_threads(mut b)
+            for k in 0..200 {
+                let _ = soldier(mut a, k + t, 1)
+                let _ = soldier(mut b, k + t, 1)
+            }
+        }
+    }
+    assert a.score.fell > 5000 && sum(a) == sum(b) && a.name.count() == b.name.count()
+}
+test "groups keep pages apart, and an old handle has no row" {
+    let w = World.default()
+    for k in 0..3000 { let _ = if k % 2 == 0 { soldier(mut w, k, 0) } else { rock(mut w, k, 1) } }
+    for p in w.pos.pages { assert p.marks.live == 0 || p.marks.live > 400 }
+    let i = soldier(mut w, 1, 0)
+    let old = w.entities.at(i)
+    assert w.entities.row(old) is .Some(r) && r == i
+    assert w.entities.try_despawn(i) && !w.entities.try_despawn(i) && w.entities.row(old) is .None
+    bitey.reap(mut w)
+    assert soldier(mut w, 1, 0) != i
+    bitey.reap(mut w)
+    let j = soldier(mut w, 1, 0)
+    assert j == i && w.entities.row(old) is .None
+}
+test "masks join, meet and leave out over pages" {
+    let w = World.default()
+    let (either, both, only): (u64, u64, u64) = (0, 0, 0)
+    for k in 0..5000 { let _ = if k % 3 == 0 { soldier(mut w, k, k % 2) } else { rock(mut w, k, 2) } }
+    for i in 0..9000 {
+        let (a, b) = (w.armor.has(i), w.frozen.has(i))
+        if a || b { either += 1 }
+        if a && b { both += 1 }
+        if a && !b { only += 1 }
+    }
+    let (x, y, z): (u64, u64, u64) = (0, 0, 0)
+    for i in w.armor.rows().or(w.frozen) {
+        assert w.armor.has(i) || w.frozen.has(i)
+        x += 1
+    }
+    for _ in w.armor.rows().with(w.frozen) { y += 1 }
+    for _ in w.armor.rows().without(w.frozen) { z += 1 }
+    assert either > 0 && both > 0 && only > 0 && x == either && y == both && z == only
+}
+test "the picture follows moves, births and deaths, and rests when nothing moves" {
+    let w = World.default()
+    let m = Mirror {}
+    for k in 0..5000 { let _ = soldier(mut w, k, k % 2) }
+    for t in 0..14 {
+        tick(mut w)
+        m.after_tick(w.pos)
+        for f in 0..3 {
+            let at = f.to_f32() * 0.5
+            m.frame(w.pos, w.before, at)
+            for i in 0..m.rows.len() {
+                let r = m.rows[i]
+                if w.pos.get(i) is .Some(b) && w.before.get(i) is .Some(a) {
+                    assert r.on == 1.0 && r.x == a.x + (b.x - a.x) * at
+                } else {
+                    assert r.on == 0.0
+                }
+            }
+        }
+        for k in 0..(t * 3) { let _ = soldier(mut w, k, 1) }
+    }
+    assert w.score.fell > 3000
+    for _ in 0..3 {
+        bitey.World.turn(mut w)
+        m.after_tick(w.pos)
+    }
+    m.frame(w.pos, w.before, 1.0)
+    assert m.sent == 0
+}

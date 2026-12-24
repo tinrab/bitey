@@ -1,0 +1,359 @@
+namespace bitey
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Hit3 { pub t: f32 = 0.0, pub at: Vec3 = Vec3 {}, pub normal: Vec3 = Vec3 {} }
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Push3 {
+    pub normal: Vec3 = Vec3 { y: 1.0 }
+    pub depth: f32 = 0.0
+    pub at: Vec3 = Vec3 {}
+}
+
+pub trait Convex {
+    fn middle(s: Self) -> Vec3
+    fn reach(s: Self, direction: Vec3) -> Vec3
+    fn rounding(s: Self) -> f32
+}
+impl Convex for Vec3 {
+    fn middle(s: Vec3) -> Vec3 { s }
+    fn reach(s: Vec3, _direction: Vec3) -> Vec3 { s }
+    fn rounding(s: Vec3) -> f32 { 0.0 }
+}
+impl Convex for Sphere {
+    fn middle(s: Sphere) -> Vec3 { s.center }
+    fn reach(s: Sphere, _direction: Vec3) -> Vec3 { s.center }
+    fn rounding(s: Sphere) -> f32 { s.radius }
+}
+impl Convex for Segment {
+    fn middle(s: Segment) -> Vec3 { s.at(0.5) }
+    fn reach(s: Segment, direction: Vec3) -> Vec3 { if s.a.dot(direction) >= s.b.dot(direction) { s.a } else { s.b } }
+    fn rounding(s: Segment) -> f32 { 0.0 }
+}
+impl Convex for Capsule {
+    fn middle(s: Capsule) -> Vec3 { s.a.lerp(s.b, 0.5) }
+    fn reach(s: Capsule, direction: Vec3) -> Vec3 { if s.a.dot(direction) >= s.b.dot(direction) { s.a } else { s.b } }
+    fn rounding(s: Capsule) -> f32 { s.radius }
+}
+impl Convex for Aabb {
+    fn middle(s: Aabb) -> Vec3 { s.center() }
+    fn reach(s: Aabb, direction: Vec3) -> Vec3 {
+        Vec3 {
+            x: if direction.x >= 0.0 { s.max.x } else { s.min.x }
+            y: if direction.y >= 0.0 { s.max.y } else { s.min.y }
+            z: if direction.z >= 0.0 { s.max.z } else { s.min.z }
+        }
+    }
+    fn rounding(s: Aabb) -> f32 { 0.0 }
+}
+impl Convex for Obb {
+    fn middle(s: Obb) -> Vec3 { s.center }
+    fn reach(s: Obb, direction: Vec3) -> Vec3 {
+        let d = s.rotation.inverse().rotate(direction)
+        let corner = Vec3 {
+            x: if d.x >= 0.0 { s.half.x } else { -s.half.x }
+            y: if d.y >= 0.0 { s.half.y } else { -s.half.y }
+            z: if d.z >= 0.0 { s.half.z } else { -s.half.z }
+        }
+        s.center.add(s.rotation.rotate(corner))
+    }
+    fn rounding(s: Obb) -> f32 { 0.0 }
+}
+impl Convex for Cylinder {
+    fn middle(s: Cylinder) -> Vec3 { s.a.lerp(s.b, 0.5) }
+    fn reach(s: Cylinder, direction: Vec3) -> Vec3 {
+        let axis = s.b.sub(s.a)
+        let end = if direction.dot(axis) >= 0.0 { s.b } else { s.a }
+        end.add_scaled(direction.reject_from(axis).normalized(), s.radius)
+    }
+    fn rounding(s: Cylinder) -> f32 { 0.0 }
+}
+impl Convex for Cone {
+    fn middle(s: Cone) -> Vec3 { s.base.lerp(s.tip, 0.25) }
+    fn reach(s: Cone, direction: Vec3) -> Vec3 {
+        let rim = s.base.add_scaled(direction.reject_from(s.tip.sub(s.base)).normalized(), s.radius)
+        if s.tip.sub(rim).dot(direction) >= 0.0 { s.tip } else { rim }
+    }
+    fn rounding(s: Cone) -> f32 { 0.0 }
+}
+impl Convex for CutCone {
+    fn middle(s: CutCone) -> Vec3 { s.a.lerp(s.b, 0.5) }
+    fn reach(s: CutCone, direction: Vec3) -> Vec3 {
+        let out = direction.reject_from(s.b.sub(s.a)).normalized()
+        let (p, q) = (s.a.add_scaled(out, s.radius_a), s.b.add_scaled(out, s.radius_b))
+        if p.sub(q).dot(direction) >= 0.0 { p } else { q }
+    }
+    fn rounding(s: CutCone) -> f32 { 0.0 }
+}
+impl Convex for Triangle {
+    fn middle(s: Triangle) -> Vec3 { s.center() }
+    fn reach(s: Triangle, direction: Vec3) -> Vec3 {
+        let (a, b, c) = (s.a.dot(direction), s.b.dot(direction), s.c.dot(direction))
+        if a >= b && a >= c { s.a } else if b >= c { s.b } else { s.c }
+    }
+    fn rounding(s: Triangle) -> f32 { 0.0 }
+}
+impl Convex for Tetrahedron {
+    fn middle(s: Tetrahedron) -> Vec3 { s.center() }
+    fn reach(s: Tetrahedron, direction: Vec3) -> Vec3 { convex_furthest([s.a, s.b, s.c, s.d], direction) }
+    fn rounding(s: Tetrahedron) -> f32 { 0.0 }
+}
+impl Convex for Hull {
+    fn middle(s: Hull) -> Vec3 { Aabb.from_points(s.points).center() }
+    fn reach(s: Hull, direction: Vec3) -> Vec3 { convex_furthest(s.points, direction) }
+    fn rounding(s: Hull) -> f32 { 0.0 }
+}
+
+priv fn convex_furthest(points: [Vec3], direction: Vec3) -> Vec3 {
+    if points.len() == 0 { return Vec3.ZERO }
+    let best: u64 = 0
+    let most = points[0].dot(direction)
+    for i in 1..points.len() {
+        let d = points[i].dot(direction)
+        if d > most {
+            most = d
+            best = i
+        }
+    }
+    points[best]
+}
+
+@derive(Copy, Default) priv struct Tip { w: Vec3 = Vec3 {}, on: Vec3 = Vec3 {} }
+@derive(Copy) priv struct Simplex { tips: [Tip; 4], count: u64 }
+@derive(Copy) priv struct Nearest { away: Vec3, on: Vec3, inside: bool, simplex: Simplex }
+
+priv fn tip_of<A: Convex, B: Convex>(a: A, shift: Vec3, b: B, direction: Vec3) -> Tip {
+    let on = Convex.reach(b, direction.neg())
+    Tip { w: Convex.reach(a, direction).add(shift).sub(on), on }
+}
+
+priv fn simplex_edge(a: Vec3, b: Vec3) -> Vec2 {
+    let d = b.sub(a)
+    let l = d.dot(d)
+    let t = if l > 0.0 { saturate(-a.dot(d) / l) } else { 0.0 }
+    Vec2 { x: 1.0 - t, y: t }
+}
+
+priv fn simplex_face(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let (u, v) = (b.sub(a), c.sub(a))
+    let n = u.cross(v)
+    let nn = n.dot(n)
+    if nn > 0.0 {
+        let y = n.dot(a.cross(v).neg()) / nn
+        let z = n.dot(u.cross(a).neg()) / nn
+        let x = 1.0 - y - z
+        if x >= 0.0 && y >= 0.0 && z >= 0.0 { return Vec3 { x, y, z } }
+    }
+    let (ab, bc, ca) = (simplex_edge(a, b), simplex_edge(b, c), simplex_edge(c, a))
+    let p = a.scaled(ab.x).add_scaled(b, ab.y).length_squared()
+    let q = b.scaled(bc.x).add_scaled(c, bc.y).length_squared()
+    let r = c.scaled(ca.x).add_scaled(a, ca.y).length_squared()
+    if p <= q && p <= r { return Vec3 { x: ab.x, y: ab.y, z: 0.0 } }
+    if q <= r { Vec3 { x: 0.0, y: bc.x, z: bc.y } } else { Vec3 { x: ca.y, y: 0.0, z: ca.x } }
+}
+
+priv fn simplex_kept(tips: [Tip; 4], weights: Vec4) -> Nearest {
+    let parts = [weights.x, weights.y, weights.z, weights.w]
+    let out = Simplex { tips, count: 0 }
+    let (away, on) = (Vec3.ZERO, Vec3.ZERO)
+    for i in 0u64..4 {
+        if parts[i] <= 0.0 { continue }
+        out.tips[out.count] = tips[i]
+        out.count += 1
+        away = away.add_scaled(tips[i].w, parts[i])
+        on = on.add_scaled(tips[i].on, parts[i])
+    }
+    Nearest { away, on, inside: false, simplex: out }
+}
+
+priv fn simplex_nearest(s: Simplex) -> Nearest {
+    let (a, b, c, d) = (s.tips[0].w, s.tips[1].w, s.tips[2].w, s.tips[3].w)
+    if s.count == 1 { return simplex_kept(s.tips, Vec4 { x: 1.0 }) }
+    if s.count == 2 {
+        let e = simplex_edge(a, b)
+        return simplex_kept(s.tips, Vec4 { x: e.x, y: e.y })
+    }
+    if s.count == 3 {
+        let f = simplex_face(a, b, c)
+        return simplex_kept(s.tips, Vec4 { x: f.x, y: f.y, z: f.z })
+    }
+    let volume = b.sub(a).cross(c.sub(a)).dot(d.sub(a))
+    let flat = volume.abs() <= 0.000001f32 * b.sub(a).length() * c.sub(a).length() * d.sub(a).length()
+    let best: Option<Nearest> = .None
+    for k in 0u64..4 {
+        let (p, q, r, o) = (s.tips[(k + 1) % 4].w, s.tips[(k + 2) % 4].w, s.tips[(k + 3) % 4].w, s.tips[k].w)
+        let n = q.sub(p).cross(r.sub(p))
+        if !flat && -n.dot(p) * n.dot(o.sub(p)) > 0.0 { continue }
+        let f = simplex_face(p, q, r)
+        let parts: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        parts[(k + 1) % 4] = f.x
+        parts[(k + 2) % 4] = f.y
+        parts[(k + 3) % 4] = f.z
+        let here = simplex_kept(s.tips, Vec4 { x: parts[0], y: parts[1], z: parts[2], w: parts[3] })
+        let better = if best is .Some(x) { here.away.length_squared() < x.away.length_squared() } else { true }
+        if better { best = .Some(here) }
+    }
+    if best is .Some(x) { return x }
+    Nearest { away: Vec3.ZERO, on: a, inside: true, simplex: s }
+}
+
+priv fn convex_nearest<A: Convex, B: Convex>(a: A, shift: Vec3, b: B) -> Nearest {
+    let first = tip_of(a, shift, b, Convex.middle(b).sub(Convex.middle(a).add(shift)).normalized_or(Vec3.X))
+    let now = simplex_kept([first, first, first, first], Vec4 { x: 1.0 })
+    let size = first.w.length_squared()
+    for _ in 0u32..48 {
+        let near = now.away.length_squared()
+        if near <= 0.0000000001f32 * math_max(size, 0.0001) {
+            now.inside = true
+            return now
+        }
+        let next = tip_of(a, shift, b, now.away.neg())
+        size = math_max(size, next.w.length_squared())
+        if near - now.away.dot(next.w) <= 0.000001f32 * near { return now }
+        for i in 0..now.simplex.count { if now.simplex.tips[i].w == next.w { return now } }
+        let grown = now.simplex
+        grown.tips[grown.count] = next
+        grown.count += 1
+        let then = simplex_nearest(grown)
+        if then.inside { return then }
+        if then.away.length_squared() >= near { return now }
+        now = then
+    }
+    now
+}
+
+priv fn shell_face(tips: [Tip], a: u64, b: u64, c: u64, inside: Vec3) -> HullFace {
+    hull_face(tips[a].w, tips[b].w, tips[c].w, [a, b, c], inside)
+}
+
+priv fn shell_start<A: Convex, B: Convex>(a: A, shift: Vec3, b: B, s: Simplex) -> Vec<Tip> {
+    let tips: Vec<Tip> = []
+    for i in 0..s.count { tips.push(s.tips[i]) }
+    for way in [Vec3.X, Vec3.LEFT, Vec3.Y, Vec3.DOWN, Vec3.Z, Vec3.FORWARD] {
+        if tips.len() >= 2 { break }
+        let t = tip_of(a, shift, b, way)
+        if tips.len() == 0 || tips[0].w.distance_squared(t.w) > 0.00000001f32 { tips.push(t) }
+    }
+    if tips.len() == 2 {
+        let edge = tips[1].w.sub(tips[0].w).normalized()
+        let side = edge.any_perpendicular()
+        for k in 0u32..6 {
+            let t = tip_of(a, shift, b, Quat.from_axis_angle(edge, k.to_f32() * std.f32.PI / 3.0).rotate(side))
+            if t.w.sub(tips[0].w).reject_from(edge).length_squared() > 0.00000001f32 {
+                tips.push(t)
+                break
+            }
+        }
+    }
+    if tips.len() == 3 {
+        let n = tips[1].w.sub(tips[0].w).cross(tips[2].w.sub(tips[0].w)).normalized()
+        for way in [n, n.neg()] {
+            let t = tip_of(a, shift, b, way)
+            if t.w.sub(tips[0].w).dot(n).abs() > 0.0001 {
+                tips.push(t)
+                break
+            }
+        }
+    }
+    tips
+}
+
+priv fn shell_flat(tips: [Tip]) -> Push3 {
+    if tips.len() == 0 { return Push3 {} }
+    let edge = if tips.len() > 1 { tips[1].w.sub(tips[0].w).normalized() } else { Vec3.ZERO }
+    let normal = if tips.len() > 2 {
+        edge.cross(tips[2].w.sub(tips[0].w)).normalized_or(Vec3.Y)
+    } else if edge == Vec3.ZERO {
+        Vec3.Y
+    } else {
+        edge.any_perpendicular()
+    }
+    Push3 { normal, depth: 0.0, at: tips[0].on }
+}
+
+priv fn convex_shell<A: Convex, B: Convex>(a: A, shift: Vec3, b: B, start: Simplex) -> Push3 {
+    let tips = shell_start(a, shift, b, start)
+    if tips.len() < 4 { return shell_flat(tips) }
+    let inside = tips[0].w.add(tips[1].w).add(tips[2].w).add(tips[3].w).scaled(0.25)
+    let faces: Vec<HullFace> = [
+        shell_face(tips, 0, 1, 2, inside),
+        shell_face(tips, 0, 1, 3, inside),
+        shell_face(tips, 0, 2, 3, inside),
+        shell_face(tips, 1, 2, 3, inside),
+    ]
+    let best = faces[0]
+    for _ in 0u32..64 {
+        best = faces[0]
+        for f in faces { if f.away < best.away { best = f } }
+        let next = tip_of(a, shift, b, best.normal)
+        if next.w.dot(best.normal) - best.away <= 0.0001f32 * math_max(best.away, 0.01) { break }
+        let kept: Vec<HullFace> = []
+        let rim: Vec<(u64, u64)> = []
+        for f in faces {
+            if f.normal.dot(next.w) - f.away <= 0.0 {
+                kept.push(f)
+                continue
+            }
+            for k in 0u64..3 { rim_toggle(mut rim, f.at[k], f.at[(k + 1) % 3]) }
+        }
+        if rim.len() < 3 { break }
+        let at = tips.len()
+        tips.push(next)
+        for (p, q) in rim { kept.push(shell_face(tips, p, q, at, inside)) }
+        faces = move kept
+    }
+    let (p, q, r) = (tips[best.at[0]], tips[best.at[1]], tips[best.at[2]])
+    let share = simplex_face(p.w, q.w, r.w)
+    let on = p.on.scaled(share.x).add_scaled(q.on, share.y).add_scaled(r.on, share.z)
+    Push3 { normal: best.normal.neg(), depth: math_max(best.away, 0.0), at: on }
+}
+
+pub fn Convex.gap<A: Convex, B: Convex>(a: A, b: B) -> f32 {
+    let n = convex_nearest(a, Vec3.ZERO, b)
+    if n.inside { 0.0 } else { math_max(n.away.length() - Convex.rounding(a) - Convex.rounding(b), 0.0) }
+}
+
+pub fn Convex.nearest<A: Convex, B: Convex>(a: A, b: B) -> (Vec3, Vec3) {
+    let n = convex_nearest(a, Vec3.ZERO, b)
+    if n.inside { return (n.on, n.on) }
+    let out = n.away.normalized()
+    let (p, q) = (n.on.add(n.away).add_scaled(out, -Convex.rounding(a)), n.on.add_scaled(out, Convex.rounding(b)))
+    if n.away.length() <= Convex.rounding(a) + Convex.rounding(b) { (q, q) } else { (p, q) }
+}
+
+priv fn convex_push<A: Convex, B: Convex>(a: A, shift: Vec3, b: B, n: Nearest) -> Option<Push3> {
+    let rounding = Convex.rounding(a) + Convex.rounding(b)
+    if n.inside {
+        let deep = convex_shell(a, shift, b, n.simplex)
+        let depth = deep.depth + rounding
+        return if depth > 0.0 { .Some(Push3 { depth, at: deep.at.add_scaled(deep.normal, Convex.rounding(b)), ..deep }) } else { .None }
+    }
+    let away = n.away.length()
+    if away >= rounding { return .None }
+    let normal = n.away.normalized()
+    .Some(Push3 { normal, depth: rounding - away, at: n.on.add_scaled(normal, Convex.rounding(b)) })
+}
+
+pub fn Convex.push<A: Convex, B: Convex>(a: A, b: B) -> Option<Push3> { convex_push(a, Vec3.ZERO, b, convex_nearest(a, Vec3.ZERO, b)) }
+
+pub fn Convex.sweep<A: Convex, B: Convex>(a: A, by: Vec3, b: B) -> Option<Hit3> {
+    let rounding = Convex.rounding(a) + Convex.rounding(b)
+    let near = convex_nearest(a, Vec3.ZERO, b)
+    let slope = -0.0001f32 * by.length()
+    if convex_push(a, Vec3.ZERO, b, near) is .Some(p) {
+        return if p.normal.dot(by) < slope { .Some(Hit3 { t: 0.0, at: p.at, normal: p.normal }) } else { .None }
+    }
+    let t: f32 = 0.0
+    let normal = by.neg().normalized()
+    let slack = 0.0001f32 * math_max(1.0, rounding)
+    for _ in 0u32..64 {
+        if near.inside { return .Some(Hit3 { t, at: near.on, normal }) }
+        let away = near.away.length()
+        normal = near.away.scaled(1.0 / away)
+        let into = normal.dot(by)
+        let room = away - rounding
+        if into >= slope { return .None }
+        if room <= slack { return .Some(Hit3 { t, at: near.on.add_scaled(normal, Convex.rounding(b)), normal }) }
+        t += (room - slack * 0.5) / -into
+        if t > 1.0 { return .None }
+        near = convex_nearest(a, by.scaled(t), b)
+    }
+    .Some(Hit3 { t, at: near.on.add_scaled(normal, Convex.rounding(b)), normal })
+}

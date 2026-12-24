@@ -1,0 +1,71 @@
+namespace bitey.content.assets_tests
+
+priv struct Maze { cells: str = "" }
+impl bitey.content.Format for Maze {
+    fn decode(mut from: bitey.content.Reader) -> Maze fails { bitey.content.FormatError } { Maze { cells: from.text()? } }
+}
+@derive(bitey.content.Shelf, Default) priv struct Mazes { mazes: bitey.content.Assets<Maze> = bitey.content.Assets {} }
+
+priv fn pixel(red: u8) -> bitey.content.Image { bitey.content.Image.from_rgba(1, 1, [red, 0, 0, 255]) }
+
+test "a shape joins the group that asks for it" {
+    let w = bitey.content.World.default()
+    let level = w.begin_group()
+    let first = w.shape("cube 3")
+    w.end_group()
+    let h = w.shape("cube 3")
+    assert h == first
+    let _ = w.release_group(level)
+    assert w.meshes.get(h) is .Some(_)
+}
+test "a wrong shape says so" {
+    let w = bitey.content.World.default()
+    let h = w.load_mesh("shape:nonsense")
+    assert w.meshes.state(h) == bitey.content.State.Failed && w.meshes.has(h)
+    assert w.troubles.len() == 1
+}
+test "options are added to a label" {
+    let w = bitey.content.World.default()
+    let h = w.load_image("a.png#flat", linear: true)
+    assert w.images.path(h) == "a.png#flat,linear"
+}
+test "an unknown store in a label is refused" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let w = bitey.content.World.default()
+        let made = pixel(9)
+        assert w.embed("a.png", bitey.content.encode_png(1, 1, made.layer_bytes(0, 0)))
+        let h = w.load_image("a.png#store=nothing")
+        w.load_now()
+        assert w.images.state(h) == bitey.content.State.Failed
+    }
+}
+test "lines stay lines" {
+    let a = bitey.content.Mesh { shape: .Lines, thickness: 5.0 }
+    a.vertices = bitey.content.Mesh.quad(1.0, 1.0).vertices.clone()
+    a.indices = [0, 1]
+    let both = bitey.content.Mesh.merge([a.clone(), a])
+    assert both.shape == bitey.content.MeshShape.Lines && both.thickness == 5.0 && both.indices.len() == 4
+}
+test "an atlas takes a new picture under a known name" {
+    let a = bitey.content.Atlas.new(bitey.content.AtlasOptions { width: 16, height: 16, most: 16, padding: 0, trim: false, turn: false })
+    let done = try {
+        let first = a.add("x", pixel(10))?
+        assert a.add("x", pixel(10))? == first
+        let next = a.add("x", pixel(20))?
+        assert next != first && a.names.lookup("x") == Option.Some(next)
+        true
+    } catch { bitey.content.Atlas.Error.Full { .. } => false, bitey.content.Atlas.Error.Format { .. } => false }
+    assert done
+}
+test "a plain call leaves a game's own format for the call that knows it" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let w = bitey.content.World.default()
+        let own = Mazes {}
+        assert w.embed("a.maze", [35, 46])
+        let h = w.load_custom(mut own.mazes, "a.maze")
+        w.load_now()
+        assert own.mazes.state(h) == bitey.content.State.Loading
+        w.load_now_with(mut own)
+        assert own.mazes.ready(h)
+    }
+}

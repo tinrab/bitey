@@ -1,0 +1,297 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Border { Clear, Black, White }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Wrap { Repeat, Mirror, Clamp, Border { color: Border } }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Filter { Smooth, Crisp, CrispNear }
+@derive(Default, bitey.content.Packed) pub struct Image {
+    pub width: u32 = 1
+    pub height: u32 = 1
+    pub layers: u32 = 1
+    pub depth: u32 = 1
+    pub mips: u32 = 1
+    pub format: ImageFormat = .Rgba8Srgb
+    pub cube: bool = false
+    pub wrap: Wrap = .Repeat
+    pub wrap_y: Option<Wrap> = .None
+    pub filter: Filter = .Smooth
+    pub bytes: Vec<u8> = []
+}
+
+pub fn Image.new(width: u32, height: u32, format: ImageFormat) -> Image {
+    let w = std.num.clamp<u32>(width, 1, IMAGE_MAX_SIDE)
+    let h = std.num.clamp<u32>(height, 1, IMAGE_MAX_SIDE)
+    Image { width: w, height: h, format, bytes: std.Vec.zeroed_u8(format.layer_size(w, h)) }
+}
+
+pub fn Image.from_rgba(width: u32, height: u32, move rgba: Vec<u8>) -> Image {
+    let w = std.num.clamp<u32>(width, 1, IMAGE_MAX_SIDE)
+    let h = std.num.clamp<u32>(height, 1, IMAGE_MAX_SIDE)
+    rgba.resize_u8(ImageFormat.Rgba8Srgb.layer_size(w, h), 0)
+    Image { width: w, height: h, bytes: move rgba }
+}
+
+pub fn Image.solid(color: bitey.Color) -> Image {
+    let i = Image.new(1, 1, .Rgba8Srgb)
+    i.set_pixel(0, 0, color)
+    i
+}
+
+pub fn Image.paint(width: u32, height: u32, format: ImageFormat = .Rgba8Srgb, color: (u32, u32) -> bitey.Color) -> Image {
+    let i = Image.new(width, height, format)
+    for y in 0..i.height { for x in 0..i.width { i.set_pixel(x, y, color(x, y)) } }
+    i
+}
+
+pub fn Image.disc(size: u32, edge: f32 = 1.0) -> Image {
+    let half = size.to_f32() * 0.5
+    Image.paint(size, size) { x, y =>
+        let far = bitey.Vec2 { x: x.to_f32() + 0.5 - half, y: y.to_f32() + 0.5 - half }.length()
+        bitey.Color { a: bitey.saturate((half - far) / edge) }
+    }
+}
+
+pub fn Image.normals(i: Image, steep: f32, reach: u32 = 1) -> Image {
+    let clear = i.has_alpha()
+    let down = i.wrap_y ?? i.wrap
+    let out = Image.paint(i.width, i.height, .Rgba8) { x, y =>
+        let slope = bitey.Vec2 {}
+        for n in 1..=reach {
+            let by = n.to_f32()
+            let left = i.pixel(image_wrapped(x.to_f32() - by, i.width, i.wrap), y)
+            let right = i.pixel(image_wrapped(x.to_f32() + by, i.width, i.wrap), y)
+            let above = i.pixel(x, image_wrapped(y.to_f32() - by, i.height, down))
+            let below = i.pixel(x, image_wrapped(y.to_f32() + by, i.height, down))
+            slope.x += if clear { left.a - right.a } else { left.r - right.r }
+            slope.y += if clear { below.a - above.a } else { below.r - above.r }
+        }
+        let n = bitey.Vec3 { x: slope.x * steep, y: slope.y * steep, z: 1.0 }.normalized()
+        bitey.Color.linear(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5)
+    }
+    out.wrap = i.wrap
+    out.wrap_y = i.wrap_y
+    out
+}
+
+pub fn Image.flat_normal() -> Image {
+    Image { format: .Rgba8, bytes: [128, 128, 255, 255] }
+}
+
+pub fn Image.checker(size: u32) -> Image {
+    image_checkered(size, 0xffc8c8c8, 0xff808080)
+}
+
+pub fn Image.missing(size: u32) -> Image {
+    image_checkered(size, 0xffff00ff, 0xff101010)
+}
+
+priv fn image_checkered(size: u32, light: u32, dark: u32) -> Image {
+    let side = std.num.clamp<u32>(size, 2, IMAGE_MAX_SIDE)
+    let cell = std.num.max<u32>(side / 8, 1)
+    let bytes: Vec<u8> = Vec.with_capacity(side.to_u64() * side.to_u64() * 4)
+    for y in 0..side {
+        for x in 0..side {
+            let even = (x / cell + y / cell) % 2 == 0
+            bytes.push_u32_le(if even { light } else { dark })
+        }
+    }
+    Image { width: side, height: side, bytes: move bytes }
+}
+
+@derive(Copy, std.Eq, std.Show) pub struct ImageLevel { pub at: u64, pub size: u64, pub width: u32, pub height: u32 }
+
+pub fn Image.level(i: Image, mip: u32) -> ImageLevel {
+    let last = std.num.min<u32>(mip, std.num.max<u32>(i.mips, 1) - 1)
+    let at = image_total_bytes(i.format, i.width, i.height, i.layers, last, i.depth)
+    let width = image_mip_side(i.width, last)
+    let height = image_mip_side(i.height, last)
+    ImageLevel { at, size: i.format.layer_size(width, height), width, height }
+}
+
+priv fn image_like(i: Image, width: u32, height: u32, format: ImageFormat, mips: u32) -> Image {
+    Image {
+        width, height, layers: i.layers, depth: i.depth, mips, format, cube: i.cube, wrap: i.wrap, wrap_y: i.wrap_y, filter: i.filter
+        bytes: std.Vec.zeroed_u8(image_total_bytes(format, width, height, i.layers, mips, i.depth))
+    }
+}
+
+priv fn image_check(i: Image) fails { Image.Error } {
+    if !i.is_valid() { fail image_malformed("", "the image doesn't hold as many bytes as its size needs") }
+}
+
+pub fn Image.layer_bytes(i: Image, mip: u32, layer: u32) -> [u8] {
+    let ImageLevel { at, size, .. } = i.level(mip)
+    let from = at + size * layer.to_u64()
+    if mip >= i.mips || layer.to_u64() >= image_slices(i.layers, i.depth, mip) || from + size > i.bytes.len() {
+        return i.bytes.view_of()[0..0]
+    }
+    i.bytes.view_of()[from..from + size]
+}
+
+pub fn Image.is_valid(i: Image) -> bool {
+    if i.width == 0 || i.height == 0 || i.layers == 0 || i.depth == 0 || i.mips == 0 { return false }
+    if i.width > IMAGE_MAX_SIDE || i.height > IMAGE_MAX_SIDE || i.layers > IMAGE_MAX_LAYERS || i.depth > IMAGE_MAX_DEPTH { return false }
+    if i.depth > 1 && i.layers > 1 { return false }
+    if i.mips > image_mip_count(i.width, i.height, i.depth) { return false }
+    if i.cube && (i.width != i.height || i.layers % 6 != 0) { return false }
+    i.bytes.len() == image_total_bytes(i.format, i.width, i.height, i.layers, i.mips, i.depth)
+}
+
+pub fn Image.set_linear(mut i: Image) {
+    i.format = i.format.to_linear()
+}
+
+pub fn Image.set_srgb(mut i: Image) {
+    i.format = i.format.to_srgb()
+}
+
+pub fn Image.pixel(i: Image, x: u32, y: u32) -> bitey.Color { i.voxel(x, y, 0) }
+
+pub fn Image.set_pixel(mut i: Image, x: u32, y: u32, color: bitey.Color) { i.set_voxel(x, y, 0, color) }
+
+pub fn Image.fill(mut i: Image, color: bitey.Color) {
+    if i.format.is_compressed() || i.bytes.is_empty() { return }
+    i.set_pixel(0, 0, color)
+    let size = i.format.block_bytes()
+    let one = i.bytes.slice(0, size)
+    let count = i.bytes.len() / size
+    for n in 1..count {
+        i.bytes.copy_from_slice(n * size, one.view_of(), 0, size)
+    }
+}
+
+pub fn Image.flip_rows(mut i: Image) {
+    if i.format.is_compressed() || !i.is_valid() { return }
+    for mip in 0..i.mips {
+        let ImageLevel { at: offset, size, width, height } = i.level(mip)
+        let row = i.format.row_bytes(width)
+        for layer in 0..image_slices(i.layers, i.depth, mip) {
+            let base = offset + size * layer
+            for y in 0..(height / 2).to_u64() {
+                let a = base + y * row
+                let b = base + (height.to_u64() - 1 - y) * row
+                let upper = i.bytes.slice(a, a + row)
+                i.bytes.copy_within(a, b, row)
+                i.bytes.copy_from_slice(b, upper.view_of(), 0, row)
+            }
+        }
+    }
+}
+
+pub fn Image.converted(i: Image, format: ImageFormat) -> Image fails { Image.Error } {
+    if i.format == format { return i.clone() }
+    if format.is_compressed() { fail image_unsupported("", "use compressed to turn an image into blocks") }
+    image_check(i)?
+    if i.format.is_compressed() { return i.unpacked()?.converted(format)? }
+    image_check_size("", format, i.width, i.height, i.layers, i.mips, i.depth)?
+    let out = image_like(i, i.width, i.height, format, i.mips)
+    let decode = image_decode_table(i.format)
+    let encode = image_encode_table(format)
+    let from = i.format.block_bytes()
+    let to = format.block_bytes()
+    let count = i.bytes.len() / from
+    let row: Vec<f32> = Vec.filled(4096, 0.0)
+    let at: u64 = 0
+    while at < count {
+        let n = std.num.min<u64>(1024, count - at)
+        image_load_row(i.bytes.view_of()[at * from..(at + n) * from], i.format, decode.view_of(), n, mut row.view_of_mut())
+        image_store_row(row.view_of(), format, encode.view_of(), n, mut out.bytes.slice_mut(at * to, (at + n) * to))
+        at += n
+    }
+    out
+}
+
+pub fn Image.from_slices(images: [Image]) -> Image fails { Image.Error } {
+    let stack = Image.from_layers(images)?
+    if stack.layers > IMAGE_MAX_DEPTH {
+        fail image_unsupported("", "an image can be at most $IMAGE_MAX_DEPTH pixels deep, not ${stack.layers}")
+    }
+    if stack.mips != 1 { fail image_unsupported("", "the slices of an image with depth must have no mips") }
+    stack.depth = stack.layers
+    stack.layers = 1
+    stack
+}
+
+pub fn Image.volume(width: u32, height: u32, depth: u32, format: ImageFormat) -> Image {
+    let i = Image.new(width, height, format)
+    i.depth = std.num.clamp<u32>(depth, 1, IMAGE_MAX_DEPTH)
+    i.bytes = std.Vec.zeroed_u8(image_total_bytes(format, i.width, i.height, 1, 1, i.depth))
+    i
+}
+
+pub fn Image.volume_from_strip(move i: Image, depth: u32) -> Image fails { Image.Error } {
+    if depth == 0 || i.depth != 1 || i.layers != 1 || i.mips != 1 || i.cube || i.format.is_compressed() || !i.is_valid() {
+        fail image_unsupported("", "a volume strip is one plain image without mips")
+    }
+    if i.height % depth == 0 && i.height / depth > 0 && i.height >= i.width {
+        i.height = i.height / depth
+        i.depth = depth
+        return i
+    }
+    if i.width % depth != 0 { fail image_unsupported("", "a strip of ${i.width} by ${i.height} can't be cut into $depth slices") }
+    let side = i.width / depth
+    let out = Image.volume(side, i.height, depth, i.format)
+    let row = i.format.row_bytes(side)
+    for z in 0..depth.to_u64() {
+        for y in 0..i.height.to_u64() {
+            let from = (y * depth.to_u64() + z) * row
+            out.bytes.copy_from_slice((z * i.height.to_u64() + y) * row, i.bytes.view_of(), from, row)
+        }
+    }
+    out
+}
+
+pub fn Image.voxel(i: Image, x: u32, y: u32, z: u32) -> bitey.Color {
+    let clear = bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    if i.format.is_compressed() || x >= i.width || y >= i.height || z.to_u64() >= image_slices(i.layers, i.depth, 0) { return clear }
+    let size = i.format.block_bytes()
+    let at = ((z.to_u64() * i.height.to_u64() + y.to_u64()) * i.width.to_u64() + x.to_u64()) * size
+    if at + size > i.bytes.len() { return clear }
+    if i.format == .Rgba8Srgb {
+        return bitey.Color {
+            r: bitey.srgb_to_linear(i.bytes[at].to_f32() / 255.0)
+            g: bitey.srgb_to_linear(i.bytes[at + 1].to_f32() / 255.0)
+            b: bitey.srgb_to_linear(i.bytes[at + 2].to_f32() / 255.0)
+            a: i.bytes[at + 3].to_f32() / 255.0
+        }
+    }
+    let row: Vec<f32> = Vec.filled(4, 0.0)
+    image_load_row(i.bytes.view_of()[at..at + size], i.format, [], 1, mut row.view_of_mut())
+    bitey.Color { r: row[0], g: row[1], b: row[2], a: row[3] }
+}
+
+pub fn Image.set_voxel(mut i: Image, x: u32, y: u32, z: u32, color: bitey.Color) {
+    if i.format.is_compressed() || x >= i.width || y >= i.height || z.to_u64() >= image_slices(i.layers, i.depth, 0) { return }
+    let format = i.format
+    let size = format.block_bytes()
+    let at = ((z.to_u64() * i.height.to_u64() + y.to_u64()) * i.width.to_u64() + x.to_u64()) * size
+    if at + size > i.bytes.len() { return }
+    let row: Vec<f32> = [color.r, color.g, color.b, color.a]
+    image_store_row(row.view_of(), format, [], 1, mut i.bytes.slice_mut(at, at + size))
+}
+
+pub fn Image.from_layers(images: [Image]) -> Image fails { Image.Error } {
+    if images.len() == 0 { fail image_malformed("", "a layered image needs at least one image") }
+    let width = images[0].width
+    let height = images[0].height
+    let format = images[0].format
+    let mips = images[0].mips
+    let layers: u64 = 0
+    for i in images {
+        if i.width != width || i.height != height || i.format != format || i.mips != mips || i.depth != 1 {
+            fail image_unsupported("", "the images of a layered image must share one size, format and mip count")
+        }
+        image_check(i)?
+        layers += i.layers.to_u64()
+    }
+    if layers > IMAGE_MAX_LAYERS.to_u64() { fail image_unsupported("", "an image can have at most $IMAGE_MAX_LAYERS layers, not $layers") }
+    image_check_size("", format, width, height, layers.to_u32(), mips)?
+    let bytes: Vec<u8> = Vec.with_capacity(image_total_bytes(format, width, height, layers.to_u32(), mips))
+    for mip in 0..mips {
+        for i in images {
+            for layer in 0..i.layers {
+                bytes.push_bytes(i.layer_bytes(mip, layer))
+            }
+        }
+    }
+    Image { width, height, layers: layers.to_u32(), mips, format, bytes: move bytes }
+}

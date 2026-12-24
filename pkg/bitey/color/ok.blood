@@ -1,0 +1,156 @@
+namespace bitey
+
+priv const TOE_A: f32 = 0.206
+priv const TOE_B: f32 = 0.03
+priv const TOE_C: f32 = 1.1708738
+
+priv fn ok_toe(x: f32) -> f32 {
+    let k = TOE_C * x - TOE_A
+    0.5 * (k + std.f32.sqrt(k * k + 4.0 * TOE_B * TOE_C * x))
+}
+
+priv fn ok_untoe(x: f32) -> f32 { (x * x + TOE_A * x) / (TOE_C * (x + TOE_B)) }
+
+@derive(Copy) priv struct OkCusp { s: f32, t: f32 }
+
+priv fn ok_least(l: f32, c: f32, way: Vec2) -> f32 {
+    let v = Color.oklab(l, c * way.x, c * way.y)
+    math_min(v.r, math_min(v.g, v.b))
+}
+
+priv fn ok_most(l: f32, c: f32, way: Vec2) -> f32 {
+    let v = Color.oklab(l, c * way.x, c * way.y)
+    math_max(v.r, math_max(v.g, v.b))
+}
+
+priv fn ok_cusp(way: Vec2) -> OkCusp {
+    let (lo, hi): (f32, f32) = (0.0, 0.6)
+    for _ in 0u32..24 {
+        let s = (lo + hi) * 0.5
+        if ok_least(1.0, s, way) >= 0.0 { lo = s } else { hi = s }
+    }
+    let l = std.f32.cbrt(1.0 / ok_most(1.0, lo, way))
+    OkCusp { s: lo, t: l * lo / (1.0 - l) }
+}
+
+priv fn ok_chroma_most(l: f32, way: Vec2) -> f32 {
+    let (lo, hi): (f32, f32) = (0.0, 0.5)
+    for _ in 0u32..24 {
+        let c = (lo + hi) * 0.5
+        if ok_least(l, c, way) >= 0.0 && ok_most(l, c, way) <= 1.0 { lo = c } else { hi = c }
+    }
+    lo
+}
+
+priv fn ok_way(h: f32) -> Vec2 {
+    let (s, c) = std.f32.sin_cos(radians(h))
+    Vec2 { x: c, y: s }
+}
+
+priv fn ok_bright(l: f32, c: f32, way: Vec2) -> f32 { std.f32.cbrt(1.0 / math_max(ok_most(l, c, way), 0.000001f32)) }
+
+pub fn Color.okhsv(h: f32, s: f32, v: f32) -> Color {
+    if v <= 0.0 { return Color.BLACK }
+    let way = ok_way(h)
+    let cusp = ok_cusp(way)
+    let k = 1.0 - 0.5 / cusp.s
+    let base = 0.5 + cusp.t - cusp.t * k * s
+    let (lv, cv) = (1.0 - s * 0.5 / base, s * cusp.t * 0.5 / base)
+    let (l, c) = (v * lv, v * cv)
+    let toed = ok_untoe(lv)
+    let next = ok_untoe(l)
+    let scale = ok_bright(toed, cv * toed / lv, way)
+    let chroma = c * next / l * scale
+    Color.oklab(next * scale, chroma * way.x, chroma * way.y).lit_only()
+}
+
+pub fn Color.to_okhsv(color: Color) -> Vec3 {
+    let v = color.to_oklch()
+    if v.x <= 0.0 { return Vec3.ZERO }
+    if v.y < 0.00002f32 { return Vec3 { x: 0.0, y: 0.0, z: ok_toe(v.x) } }
+    let way = ok_way(v.z)
+    let cusp = ok_cusp(way)
+    let k = 1.0 - 0.5 / cusp.s
+    let t = cusp.t / (v.y + v.x * cusp.t)
+    let (lv, cv) = (t * v.x, t * v.y)
+    let toed = ok_untoe(lv)
+    let scale = ok_bright(toed, cv * toed / lv, way)
+    let value = ok_toe(v.x / scale) / lv
+    Vec3 { x: v.z, y: (0.5 + cusp.t) * cv / (cusp.t * 0.5 + cusp.t * k * cv), z: value }
+}
+
+pub fn Color.okhwb(h: f32, white: f32, black: f32) -> Color {
+    let sum = white + black
+    if sum >= 1.0 { return Color.okhsv(h, 0.0, white / sum) }
+    Color.okhsv(h, 1.0 - white / (1.0 - black), 1.0 - black)
+}
+
+pub fn Color.to_okhwb(c: Color) -> Vec3 {
+    let v = c.to_okhsv()
+    Vec3 { x: v.x, y: (1.0 - v.y) * v.z, z: 1.0 - v.z }
+}
+
+priv fn ok_middle(way: Vec2) -> OkCusp {
+    let (a, b) = (way.x, way.y)
+    OkCusp {
+        s: 0.11516993 + 1.0 / (
+            7.44778970 + 4.15901240 * b + a * (
+                -2.19557347 + 1.75198401 * b + a * (-2.13704948 - 10.02301043 * b + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a))
+            )
+        )
+        t: 0.11239642 + 1.0 / (
+            1.61320320 - 0.68124379 * b + a * (
+                0.40370612 + 0.90148123 * b + a * (-0.27087943 + 0.61223990 * b + a * (0.00299215 - 0.45399568 * b - 0.14661872 * a))
+            )
+        )
+    }
+}
+
+priv fn ok_chromas(l: f32, way: Vec2) -> Vec3 {
+    let most = ok_chroma_most(l, way)
+    let cusp = ok_cusp(way)
+    let k = most / math_min(l * cusp.s, (1.0 - l) * cusp.t)
+    let middle = ok_middle(way)
+    let (a, b) = (l * middle.s, (1.0 - l) * middle.t)
+    let (a4, b4) = (a * a * a * a, b * b * b * b)
+    let (p, q) = (l * 0.4, (1.0 - l) * 0.8)
+    Vec3 {
+        x: std.f32.sqrt(1.0 / (1.0 / (p * p) + 1.0 / (q * q)))
+        y: 0.9 * k * std.f32.sqrt(std.f32.sqrt(1.0 / (1.0 / a4 + 1.0 / b4)))
+        z: most
+    }
+}
+
+pub fn Color.okhsl(h: f32, s: f32, l: f32) -> Color {
+    if l >= 1.0 { return Color.WHITE }
+    if l <= 0.0 { return Color.BLACK }
+    let way = ok_way(h)
+    let light = ok_untoe(l)
+    let c = ok_chromas(light, way)
+    let chroma = if s < 0.8 {
+        let t = 1.25 * s
+        let k = 0.8 * c.x
+        t * k / (1.0 - (1.0 - k / c.y) * t)
+    } else {
+        let t = (s - 0.8) * 5.0
+        let k = 0.3125 * c.y * c.y / c.x
+        c.y + t * k / (1.0 - (1.0 - k / (c.z - c.y)) * t)
+    }
+    Color.oklab(light, chroma * way.x, chroma * way.y).lit_only()
+}
+
+pub fn Color.to_okhsl(color: Color) -> Vec3 {
+    let v = color.to_oklch()
+    if v.x >= 0.99999 { return Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+    if v.x <= 0.0 { return Vec3.ZERO }
+    if v.y < 0.00002f32 { return Vec3 { x: 0.0, y: 0.0, z: ok_toe(v.x) } }
+    let c = ok_chromas(v.x, ok_way(v.z))
+    let s = if v.y < c.y {
+        let k = 0.8 * c.x
+        0.8 * v.y / (k + (1.0 - k / c.y) * v.y)
+    } else {
+        let k = 0.3125 * c.y * c.y / c.x
+        0.8 + 0.2 * (v.y - c.y) / (k + (1.0 - k / (c.z - c.y)) * (v.y - c.y))
+    }
+    Vec3 { x: v.z, y: s, z: ok_toe(v.x) }
+}

@@ -1,0 +1,57 @@
+namespace overlays.schedule_data
+
+@derive(bitey.World, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub speeds: bitey.Column<f32>
+    pub hits: bitey.Events<bitey.Entity>
+    pub score: Score
+}
+@derive(Copy, Default) pub struct Score { pub points: u64 = 0 }
+
+@derive(bitey.System) pub fn fall(mut transforms: bitey.Column<bitey.Transform>, speeds: bitey.Column<f32>, time: bitey.Time) {
+    for i in speeds.rows().with(transforms) {
+        let .Some(speed) = speeds.get(i) else { continue }
+        transforms.edit(i) { mut t => t.translation.y -= speed * time.delta }
+    }
+}
+@derive(bitey.System) pub fn land(
+    transforms: bitey.Column<bitey.Transform>,
+    entities: bitey.Entities,
+    mut hits: bitey.Events<bitey.Entity>,
+) {
+    for i in transforms.rows() { if transforms.get(i) is .Some(t) && t.translation.y < 0.0 { hits.send(entities.at(i)) } }
+}
+@derive(bitey.System) pub fn count(hits: bitey.Events<bitey.Entity>, mut score: Score) { score.points += hits.now.len() }
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: fall) fn fall(p: fall.Inputs)
+    @bitey.add(call: land) fn land(p: land.Inputs)
+    @bitey.add(call: count) fn count(p: count.Inputs)
+    @bitey.include(run: bitey.transform.Systems.run, plan: bitey.transform.Systems.plan, lent: bitey.transform.Systems.lent)
+    fn transforms(mut engine: bitey.engine.World)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+@derive(std.Json) pub struct Step { pub name: str, pub after: Vec<str>, pub reads: u64, pub writes: u64, pub waits_for: Vec<str> }
+
+pub fn steps(entries: Vec<bitey.Entry>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for k in 0..entries.len() {
+        let step = Step { name: entries[k].name.clone(), after: entries[k].after.clone(), reads: 0, writes: 0, waits_for: [] }
+        for a in entries[k].access { if a.write { step.writes += 1 } else { step.reads += 1 } }
+        for before in 0..k { if touches(entries[before], entries[k]) { step.waits_for.push(entries[before].name.clone()) } }
+        out.push(move step)
+    }
+    out
+}
+
+priv fn touches(a: bitey.Entry, b: bitey.Entry) -> bool {
+    for x in a.access { for y in b.access { if (x.write || y.write) && x.lo < y.hi && y.lo < x.hi { return true } } }
+    false
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let text = std.json.encode(steps(Tick.entries()))
+    show.print(std.json.format_pretty(text) catch { std.json.Bad { .. } => text.clone() })
+}

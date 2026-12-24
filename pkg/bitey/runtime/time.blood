@@ -1,0 +1,242 @@
+namespace bitey
+
+@derive(Copy, Default, std.Json, bitey.Saved) pub struct Time {
+    pub delta: f32 = 0.0
+    pub elapsed: f64 = 0.0
+    pub tick: u64 = 0
+    pub frame: u64 = 0
+    pub overstep: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub paused: bool = false
+    @bitey.Saved(skip: true) pub real_delta: f32 = 0.0
+    @bitey.Saved(skip: true) pub real_elapsed: f64 = 0.0
+}
+@derive(Copy, Default, std.Show) pub struct Clock { pub elapsed: f64 = 0.0, pub delta: f32 = 0.0 }
+@derive(Default, bitey.Saved) pub struct Ticker {
+    pub time: Time = Time {}
+    @bitey.Saved(skip: true) pub input: Input = Input {}
+    pub inside: bool = false
+    @bitey.Saved(skip: true) pub lent: bool = false
+    pub owed: u64 = 0
+    pub step: u64 = 16_666_667
+    pub most: u64 = 5
+    pub longest: u64 = 250_000_000
+    pub extra: u64 = 0
+    @bitey.Saved(skip: true) pub hears: bool = false
+    @bitey.Saved(skip: true) pub kept: bool = false
+    @bitey.Saved(skip: true) pub last: Option<u64> = .None
+    @bitey.Saved(skip: true) pub clock: u64 = 0
+    @bitey.Saved(skip: true) pub coming: Vec<Event> = []
+    pub strict: bool = false
+}
+
+pub fn Ticker.set_rate(mut t: Ticker, hz: u64) { if hz > 0 { t.set_step(1_000_000_000 / hz) } }
+pub fn Ticker.set_step(mut t: Ticker, nanoseconds: u64) {
+    if nanoseconds == 0 { return }
+    let part = t.owed.to_f64() / t.step.to_f64()
+    let span = t.step.to_f64() * t.most.to_f64()
+    t.step = nanoseconds
+    t.most = std.num.max(t.most, std.num.min(std.f64.ceil(span / nanoseconds.to_f64() - 0.001), TICKS_AT_MOST).to_u64())
+    t.owed = std.num.min((part * nanoseconds.to_f64()).to_u64(), t.room(1.0))
+}
+priv const TICKS_AT_MOST: f64 = 1.0e6
+priv const LONGEST_FRAME: f64 = 1.0e18
+pub fn Ticker.room(t: Ticker, scale: f32) -> u64 {
+    std.num.min(t.step.to_f64() * t.most.to_f64() * std.num.max(scale, 1.0).to_f64(), LONGEST_FRAME).to_u64()
+}
+pub fn Ticker.rate(t: Ticker) -> f64 { 1.0e9 / t.step.to_f64() }
+pub fn Ticker.seconds(t: Ticker) -> f32 { (t.step.to_f64() / 1.0e9).to_f32() }
+pub fn Ticker.advance(mut t: Ticker, ticks: u64) { t.extra += ticks }
+pub fn Ticker.hear(mut t: Ticker) { t.hears = true }
+
+priv fn time_scaled(passed: u64, time: Time) -> u64 {
+    if time.paused || !(time.scale > 0.0) { return 0 }
+    if time.scale == 1.0 { return passed }
+    std.num.min((passed.to_f64() * time.scale.to_f64()).to_u64(), 1u64 << 60)
+}
+
+priv fn leave_tick(mut e: bitey.engine.World) {
+    if e.ticker.lent {
+        e.input.settle()
+        tune_pads(e.input, mut e.ticker.input)
+        std.mem.swap(mut e.input, mut e.ticker.input)
+        e.ticker.lent = false
+    }
+    if !e.ticker.inside { return }
+    std.mem.swap(mut e.time, mut e.ticker.time)
+    e.time.scale = e.ticker.time.scale
+    e.time.paused = e.ticker.time.paused
+    e.time.tick = e.ticker.time.tick
+    e.ticker.inside = false
+}
+
+priv fn enter_frame(mut e: bitey.engine.World, real: u64, passed: u64) {
+    leave_tick(mut e)
+    e.windows.sweep()
+    let room = e.ticker.room(e.time.scale)
+    let scaled = std.num.min(time_scaled(passed, e.time), room)
+    e.time.real_delta = (real.to_f64() / 1.0e9).to_f32()
+    e.time.real_elapsed += real.to_f64() / 1.0e9
+    e.time.delta = (scaled.to_f64() / 1.0e9).to_f32()
+    e.time.elapsed += scaled.to_f64() / 1.0e9
+    e.time.frame += 1
+    e.logs.now = e.time.real_elapsed
+    e.ticker.owed = std.num.min(scaled + e.ticker.owed, room + e.ticker.step)
+}
+
+pub fn advance_frame(mut e: bitey.engine.World) -> Vec<Event> needs { bitey.Platform, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let real = match e.ticker.last { .Some(t) => if now > t { now - t } else { 0 }, .None => 0 }
+    e.ticker.last = .Some(now)
+    e.ticker.clock = now
+    enter_frame(mut e, real, std.num.min(real, e.ticker.longest))
+    if !e.typed.keys.fresh { e.typed.keys.read() }
+    Platform.apply(e.window)
+    Platform.apply_windows(e.windows)
+    Platform.poll()
+}
+
+pub fn receive_events(mut e: bitey.engine.World, events: Vec<Event>) {
+    e.input.settle()
+    e.input.clock = e.ticker.clock
+    e.typed.settle()
+    e.windows.settle()
+    e.window.now.low_memory = false
+    let still = (e.time.paused || !(e.time.scale > 0.0)) && e.ticker.extra == 0
+    let keep = still && e.ticker.hears
+    e.ticker.hears = false
+    if !still && e.ticker.extra == 0 && e.ticker.kept {
+        e.ticker.input.settle()
+        e.ticker.kept = false
+    }
+    if keep { e.ticker.kept = true }
+    if still { hand_events(mut e.ticker, std.u64.MAX) }
+    let looked = false
+    for ev in events {
+        if ev is .Within { window, events: inner } {
+            for one in inner {
+                e.windows.fold(window, one)
+                looked = looked || one is .Focused { .. }
+            }
+            continue
+        }
+        looked = looked || ev is .Focused { .. }
+        e.input.fold(ev)
+        if ev.is_input() {
+            if keep {
+                e.ticker.input.fold(ev)
+            } else if still {
+                e.ticker.input.follow(ev)
+            } else {
+                e.ticker.coming.push(ev.clone())
+            }
+        }
+        e.typed.fold(ev)
+        e.window.fold(ev)
+    }
+    if looked && !e.window.now.focused && !e.windows.any_focused() {
+        e.input.release_pads()
+        hand_events(mut e.ticker, std.u64.MAX)
+        e.ticker.input.release_pads()
+    }
+}
+
+priv fn hand_events(mut t: Ticker, until: u64) {
+    let n: u64 = 0
+    while n < t.coming.len() {
+        let at = t.coming[n].time()
+        if at > until { break }
+        n += 1
+    }
+    if until < std.u64.MAX { t.input.clock = until } else { t.input.clock = t.clock }
+    for i in 0..n { t.input.fold(t.coming[i]) }
+    if n == t.coming.len() { t.coming.clear() } else { t.coming.drop_front(n) }
+}
+priv fn tick_end(t: Ticker, scale: f32) -> u64 {
+    if t.owed < t.step && !t.strict { return std.u64.MAX }
+    if t.extra > 0 { return std.u64.MAX }
+    let behind = if scale == 1.0 || !(scale > 0.0) { t.owed } else { std.num.min(t.owed.to_f64() / scale.to_f64(), 1.0e18).to_u64() }
+    if t.clock > behind { t.clock - behind } else { std.u64.MAX }
+}
+
+pub fn begin_frame(mut e: bitey.engine.World) needs { bitey.Platform, std.sys.Clock } {
+    let events = advance_frame(mut e)
+    receive_events(mut e, events)
+}
+
+pub fn step_frame(mut e: bitey.engine.World, seconds: f64, events: Vec<Event>) {
+    let passed = (seconds * 1.0e9 + 0.5).to_u64()
+    e.ticker.clock += passed
+    enter_frame(mut e, passed, passed)
+    receive_events(mut e, events)
+}
+
+priv fn tell_strays(mut e: bitey.engine.World) {
+    let strays = std.mem.take(mut e.entities.strays)
+    for s in strays { e.logs.warn("ecs", "row ${s.row} of `${s.column}` was written without a living entity, and is gone") }
+}
+
+pub fn begin_tick(mut e: bitey.engine.World) -> bool {
+    leave_tick(mut e)
+    if e.entities.strays.len() > 0 { tell_strays(mut e) }
+    if e.ticker.step == 0 { e.ticker.step = Ticker {}.step }
+    let until = std.u64.MAX
+    if e.ticker.extra > 0 {
+        e.ticker.extra -= 1
+    } else {
+        if e.time.paused || e.ticker.owed < e.ticker.step {
+            e.time.overstep = std.num.min(e.ticker.owed.to_f32() / e.ticker.step.to_f32(), 1.0)
+            return false
+        }
+        e.ticker.owed -= e.ticker.step
+        until = tick_end(e.ticker, e.time.scale)
+    }
+    hand_events(mut e.ticker, until)
+    tune_pads(e.input, mut e.ticker.input)
+    let frame = e.time
+    std.mem.swap(mut e.time, mut e.ticker.time)
+    std.mem.swap(mut e.input, mut e.ticker.input)
+    e.ticker.inside = true
+    e.ticker.lent = true
+    e.ticker.kept = false
+    let length = e.ticker.step.to_f64() / 1.0e9
+    e.time.scale = frame.scale
+    e.time.paused = frame.paused
+    e.time.frame = frame.frame
+    e.time.real_delta = frame.real_delta
+    e.time.real_elapsed = frame.real_elapsed
+    e.time.overstep = 0.0
+    e.time.delta = length.to_f32()
+    e.time.elapsed += length
+    e.time.tick += 1
+    true
+}
+
+pub const SHADER_PERIOD: f64 = 3600.0
+pub fn Time.wrapped(t: Time, period: f64) -> f32 {
+    if period > 0.0 { std.f64.rem_euclid(t.elapsed, period).to_f32() } else { t.elapsed.to_f32() }
+}
+pub fn Time.for_shaders(t: Time) -> f32 { t.wrapped(SHADER_PERIOD) }
+
+pub fn Time.pause(mut t: Time) { t.paused = true }
+pub fn Time.resume(mut t: Time) { t.paused = false }
+pub fn Time.toggle(mut t: Time) { t.paused = !t.paused }
+pub fn Time.set_scale(mut t: Time, scale: f32) { t.scale = if scale > 0.0 { scale } else { 0.0 } }
+pub fn Time.every(t: Time, ticks: u64) -> bool { ticks > 0 && t.tick % ticks == 0 }
+priv fn time_mark(now: f64, before: f64, delay: f64, seconds: f64) -> bool {
+    if now < delay { return false }
+    if before < delay { return true }
+    seconds > 0.0 && ((now - delay) / seconds + 1.0e-7).floor() > ((before - delay) / seconds + 1.0e-7).floor()
+}
+pub fn Time.each(t: Time, seconds: f64) -> bool { t.each_after(seconds, seconds) }
+pub fn Time.each_after(t: Time, delay: f64, seconds: f64) -> bool {
+    Clock { elapsed: t.elapsed, delta: t.delta }.each_after(delay, seconds)
+}
+pub fn Time.once_at(t: Time, seconds: f64) -> bool { t.each_after(seconds, 0.0) }
+
+pub fn Time.real(t: Time) -> Clock { Clock { elapsed: t.real_elapsed, delta: t.real_delta } }
+pub fn Clock.each(c: Clock, seconds: f64) -> bool { c.each_after(seconds, seconds) }
+pub fn Clock.each_after(c: Clock, delay: f64, seconds: f64) -> bool {
+    c.delta > 0.0 && time_mark(c.elapsed + 1.0e-7, c.elapsed - c.delta.to_f64() + 1.0e-7, delay, seconds)
+}
+pub fn Clock.once_at(c: Clock, seconds: f64) -> bool { c.each_after(seconds, 0.0) }

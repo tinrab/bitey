@@ -1,0 +1,55 @@
+namespace bitey.host
+
+priv const GRIP_BYTES: u64 = 20
+
+priv fn grip_side(v: f32, units: f32) -> u32 { caret_side(v, units).cast_unsigned() }
+
+priv fn grip_code(grip: bitey.Grip) -> sdl.HitTestResult {
+    match grip {
+        .Move => sdl.HitTestResult.HITTEST_DRAGGABLE
+        .Left => sdl.HitTestResult.HITTEST_RESIZE_LEFT
+        .Right => sdl.HitTestResult.HITTEST_RESIZE_RIGHT
+        .Top => sdl.HitTestResult.HITTEST_RESIZE_TOP
+        .Bottom => sdl.HitTestResult.HITTEST_RESIZE_BOTTOM
+        .TopLeft => sdl.HitTestResult.HITTEST_RESIZE_TOPLEFT
+        .TopRight => sdl.HitTestResult.HITTEST_RESIZE_TOPRIGHT
+        .BottomLeft => sdl.HitTestResult.HITTEST_RESIZE_BOTTOMLEFT
+        .BottomRight => sdl.HitTestResult.HITTEST_RESIZE_BOTTOMRIGHT
+        .Nothing => sdl.HitTestResult.HITTEST_NORMAL
+    }
+}
+
+priv fn grip_bytes(grips: [bitey.GripArea], units: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 + grips.len() * GRIP_BYTES)
+    out.push_u32_le(grips.len().to_u32())
+    for g in grips {
+        out.push_u32_le(grip_side(g.area.min.x, units))
+        out.push_u32_le(grip_side(g.area.min.y, units))
+        out.push_u32_le(grip_side(g.area.max.x, units))
+        out.push_u32_le(grip_side(g.area.max.y, units))
+        out.push_u32_le(grip_code(g.grip).bits)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn grip_at(bytes: [u8], x: i32, y: i32) -> sdl.HitTestResult {
+    let count = std.bytes.load_u32_le(bytes, 0).to_u64()
+    for i in 0..count {
+        let at = 4 + i * GRIP_BYTES
+        let left = std.bytes.load_i32_le(bytes, at)
+        let top = std.bytes.load_i32_le(bytes, at + 4)
+        let right = std.bytes.load_i32_le(bytes, at + 8)
+        let bottom = std.bytes.load_i32_le(bytes, at + 12)
+        if x >= left && x < right && y >= top && y < bottom { return sdl.HitTestResult { bits: std.bytes.load_u32_le(bytes, at + 16) } }
+    }
+    sdl.HitTestResult.HITTEST_NORMAL
+}
+
+@c_fn("bitey_sdl_on_hit")
+fn on_hit(window: Option<sdl.Window>, point: Option<sdl.Point.At>, data: u64) -> sdl.HitTestResult needs { bitey.host.c.C } {
+    let .Some(at) = point else { return sdl.HitTestResult.HITTEST_NORMAL }
+    if data == 0 { return sdl.HitTestResult.HITTEST_NORMAL }
+    let spot = bitey.host.c.read(at.address(), 8)
+    let count = std.bytes.load_u32_le(bitey.host.c.read(data, 4), 0).to_u64()
+    grip_at(bitey.host.c.read(data, 4 + count * GRIP_BYTES), std.bytes.load_i32_le(spot, 0), std.bytes.load_i32_le(spot, 4))
+}

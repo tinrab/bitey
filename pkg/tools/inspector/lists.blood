@@ -1,0 +1,332 @@
+namespace bitey.tools
+
+priv const TABS: [(str, InspectorTab); 7] = [
+    ("Entities", .Entities),
+    ("World", .World),
+    ("Assets", .Assets),
+    ("Systems", .Systems),
+    ("Acts", .Acts),
+    ("Pointer", .Pointer),
+    ("Numbers", .Numbers),
+]
+
+fn tree_id(e: bitey.Entity) -> u64 { (e.generation.to_u64() << 32) + e.index.to_u64() + 1 }
+
+pub fn Inspector.lists(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    ui.grid(1, .even(3), w: .Fill(1.0), gap: 2.0) { ui =>
+        for i in 0..TABS.len() {
+            if seg(mut ui, i, TABS[i].0, n.tab == TABS[i].1, .Fill(1.0)) {
+                n.tab = TABS[i].1
+                n.asset = .None
+            }
+        }
+    }
+    ui.divider()
+    match n.tab {
+        .Entities => n.entities(mut ui)
+        .World => n.resources(mut ui)
+        .Assets => n.assets(mut ui)
+        .Systems => n.system_list(mut ui)
+        .Acts => n.watcher_list(mut ui)
+        .Pointer => n.pointer(mut ui)
+        .Numbers => n.number_list(mut ui)
+    }
+}
+
+priv fn Inspector.entities(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    ui.text_field(2, mut n.filter, hint: "a name, a part, !without, #12")
+    if ui.changed() { n.next = 0 }
+    let tree = leaf_of(n.shelf.leaves, "bitey.ChildOf")
+    n.view.movable = tree.len() > 0 && n.filter.len() == 0
+    if n.shown != n.picked {
+        n.view.selection.clear()
+        for e in n.picked { let _ = n.view.selection.picked.insert(tree_id(e)) }
+        n.shown = n.picked.clone()
+    }
+    if n.reveal && n.picked.len() > 0 {
+        let last = n.picked[n.picked.len() - 1]
+        n.uncover(last)
+    }
+    n.reveal = false
+    let hidden: u32 = std.u32.MAX
+    let widest: u32 = 0
+    for r in n.rows { widest = std.num.max(widest, r.entity.index) }
+    let wide = 8.0 * "$widest".len().to_f32()
+    let view = std.mem.take(mut n.view)
+    ui.tree(5, mut view, bitey.ui.Box.full()) { ui, view =>
+        for i in 0..n.rows.len() {
+            let (id, depth, kids) = (tree_id(n.rows[i].entity), n.rows[i].depth, n.rows[i].kids)
+            if depth > hidden { continue }
+            hidden = if kids > 0 && !view.is_open(id) { depth } else { std.u32.MAX }
+            view.depth = depth
+            let mine = view.is_picked(id)
+            ui.tree_row(mut view, id, kids > 0) { ui =>
+                let style = ui.theme.tool()
+                if !n.rows[i].named { style.color = theme.palette.muted }
+                if n.filter.len() > 0 {
+                    ui.rich_text(search_runs(n.filter, n.rows[i].name, theme.palette.accent), style, bitey.ui.FILL)
+                } else {
+                    ui.text(n.rows[i].name, style, bitey.ui.FILL)
+                }
+                if n.rows[i].shown is .Some(on) {
+                    let hit = ui.pressable(1, .Row, bitey.ui.Box { w: .Fixed(18.0), h: .Fixed(theme.row), align: .Center }) { ui =>
+                        let lit = on && !n.rows[i].shaded
+                        ui.mark(if lit { .Eye } else { .Hidden }, 12.0, if on { theme.skin.mark_faint } else { theme.skin.mark })
+                    }
+                    if hit {
+                        let who = if mine { n.picked.clone() } else { [n.rows[i].entity].to_vec() }
+                        n.acts.push(.Reveal { entities: move who, on: !on })
+                    }
+                    ui.tooltip(
+                        1,
+                        if !on {
+                            "Show it and what is under it"
+                        } else if n.rows[i].shaded {
+                            "Hidden by what it is under"
+                        } else {
+                            "Hide it and what is under it"
+                        },
+                    )
+                }
+                ui.row(6, w: .Fixed(wide), h: .Fixed(theme.row), justify: .End, align: .Center) { ui =>
+                    ui.text("${n.rows[i].entity.index}", theme.faint())
+                }
+            }
+        }
+    }
+    n.view = move view
+    let same = n.view.selection.picked.len() == n.picked.len()
+    if same { for e in n.picked { if !n.view.is_picked(tree_id(e)) { same = false } } }
+    if !same {
+        let cursor = n.view.selection.cursor ?? 0
+        n.picked = [r.entity for r in n.rows if n.view.is_picked(tree_id(r.entity)) && tree_id(r.entity) != cursor]
+        for r in n.rows { if tree_id(r.entity) == cursor && n.view.is_picked(cursor) { n.picked.push(r.entity) } }
+        n.shown = n.picked.clone()
+        n.asset = .None
+    }
+    if n.view.entered.is_some() { n.stage.go_to = true }
+    let many = if n.rows.len() + n.hidden == n.total { "${n.total} entities" } else { "${n.rows.len() + n.hidden} of ${n.total} entities" }
+    ui.text(if n.hidden > 0 { "$many, ${n.hidden} not shown" } else { many }, theme.faint())
+    let .Some(drop) = n.view.dropped else { return }
+    let above: u64 = if drop.place is .Inside { drop.onto } else { n.view.parent_of(drop.onto) ?? 0 }
+    let moved: Vec<bitey.Entity> = []
+    for r in n.rows {
+        if (tree_id(r.entity) == drop.item || (n.view.is_picked(drop.item) && n.view.is_picked(tree_id(r.entity))))
+            && (above != 0 || r.depth > 0) {
+            moved.push(r.entity)
+        }
+    }
+    if moved.len() == 0 { return }
+    n.acts.push(
+        .Write {
+            entities: move moved
+            path: tree
+            value: if above == 0 { "null" } else { "\"#${(above & 0xFFFF_FFFF) - 1}:${above >> 32}\"" }
+        },
+    )
+    if above != 0 { n.view.set_open(above, true) }
+}
+priv fn Inspector.uncover(mut n: Inspector, e: bitey.Entity) {
+    let at = n.rows.len()
+    for i in 0..n.rows.len() { if n.rows[i].entity == e { at = i } }
+    if at == n.rows.len() { return }
+    let depth = n.rows[at].depth
+    while at > 0 && depth > 0 {
+        at -= 1
+        if n.rows[at].depth < depth {
+            depth = n.rows[at].depth
+            n.view.set_open(tree_id(n.rows[at].entity), true)
+        }
+    }
+    n.view.show(tree_id(e))
+}
+
+priv fn Inspector.resources(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    ui.text_field(3, mut n.resource_find, hint: "a name")
+    ui.scroll(2, bitey.ui.Box { gap: 1.0, ..bitey.ui.Box.full() }) { ui =>
+        for i in 0..n.shelf.leaves.len() {
+            if n.shelf.leaves[i].kind.per_entity() || n.shelf.leaves[i].kind is .Dated { continue }
+            let path = n.shelf.leaves[i].path.clone()
+            if !matches(n.resource_find, "$path ${n.shelf.leaves[i].label}") { continue }
+            if picker_row(
+                mut ui,
+                i,
+                if n.shelf.leaves[i].label.len() > 0 { n.shelf.leaves[i].label.clone() } else { path.clone() },
+                "",
+                n.resource == path,
+            ) {
+                n.resource = path.clone()
+            }
+        }
+    }
+    ui.text("values that the whole world shares", theme.faint())
+}
+
+priv fn Inspector.assets(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    ui.text_field(2, mut n.asset_find, hint: "a name or a kind")
+    if ui.button("New material") {
+        let name = n.fresh_material()
+        n.asset_find = name.clone()
+    }
+    let shown: u64 = 0
+    ui.scroll(4, bitey.ui.Box { gap: 1.0, ..bitey.ui.Box.full() }) { ui =>
+        for a in n.shelf.assets {
+            if a.id == 0 || !(a.kind == n.asset_find || matches(n.asset_find, a.name)) { continue }
+            shown += 1
+            if shown > 400 { break }
+            if picker_row(
+                mut ui,
+                bitey.ui.part(a.id, bitey.ui.key(a.kind)),
+                short_asset(a.name),
+                a.kind,
+                n.asset == Option.Some(a.clone()),
+            ) {
+                n.asset = .Some(a.clone())
+            }
+        }
+    }
+    if shown > 400 { ui.text("more match; type more of the name", theme.faint()) }
+}
+
+priv fn Inspector.system_list(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    if n.systems.len() == 0 {
+        ui.paragraph(
+            "The game runs its systems on its own. Run `for e in inspector.steps(Tick.entries(), mut w.engine.time)` in the loop, and they show up here after the next tick.",
+        )
+        return
+    }
+    ui.row(2, w: .Fill(1.0), gap: 4.0) { ui =>
+        if ui.button("Next system", key: .Some(1)) { n.acts.push(.NextSystem) }
+        if ui.button("Rest of the tick", key: .Some(2)) { n.acts.push(.RestOfTick) }
+    }
+    ui.scroll(3, bitey.ui.Box { gap: 1.0, ..bitey.ui.Box.full() }) { ui =>
+        for i in 0..n.systems.len() {
+            let s = n.systems[i].clone()
+            let next = s.next && n.clock.paused
+            ui.row(
+                i,
+                bitey.ui.Box {
+                    w: .Fill(1.0)
+                    h: .Fixed(theme.row)
+                    gap: 4.0
+                    align: .Center
+                    look: if next { theme.skin.chosen } else { bitey.ui.Look.NONE }
+                }.pad(4.0, 0.0),
+            ) { ui =>
+                let runs = !s.skipped
+                ui.checkbox("", mut runs, key: .Some(1))
+                if ui.changed() { n.acts.push(.Skip { system: s.name.clone(), on: !runs }) }
+                ui.tooltip(1, "Whether it runs")
+                ui.text(s.name, (if s.skipped { theme.faint() } else { theme.body() }).cut(), bitey.ui.FILL)
+                if seg(mut ui, 2, if s.halts { "stops" } else { "stop" }, s.halts, .Fit) {
+                    n.acts.push(.Halt { system: s.name.clone(), on: !s.halts })
+                }
+                ui.tooltip(2, "Pause each time before this system")
+            }
+        }
+    }
+    ui.text(if n.clock.inside { "inside tick ${n.clock.tick}" } else { "between ticks" }, theme.faint())
+}
+
+priv fn Inspector.watcher_list(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    if n.watchers.len() == 0 {
+        ui.paragraph(
+            "Nothing waits for an event. A column of `bitey.On`, one `bitey.On` for all entities, or a `bitey.Later` with acts as JSON shows up here.",
+        )
+        return
+    }
+    ui.text_field(3, mut n.watcher_find, hint: "a name, a column, or an act")
+    ui.scroll(2, bitey.ui.Box { gap: 4.0, ..bitey.ui.Box.full() }) { ui =>
+        for i in 0..n.watchers.len() {
+            let one = n.watchers[i].clone()
+            if !matches(n.watcher_find, "${one.name} ${one.path} ${std.text.join(one.acts, " ")}") { continue }
+            ui.col(i, bitey.ui.Box { w: .Fill(1.0), look: theme.skin.card, gap: 2.0 }.pad(6.0, 4.0)) { ui =>
+                let mine = if one.entity is .Some(e) { n.picked.contains(e) } else { n.resource == one.path }
+                if picker_row(mut ui, 1, one.name, if one.entity.is_some() { one.path } else { "the whole world" }, mine) {
+                    if one.entity is .Some(e) {
+                        n.choose([e])
+                        n.tab = .Acts
+                    } else {
+                        n.asset = .None
+                        n.resource = one.path.clone()
+                        n.tab = .World
+                    }
+                }
+                for k in 0..std.num.min(one.acts.len(), 8) { ui.text(one.acts[k], theme.caption()) }
+                if one.acts.len() > 8 { ui.text("${one.acts.len() - 8} more", theme.faint()) }
+            }
+        }
+    }
+}
+
+priv fn Inspector.pointer(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    if !n.stage.here {
+        ui.paragraph("What the pointer hits can only be seen in the program itself.")
+        return
+    }
+    ui.text(
+        if n.covered {
+            "The interface covers the game here"
+        } else if n.hits.len() == 0 {
+            "The pointer hits nothing"
+        } else {
+            "Under the pointer, nearest first"
+        },
+        theme.muted(),
+    )
+    ui.scroll(2, bitey.ui.Box { gap: 4.0, ..bitey.ui.Box.full() }) { ui =>
+        for i in 0..n.hits.len() {
+            let h = n.hits[i]
+            ui.col(i, bitey.ui.Box { w: .Fill(1.0), look: theme.skin.card, gap: 2.0 }.pad(6.0, 4.0)) { ui =>
+                if picker_row(mut ui, 1, row_name(n.shelf.rows, h.entity), "${h.entity.index}", n.picked.contains(h.entity)) {
+                    n.choose([h.entity])
+                }
+                ui.text("${round2(h.far)} away, at ${round2(h.at.x)}, ${round2(h.at.y)}, ${round2(h.at.z)}", theme.caption())
+                if h.facing is .Some(f) { ui.text("facing ${round2(f.x)}, ${round2(f.y)}, ${round2(f.z)}", theme.caption()) }
+                if !h.blocks { ui.text("lets the pointer through", theme.caption()) }
+            }
+        }
+    }
+}
+priv fn Inspector.number_list(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    if n.numbers.len() == 0 {
+        ui.paragraph(
+            "The game counts nothing here. Run `inspector.bench.count(diagnostics, profile)` once a frame, and its numbers show up with their graphs.",
+        )
+        return
+    }
+    ui.text_field(3, mut n.number_find, hint: "a name")
+    let wide = std.f32.max(n.left - 46.0, 60.0)
+    ui.scroll(2, bitey.ui.Box { gap: 4.0, ..bitey.ui.Box.full() }) { ui =>
+        for i in 0..n.numbers.len() {
+            if !matches(n.number_find, n.numbers[i].name) { continue }
+            ui.col(bitey.ui.key(n.numbers[i].name), bitey.ui.Box { w: .Fill(1.0), look: theme.skin.card, gap: 3.0 }.pad(6.0, 5.0)) { ui =>
+                ui.row(1, w: .Fill(1.0), gap: 6.0) { ui =>
+                    ui.text(n.numbers[i].name, theme.body().cut(), bitey.ui.FILL)
+                    ui.text("${number_text(n.numbers[i].average)} ${n.numbers[i].unit}".trim(), theme.body())
+                }
+                if n.numbers[i].values.len() > 1 { ui.sparkline(2, n.numbers[i].values, theme.palette.accent, wide, 28.0) }
+                ui.text(
+                    "now ${number_text(n.numbers[i].last)}, from ${number_text(n.numbers[i].least)} to ${number_text(n.numbers[i].most)}",
+                    theme.caption(),
+                )
+            }
+        }
+    }
+}
+priv fn number_text(v: f64) -> str {
+    let size = v.abs()
+    if v == v.round() && size < 1.0e15 { return std.text.fmt_f64_fixed(v, 0) }
+    std.text.fmt_f64_fixed(v, if size < 1.0 { 3 } else if size < 100.0 { 2 } else { 1 })
+}
+priv fn round2(v: f32) -> str {
+    let out = std.json.encode<f64>((v.to_f64() * 100.0).round() / 100.0)
+    if out == "-0.0" { "0.0" } else { out }
+}

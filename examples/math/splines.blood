@@ -1,0 +1,118 @@
+namespace math.splines
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub curve: bitey.Spline<bitey.Vec2>
+    pub held: Option<u64> = .None
+    pub weighted: bool = false
+}
+
+fn steer(mut w: World, pointer: bitey.Vec2) {
+    let input = w.engine.input
+    if input.button_pressed(bitey.Button.LEFT) {
+        w.held = .None
+        for i in 0..w.curve.points.len() { if w.curve.points[i].distance(pointer) < 18.0 { w.held = .Some(i) } }
+        if w.held.is_none() {
+            w.curve.points.push(pointer)
+            w.held = .Some(w.curve.points.len() - 1)
+        }
+    }
+    if !input.button_held(bitey.Button.LEFT) { w.held = .None }
+    if w.held is .Some(i) { w.curve.points[i] = pointer }
+    if input.pressed(bitey.Key.BACKSPACE) { let _ = w.curve.points.pop() ?? bitey.Vec2 {} }
+    if input.pressed(bitey.Key.C) { w.curve.closed = !w.curve.closed }
+    if input.pressed(bitey.Key.S) {
+        if w.weighted {
+            w.weighted = false
+            w.curve.kind = .CatmullRom
+            return
+        }
+        let kind = w.curve.kind
+        match kind {
+            .CatmullRom => w.curve.kind = .Cardinal { tension: 0.0 }
+            .Cardinal { .. } => w.curve.kind = .Bezier
+            .Bezier => w.curve.kind = .BSpline
+            _ => w.weighted = true
+        }
+    }
+}
+
+fn pulled(mut l: bitey.render.Lines, points: [bitey.Vec2], pull: f32) {
+    let weights: Vec<f32> = Vec.filled(points.len(), 1.0)
+    if weights.len() > 1 { weights[1] = pull }
+    let made = try bitey.Nurbs.clamped(points, weights, 3)
+    if made is .Ok(curve) { l.path2(curve.samples(200), bitey.Color.hex(0xFFC14D)) }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        for (x, y) in [(-500.0f32, -120.0f32), (-380.0, 200.0), (-150.0, 210.0), (-60.0, -140.0), (120.0, -220.0), (260.0, 90.0)] {
+            w.curve.points.push(bitey.Vec2 { x, y })
+        }
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let at = bitey.Vec2 { x: 1090.0, y: 190.0 }
+        match frame {
+            10 => [bitey.Event.button_down(bitey.Button.LEFT, at)]
+            40 => [bitey.Event.button_up(bitey.Button.LEFT, at)]
+            _ => if frame > 10 && frame < 40 {
+                [bitey.Event.PointerMoved { at: at.add(bitey.Vec2 { y: (frame - 10).to_f32() * 8.0 }), by: bitey.Vec2 {} }]
+            } else {
+                []
+            }
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let view = s.view(w.engine, w.scene)
+        steer(mut w, view.ray(bitey.render.handle_input(w.engine).pointer).origin.xy())
+        w.scene.lines.pen = bitey.render.Pen { dash: 8.0, gap: 8.0 }
+        if w.curve.closed {
+            w.scene.lines.ring2(w.curve.points, bitey.Color.hex(0x5A6B82))
+        } else {
+            w.scene.lines.path2(w.curve.points, bitey.Color.hex(0x5A6B82))
+        }
+        w.scene.lines.pen = bitey.render.Pen { width: 5.0, round: true }
+        if w.weighted {
+            pulled(mut w.scene.lines, w.curve.points, 4.0 + 3.9 * w.engine.time.elapsed.to_f32().sin())
+            for p in w.curve.points { w.scene.lines.disc2(p, 8.0, bitey.Color.hex(0xE8ECF4)) }
+            s.note("NURBS, whose second point pulls more and then less")
+            return
+        }
+        if w.curve.closed {
+            w.scene.lines.ring2(w.curve.samples(200), bitey.Color.hex(0xFFC14D))
+        } else {
+            w.scene.lines.path2(w.curve.samples(200), bitey.Color.hex(0xFFC14D))
+        }
+        for p in w.curve.points { w.scene.lines.disc2(p, 8.0, bitey.Color.hex(0xE8ECF4)) }
+        let path = w.curve.even(200)
+        if path.length() > 0.0 {
+            let far = std.f32.rem_euclid(w.engine.time.elapsed.to_f32() * 300.0, path.length())
+            w.scene.lines.disc2(path.at(far), 13.0, bitey.Color.hex(0xFF6B5E))
+        }
+        w.scene.lines.pen = bitey.render.Pen { width: 2.0 }
+        let spans = std.num.max(w.curve.spans(), 1).to_f32()
+        for i in 0u32..24 {
+            let t = i.to_f32() / 24.0
+            let at = w.curve.at(t)
+            w.scene.lines.line2(at, at.add_scaled(w.curve.acceleration(t), 0.05 / (spans * spans)), bitey.Color.hex(0x6FD3FF).faded(0.6))
+        }
+        let name = match w.curve.kind {
+            .CatmullRom => "Catmull-Rom, through every point"
+            .Cardinal { .. } => "Cardinal, loose, through every point"
+            .Bezier => "Bezier, through every third point"
+            .BSpline => "B-spline, near the points"
+            _ => ""
+        }
+        s.note("$name; blue shows the acceleration")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            help: "Drag a point, or click to add one; S changes the curve, C closes it, Backspace takes a point away"
+            ..show.flat("Splines")
+        },
+    )
+}

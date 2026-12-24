@@ -1,0 +1,514 @@
+namespace bitey.host
+
+priv const SPI: str = "org.a11y.atspi."
+priv const SPI_ROOT: str = "/org/a11y/atspi/accessible/root"
+priv const SPI_BASE: str = "/org/a11y/atspi/accessible/"
+priv const SPI_CACHE: str = "/org/a11y/atspi/cache"
+priv const SPI_NONE: str = "/org/a11y/atspi/null"
+
+@derive(Copy) pub enum SpiTarget { Root, Node { window: u64, node: u64 }, Nothing }
+
+pub struct SpiTree {
+    app: str = "bitey"
+    app_id: i32 = 0
+    up_name: str = ""
+    up_path: str = "/org/a11y/atspi/null"
+    windows: Vec<AccessWindow> = []
+    asks: Vec<AccessAsk> = []
+}
+
+pub struct SpiAnswer { kind: str = "", body: BusWriter = BusWriter {}, known: bool = true }
+
+priv fn spi_path(window: bitey.WindowId, id: u64) -> str { "${SPI_BASE}w${window.id}_$id" }
+
+fn SpiTree.find(t: SpiTree, path: str) -> SpiTarget {
+    if path == SPI_ROOT { return .Root }
+    if !path.starts_with(SPI_BASE) { return .Nothing }
+    let rest: view str = path[SPI_BASE.len()..]
+    if !rest.starts_with("w") { return .Nothing }
+    let cut = rest.find("_") ?? 0
+    if cut < 2 { return .Nothing }
+    let window = std.num.parse_u64(rest[1..cut]) ?? std.u64.MAX
+    let id = std.num.parse_u64(rest[cut + 1..]) ?? 0
+    for w in 0..t.windows.len() {
+        if t.windows[w].id.id.to_u64() != window { continue }
+        if bitey.access_find(t.windows[w].nodes, id) is .Some(i) { return .Node { window: w, node: i } }
+    }
+    .Nothing
+}
+
+priv fn spi_link(mut w: BusWriter, name: str, path: str) {
+    w.record()
+    w.text(name)
+    w.text(path)
+}
+
+fn SpiTree.parent(t: SpiTree, mut w: BusWriter, me: str, at: SpiTarget) {
+    match at {
+        .Root => spi_link(mut w, t.up_name, t.up_path)
+        .Node { window, node } => {
+            let up = t.windows[window].nodes[node].parent
+            if up == bitey.NO_PARENT {
+                spi_link(mut w, me, SPI_ROOT)
+            } else {
+                spi_link(mut w, me, spi_path(t.windows[window].id, t.windows[window].nodes[up].id))
+            }
+        }
+        .Nothing => spi_link(mut w, "", SPI_NONE)
+    }
+}
+
+fn SpiTree.children(t: SpiTree, at: SpiTarget) -> Vec<str> {
+    let out: Vec<str> = []
+    match at {
+        .Root => for w in t.windows { if w.nodes.len() > 0 { out.push(spi_path(w.id, w.nodes[0].id)) } }
+        .Node { window, node } => {
+            let j = node + 1
+            let end = std.num.min(t.windows[window].nodes[node].end.to_u64(), t.windows[window].nodes.len())
+            while j < end {
+                out.push(spi_path(t.windows[window].id, t.windows[window].nodes[j].id))
+                j = std.num.max(t.windows[window].nodes[j].end.to_u64(), j + 1)
+            }
+        }
+        .Nothing => {}
+    }
+    out
+}
+
+fn SpiTree.place(t: SpiTree, at: SpiTarget) -> i32 {
+    match at {
+        .Node { window, node } => {
+            let up = t.windows[window].nodes[node].parent
+            if up == bitey.NO_PARENT { return window.to_i32() }
+            let place: i32 = 0
+            let j = up.to_u64() + 1
+            while j < node {
+                place += 1
+                j = std.num.max(t.windows[window].nodes[j].end.to_u64(), j + 1)
+            }
+            place
+        }
+        _ => 0
+    }
+}
+
+fn SpiTree.name(t: SpiTree, at: SpiTarget) -> str {
+    match at {
+        .Root => t.app.clone()
+        .Node { window, node } => if node == 0 { t.windows[window].title.clone() } else { t.windows[window].nodes[node].name.clone() }
+        .Nothing => ""
+    }
+}
+
+fn SpiTree.about(t: SpiTree, at: SpiTarget) -> str {
+    if at is .Node { window, node } { t.windows[window].nodes[node].about.clone() } else { "" }
+}
+
+fn SpiTree.role(t: SpiTree, at: SpiTarget) -> SpiRole {
+    if at is .Node { window, node } { spi_role(t.windows[window].nodes[node]) } else { SpiRole { code: 75, name: "application" } }
+}
+
+fn SpiTree.states(t: SpiTree, at: SpiTarget) -> u64 {
+    if at is .Node {
+        window, node
+    } {
+        spi_states(t.windows[window].nodes[node], t.windows[window].focus, t.windows[window].active)
+    } else {
+        (1 << 8) | (1 << 24) | (1 << 25) | (1 << 30)
+    }
+}
+
+fn SpiTree.interfaces(t: SpiTree, at: SpiTarget) -> Vec<str> {
+    if at is .Node {
+        window, node
+    } {
+        spi_interfaces(t.windows[window].nodes[node])
+    } else {
+        ["org.a11y.atspi.Accessible", "org.a11y.atspi.Application"]
+    }
+}
+
+priv fn spi_list(mut w: BusWriter, all: [str]) {
+    let m = w.begin(4)
+    for one in all { w.text(one) }
+    w.finish(m)
+}
+
+priv fn spi_write_states(mut w: BusWriter, states: u64) {
+    let m = w.begin(4)
+    w.u32((states & 0xFFFF_FFFF).to_u32())
+    w.u32((states >> 32).to_u32())
+    w.finish(m)
+}
+
+fn SpiTree.item(t: SpiTree, mut w: BusWriter, me: str, at: SpiTarget) {
+    let path = if at is .Node { window, node } { spi_path(t.windows[window].id, t.windows[window].nodes[node].id) } else { SPI_ROOT }
+    w.record()
+    spi_link(mut w, me, path)
+    spi_link(mut w, me, SPI_ROOT)
+    t.parent(mut w, me, at)
+    w.i32(t.place(at))
+    w.i32(t.children(at).len().to_i32())
+    spi_list(mut w, t.interfaces(at))
+    w.text(t.name(at))
+    w.u32(t.role(at).code)
+    w.text(t.about(at))
+    spi_write_states(mut w, t.states(at))
+}
+
+priv const SPI_ITEM: str = "((so)(so)(so)iiassusau)"
+
+fn SpiTree.answer(mut t: SpiTree, me: str, m: BusMessage) -> SpiAnswer {
+    if m.interface == "org.freedesktop.DBus.Peer" { return if m.member == "Ping" { SpiAnswer {} } else { SpiAnswer { known: false } } }
+    if m.path == SPI_CACHE { return t.cached(me, m) }
+    let at = t.find(m.path)
+    if at is .Nothing { return SpiAnswer { known: false } }
+    if m.interface == "org.freedesktop.DBus.Properties" { return t.properties(me, m, at) }
+    if m.interface == "org.freedesktop.DBus.Introspectable" {
+        let a = SpiAnswer { kind: "s" }
+        a.body.text("<node/>")
+        return a
+    }
+    if !m.interface.starts_with(SPI) { return SpiAnswer { known: false } }
+    let part: view str = m.interface[SPI.len()..]
+    match part {
+        "Accessible" => t.accessible(me, m, at)
+        "Application" => t.application(m)
+        "Component" => t.component(me, m, at)
+        "Action" => t.action(m, at)
+        "Text" => t.reading(m, at)
+        "EditableText" => t.writing(m, at)
+        _ => SpiAnswer { known: false }
+    }
+}
+
+fn SpiTree.cached(t: SpiTree, me: str, m: BusMessage) -> SpiAnswer {
+    if m.member != "GetItems" { return SpiAnswer { known: false } }
+    let a = SpiAnswer { kind: "a$SPI_ITEM" }
+    let mark = a.body.begin(8)
+    t.item(mut a.body, me, .Root)
+    for w in 0..t.windows.len() { for i in 0..t.windows[w].nodes.len() { t.item(mut a.body, me, .Node { window: w, node: i }) } }
+    a.body.finish(mark)
+    a
+}
+
+fn SpiTree.accessible(t: SpiTree, me: str, m: BusMessage, at: SpiTarget) -> SpiAnswer {
+    let a = SpiAnswer {}
+    match m.member {
+        "GetChildAtIndex" => {
+            let body = m.body.clone()
+            let i = body.i32()
+            let all = t.children(at)
+            a.kind = "(so)"
+            if i >= 0 && i.to_u64() < all.len() { spi_link(mut a.body, me, all[i.to_u64()]) } else { spi_link(mut a.body, "", SPI_NONE) }
+        }
+        "GetChildren" => {
+            a.kind = "a(so)"
+            let mark = a.body.begin(8)
+            for path in t.children(at) { spi_link(mut a.body, me, path) }
+            a.body.finish(mark)
+        }
+        "GetIndexInParent" => {
+            a.kind = "i"
+            a.body.i32(t.place(at))
+        }
+        "GetRelationSet" => {
+            a.kind = "a(ua(so))"
+            a.body.nothing(8)
+        }
+        "GetRole" => {
+            a.kind = "u"
+            a.body.u32(t.role(at).code)
+        }
+        "GetRoleName" | "GetLocalizedRoleName" => {
+            a.kind = "s"
+            a.body.text(t.role(at).name)
+        }
+        "GetState" => {
+            a.kind = "au"
+            spi_write_states(mut a.body, t.states(at))
+        }
+        "GetAttributes" => {
+            a.kind = "a{ss}"
+            let mark = a.body.begin(8)
+            let all: Vec<(str, str)> = if at is .Node {
+                window, node
+            } {
+                spi_attributes(t.windows[window].nodes[node])
+            } else {
+                [("toolkit", "bitey")]
+            }
+            for one in all {
+                a.body.record()
+                a.body.text(one.0)
+                a.body.text(one.1)
+            }
+            a.body.finish(mark)
+        }
+        "GetApplication" => {
+            a.kind = "(so)"
+            spi_link(mut a.body, me, SPI_ROOT)
+        }
+        "GetInterfaces" => {
+            a.kind = "as"
+            spi_list(mut a.body, t.interfaces(at))
+        }
+        _ => a.known = false
+    }
+    a
+}
+
+fn SpiTree.application(t: SpiTree, m: BusMessage) -> SpiAnswer {
+    let _ = t
+    let a = SpiAnswer { kind: "s" }
+    match m.member {
+        "GetLocale" => a.body.text("en")
+        "GetApplicationBusAddress" => a.body.text("")
+        _ => a.known = false
+    }
+    a
+}
+
+fn SpiTree.property(t: SpiTree, mut w: BusWriter, me: str, at: SpiTarget, interface: str, name: str) -> bool {
+    if interface == "org.a11y.atspi.Application" {
+        match name {
+            "ToolkitName" => w.any_text("bitey")
+            "Version" | "ToolkitVersion" => w.any_text("0.1.0")
+            "AtspiVersion" => w.any_text("2.1")
+            "InterfaceVersion" => {
+                w.kind("u")
+                w.u32(1)
+            }
+            "Id" => w.any_i32(t.app_id)
+            _ => return false
+        }
+        return true
+    }
+    match name {
+        "Name" => w.any_text(t.name(at))
+        "Description" => w.any_text(t.about(at))
+        "Locale" => w.any_text("en")
+        "HelpText" => w.any_text("")
+        "AccessibleId" => w.any_text(if at is .Node { window, node } { "${t.windows[window].nodes[node].id}" } else { "root" })
+        "Parent" => {
+            w.kind("(so)")
+            t.parent(mut w, me, at)
+        }
+        "ChildCount" => w.any_i32(t.children(at).len().to_i32())
+        "version" | "Version" => {
+            w.kind("u")
+            w.u32(1)
+        }
+        _ => {
+            let .Node { window, node } = at else { return false }
+            let n: view bitey.AccessNode = t.windows[window].nodes[node]
+            match name {
+                "NActions" => w.any_i32(access_actions(n).len().to_i32())
+                "MinimumValue" => w.any_f64((n.range ?? bitey.AccessRange {}).from)
+                "MaximumValue" => w.any_f64((n.range ?? bitey.AccessRange {}).to)
+                "MinimumIncrement" => w.any_f64((n.range ?? bitey.AccessRange {}).step)
+                "CurrentValue" => w.any_f64((n.range ?? bitey.AccessRange {}).now)
+                "Text" => w.any_text(n.value)
+                "CharacterCount" => w.any_i32(spi_count(n.value).to_i32())
+                "CaretOffset" => w.any_i32(if n.caret is .Some(c) { spi_chars_to(n.value, c.at.to_u64()).to_i32() } else { 0 })
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+priv fn spi_properties(interface: str) -> Vec<str> {
+    match interface {
+        "org.a11y.atspi.Accessible" => ["Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId", "HelpText"]
+        "org.a11y.atspi.Application" => ["ToolkitName", "Version", "ToolkitVersion", "AtspiVersion", "InterfaceVersion", "Id"]
+        "org.a11y.atspi.Action" => ["NActions"]
+        "org.a11y.atspi.Value" => ["MinimumValue", "MaximumValue", "MinimumIncrement", "CurrentValue", "Text"]
+        "org.a11y.atspi.Text" => ["CharacterCount", "CaretOffset"]
+        _ => []
+    }
+}
+
+fn SpiTree.properties(mut t: SpiTree, me: str, m: BusMessage, at: SpiTarget) -> SpiAnswer {
+    let body = m.body.clone()
+    let interface = body.text()
+    let a = SpiAnswer {}
+    match m.member {
+        "Get" => {
+            let name = body.text()
+            a.kind = "v"
+            a.known = t.property(mut a.body, me, at, interface, name)
+        }
+        "GetAll" => {
+            a.kind = "a{sv}"
+            let mark = a.body.begin(8)
+            for name in spi_properties(interface) {
+                a.body.record()
+                a.body.text(name)
+                if !t.property(mut a.body, me, at, interface, name) { a.body.any_text("") }
+            }
+            a.body.finish(mark)
+        }
+        "Set" => {
+            let name = body.text()
+            let value = body.any()
+            if name == "Id" && value is .Number(n) { t.app_id = n.to_i32() }
+            if name == "CurrentValue" && value is .Number(n) { t.ask(at, .Set { number: n }) }
+        }
+        _ => a.known = false
+    }
+    a
+}
+
+fn SpiTree.ask(mut t: SpiTree, at: SpiTarget, act: bitey.AccessAct) {
+    let .Node { window, node } = at else { return }
+    let (id, from) = (t.windows[window].nodes[node].id, t.windows[window].id)
+    t.asks.push(AccessAsk { window: from, id, act: act.clone() })
+}
+
+fn SpiTree.rect(t: SpiTree, at: SpiTarget, way: u32) -> bitey.Rect {
+    let .Node { window, node } = at else { return bitey.Rect {} }
+    let r = t.windows[window].nodes[node].at
+    let shift = bitey.Vec2 {}
+    if way == 0 { shift = bitey.Vec2 { x: t.windows[window].at.x.to_f32(), y: t.windows[window].at.y.to_f32() } }
+    let up = t.windows[window].nodes[node].parent
+    if way == 2 && up != bitey.NO_PARENT {
+        let p = t.windows[window].nodes[up].at.min
+        shift = bitey.Vec2 { x: -p.x * t.windows[window].units, y: -p.y * t.windows[window].units }
+    }
+    let units = t.windows[window].units
+    bitey.Rect {
+        min: bitey.Vec2 { x: r.min.x * units + shift.x, y: r.min.y * units + shift.y }
+        max: bitey.Vec2 { x: r.max.x * units + shift.x, y: r.max.y * units + shift.y }
+    }
+}
+
+priv fn spi_whole(v: f32) -> i32 { std.f32.round(std.f32.clamp(if v.is_finite() { v } else { 0.0 }, -100000.0, 100000.0)).to_i32() }
+
+priv fn spi_write_rect(mut w: BusWriter, r: bitey.Rect) {
+    w.i32(spi_whole(r.min.x))
+    w.i32(spi_whole(r.min.y))
+    w.i32(spi_whole(r.max.x - r.min.x))
+    w.i32(spi_whole(r.max.y - r.min.y))
+}
+
+fn SpiTree.at_point(t: SpiTree, at: SpiTarget, x: f32, y: f32, way: u32) -> SpiTarget {
+    let .Node { window, node } = at else { return .Nothing }
+    let found: SpiTarget = .Nothing
+    for i in node..t.windows[window].nodes[node].end.to_u64() {
+        let spot: SpiTarget = .Node { window, node: i }
+        let r = t.rect(spot, if way == 0 { 0 } else { 1 })
+        if !t.windows[window].nodes[i].state.unseen && x >= r.min.x && x < r.max.x && y >= r.min.y && y < r.max.y { found = spot }
+    }
+    found
+}
+
+fn SpiTree.component(mut t: SpiTree, me: str, m: BusMessage, at: SpiTarget) -> SpiAnswer {
+    let a = SpiAnswer {}
+    let body = m.body.clone()
+    match m.member {
+        "GetExtents" => {
+            a.kind = "(iiii)"
+            a.body.record()
+            spi_write_rect(mut a.body, t.rect(at, body.u32()))
+        }
+        "GetPosition" => {
+            let r = t.rect(at, body.u32())
+            a.kind = "ii"
+            a.body.i32(spi_whole(r.min.x))
+            a.body.i32(spi_whole(r.min.y))
+        }
+        "GetSize" => {
+            let r = t.rect(at, 1)
+            a.kind = "ii"
+            a.body.i32(spi_whole(r.max.x - r.min.x))
+            a.body.i32(spi_whole(r.max.y - r.min.y))
+        }
+        "Contains" => {
+            let x = body.i32().to_f32()
+            let y = body.i32().to_f32()
+            let r = t.rect(at, body.u32())
+            a.kind = "b"
+            a.body.flag(x >= r.min.x && x < r.max.x && y >= r.min.y && y < r.max.y)
+        }
+        "GetAccessibleAtPoint" => {
+            let x = body.i32().to_f32()
+            let y = body.i32().to_f32()
+            let found = t.at_point(at, x, y, body.u32())
+            a.kind = "(so)"
+            if found is .Node {
+                window, node
+            } {
+                spi_link(mut a.body, me, spi_path(t.windows[window].id, t.windows[window].nodes[node].id))
+            } else {
+                spi_link(mut a.body, "", SPI_NONE)
+            }
+        }
+        "GetLayer" => {
+            a.kind = "u"
+            a.body.u32(if at is .Node { node, .. } { if node == 0 { 7 } else { 3 } } else { 0 })
+        }
+        "GetMDIZOrder" => {
+            a.kind = "n"
+            a.body.i16(0)
+        }
+        "GetAlpha" => {
+            a.kind = "d"
+            a.body.f64(1.0)
+        }
+        "GrabFocus" => {
+            t.ask(at, .Focus)
+            a.kind = "b"
+            a.body.flag(true)
+        }
+        "ScrollTo" | "ScrollToPoint" => {
+            t.ask(at, .Reveal)
+            a.kind = "b"
+            a.body.flag(true)
+        }
+        "SetExtents" | "SetPosition" | "SetSize" => {
+            a.kind = "b"
+            a.body.flag(false)
+        }
+        _ => a.known = false
+    }
+    a
+}
+
+fn SpiTree.action(mut t: SpiTree, m: BusMessage, at: SpiTarget) -> SpiAnswer {
+    let a = SpiAnswer {}
+    let .Node { window, node } = at else { return SpiAnswer { known: false } }
+    let all = access_actions(t.windows[window].nodes[node])
+    let body = m.body.clone()
+    match m.member {
+        "GetActions" => {
+            a.kind = "a(sss)"
+            let mark = a.body.begin(8)
+            for one in all {
+                a.body.record()
+                a.body.text(one)
+                a.body.text("")
+                a.body.text("")
+            }
+            a.body.finish(mark)
+        }
+        "DoAction" => {
+            let i = body.i32()
+            let known = i >= 0 && i.to_u64() < all.len()
+            if known { t.ask(at, if all[i.to_u64()] == "menu" { .Menu } else { .Press }) }
+            a.kind = "b"
+            a.body.flag(known)
+        }
+        "GetName" | "GetLocalizedName" => {
+            let i = body.i32()
+            a.kind = "s"
+            a.body.text(if i >= 0 && i.to_u64() < all.len() { all[i.to_u64()] } else { "" })
+        }
+        "GetDescription" | "GetKeyBinding" => {
+            a.kind = "s"
+            a.body.text("")
+        }
+        _ => a.known = false
+    }
+    a
+}

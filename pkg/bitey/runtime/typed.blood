@@ -1,0 +1,94 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum DropPhase { Began, Over, Ended }
+@derive(Default) pub struct Typed {
+    pub text: str = ""
+    pub composing: str = ""
+    pub dropped: Vec<str> = []
+    pub dropped_text: Vec<str> = []
+    pub dropped_at: Vec2 = Vec2 {}
+    pub dropping: Option<Vec2> = .None
+    pub marks: Vec<PointerMark> = []
+    pub pen_down: bool = false
+    pub keys: KeyNames = KeyNames {}
+}
+
+pub fn Typed.fold(mut t: Typed, e: Event) {
+    t.point(e)
+    match e {
+        .Text { text } => {
+            t.text.push(text)
+            t.composing = ""
+        }
+        .Composing { text, .. } => t.composing = text.clone()
+        .Dropped { path, at } => {
+            t.dropped.push(path.clone())
+            t.dropped_at = at
+        }
+        .DroppedText { text, at } => {
+            t.dropped_text.push(text.clone())
+            t.dropped_at = at
+        }
+        .Dropping { phase, at } => t.dropping = if phase == .Ended { .None } else { .Some(at) }
+        .Focused { gained } => if !gained { t.composing = "" }
+        .LayoutChanged => t.keys.fresh = false
+        _ => {}
+    }
+}
+pub fn Typed.settle(mut t: Typed) {
+    if t.text.len() > 0 { t.text = "" }
+    t.dropped.clear()
+    t.dropped_text.clear()
+    t.marks.clear()
+}
+
+fn Typed.point(mut t: Typed, e: Event) {
+    match e {
+        .PointerMoved { at, by, .. } => t.mark(PointerMark { at, by })
+        .PointerButton { button, down, at, .. } => t.mark(PointerMark { does: if down { .Down } else { .Up }, button, at })
+        .Wheel { by, .. } => t.mark(PointerMark { does: .Wheel, by })
+        .Touch { id, phase, at, by, .. } => {
+            let pointer = PointerId.Touch { id }
+            match phase {
+                .Down => t.mark(PointerMark { pointer, does: .Down, at })
+                .Moved => t.mark(PointerMark { pointer, at, by })
+                .Up => {
+                    t.mark(PointerMark { pointer, does: .Up, at })
+                    t.mark(PointerMark { pointer, does: .Gone, at })
+                }
+                .Cancelled => {
+                    t.mark(PointerMark { pointer, does: .Cancelled, at })
+                    t.mark(PointerMark { pointer, does: .Gone, at })
+                }
+            }
+        }
+        .Pen { pen } => {
+            let pointer = PointerId.Pen { id: pen.id.to_u64() }
+            let does: PointerDoes = if pen.down == t.pen_down { .Moved } else if pen.down { .Down } else { .Up }
+            t.pen_down = pen.down
+            t.mark(PointerMark { pointer, does, at: pen.at })
+            if !pen.near && !pen.down { t.mark(PointerMark { pointer, does: .Gone, at: pen.at }) }
+        }
+        .PointerInside { inside } => if !inside { t.mark(PointerMark { does: .Away }) }
+        .Dropping { phase, at } => t.mark(PointerMark { pointer: .Files, does: if phase == .Ended { .Gone } else { .Moved }, at })
+        .Dropped { at, .. } => t.drops(at)
+        .DroppedText { at, .. } => t.drops(at)
+        .Focused { gained } => if !gained { t.mark(PointerMark { does: .Lost }) }
+        _ => {}
+    }
+}
+priv fn Typed.drops(mut t: Typed, at: Vec2) {
+    let n = t.marks.len()
+    if n > 0 && t.marks[n - 1].does == .Drops { return }
+    t.mark(PointerMark { pointer: .Files, at })
+    t.mark(PointerMark { pointer: .Files, does: .Drops, at })
+}
+fn Typed.mark(mut t: Typed, m: PointerMark) {
+    let n = t.marks.len()
+    if n > 0 && m.does == .Moved && t.marks[n - 1].does == .Moved && t.marks[n - 1].pointer == m.pointer {
+        t.marks[n - 1].at = m.at
+        t.marks[n - 1].by = t.marks[n - 1].by.add(m.by)
+        return
+    }
+    t.marks.push(m)
+}

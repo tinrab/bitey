@@ -1,0 +1,227 @@
+namespace bitey.content
+
+pub const IMPORT_ENDING: str = ".import"
+
+@derive(Copy, std.Eq, std.Json, Default) struct Import {
+    pub linear: Option<bool> = .None
+    pub mips: Option<bool> = .None
+    pub wrap: Option<Wrap> = .None
+    pub wrap_y: Option<Wrap> = .None
+    pub filter: Option<Filter> = .None
+    pub largest: Option<u32> = .None
+    pub gain: Option<f32> = .None
+    pub keep: Option<bool> = .None
+    pub plain: Option<bool> = .None
+    pub pack: Option<ImagePack> = .None
+    pub store: Option<ImageStore> = .None
+    pub cube: Option<u32> = .None
+    pub columns: Option<u32> = .None
+    pub rows: Option<u32> = .None
+    pub sprite: Option<bitey.UVec2> = .None
+}
+
+priv fn import_text(j: Job) -> str {
+    let k = job_place(j, "${file_of(j.request.path)}$IMPORT_ENDING")
+    if k == std.u64.MAX || !j.found[k].there { return "" }
+    std.text.from_utf8_slice(j.found[k].bytes) ?? ""
+}
+priv fn import_of(mut j: Job) -> Import {
+    let text = import_text(j)
+    if text.len() == 0 { return Import {} }
+    let path = "${file_of(j.request.path)}$IMPORT_ENDING"
+    let read = try decode_data<Import>(text, path)
+    match move read {
+        .Ok(found) => {
+            j.keep = found.keep
+            return move found
+        }
+        .Err(e) => j.notes.push(e.message())
+    }
+    Import {}
+}
+priv fn label_import(label: str) -> Import fails { Image.Error } {
+    let out = Import {}
+    for part in label.split(",") {
+        match part {
+            "linear" => out.linear = .Some(true)
+            "flat" => out.mips = .Some(false)
+            "crisp" => out.filter = .Some(.Crisp)
+            "crisp-near" => out.filter = .Some(.CrispNear)
+            _ => {
+                if wrap_named(part) is .Some(wrap) { out.wrap = .Some(wrap) }
+                if part.ends_with("-y") && wrap_named(part[0..part.len() - 2]) is .Some(wrap) { out.wrap_y = .Some(wrap) }
+                if out.pack is .None { out.pack = image_pack_named(part) }
+            }
+        }
+        if part.starts_with("cube=") { out.cube = .Some(label_side(part[5..part.len()])) }
+        if part.starts_with("largest=") { out.largest = .Some(label_side(part[8..part.len()])) }
+        if part.starts_with("sheet=") {
+            let cells = part[6..part.len()].clone()
+            let sides = cells.split("x")
+            if sides.len() != 2 { fail image_unsupported("", "a sheet is cut by a label such as sheet=4x2") }
+            out.columns = .Some(label_side(sides[0]))
+            out.rows = .Some(label_side(sides[1]))
+        }
+        if part.starts_with("store=") {
+            out.store = image_store_named(part[6..part.len()])
+            if out.store is .None {
+                fail image_unsupported("", "`$part` names no way to store an image; use r8, rg8, r16, rg16, half, or full")
+            }
+        }
+    }
+    out
+}
+priv fn label_side(text: str) -> u32 { std.num.min(std.num.parse_u64(text) ?? 0, IMAGE_MAX_SIDE.to_u64()).to_u32() }
+fn Import.over(label: Import, file: Import) -> Import {
+    let out = file
+    if label.linear.is_some() || label.mips.is_some() {
+        out.linear = label.linear
+        out.mips = label.mips
+    }
+    if label.wrap.is_some() { out.wrap = label.wrap }
+    if label.wrap_y.is_some() { out.wrap_y = label.wrap_y }
+    if label.filter.is_some() { out.filter = label.filter }
+    if label.largest.is_some() { out.largest = label.largest }
+    if label.pack.is_some() { out.pack = label.pack }
+    if label.store.is_some() { out.store = label.store }
+    if label.cube.is_some() { out.cube = label.cube }
+    if label.columns.is_some() {
+        out.columns = label.columns
+        out.rows = label.rows
+        out.sprite = .None
+    }
+    let how = out.pack ?? ImagePack.Plain
+    if how is .Normal | .Gray | .AstcNormal { .. } { out.linear = .Some(true) }
+    out
+}
+priv fn import_place(mut x: Image, s: Import) {
+    if s.wrap is .Some(wrap) { x.wrap = wrap }
+    if s.wrap_y is .Some(_) { x.wrap_y = s.wrap_y }
+    if s.filter is .Some(filter) { x.filter = filter }
+}
+priv fn wrap_name(w: Wrap) -> str {
+    match w {
+        .Repeat => "repeat"
+        .Mirror => "mirror"
+        .Clamp => "clamp"
+        .Border { color: .Clear } => "border"
+        .Border { color: .Black } => "border-black"
+        .Border { color: .White } => "border-white"
+    }
+}
+priv fn wrap_named(name: str) -> Option<Wrap> {
+    for w in PACKED_WRAPS { if wrap_name(w) == name { return .Some(w) } }
+    .None
+}
+priv fn label_has(label: str, word: str) -> bool {
+    for part in label.split(",") { if part == word { return true } }
+    false
+}
+priv fn image_cut(move source: Image, s: Import) -> Image fails { Image.Error } {
+    let x = move source
+    let cube = s.cube ?? 0
+    let columns = s.columns ?? 1
+    let rows = s.rows ?? 1
+    if s.sprite is .Some(size) {
+        columns = x.width / std.num.max(size.x, 1)
+        rows = x.height / std.num.max(size.y, 1)
+    }
+    if cube > 0 && !x.cube { return x.cube_from_equirect(cube)? }
+    if columns != 1 || rows != 1 { return x.sheet(columns, rows)? }
+    x
+}
+priv fn image_dressed(move source: Image, s: Import) -> Image fails { Image.Error } {
+    let x = image_cut(move source, s)?
+    let most = s.largest ?? 0
+    let side = std.num.max(x.width, x.height)
+    if most > 0 && side > most && !x.format.is_compressed() && x.layers == 1 && x.depth == 1 {
+        let scale = most.to_f32() / side.to_f32()
+        let width = std.num.max((x.width.to_f32() * scale).round().to_u32(), 1)
+        let height = std.num.max((x.height.to_f32() * scale).round().to_u32(), 1)
+        x = x.resize(width, height)?
+    }
+    if s.linear ?? false { x.set_linear() }
+    if x.mips == 1 && (s.mips ?? true) { x.build_mips() }
+    import_place(mut x, s)
+    if s.store is .Some(how) { if !x.format.is_compressed() { x = x.converted(image_store_format(how))? } }
+    x
+}
+priv fn image_store_name(how: ImageStore) -> str {
+    match how { .R8 => "r8", .Rg8 => "rg8", .R16 => "r16", .Rg16 => "rg16", .Half => "half", .Full => "full" }
+}
+priv fn image_store_named(name: str) -> Option<ImageStore> {
+    match name {
+        "r8" => .Some(.R8)
+        "rg8" => .Some(.Rg8)
+        "r16" => .Some(.R16)
+        "rg16" => .Some(.Rg16)
+        "half" => .Some(.Half)
+        "full" => .Some(.Full)
+        _ => .None
+    }
+}
+priv fn image_store_format(how: ImageStore) -> ImageFormat {
+    match how { .R8 => .R8, .Rg8 => .Rg8, .R16 => .R16, .Rg16 => .Rg16, .Half => .Rgba16Float, .Full => .Rgba32Float }
+}
+priv fn image_from_prepared(move source: Image, s: Import) -> Image {
+    let x = move source
+    import_place(mut x, s)
+    let linear = s.linear ?? false
+    let flat = !(s.mips ?? true)
+    if !linear && !flat { return x }
+    let made = !x.format.is_compressed() && x.mips > 1
+    if made {
+        let first = x.level(0)
+        x.bytes.truncate(first.at + first.size * image_slices(x.layers, x.depth, 0))
+        x.mips = 1
+    }
+    if linear { x.set_linear() }
+    if made && !flat { x.build_mips() }
+    x
+}
+priv fn sound_dressed(mut x: bitey.audio.Sound, s: Import) {
+    x.gain = s.gain ?? 1.0
+}
+
+priv fn image_pack_name(how: ImagePack) -> str {
+    match how {
+        .Plain => "plain"
+        .Small => "small"
+        .Fine => "fine"
+        .Normal => "normal"
+        .Gray => "gray"
+        .Astc { tile } => "astc-${tile_name(tile)}"
+        .AstcNormal { tile } => "astc-normal-${tile_name(tile)}"
+    }
+}
+priv fn tile_name(tile: AstcTile) -> str {
+    let (across, down) = tile.size()
+    "${across}x$down"
+}
+priv fn tile_named(name: str) -> Option<AstcTile> {
+    for tile in KTX_TILES { if tile_name(tile) == name { return .Some(tile) } }
+    .None
+}
+pub fn image_pack_named(name: str) -> Option<ImagePack> {
+    if name == "astc" { return .Some(.Astc { tile: .T4x4 }) }
+    if name.starts_with("astc-normal-") {
+        let .Some(tile) = tile_named(name[12..name.len()]) else { return .None }
+        return .Some(.AstcNormal { tile })
+    }
+    if name.starts_with("astc-") {
+        let .Some(tile) = tile_named(name[5..name.len()]) else { return .None }
+        return .Some(.Astc { tile })
+    }
+    match name {
+        "plain" => .Some(.Plain)
+        "small" => .Some(.Small)
+        "fine" => .Some(.Fine)
+        "normal" => .Some(.Normal)
+        "gray" => .Some(.Gray)
+        _ => .None
+    }
+}
+priv fn image_squeezed(move x: Image, how: ImagePack, reads: ImageReads) -> Image fails { Image.Error } {
+    if how == ImagePack.Plain || x.format.is_compressed() { return x }
+    x.packed(how, reads)?
+}

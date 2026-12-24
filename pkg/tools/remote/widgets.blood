@@ -1,0 +1,116 @@
+namespace bitey.tools
+
+pub fn Desk.widgets(mut d: Desk, ui: bitey.ui.Ui) {
+    for i in 0..d.watched.len() {
+        if !desk_due(d, i, .Ui) { continue }
+        let text = if d.watched[i].request is .Widgets { text } { text.clone() } else { "" }
+        desk_tell(mut d, i, .Ok(widgets_json(ui.access, text)))
+    }
+    while desk_at(d, .Ui) {
+        if d.asked[d.at].request is .Click { aim, wait, .. } {
+            if widgets_aim(ui.access, aim) is .Err(reason) && d.idle_turns < wait {
+                d.missing = reason.clone()
+                if d.shows is .None { d.shows = widgets_hidden(ui.access, aim) }
+                return
+            }
+        }
+        let .Some(one) = desk_next(mut d) else { return }
+        d.missing = ""
+        d.shows = .None
+        d.shown = 0
+        match one.request {
+            .Widgets { text } => d.done(one.peer, one.id, widgets_json(ui.access, text))
+            .Click { aim, button, held, .. } => {
+                match widgets_place(ui.access, aim) {
+                    .Ok(place) => {
+                        let script = Script {}
+                        script.push(0, .PointerMoved { at: place, by: bitey.Vec2 {} })
+                        script.push(1, bitey.Event.button_down(button, place))
+                        script.push(1 + held, bitey.Event.button_up(button, place))
+                        d.hold = .Playing { peer: one.peer, id: one.id.clone(), script: move script, frame: 0 }
+                    }
+                    .Err(reason) => d.refuse(one.peer, one.id, reason)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn widget_shown(n: bitey.AccessNode) -> bool { !n.state.unseen && n.at.max.x > n.at.min.x && n.at.max.y > n.at.min.y }
+priv fn widget_says(n: bitey.AccessNode, text: str, whole: bool) -> bool {
+    let wanted = std.text.lower(text)
+    for said in [std.text.lower(n.name), std.text.lower(n.value)] {
+        if (whole && said == wanted) || (!whole && said.contains(wanted)) { return true }
+    }
+    false
+}
+priv fn widgets_place(nodes: [bitey.AccessNode], aim: bitey.remote.Aim) -> Result<bitey.Vec2, str> {
+    if aim.at is .Some(point) { return .Ok(point) }
+    match widgets_aim(nodes, aim) {
+        .Ok(at) => .Ok(nodes[at].at.center())
+        .Err(reason) => .Err(reason.clone())
+    }
+}
+priv fn widgets_hidden(nodes: [bitey.AccessNode], aim: bitey.remote.Aim) -> Option<u64> {
+    if aim.widget is .Some(id) { return .Some(id) }
+    let left = aim.nth
+    for whole in [true, false] {
+        for control in [true, false] {
+            for n in nodes {
+                if n.role is .Window || n.role.is_control() != control || widget_shown(n) || !widget_says(n, aim.text, whole) { continue }
+                if left == 0 { return .Some(n.id) }
+                left -= 1
+            }
+        }
+    }
+    .None
+}
+priv fn widgets_aim(nodes: [bitey.AccessNode], aim: bitey.remote.Aim) -> Result<u64, str> {
+    if aim.at.is_some() { return .Ok(0) }
+    if aim.widget is .Some(id) {
+        for i in 0..nodes.len() {
+            if nodes[i].id == id { return if widget_shown(nodes[i]) { .Ok(i) } else { .Err("the widget $id is out of sight") } }
+        }
+        return .Err("no widget has the number $id")
+    }
+    let hidden = false
+    for whole in [true, false] {
+        for control in [true, false] {
+            let left = aim.nth
+            for i in 0..nodes.len() {
+                if nodes[i].role is .Window || nodes[i].role.is_control() != control || !widget_says(nodes[i], aim.text, whole) { continue }
+                if !widget_shown(nodes[i]) {
+                    hidden = true
+                    continue
+                }
+                if left == 0 { return .Ok(i) }
+                left -= 1
+            }
+        }
+    }
+    let seen: Vec<str> = []
+    for n in nodes { if n.role.is_control() && widget_shown(n) && n.name.len() > 0 && seen.len() < 12 { seen.push("`${n.name}`") } }
+    let others = if seen.len() > 0 { "; there are ${std.text.join(seen, ", ")}" } else { "" }
+    .Err(if hidden { "`${aim.text}` is out of sight" } else { "no widget says `${aim.text}`$others" })
+}
+priv fn widgets_json(nodes: [bitey.AccessNode], text: str) -> str {
+    let out: Vec<bitey.remote.WidgetLine> = []
+    for n in nodes {
+        if n.role is .Window || (text.len() > 0 && !widget_says(n, text, false)) { continue }
+        let size = n.at.max.sub(n.at.min)
+        out.push(bitey.remote.WidgetLine {
+            widget: n.id
+            role: n.role
+            name: n.name.clone()
+            value: n.value.clone()
+            checked: n.state.checked
+            focused: n.state.focused
+            off: n.state.off
+            unseen: !widget_shown(n)
+            at: [n.at.min.x, n.at.min.y]
+            size: [size.x, size.y]
+        })
+    }
+    std.json.encode<Vec<bitey.remote.WidgetLine>>(out)
+}

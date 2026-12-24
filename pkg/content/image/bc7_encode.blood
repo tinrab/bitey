@@ -1,0 +1,287 @@
+namespace bitey.content
+
+@derive(Copy) priv struct Bc7Fit {
+    low: [u32; 4] = [0; 4]
+    high: [u32; 4] = [0; 4]
+    low_bit: u32 = 0
+    high_bit: u32 = 0
+    picks: [u32; 16] = [0; 16]
+    error: i32 = 0
+}
+
+priv fn bc7_weights(bits: u32) -> [i32; 32] {
+    let out: [i32; 32] = [0; 32]
+    for k in 0..(1u32 << bits) { out[k] = BC7_WEIGHTS[bits - 2][k] }
+    out
+}
+
+priv fn bc7_near(value: f32, bits: u32, extra: bool, low: u32) -> u32 {
+    let whole = bits + (if extra { 1u32 } else { 0u32 })
+    let at = value * ((1u32 << whole) - 1).to_f32() / 255.0
+    let most = (1u32 << bits) - 1
+    if !extra { return std.num.min<u32>((at + 0.5).to_u32(), most) }
+    std.num.min<u32>((std.num.max<f32>(at - low.to_f32(), 0.0) / 2.0 + 0.5).to_u32(), most)
+}
+
+priv fn bc7_open(q: [u32; 4], from: u32, parts: u32, bits: u32, extra: bool, low: u32) -> [i32; 4] {
+    let out: [i32; 4] = [255; 4]
+    for c in from..parts { out[c] = if extra { block_wide(q[c] << 1 | low, bits + 1) } else { block_wide(q[c], bits) } }
+    out
+}
+
+priv fn bc7_best_end(line: [f32; 4], from: u32, parts: u32, bits: u32, extra: bool, forced: Option<u32>) -> ([u32; 4], u32, f32) {
+    let best: [u32; 4] = [0; 4]
+    let bit: u32 = 0
+    let least: f32 = 1.0e9
+    for low in 0..(if extra { 2u32 } else { 1u32 }) {
+        if forced is .Some(only) && only != low { continue }
+        let q: [u32; 4] = [0; 4]
+        for c in from..parts { q[c] = bc7_near(line[c], bits, extra, low) }
+        let open = bc7_open(q, from, parts, bits, extra, low)
+        let error: f32 = 0.0
+        for c in from..parts { error += (open[c].to_f32() - line[c]) * (open[c].to_f32() - line[c]) }
+        if error < least {
+            least = error
+            best = q
+            bit = low
+        }
+    }
+    (best, bit, least)
+}
+
+@derive(Copy) priv struct Bc7Way {
+    from: u32 = 0
+    parts: u32 = 3
+    bits: u32 = 7
+    own: bool = false
+    shared: bool = false
+    index: u32 = 2
+}
+priv const BC7_WHOLE: Bc7Way = Bc7Way { parts: 4, own: true, index: 4 }
+priv const BC7_COLOR: Bc7Way = Bc7Way {}
+priv const BC7_ALPHA: Bc7Way = Bc7Way { from: 3, parts: 4, bits: 8 }
+priv const BC7_HALF: Bc7Way = Bc7Way { bits: 6, shared: true, index: 3 }
+priv const BC7_ROUNDS: u32 = 3
+
+priv fn bc7_fit(texels: [u8], members: u32, way: Bc7Way) -> Bc7Fit {
+    let Bc7Way { from, parts, bits, own, shared, index } = way
+    let line = fit_range(texels, members, from, parts)
+    let weights = bc7_weights(index)
+    let count = 1u32 << index
+    let best = Bc7Fit { error: std.i32.MAX }
+    let extra = own || shared
+    for _ in 0..BC7_ROUNDS {
+        let now = Bc7Fit {}
+        if shared {
+            let least: f32 = 1.0e9
+            for bit in 0..2u32 {
+                let (a, _, first) = bc7_best_end(line.low, from, parts, bits, true, .Some(bit))
+                let (b, _, second) = bc7_best_end(line.high, from, parts, bits, true, .Some(bit))
+                if first + second < least {
+                    least = first + second
+                    now.low = a
+                    now.high = b
+                    now.low_bit = bit
+                    now.high_bit = bit
+                }
+            }
+        } else {
+            let (a, first, _) = bc7_best_end(line.low, from, parts, bits, own, .None)
+            let (b, second, _) = bc7_best_end(line.high, from, parts, bits, own, .None)
+            now.low = a
+            now.high = b
+            now.low_bit = first
+            now.high_bit = second
+        }
+        let low = bc7_open(now.low, from, parts, bits, extra, now.low_bit)
+        let high = bc7_open(now.high, from, parts, bits, extra, now.high_bit)
+        let shares: [f32; 16] = [0.0; 16]
+        let error: i32 = 0
+        for i in 0..16u32 {
+            if members >> i & 1 == 0 { continue }
+            let pick = fit_pick(texels, i, from, parts, low, high, weights, count, mut error)
+            now.picks[i] = pick
+            shares[i] = weights[pick].to_f32() / 64.0
+        }
+        now.error = error
+        if error >= best.error { break }
+        best = now
+        if error == 0 { break }
+        line = fit_again(texels, members, parts, shares, line)
+    }
+    best
+}
+
+priv fn bc7_turned(fit: Bc7Fit, index: u32) -> Bc7Fit {
+    let out = Bc7Fit { low: fit.high, high: fit.low, low_bit: fit.high_bit, high_bit: fit.low_bit, picks: fit.picks, error: fit.error }
+    for i in 0..16u32 { out.picks[i] = (1u32 << index) - 1 - fit.picks[i] }
+    out
+}
+
+priv fn bc7_split_guess(texels: [u8], members: u32) -> f32 {
+    let line = fit_line(texels, members, 3)
+    let axis: [f32; 3] = [line.high[0] - line.low[0], line.high[1] - line.low[1], line.high[2] - line.low[2]]
+    let size = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]
+    let sum: f32 = 0.0
+    for i in 0..16u32 {
+        if members >> i & 1 == 0 { continue }
+        let along: f32 = 0.0
+        let whole: f32 = 0.0
+        for c in 0..3u32 {
+            let d = texels[i * 4 + c].to_f32() - line.low[c]
+            along += d * axis[c]
+            whole += d * d
+        }
+        sum += if size > 0.0 { std.num.max<f32>(whole - along * along / size, 0.0) } else { whole }
+    }
+    sum + size / 196.0 * 0.5
+}
+
+priv fn bc7_store(mut out: [u8], b: BlockBits) {
+    std.bytes.store_u64_le_slice(mut out, 0, b.low)
+    std.bytes.store_u64_le_slice(mut out, 8, b.high)
+}
+
+priv fn bc7_encode(texels: [u8], careful: bool, mut out: [u8]) {
+    let clear = false
+    for i in 0..16u32 { if texels[i * 4 + 3] != 255 { clear = true } }
+    let whole = bc7_fit(texels, 0xFFFF, BC7_WHOLE)
+    if whole.error > 48 && careful {
+        if clear {
+            let color = bc7_fit(texels, 0xFFFF, BC7_COLOR)
+            let alpha = bc7_fit(texels, 0xFFFF, BC7_ALPHA)
+            if color.error + alpha.error < whole.error {
+                bc7_store_apart(color, alpha, mut out)
+                return
+            }
+        } else {
+            let least: f32 = 1.0e9
+            let pair: u32 = 0
+            for k in 0..64u32 {
+                let guess = bc7_split_guess(texels, BC7_PAIRS[k])
+                if guess >= least { continue }
+                guess += bc7_split_guess(texels, BC7_PAIRS[k] ^ 0xFFFF)
+                if guess < least {
+                    least = guess
+                    pair = k
+                }
+            }
+            let first = bc7_fit(texels, BC7_PAIRS[pair] ^ 0xFFFF, BC7_HALF)
+            let second = bc7_fit(texels, BC7_PAIRS[pair], BC7_HALF)
+            if first.error + second.error < whole.error {
+                bc7_store_pair(pair, first, second, mut out)
+                return
+            }
+        }
+    }
+    let f = if whole.picks[0] >= 8 { bc7_turned(whole, 4) } else { whole }
+    let b = BlockBits {}
+    block_put(mut b, 64, 7)
+    for c in 0..4u32 {
+        block_put(mut b, f.low[c], 7)
+        block_put(mut b, f.high[c], 7)
+    }
+    block_put(mut b, f.low_bit, 1)
+    block_put(mut b, f.high_bit, 1)
+    for i in 0..16u32 { block_put(mut b, f.picks[i], if i == 0 { 3 } else { 4 }) }
+    bc7_store(mut out, b)
+}
+
+priv fn bc7_store_apart(color_fit: Bc7Fit, alpha_fit: Bc7Fit, mut out: [u8]) {
+    let color = if color_fit.picks[0] >= 2 { bc7_turned(color_fit, 2) } else { color_fit }
+    let alpha = if alpha_fit.picks[0] >= 2 { bc7_turned(alpha_fit, 2) } else { alpha_fit }
+    let b = BlockBits {}
+    block_put(mut b, 32, 6)
+    block_put(mut b, 0, 2)
+    for c in 0..3u32 {
+        block_put(mut b, color.low[c], 7)
+        block_put(mut b, color.high[c], 7)
+    }
+    block_put(mut b, alpha.low[3], 8)
+    block_put(mut b, alpha.high[3], 8)
+    for i in 0..16u32 { block_put(mut b, color.picks[i], if i == 0 { 1 } else { 2 }) }
+    for i in 0..16u32 { block_put(mut b, alpha.picks[i], if i == 0 { 1 } else { 2 }) }
+    bc7_store(mut out, b)
+}
+
+priv fn bc7_store_pair(pair: u32, first: Bc7Fit, second: Bc7Fit, mut out: [u8]) {
+    let anchor = BC7_PAIR_ANCHORS[pair].to_u32()
+    let one = if first.picks[0] >= 4 { bc7_turned(first, 3) } else { first }
+    let two = if second.picks[anchor] >= 4 { bc7_turned(second, 3) } else { second }
+    let b = BlockBits {}
+    block_put(mut b, 2, 2)
+    block_put(mut b, pair, 6)
+    for c in 0..3u32 {
+        block_put(mut b, one.low[c], 6)
+        block_put(mut b, one.high[c], 6)
+        block_put(mut b, two.low[c], 6)
+        block_put(mut b, two.high[c], 6)
+    }
+    block_put(mut b, one.low_bit, 1)
+    block_put(mut b, two.low_bit, 1)
+    for i in 0..16u32 {
+        let pick = if BC7_PAIRS[pair] >> i & 1 == 1 { two.picks[i] } else { one.picks[i] }
+        block_put(mut b, pick, if i == 0 || i == anchor { 2 } else { 3 })
+    }
+    bc7_store(mut out, b)
+}
+
+priv fn bc6_encode(texels: [u8], mut out: [u8]) {
+    let values: [[i32; 3]; 16] = [[0; 3]; 16]
+    let mean: [f32; 3] = [0.0; 3]
+    for i in 0..16u32 {
+        for c in 0..3u32 {
+            let half = std.bytes.load_u16_le(texels, (i * 8 + c * 2).to_u64()).to_i32()
+            values[i][c] = if half >= 0x8000 { 0 } else { std.num.min<i32>(half, 0x7BFF) * 64 / 31 }
+            mean[c] += values[i][c].to_f32() / 16.0
+        }
+    }
+    let axis: [f32; 3] = [0.0; 3]
+    for i in 0..16u32 {
+        let d: [f32; 3] = [values[i][0].to_f32() - mean[0], values[i][1].to_f32() - mean[1], values[i][2].to_f32() - mean[2]]
+        let along = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2]
+        for c in 0..3u32 { axis[c] += if along < 0.0 { -d[c] } else { d[c] } }
+    }
+    let size = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]
+    let (least, most) = (0.0f32, 0.0f32)
+    if size > 0.0 {
+        for i in 0..16u32 {
+            let along: f32 = 0.0
+            for c in 0..3u32 { along += (values[i][c].to_f32() - mean[c]) * axis[c] / size }
+            least = std.num.min<f32>(least, along)
+            most = std.num.max<f32>(most, along)
+        }
+    }
+    let ends: [[u32; 3]; 2] = [[0; 3]; 2]
+    let open: [[i32; 3]; 2] = [[0; 3]; 2]
+    for c in 0..3u32 {
+        for e in 0..2u32 {
+            let at = std.num.clamp<f32>(mean[c] + axis[c] * (if e == 0 { least } else { most }), 0.0, 65535.0)
+            ends[e][c] = std.num.min<u32>((at / 64.0).to_u32(), 1023)
+            open[e][c] = bc6_open(ends[e][c].to_i32(), 10, false)
+        }
+    }
+    let picks: [u32; 16] = [0; 16]
+    for i in 0..16u32 {
+        let near: f32 = 1.0e18
+        for k in 0..16u32 {
+            let sum: f32 = 0.0
+            for c in 0..3u32 {
+                let d = (bc7_mix(open[0][c], open[1][c], 4, k) - values[i][c]).to_f32()
+                sum += d * d
+            }
+            if sum < near {
+                near = sum
+                picks[i] = k
+            }
+        }
+    }
+    let turn = picks[0] >= 8
+    let b = BlockBits {}
+    block_put(mut b, 3, 5)
+    for e in 0..2u32 {
+        for c in 0..3u32 { block_put(mut b, ends[if turn { 1 - e } else { e }][c], 10) }
+    }
+    for i in 0..16u32 { block_put(mut b, if turn { 15 - picks[i] } else { picks[i] }, if i == 0 { 3 } else { 4 }) }
+    bc7_store(mut out, b)
+}

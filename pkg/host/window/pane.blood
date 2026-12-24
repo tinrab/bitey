@@ -1,0 +1,226 @@
+namespace bitey.host
+
+priv struct Settings {
+    fresh: bool = true
+    title: str = ""
+    size: bitey.UVec2 = bitey.UVec2 {}
+    least: Option<bitey.UVec2> = .None
+    most: Option<bitey.UVec2> = .None
+    fullscreen: bool = false
+    mode: Option<bitey.VideoMode> = .None
+    place: bitey.Placement = .Anywhere
+    state: bitey.WindowState = .Normal
+    resizable: bool = true
+    decorated: bool = true
+    level: bitey.WindowLevel = .Normal
+    frame_theme: bitey.SystemTheme = .Unknown
+    mac: bitey.MacFrame = bitey.MacFrame {}
+    click_through: bool = false
+    opacity: f32 = 1.0
+    fixed_scale: Option<f32> = .None
+    hidden: bool = true
+    typing: bool = false
+    caret: bitey.Rect = bitey.Rect {}
+    confined: bool = false
+    vsync: bitey.Vsync = .On
+    cursor: bitey.CursorMode = .Free
+    shape: bitey.CursorShape = .Arrow
+    picture: Option<bitey.CursorId> = .None
+    grips: Vec<bitey.GripArea> = []
+    icon: Option<bitey.IconId> = .None
+    progress: bitey.TaskProgress = .Nothing
+    buttons: bitey.TitleButtons = bitey.TitleButtons {}
+    hdr: bool = false
+    bright: bitey.Bright = bitey.Bright {}
+    color: bitey.ScreenColor = .Auto
+    frames_ahead: u32 = 0
+}
+
+pub struct Pane {
+    id: bitey.WindowId = bitey.WindowId {}
+    at: sdl.Window = sdl.Window.null()
+    asked: Settings = Settings {}
+    told: bool = false
+    recheck: u32 = 0
+    geometry: Geometry = Geometry {}
+    away: bool = false
+    safe: bitey.Insets = bitey.Insets {}
+    focused: bool = false
+    glow: bitey.Glow = bitey.Glow {}
+    monitor: u32 = 0
+    dragging: bool = false
+    drag_at: bitey.Vec2 = bitey.Vec2 {}
+    grip_memory: u64 = 0
+    grip_units: f32 = 1.0
+}
+
+priv const RECHECK_POLLS: u32 = 30
+
+fn Pane.say(p: Pane, move event: bitey.Event, mut out: Vec<bitey.Event>) {
+    if p.id.is_main() { out.push(move event) } else { out.push(.Within { window: p.id, events: [move event] }) }
+}
+
+fn Pane.around(p: Pane) -> Around { Around { units: p.geometry.units, locked: p.asked.cursor == .Locked, size: p.geometry.size } }
+
+fn Pane.watch(mut p: Pane, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    if p.recheck > 0 {
+        p.recheck -= 1
+        if p.recheck == 0 { p.told = false }
+    }
+    if !p.told { p.tell_geometry(mut out) }
+    p.tell_glow(mut out)
+}
+
+fn Pane.tell_geometry(mut p: Pane, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    p.tell_monitor(mut out)
+    let now = measure(p.at)
+    if p.told && now == p.geometry { return }
+    if !p.told {
+        p.glow = window_glow(p.at)
+        p.say(.Moved { at: window_place(p.at) }, mut out)
+        p.say(.SystemTheme { theme: system_theme() }, mut out)
+        p.say(.Glow { glow: p.glow }, mut out)
+    }
+    p.told = true
+    p.geometry = now
+    p.say(.Resized { size: now.size, scale: now.scale, pixels: now.pixels }, mut out)
+    if now.safe != p.safe {
+        p.safe = now.safe
+        p.say(.SafeArea { insets: now.safe }, mut out)
+    }
+}
+
+fn Pane.tell_monitor(mut p: Pane, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    let monitor = sdl.Api.get_display_for_window(p.at).bits
+    if p.told && monitor == p.monitor { return }
+    p.monitor = monitor
+    p.say(.OnMonitor { monitor }, mut out)
+}
+
+fn Pane.hold_grips(mut p: Pane, grips: [bitey.GripArea]) needs { Extra, sdl.Api, bitey.host.c.C } {
+    let old = p.grip_memory
+    p.grip_memory = 0
+    p.grip_units = p.geometry.units
+    if grips.len() > 0 {
+        let bytes = grip_bytes(grips, p.geometry.units)
+        p.grip_memory = bitey.host.c.reserve(bytes.len())
+        bitey.host.c.write(p.grip_memory, bytes)
+    }
+    let _ = if p.grip_memory != 0 {
+        sdl.Api.set_window_hit_test(p.at, .Some(Extra.hit_cb()), p.grip_memory)
+    } else {
+        sdl.Api.set_window_hit_test(p.at, .None, 0)
+    }
+    if old != 0 { bitey.host.c.release(old) }
+}
+
+fn Pane.shape_input(p: Pane, through: bool) needs { sdl.Api, bitey.host.c.C } {
+    if !through {
+        let _ = sdl.Api.set_window_shape(p.at, .None)
+        return
+    }
+    let s = bitey.host.c.Scratch.new(32)
+    defer bitey.host.c.Scratch.drop(move s)
+    let pixels = s.bytes([0, 0, 0, 0])
+    let .Some(surface) = sdl.Api.create_surface_from(1, 1, sdl.PixelFormat.PIXELFORMAT_RGBA32, pixels, 4) else { return }
+    let _ = sdl.Api.set_window_shape(p.at, .Some(surface))
+    sdl.Api.destroy_surface(surface)
+}
+
+priv fn limit_side(side: u32, units: f32) -> i32 { if side == 0 { 0 } else { window_side(side, units) } }
+
+fn Pane.apply(mut p: Pane, w: bitey.Window, icons: Icons, icon: Option<bitey.IconId>) needs { Extra, sdl.Api, bitey.host.c.C } {
+    let at = p.at
+    let fresh = p.asked.fresh
+    if fresh { p.geometry = measure(at) }
+    if fresh || p.asked.title != w.title {
+        set_title(at, w.title)
+        p.asked.title = w.title.clone()
+    }
+    if (fresh && w.fixed_scale.is_some()) || p.asked.fixed_scale != w.fixed_scale {
+        set_window_fixed_scale(at, w.fixed_scale)
+        p.told = false
+    }
+    let units = p.geometry.units
+    if fresh || p.asked.resizable != w.resizable { let _ = sdl.Api.set_window_resizable(at, w.resizable) }
+    if p.asked.decorated != w.decorated { let _ = sdl.Api.set_window_bordered(at, w.decorated) }
+    if (p.asked.level == .Above) != (w.level == .Above) { let _ = sdl.Api.set_window_always_on_top(at, w.level == .Above) }
+    if p.asked.opacity != w.opacity && w.opacity.is_finite() { let _ = sdl.Api.set_window_opacity(at, std.num.clamp(w.opacity, 0.0, 1.0)) }
+    let (least, most) = (w.least ?? bitey.UVec2 {}, w.most ?? bitey.UVec2 {})
+    if p.asked.least != w.least { let _ = sdl.Api.set_window_minimum_size(at, limit_side(least.x, units), limit_side(least.y, units)) }
+    if p.asked.most != w.most { let _ = sdl.Api.set_window_maximum_size(at, limit_side(most.x, units), limit_side(most.y, units)) }
+    if !fresh && p.asked.place != w.place { place_window(at, w.place) }
+    if p.asked.mode != w.mode { set_mode(at, w.place, w.mode) }
+    if fresh || p.asked.fullscreen != w.fullscreen { let _ = sdl.Api.set_window_fullscreen(at, w.fullscreen) }
+    if (fresh || p.asked.size != w.size) && w.size != p.geometry.size && !w.fullscreen && w.state == .Normal {
+        set_size(at, w.size, units)
+        p.recheck = RECHECK_POLLS
+    }
+    if p.asked.state != w.state {
+        let _ = match w.state {
+            .Normal => sdl.Api.restore_window(at)
+            .Minimized => sdl.Api.minimize_window(at)
+            .Maximized => sdl.Api.maximize_window(at)
+        }
+    }
+    if fresh || p.asked.hidden != w.hidden { let _ = if w.hidden { sdl.Api.hide_window(at) } else { sdl.Api.show_window(at) } }
+    if p.asked.icon != icon { icons.put_on(at, icon) }
+    if p.asked.progress != w.progress { set_progress(at, w.progress) }
+    if fresh || p.asked.hdr != w.hdr { set_window_hdr(at, w.hdr) }
+    if fresh || p.asked.color != w.color { set_window_color(at, w.color) }
+    if fresh || p.asked.bright != w.bright { set_window_white(at, w.bright.white) }
+    if fresh || p.asked.frames_ahead != w.frames_ahead { set_window_frames(at, w.frames_ahead) }
+    if p.asked.click_through != w.click_through { p.shape_input(w.click_through) }
+    if fresh || p.asked.confined != w.confined { let _ = sdl.Api.set_window_mouse_grab(at, w.confined) }
+    if fresh || p.asked.vsync != w.vsync { set_window_vsync(at, w.vsync) }
+    if w.typing && (fresh || p.asked.caret != w.caret || !p.asked.typing) { set_caret(at, w.caret, units) }
+    if p.asked.typing != w.typing { let _ = if w.typing { sdl.Api.start_text_input(at) } else { sdl.Api.stop_text_input(at) } }
+    if fresh || p.asked.cursor != w.cursor { let _ = sdl.Api.set_window_relative_mouse_mode(at, w.cursor == .Locked) }
+    if p.asked.grips != w.grips || (w.grips.len() > 0 && p.grip_units != units) {
+        p.hold_grips(w.grips)
+        p.asked.grips = w.grips.clone()
+    }
+    p.asked.fresh = false
+    p.asked.size = w.size
+    p.asked.least = w.least
+    p.asked.most = w.most
+    p.asked.fullscreen = w.fullscreen
+    p.asked.mode = w.mode
+    p.asked.place = w.place
+    p.asked.state = w.state
+    p.asked.resizable = w.resizable
+    p.asked.decorated = w.decorated
+    p.asked.level = w.level
+    p.asked.frame_theme = w.frame_theme
+    p.asked.mac = w.mac
+    p.asked.click_through = w.click_through
+    p.asked.opacity = w.opacity
+    p.asked.fixed_scale = w.fixed_scale
+    p.asked.hidden = w.hidden
+    p.asked.typing = w.typing
+    p.asked.caret = w.caret
+    p.asked.confined = w.confined
+    p.asked.vsync = w.vsync
+    p.asked.cursor = w.cursor
+    p.asked.shape = w.shape
+    p.asked.picture = w.picture
+    p.asked.icon = icon
+    p.asked.progress = w.progress
+    p.asked.buttons = w.buttons
+    p.asked.hdr = w.hdr
+    p.asked.bright = w.bright
+    p.asked.color = w.color
+    p.asked.frames_ahead = w.frames_ahead
+}
+
+priv fn caret_side(v: f32, units: f32) -> i32 {
+    let scaled = v * units
+    if scaled.is_finite() { std.num.clamp(scaled.round(), -32768.0, 32768.0).to_i32() } else { 0 }
+}
+
+priv fn set_caret(at: sdl.Window, r: bitey.Rect, units: f32) needs { sdl.Api } {
+    let x = caret_side(r.min.x, units)
+    let y = caret_side(r.min.y, units)
+    let area = sdl.Rect { x, y, w: std.num.max(caret_side(r.max.x, units) - x, 1), h: std.num.max(caret_side(r.max.y, units) - y, 1) }
+    let _ = sdl.Api.set_text_input_area(at, area, 0)
+}

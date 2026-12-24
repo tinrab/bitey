@@ -1,0 +1,106 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum SliceMode { Stretch, Repeat, Whole, Hidden }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct NineSlice {
+    pub border: Sides = Sides {}
+    pub uv: Sides = Sides {}
+    pub edges: SliceMode = .Stretch
+    pub center: SliceMode = .Stretch
+    pub picture: bitey.Vec2 = bitey.Vec2 {}
+}
+
+@derive(Copy) pub struct SlicePart { pub from: bitey.Vec2, pub to: bitey.Vec2, pub uv: bitey.Rect }
+@derive(Copy) priv struct SliceSpan { from: f32, to: f32, uv_from: f32, uv_to: f32, middle: bool }
+@derive(Copy) pub struct SliceEdges { pub first: f32 = 0.0, pub last: f32 = 0.0, pub pitch: f32 = 0.0 }
+
+pub fn NineSlice.pixels(sides: Sides, image: bitey.Vec2, scale: f32) -> NineSlice {
+    let w = std.num.max(image.x, 1.0)
+    let h = std.num.max(image.y, 1.0)
+    NineSlice {
+        border: Sides { left: sides.left * scale, top: sides.top * scale, right: sides.right * scale, bottom: sides.bottom * scale }
+        uv: Sides { left: sides.left / w, top: sides.top / h, right: sides.right / w, bottom: sides.bottom / h }
+        picture: bitey.Vec2 { x: w * scale, y: h * scale }
+    }
+}
+
+pub fn NineSlice.repeated(n: NineSlice) -> NineSlice { NineSlice { edges: .Repeat, center: .Repeat, ..n } }
+
+priv fn slice_edges(length: f32, first: f32, last: f32, across: f32, uv_first: f32, uv_last: f32, picture: f32) -> SliceEdges {
+    let whole = first + last
+    let fit = if whole > length && whole > 0.0 { length / whole } else { 1.0 }
+    let middle = std.num.max(across - uv_first - uv_last, 0.0)
+    let unit = if first > 0.0 && uv_first > 0.0 { first / uv_first } else if last > 0.0 && uv_last > 0.0 { last / uv_last } else { picture }
+    SliceEdges { first: first * fit, last: last * fit, pitch: middle * unit }
+}
+
+priv fn slice_pitch(room: f32, pitch: f32, mode: SliceMode) -> f32 {
+    if !(pitch > 0.0) || !(room > 0.0) { return room }
+    match mode {
+        .Repeat => if room / pitch > 65536.0 { room } else { pitch }
+        .Whole => room / std.num.clamp((room / pitch).round(), 1.0, 65536.0)
+        _ => room
+    }
+}
+
+pub fn NineSlice.measured(n: NineSlice, size: bitey.Vec2, uv: bitey.Rect) -> (SliceEdges, SliceEdges) {
+    (
+        slice_edges(size.x, n.border.left, n.border.right, (uv.max.x - uv.min.x).abs(), n.uv.left, n.uv.right, n.picture.x),
+        slice_edges(size.y, n.border.top, n.border.bottom, (uv.max.y - uv.min.y).abs(), n.uv.top, n.uv.bottom, n.picture.y)
+    )
+}
+
+priv fn slice_spans(length: f32, e: SliceEdges, uv_from: f32, uv_to: f32, uv_first: f32, uv_last: f32, mode: SliceMode) -> Vec<SliceSpan> {
+    let out: Vec<SliceSpan> = []
+    let a = e.first
+    let b = length - e.last
+    let sign: f32 = if uv_to < uv_from { -1.0 } else { 1.0 }
+    let ua = uv_from + uv_first * sign
+    let ub = uv_to - uv_last * sign
+    if a > 0.0 { out.push(SliceSpan { from: 0.0, to: a, uv_from, uv_to: ua, middle: false }) }
+    if b > a && !(mode is .Hidden) {
+        let step = slice_pitch(b - a, e.pitch, mode)
+        let count = std.num.max(((b - a) / step - 0.001).ceil(), 1.0).to_u32()
+        for i in 0..count {
+            let from = a + step * i.to_f32()
+            let to = std.num.min(from + step, b)
+            let share = std.num.min((to - from) / step, 1.0)
+            out.push(SliceSpan { from, to, uv_from: ua, uv_to: ua + (ub - ua) * share, middle: true })
+        }
+    }
+    if length > b { out.push(SliceSpan { from: b, to: length, uv_from: ub, uv_to, middle: false }) }
+    out
+}
+
+pub fn NineSlice.parts(n: NineSlice, size: bitey.Vec2, uv: bitey.Rect) -> Vec<SlicePart> {
+    let (x, y) = n.measured(size, uv)
+    let out: Vec<SlicePart> = []
+    for center in [false, true] {
+        let mode = if center { n.center } else { n.edges }
+        let columns = slice_spans(size.x, x, uv.min.x, uv.max.x, n.uv.left, n.uv.right, mode)
+        let rows = slice_spans(size.y, y, uv.min.y, uv.max.y, n.uv.top, n.uv.bottom, mode)
+        for r in rows {
+            for c in columns {
+                if (r.middle && c.middle) != center { continue }
+                out.push(SlicePart {
+                    from: bitey.Vec2 { x: c.from, y: r.from }
+                    to: bitey.Vec2 { x: c.to, y: r.to }
+                    uv: bitey.Rect { min: bitey.Vec2 { x: c.uv_from, y: r.uv_from }, max: bitey.Vec2 { x: c.uv_to, y: r.uv_to } }
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn Overlay.nine_slice(mut o: Overlay, at: bitey.Rect, image: u32, slice: NineSlice, color: u32, clip: u32) {
+    let size = bitey.Vec2 { x: at.max.x - at.min.x, y: at.max.y - at.min.y }
+    let whole = bitey.Rect { max: bitey.Vec2 { x: 1.0, y: 1.0 } }
+    for part in slice.parts(size, whole) {
+        o.quads.push(Quad {
+            x: at.min.x + part.from.x, y: at.min.y + part.from.y
+            width: part.to.x - part.from.x, height: part.to.y - part.from.y
+            uv: part.uv, color, kind: .Image, clip, image
+        })
+    }
+}

@@ -1,0 +1,187 @@
+namespace bitey.content
+
+priv const DRAWING_BANDS: u32 = 16
+
+@derive(Copy) priv struct ShadeCorner { priv at: bitey.Vec2, priv t: f32 }
+
+priv fn shade_split(mut points: Vec<ShadeCorner>, mut faces: Vec<u32>, cut: |ShadeCorner, ShadeCorner| -> f32) -> bool {
+    let made: Map<u64, u32> = Map.new()
+    let next: Vec<u32> = Vec.with_capacity(faces.len() * 2)
+    let changed = false
+    for f in 0..faces.len() / 3 {
+        let v = [faces[f * 3], faces[f * 3 + 1], faces[f * 3 + 2]]
+        let m = [0u32, 0, 0]
+        let count: u32 = 0
+        for k in 0u64..3 {
+            m[k] = std.u32.MAX
+            let a = v[k]
+            let b = v[(k + 1) % 3]
+            let low = std.num.min(a, b)
+            let high = std.num.max(a, b)
+            let p = points[low]
+            let q = points[high]
+            let t = cut(p, q)
+            if !(t > 0.0 && t < 1.0) { continue }
+            count += 1
+            let key = (low.to_u64() << 32) | high.to_u64()
+            if made.lookup(key) is .Some(found) {
+                m[k] = found
+                continue
+            }
+            m[k] = points.len().to_u32()
+            points.push(ShadeCorner { at: p.at.lerp(q.at, t), t: p.t + (q.t - p.t) * t })
+            made.insert(key, m[k])
+        }
+        if count == 0 {
+            for x in v { next.push(x) }
+            continue
+        }
+        changed = true
+        if count == 3 {
+            for x in [v[0], m[0], m[2], m[0], v[1], m[1], m[2], m[1], v[2], m[0], m[1], m[2]] { next.push(x) }
+            continue
+        }
+        for k in 0u64..3 {
+            let a = m[k]
+            let b = m[(k + 1) % 3]
+            let c = m[(k + 2) % 3]
+            let p = v[k]
+            let q = v[(k + 1) % 3]
+            let r = v[(k + 2) % 3]
+            if count == 1 && a != std.u32.MAX { for x in [p, a, r, a, q, r] { next.push(x) } }
+            if count == 2 && c == std.u32.MAX { for x in [a, q, b, p, a, b, p, b, r] { next.push(x) } }
+        }
+    }
+    faces = move next
+    changed
+}
+
+priv fn drawing_piece(mut m: Mesh, d: Drawing, t: bitey.Triangles, paint: Paint, place: bitey.Affine2, opacity: f32, z: f32) {
+    let points: Vec<ShadeCorner> = []
+    let faces = t.indices.clone()
+    let flat = bitey.Color {}
+    let blend: Option<u32> = .None
+    match paint {
+        .None | .Tiles { .. } => return
+        .Color { color } => flat = color
+        .Blend { index } => blend = .Some(index)
+    }
+    if blend is .Some(b) {
+        let into = d.blends[b].place.inverse()
+        for p in t.points { points.push(ShadeCorner { at: p, t: blend_span(d.blends[b], into.point(p)) }) }
+        if d.blends[b].shape is .Circle { radius, .. } {
+            let most = std.f32.max(radius, 0.0001f32) * std.f32.max(d.blends[b].place.area().abs().sqrt(), 0.000001f32) * 0.2
+            for _ in 0..8 {
+                if !shade_split(mut points, mut faces, { p, q => if p.at.distance(q.at) > most { 0.5 } else { 0.0 } }) { break }
+            }
+            for p in mut points { p.t = blend_span(d.blends[b], into.point(p.at)) }
+        }
+        let low = std.f32.INFINITY
+        let high = std.f32.NEG_INFINITY
+        for p in points {
+            low = std.f32.min(low, p.t)
+            high = std.f32.max(high, p.t)
+        }
+        if d.blends[b].spread == .Hold {
+            low = std.f32.max(low, 0.0)
+            high = std.f32.min(high, 1.0)
+        }
+        if low < high && high - low < 64.0 {
+            let from = (low * DRAWING_BANDS.to_f32()).floor().to_i32()
+            let to = (high * DRAWING_BANDS.to_f32()).ceil().to_i32()
+            for k in from..=to {
+                let at = k.to_f32() / DRAWING_BANDS.to_f32()
+                let _ = shade_split(
+                    mut points,
+                    mut faces,
+                    { p, q => if (p.t < at) != (q.t < at) { (at - p.t) / (q.t - p.t) } else { 0.0 } },
+                )
+            }
+        }
+    } else {
+        for p in t.points { points.push(ShadeCorner { at: p, t: 0.0 }) }
+    }
+    let first = m.vertex_count().to_u32()
+    let size = d.view.size().max(bitey.Vec2.splat(0.000001f32))
+    for p in points {
+        let color = flat
+        if blend is .Some(b) {
+            let s = d.blends[b].shade(d.blends[b].wrapped(p.t))
+            color = bitey.Color.srgba(s.x, s.y, s.z, s.w)
+        }
+        let at = place.point(p.at)
+        let uv = at.sub(d.view.min).div(size)
+        m.push(Vertex { position: d.to_scene(at).extend(z), normal: bitey.Vec3.Z, uv, color: color.faded(opacity) })
+    }
+    let turned = place.area() > 0.0
+    for f in 0..faces.len() / 3 {
+        let a = first + faces[f * 3]
+        let b = first + faces[f * 3 + 1]
+        let c = first + faces[f * 3 + 2]
+        if turned { m.triangle(a, c, b) } else { m.triangle(a, b, c) }
+    }
+}
+
+priv fn drawing_element(mut m: Mesh, d: Drawing, i: u32, lift: f32, mut z: f32, fine: f32) {
+    let e = d.elements[i]
+    if e.path.is_empty() || !d.is_shown(i) { return }
+    let place = d.place_of(i)
+    let opacity = d.opacity_of(i)
+    let near = fine / std.f32.max(place.area().abs().sqrt(), 0.000001f32)
+    let clips: Vec<u32> = []
+    let places: Vec<bitey.Affine2> = []
+    let at: Option<u32> = .Some(i)
+    while at is .Some(k) {
+        let c = d.elements[k].clip
+        while c is .Some(x) {
+            clips.push(x)
+            places.push(place.inverse().mul(d.place_of(k)))
+            c = d.clips[x].up
+        }
+        at = d.elements[k].up
+    }
+    let lines = e.path.outlines(near)
+    for turn in [false, true] {
+        if turn == e.stroke_first && e.fill != .None {
+            drawing_piece(mut m, d, drawing_cut(d, bitey.fill_outlines(lines, e.rule), clips, places, near), e.fill, place, opacity, z)
+            z += lift
+        }
+        if turn != e.stroke_first && e.stroke != .None && e.style.width > 0.0 {
+            let outer = bitey.stroke_outlines(lines, e.style, near)
+            drawing_piece(mut m, d, drawing_cut(d, bitey.fill_outlines(outer, .Winding), clips, places, near), e.stroke, place, opacity, z)
+            z += lift
+        }
+    }
+}
+
+priv fn drawing_cut(d: Drawing, move t: bitey.Triangles, clips: [u32], places: [bitey.Affine2], fine: f32) -> bitey.Triangles {
+    let out = move t
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let mask = bitey.fill_outlines(d.clips[c].path.transformed(places[i]).outlines(fine), d.clips[c].rule)
+        out = out.within(mask)
+    }
+    out
+}
+
+pub fn Drawing.mesh(d: Drawing, lift: f32) -> Mesh { drawing_mesh(d, .None, lift) }
+
+pub fn Drawing.part(d: Drawing, top: u32, lift: f32) -> Mesh { drawing_mesh(d, .Some(top), lift) }
+
+priv fn drawing_mesh(d: Drawing, top: Option<u32>, lift: f32) -> Mesh {
+    if !d.tiles.is_empty() {
+        let own = drawing_unfold(d)
+        let at: Option<u32> = .None
+        if top is .Some(i) { at = .Some(own.places[i]) }
+        return drawing_mesh(own.drawing, at, lift)
+    }
+    let m = Mesh {}
+    let z: f32 = 0.0
+    let fine = d.view.size().max_element() * 0.0003
+    for i in 0..d.elements.len() {
+        if top is .Some(t) { if !d.is_under(i.to_u32(), t) { continue } }
+        drawing_element(mut m, d, i.to_u32(), lift, mut z, fine)
+    }
+    m.finish()
+    m
+}

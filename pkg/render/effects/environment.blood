@@ -1,0 +1,472 @@
+namespace bitey.render
+
+@derive(bitey.Fields, Default, bitey.content.Refers, std.Json) pub struct Sky {
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    @bitey.Saved(range: "0..") pub strength: f32 = 1.0
+    pub turn: bitey.Quat = bitey.Quat {}
+}
+
+const REFLECTION_LEVELS: u32 = 6
+const TABLE_SIZE: u32 = 64
+const HARMONICS_BYTES: u64 = 176
+const SURROUNDINGS_BYTES: u64 = 208
+const AIR_REFLECTION_SIZE: u32 = 128
+const SURROUND_AGE: u64 = 600
+
+@derive(Copy, std.Eq) pub struct EnvironmentKey {
+    pub image: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub version: u32 = 0
+    pub air: Option<Air> = .None
+    pub sun: bitey.Vec3 = bitey.Vec3 {}
+    pub power: bitey.Vec3 = bitey.Vec3 {}
+    pub height: f32 = 0.0
+    pub size: u32 = 0
+}
+@derive(Copy) pub struct EnvironmentImage { pub id: bitey.gpu.TextureId, pub cube: bool = false, pub version: u32 = 0 }
+pub struct Surround {
+    pub built: Option<EnvironmentKey> = .None
+    pub tail: Vec<u32> = []
+    pub used: u64 = 0
+    pub size: u32 = 0
+    pub light: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub source: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub reflections: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+}
+@derive(Copy, std.Eq) pub struct SurroundBound {
+    pub light: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub reflections: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub glass: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub rows: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub around: Around = Around {}
+}
+@derive(Copy, Default) pub struct SurroundMade {
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub glassy: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+pub struct Environment {
+    pub dark: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub levels: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub rows: bitey.gpu.Arena = bitey.gpu.Arena.new("air of the scene", bitey.gpu.BufferUsage.UNIFORM)
+    pub all: Vec<Surround> = []
+    pub of_view: Vec<u64> = []
+    pub pending: Vec<bitey.gpu.Command> = []
+    pub used: Vec<bitey.gpu.GroupId> = []
+    pub views: Vec<ViewKept<SurroundBound, SurroundMade>> = []
+}
+
+
+fn surroundings_slots(bound: bool = true, rich: bool = true) -> Vec<bitey.gpu.Slot> {
+    let rows: bitey.gpu.Slot = if bound { .Uniform } else { .Read { stages: bitey.gpu.Stages { fragment: true, compute: true } } }
+    let out = [
+        bitey.gpu.Slot.Uniform
+        bitey.gpu.Slot.Texture { shape: .Cube, depth: false, filterable: true }
+        bitey.gpu.Slot.SOLID
+        bitey.gpu.Slot.SAMPLER
+        bitey.gpu.Slot.Uniform
+        bitey.gpu.Slot.FLOAT
+        rows
+        bitey.gpu.Slot.Texture { shape: .CubeArray, depth: false, filterable: true }
+        rows
+        bitey.gpu.Slot.SOLID
+        bitey.gpu.Slot.SOLID
+    ]
+    if rich { for _ in 0..3 { out.push(bitey.gpu.Slot.FLOAT) } }
+    out
+}
+priv fn convert_slots(cube: bool) -> Vec<bitey.gpu.Slot> {
+    let shape: bitey.gpu.Shape = if cube { .Cube } else { .D2 }
+    [HDR_WRITE_SLOT, bitey.gpu.Slot.Texture { shape, depth: false, filterable: cube }, bitey.gpu.Slot.SAMPLER]
+}
+priv fn reduce_slots() -> Vec<bitey.gpu.Slot> { [HDR_WRITE_SLOT, bitey.gpu.Slot.FLOAT] }
+priv fn specular_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.SAMPLER,
+        bitey.gpu.Slot.Writable { format: .Rgba16Float, shape: .D2Array },
+    ]
+}
+priv fn irradiance_slots() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Storage { writable: true }, bitey.gpu.Slot.FLOAT] }
+
+fn Environment.slots(core: Core) -> Vec<bitey.gpu.Slot> { surroundings_slots(core.binds_pictures, core.has_wide_groups) }
+fn Environment.group(e: Environment, view: u64) -> bitey.gpu.GroupId {
+    if view < e.views.len() { e.views[view].made.group } else { bitey.gpu.GroupId {} }
+}
+fn Environment.glassy(e: Environment, view: u64) -> bitey.gpu.GroupId {
+    if view < e.views.len() { e.views[view].made.glassy } else { bitey.gpu.GroupId {} }
+}
+
+fn Environment.new(mut core: Core) -> Environment needs { bitey.gpu.Gpu } {
+    let e = Environment {
+        dark: bitey.gpu.Gpu.create_texture(
+            bitey.gpu.TextureDesc {
+                label: "no reflections"
+                width: 1
+                height: 1
+                layers: 6
+                format: HDR
+                shape: .Cube
+                usage: bitey.gpu.TextureUsage { sampled: true, copied: true }
+            },
+        )
+        levels: bitey.gpu.Gpu.create_buffer(
+            bitey.gpu.BufferDesc {
+                label: "reflection levels"
+                size: REFLECTION_LEVELS.to_u64() * 256
+                usage: bitey.gpu.BufferUsage.UNIFORM
+            },
+        )
+    }
+    let black: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    for face in 0u32..6 { bitey.gpu.Gpu.write_texture(e.dark, bitey.gpu.TextureRegion { layer: face, width: 1, height: 1 }, black) }
+    let words: Vec<u32> = []
+    for level in 0u32..REFLECTION_LEVELS {
+        let part = level.to_f32() / (REFLECTION_LEVELS - 1).to_f32()
+        words.push((part * part).to_bits())
+        words.push(if level == 0 { 1 } else { 96 })
+        for _ in 2u64..64 { words.push(0) }
+    }
+    bitey.gpu.Gpu.write_buffer(e.levels, 0, words)
+    environment_fill_table(mut core)
+    e
+}
+
+priv fn environment_fill_table(mut core: Core) needs { bitey.gpu.Gpu } {
+    let slots: Vec<bitey.gpu.Slot> = [HDR_WRITE_SLOT]
+    let pipeline = core.kernel("bitey::environment_table", "environment_table", slots, [])
+    let group = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc { label: "environment table", slots, bindings: [bitey.gpu.Binding.texture(core.tables)] },
+    )
+    let out: Vec<bitey.gpu.Command> = [bitey.gpu.Command.BeginCompute { label: "environment table" }]
+    effect_dispatch(mut out, pipeline, group, TABLE_SIZE / 8, TABLE_SIZE / 8, 1)
+    out.push(.EndCompute)
+    bitey.gpu.Gpu.submit(out)
+    group.release()
+}
+
+priv fn environment_image(
+    mut core: Core,
+    handle: bitey.Handle<bitey.content.Image>,
+    assets: bitey.content.World,
+) -> Option<EnvironmentImage> needs { bitey.gpu.Gpu } {
+    let index = handle.index.to_u64()
+    if handle.is_none() || index >= assets.images.items.len() || assets.images.items[index].generation != handle.generation { return .None }
+    let .Some(id) = core.load_image(assets, handle.index, false) else { return .None }
+    let cube = if assets.images.at(index) is .Some(source) { source.cube } else { false }
+    .Some(EnvironmentImage { id, cube, version: assets.images.items[index].version })
+}
+
+priv fn reflection_side(wanted: u32) -> u32 {
+    let side: u32 = 32
+    while side < wanted && side < 1024 { side *= 2 }
+    side
+}
+
+fn Environment.prepare(mut e: Environment, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    bitey.gpu.release_groups(mut e.used)
+    e.pending.clear()
+    e.of_view.clear()
+    e.forget_old(core.effects.turn)
+    let sun = effect_sun(frame)
+    let size = reflection_side(frame.settings.reflection_size)
+    for i in 0..core.cameras {
+        let look = core.look(i)
+        let image = environment_image(mut core, look.environment.image, assets)
+        let wanted: Option<EnvironmentKey> = .None
+        if image is .Some(found) {
+            wanted = .Some(EnvironmentKey { image: found.id, version: found.version, size })
+            core.effects.rows[i].picture = SkyPicture { texture: found.id, cube: found.cube }
+        } else if look.air is .Some(made) {
+            let c = sun.light.color
+            wanted = .Some(EnvironmentKey {
+                air: .Some(made)
+                sun: sun.direction.normalized()
+                power: bitey.Vec3 { x: c.r, y: c.g, z: c.b }.scaled(sun.light.intensity)
+                height: (core.views[i].eye.y - made.sea_level) * made.kilometers
+                size: std.num.min(size, AIR_REFLECTION_SIZE)
+            })
+        }
+        if look.sky is .Some(sky) {
+            core.effects.rows[i].picture = if environment_image(mut core, sky.image, assets) is .Some(seen) {
+                SkyPicture { texture: seen.id, cube: seen.cube }
+            } else {
+                SkyPicture {}
+            }
+        }
+        let tail: Vec<u32> = []
+        bitey.gpu.push_four(
+            mut tail,
+            look.environment.strength,
+            REFLECTION_LEVELS.to_f32(),
+            if wanted.is_some() { 1.0 } else { 0.0 },
+            core.effects.glass_levels.to_f32(),
+        )
+        let turn = look.environment.turn.inverse()
+        bitey.gpu.push_four(mut tail, turn.x, turn.y, turn.z, turn.w)
+        let place = e.place(mut core, i, wanted, image, tail)
+        e.of_view.push(place)
+    }
+}
+
+priv fn Environment.forget_old(mut e: Environment, turn: u64) needs { bitey.gpu.Gpu } {
+    let old = false
+    for s in e.all { if s.used + SURROUND_AGE < turn { old = true } }
+    if !old { return }
+    let kept: Vec<Surround> = []
+    let all = std.mem.take(mut e.all)
+    for s in move all {
+        if s.used + SURROUND_AGE >= turn { kept.push(move s) } else {
+            s.light.release()
+            s.source.release()
+            s.reflections.release()
+        }
+    }
+    e.all = move kept
+}
+
+priv fn Environment.place(
+    mut e: Environment,
+    mut core: Core,
+    view: u64,
+    wanted: Option<EnvironmentKey>,
+    image: Option<EnvironmentImage>,
+    tail: Vec<u32>,
+) -> u64 needs { bitey.gpu.Gpu } {
+    let turn = core.effects.turn
+    let count = e.all.len()
+    let same = count
+    let free = count
+    for k in 0..count {
+        let fits = environment_same(e.all[k].built, wanted)
+        if fits && e.all[k].tail == tail {
+            e.all[k].used = turn
+            return k
+        }
+        if e.all[k].used == turn { continue }
+        if fits && same == count { same = k }
+        if free == count { free = k }
+    }
+    let at = if same < count { same } else { free }
+    if at == count {
+        e.all.push(
+            Surround {
+                light: bitey.gpu.Gpu.create_buffer(
+                    bitey.gpu.BufferDesc {
+                        label: "environment light"
+                        size: SURROUNDINGS_BYTES
+                        usage: bitey.gpu.BufferUsage { storage: true, uniform: true }
+                    },
+                )
+            },
+        )
+    }
+    e.all[at].used = turn
+    e.all[at].tail = tail.clone()
+    bitey.gpu.Gpu.write_buffer(e.all[at].light, HARMONICS_BYTES, tail)
+    if same == count {
+        if wanted is .Some(key) { e.build(mut core, view, at, key, image) } else { e.all[at].drop_images() }
+        e.all[at].built = wanted
+    }
+    at
+}
+
+fn Environment.record(e: Environment, core: Core, mut out: Vec<bitey.gpu.Command>) {
+    for command in e.pending { out.push(command.clone()) }
+}
+
+priv fn environment_same(built: Option<EnvironmentKey>, wanted: Option<EnvironmentKey>) -> bool {
+    let .Some(old) = built else { return wanted.is_none() }
+    let .Some(key) = wanted else { return false }
+    if old.air != key.air || old.image != key.image || old.version != key.version || old.size != key.size { return false }
+    if key.air.is_none() { return true }
+    let power = old.power.length()
+    old.sun.distance(key.sun) < 0.005
+        && old.power.distance(key.power) <= 0.01 * power
+        && (old.height - key.height).abs() <= 0.05 * old.height.abs() + 0.01
+}
+
+priv fn Surround.drop_images(mut s: Surround) needs { bitey.gpu.Gpu } {
+    s.source.release()
+    s.reflections.release()
+    s.source = bitey.gpu.TextureId {}
+    s.reflections = bitey.gpu.TextureId {}
+    s.size = 0
+}
+
+priv fn Environment.build(
+    mut e: Environment,
+    mut core: Core,
+    view: u64,
+    at: u64,
+    key: EnvironmentKey,
+    image: Option<EnvironmentImage>,
+) needs { bitey.gpu.Gpu } {
+    if e.all[at].size != key.size {
+        e.all[at].drop_images()
+        e.all[at].size = key.size
+        e.all[at].source = compute_image("environment", key.size * 4, key.size * 2, (key.size * 4).trailing_zeros())
+        e.all[at].reflections = bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc {
+            label: "reflections"
+            width: key.size
+            height: key.size
+            layers: 6
+            mips: REFLECTION_LEVELS
+            format: HDR
+            shape: .Cube
+            usage: bitey.gpu.TextureUsage { sampled: true, writable: true }
+        })
+    }
+    e.pending.push(.BeginCompute { label: "environment" })
+    e.fill(mut core, view, at, image)
+    e.pending.push(.EndCompute)
+}
+
+priv fn Environment.fill(mut e: Environment, mut c: Core, view: u64, at: u64, image: Option<EnvironmentImage>) needs { bitey.gpu.Gpu } {
+    let source = e.all[at].source
+    let reflections = e.all[at].reflections
+    let side = e.all[at].size
+    let light = e.all[at].light
+    let wide = side * 4
+    let tall = side * 2
+    if image is .Some(found) {
+        let slots = convert_slots(found.cube)
+        let group = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc {
+                label: "environment image"
+                slots
+                bindings: [bitey.gpu.Binding.mip(source, 0), bitey.gpu.Binding.texture(found.id), bitey.gpu.Binding.sampler(c.repeat)]
+            },
+        )
+        e.used.push(group)
+        let pipeline = if found.cube {
+            c.kernel("bitey::environment_image", "environment_convert", convert_slots(true), ["CUBE"])
+        } else {
+            c.kernel("bitey::environment_image", "environment_convert", convert_slots(false), [])
+        }
+        effect_dispatch(mut e.pending, pipeline, group, wide / 8, tall / 8, 1)
+    } else {
+        let slots = air_slots([HDR_WRITE_SLOT])
+        let group = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc {
+                label: "environment sky"
+                slots: slots.clone()
+                bindings: c.air_bindings(view, [bitey.gpu.Binding.mip(source, 0)])
+            },
+        )
+        e.used.push(group)
+        let pipeline = c.kernel("bitey::environment_sky", "environment_sky", slots, [])
+        effect_dispatch(mut e.pending, pipeline, group, wide / 8, tall / 8, 1)
+    }
+    let reduce = c.kernel("bitey::environment_reduce", "environment_reduce", reduce_slots(), [])
+    let specular = c.kernel("bitey::environment_specular", "environment_specular_pass", specular_slots(), [])
+    let irradiance = c.kernel("bitey::environment_irradiance", "environment_irradiance_pass", irradiance_slots(), [])
+    for level in 1u32..wide.trailing_zeros() {
+        let group = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc {
+                label: "environment reduce"
+                slots: reduce_slots()
+                bindings: [bitey.gpu.Binding.mip(source, level), bitey.gpu.Binding.mip(source, level - 1)]
+            },
+        )
+        e.used.push(group)
+        effect_dispatch(mut e.pending, reduce, group, environment_cells(wide, level), environment_cells(tall, level), 1)
+    }
+    for level in 0u32..REFLECTION_LEVELS {
+        let group = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+            label: "environment reflections"
+            slots: specular_slots()
+            bindings: [
+                bitey.gpu.Binding.Buffer { id: e.levels, offset: level.to_u64() * 256, size: 16 },
+                bitey.gpu.Binding.texture(source),
+                bitey.gpu.Binding.sampler(c.repeat),
+                bitey.gpu.Binding.mip(reflections, level),
+            ]
+        })
+        e.used.push(group)
+        let cells = environment_cells(side, level)
+        effect_dispatch(mut e.pending, specular, group, cells, cells, 6)
+    }
+    let small = (wide / 64).trailing_zeros()
+    let last = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+        label: "environment irradiance"
+        slots: irradiance_slots()
+        bindings: [bitey.gpu.Binding.buffer(light, HARMONICS_BYTES), bitey.gpu.Binding.mip(source, small)]
+    })
+    e.used.push(last)
+    effect_dispatch(mut e.pending, irradiance, last, 1, 1, 1)
+}
+
+priv fn environment_cells(size: u32, level: u32) -> u32 { (bitey.gpu.level_size(size, level) + 7) / 8 }
+
+priv fn Environment.write_rows(mut e: Environment, core: Core, frame: Frame) needs { bitey.gpu.Gpu } {
+    if core.cameras == 0 { return }
+    let sun = effect_sun(frame)
+    e.rows.clear()
+    for v in 0..core.cameras { let _ = e.rows.push_row(scene_air_row(core.look(v), core.views[v], sun, core.effects.rows[v].volume)) }
+    let _ = e.rows.upload()
+}
+
+priv fn Environment.surround(
+    e: Environment,
+    core: Core,
+    i: u64,
+    next: SurroundBound,
+    screen: bitey.gpu.TextureId,
+    mirrored: bitey.gpu.TextureId,
+    light: bitey.gpu.TextureId,
+) -> bitey.gpu.GroupDesc {
+    let around = next.around
+    let bindings: Vec<bitey.gpu.Binding> = [
+        bitey.gpu.Binding.buffer(next.light, SURROUNDINGS_BYTES)
+        bitey.gpu.Binding.texture(next.reflections)
+        bitey.gpu.Binding.texture(around.haze)
+        bitey.gpu.Binding.sampler(core.clamp)
+        e.rows.row<SceneAirRow>(i)
+        bitey.gpu.Binding.texture(screen)
+        bitey.gpu.Binding.buffer(around.probe_rows, around.probe_bytes)
+        bitey.gpu.Binding.texture(around.probe_cubes)
+        bitey.gpu.Binding.buffer(around.volume_rows, around.volume_bytes)
+        bitey.gpu.Binding.texture(around.volumes)
+        bitey.gpu.Binding.texture(around.fog)
+    ]
+    if core.has_wide_groups { for id in [light, around.ray_shine, mirrored] { bindings.push(bitey.gpu.Binding.texture(id)) } }
+    bitey.gpu.GroupDesc { label: "surroundings", slots: Environment.slots(core), bindings }
+}
+
+fn Environment.bind(mut e: Environment, mut core: Core, frame: Frame) needs { bitey.gpu.Gpu } {
+    e.write_rows(core, frame)
+    fit_views(mut e.views, core.cameras)
+    for v in 0..core.cameras {
+        let k = e.of_view[v]
+        let around = core.effects.rows[v].around
+        let key = SurroundBound {
+            light: e.all[k].light
+            reflections: if e.all[k].built.is_some() { e.all[k].reflections } else { e.dark }
+            glass: core.effects.rows[v].glass
+            rows: e.rows.id()
+            around
+        }
+        if e.views[v].renews(key) {
+            let plain = e.surround(core, v, key, around.occlusion, around.reflections, around.ray_diffuse)
+            e.views[v].made.group = e.views[v].parts.group(plain)
+            if key.glass != core.black || around.ray_glass != core.black {
+                let glassy = e.surround(core, v, key, key.glass, around.ray_glass, around.ray_behind)
+                e.views[v].made.glassy = e.views[v].parts.group(glassy)
+            }
+        }
+        core.effects.rows[v].surroundings = e.views[v].made.group
+    }
+}
+
+fn Environment.built(e: Environment, view: u64) -> Option<EnvironmentKey> {
+    if view < e.of_view.len() { e.all[e.of_view[view]].built } else { .None }
+}
+fn Environment.cube(e: Environment, view: u64) -> Option<bitey.gpu.TextureId> {
+    if view >= e.of_view.len() { return .None }
+    let at = e.of_view[view]
+    if e.all[at].built.is_some() { .Some(e.all[at].reflections) } else { .None }
+}
+
+pub fn Core.surroundings(c: Core, view: u64) -> bitey.gpu.GroupId {
+    if view < c.effects.rows.len() { c.effects.rows[view].surroundings } else { bitey.gpu.GroupId {} }
+}

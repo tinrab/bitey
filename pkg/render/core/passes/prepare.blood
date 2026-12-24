@@ -1,0 +1,467 @@
+namespace bitey.render
+
+priv const PASS_GROUP_AGE: u64 = 8
+priv const PLACE_WORDS: u64 = 64
+
+@derive(Copy, std.Eq, Default) pub struct PassView {
+    pub runs: bool = false
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub copy: Option<bitey.gpu.TextureId> = .None
+}
+pub struct PassGroup { pub key: Vec<u64>, pub group: bitey.gpu.GroupId, pub used: u64 }
+@derive(Copy) pub struct PassPipeline { pub format: Option<bitey.gpu.Format>, pub epoch: u64, pub id: bitey.gpu.PipelineId }
+@derive(Copy) pub struct PictureCopy {
+    pub width: u32
+    pub height: u32
+    pub format: bitey.gpu.Format
+    pub id: bitey.gpu.TextureId
+    pub used: bool = true
+}
+
+pub struct PassMade {
+    pub active: bool = false
+    pub row_sent: bool = false
+    pub binds_lost: bool = false
+    pub data_lost: bool = false
+    pub turn: u64 = 0
+    pub row: bitey.gpu.Pool = bitey.gpu.Pool.new("pass row", bitey.gpu.BufferUsage.UNIFORM)
+    pub places: bitey.gpu.Pool = bitey.gpu.Pool.new("pass meshes", bitey.gpu.BufferUsage.UNIFORM)
+    pub place_words: Vec<u32> = []
+    pub slots: Vec<bitey.gpu.Slot> = []
+    pub views: Vec<PassView> = []
+    pub groups: Vec<PassGroup> = []
+    pub pipelines: Vec<PassPipeline> = []
+}
+impl std.Default for PassMade { fn default() -> PassMade { PassMade {} } }
+
+priv fn PassMade.release(mut m: PassMade) needs { bitey.gpu.Gpu } {
+    for g in m.groups { g.group.release() }
+    m.groups.clear()
+    m.row.release()
+    m.places.release()
+}
+
+pub fn GamePass.uses_scene(p: GamePass) -> bool { p.scene || p.work == .Draw }
+
+priv fn GamePass.draws_picture(p: GamePass) -> bool {
+    p.work == .Record || (p.into.is_none() && (p.work == .Screen || p.work == .Draw || p.work is .Mesh { .. }))
+}
+
+pub fn Renderer.begin_passes(mut r: Renderer) needs { bitey.gpu.Gpu } {
+    r.owned.sync(mut r.core)
+    r.core.keeps_ldr = false
+    for m in mut r.old_passes { m.release() }
+    r.old_passes.clear()
+    let changed = std.mem.take(mut r.changed_shaders)
+    for shader in changed { r.core.forget_shader(shader) }
+    for p in mut r.passes {
+        let enabled = p.enabled
+        p.made.active = p.on && !p.made.binds_lost && !p.made.data_lost && enabled(r.frame)
+        if p.made.active && p.stage == .Ldr { r.core.keeps_ldr = true }
+    }
+}
+
+pub fn Renderer.prepare_passes(mut r: Renderer, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    r.prepare_pass_depths()
+    for c in mut r.copies { c.used = false }
+    for p in mut r.passes { if p.made.active { prepare_pass(mut p, mut r.core, r.owned, mut r.copies, assets) } }
+    let kept: Vec<PictureCopy> = []
+    for c in r.copies { if c.used { kept.push(c) } else { c.id.release() } }
+    r.copies = move kept
+}
+
+priv fn prepare_pass(
+    mut p: GamePass,
+    mut core: Core,
+    owned: Owned,
+    mut copies: Vec<PictureCopy>,
+    assets: bitey.content.World,
+) needs { bitey.gpu.Gpu } {
+    p.made.turn += 1
+    p.made.views.clear()
+    if !p.made.row_sent && p.row.len() > 0 {
+        let words = p.row.clone()
+        bitey.gpu.pad(mut words, 4)
+        let _ = p.made.row.write(0, words)
+        p.made.row_sent = true
+    }
+    if !p.place_meshes(core) { return }
+    if p.uses_scene() {
+        for b in p.binds {
+            if !(b is .Vertices) { continue }
+            core.problem("the pass ${p.name} writes vertices, which the scene's group reads; leave out `scene`")
+            return
+        }
+    }
+    let slots = bind_slots(p.binds, owned, core.limits.float_filter)
+    if slots != p.made.slots {
+        if p.made.pipelines.len() > 0 { core.forget_shader(pass_module(p.name)) }
+        p.made.slots = move slots
+    }
+    let count: u64 = if p.stage == .Prepare { std.num.min(core.cameras, 1) } else { core.cameras }
+    for v in 0..count {
+        let view = if p.shows(mut core, v) { pass_view(mut p, mut core, owned, mut copies, assets, v) } else { PassView {} }
+        p.made.views.push(view)
+    }
+    let kept: Vec<PassGroup> = []
+    for g in std.mem.take(mut p.made.groups) {
+        if g.used + PASS_GROUP_AGE >= p.made.turn { kept.push(g.clone()) } else { g.group.release() }
+    }
+    p.made.groups = move kept
+}
+
+priv fn GamePass.shows(p: GamePass, mut core: Core, v: u64) -> bool {
+    if p.work is .Mesh { .. } && !core.limits.mesh_shaders {
+        core.problem("the pass ${p.name} uses mesh shaders, which this gpu lacks; it is skipped")
+        return false
+    }
+    if p.marks() && (!(p.stage is (.Depth | .Opaque | .Transparent | .Hdr)) || p.into.is_some()) {
+        core.problem(
+            "the pass ${p.name} uses a stencil, which has the size of the scene; draw into the picture at the stage Depth, Opaque, Transparent, or Hdr",
+        )
+        return false
+    }
+    if p.marks() && p.stage != .Hdr && sample_count(core.views[v], core.limits) > 1 {
+        core.problem(
+            "the pass ${p.name} uses a stencil, which has one sample; run it at the stage Hdr or set the samples of the camera to One",
+        )
+        return false
+    }
+    if p.stage == .Prepare { return true }
+    if p.camera is .Some(camera) { if core.views[v].entity != .Some(camera) { return false } }
+    if p.stage is (.Depth | .Opaque | .Transparent) { return true }
+    if p.stage == .Surfaces { return is_deferred(core.views[v]) }
+    if !core.targets[v].finishes { return false }
+    if p.stage == .Ldr && core.targets[v].tone_map == .Light {
+        core.problem("the pass ${p.name} runs at the stage Ldr, which a camera that keeps raw light doesn't have; use Hdr")
+        return false
+    }
+    true
+}
+
+priv fn GamePass.place_meshes(mut p: GamePass, core: Core) -> bool needs { bitey.gpu.Gpu } {
+    let words: Vec<u32> = []
+    for b in p.binds {
+        let .Mesh { mesh } = b else { continue }
+        let row = core.mesh_row(mesh.index)
+        if row == NO_MESH || !core.geometry.mesh_infos[row].ready || core.geometry.mesh_infos[row].generation != mesh.generation {
+            return false
+        }
+        let info = core.geometry.mesh_infos[row]
+        for word in [info.first_vertex, info.vertices, info.first_index, info.indices] { words.push(word) }
+        bitey.gpu.pad(mut words, PLACE_WORDS)
+    }
+    if words.is_empty() || words == p.made.place_words { return true }
+    let _ = p.made.places.write(0, words)
+    p.made.place_words = move words
+    true
+}
+
+fn Targets.picture_size(t: Targets, stage: Stage) -> (u32, u32) {
+    if stage == .Ldr { (t.ldr_width, t.ldr_height) } else { (t.width, t.height) }
+}
+
+fn picture_at(stage: Stage, t: Targets) -> Option<(bitey.gpu.TextureId, bitey.gpu.Format)> {
+    match stage {
+        .Depth | .Surfaces | .Opaque | .Transparent | .Hdr => .Some((t.color, HDR))
+        .Ldr => .Some((t.ldr, t.ldr_format))
+        .Prepare | .Overlay => .None
+    }
+}
+
+priv fn pass_view(
+    mut p: GamePass,
+    mut core: Core,
+    owned: Owned,
+    mut copies: Vec<PictureCopy>,
+    assets: bitey.content.World,
+    v: u64,
+) -> PassView needs { bitey.gpu.Gpu } {
+    let t = core.targets[v]
+    if p.into is .Some(texture) {
+        if !owned.textures.has(texture) {
+            core.problem("the pass ${p.name} draws into a texture that was dropped")
+            return PassView {}
+        }
+    }
+    let copy: Option<bitey.gpu.TextureId> = .None
+    let bindings: Vec<bitey.gpu.Binding> = []
+    let place: u64 = 0
+    for b in p.binds {
+        if b is (.Picture | .Light | .Depth | .DepthBefore | .Normals | .Motion | .Surface { .. }) && p.stage == .Prepare {
+            core.problem("the pass ${p.name} reads what a camera drew at the stage Prepare, which comes before the cameras")
+            return PassView {}
+        }
+        if b is .Picture || (b is .Light && !(p.stage is (.Ldr | .Overlay))) {
+            let .Some((source, format)) = picture_at(p.stage, t) else {
+                core.problem("the pass ${p.name} reads the picture at the stage Overlay, which can't; use Ldr")
+                return PassView {}
+            }
+            if p.draws_picture() && copy.is_none() { 
+                let (width, height) = t.picture_size(p.stage)
+                copy = .Some(picture_copy(mut copies, width, height, format))
+            }
+            bindings.push(bitey.gpu.Binding.texture(copy ?? source))
+            continue
+        }
+        if b is .DepthBefore {
+            bindings.push(bitey.gpu.Binding.texture(core.depths_before[v].id))
+            continue
+        }
+        if b is .Mesh { .. } {
+            bindings.push(p.made.places.row(place, PLACE_WORDS * 4, 16))
+            place += 1
+            continue
+        }
+        let .Some(binding) = pass_binding(p, mut core, owned, assets, b, t) else { return PassView {} }
+        bindings.push(binding.clone())
+    }
+    let group = if bindings.is_empty() { bitey.gpu.GroupId {} } else { pass_group(mut p, bindings) }
+    if p.work == .Record { return PassView { runs: true, group, copy } }
+    let pipeline = pass_pipeline(mut p, mut core, owned, t)
+    PassView { runs: pipeline.is_some(), pipeline, group, copy }
+}
+
+priv fn picture_copy(
+    mut copies: Vec<PictureCopy>,
+    width: u32,
+    height: u32,
+    format: bitey.gpu.Format,
+) -> bitey.gpu.TextureId needs { bitey.gpu.Gpu } {
+    for c in mut copies {
+        if c.width == width && c.height == height && c.format == format {
+            c.used = true
+            return c.id
+        }
+    }
+    let id = bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc { label: "picture copy", width, height, format })
+    copies.push(PictureCopy { width, height, format, id })
+    id
+}
+
+priv fn pass_binding(
+    p: GamePass,
+    mut core: Core,
+    owned: Owned,
+    assets: bitey.content.World,
+    b: Bind,
+    t: Targets,
+) -> Option<bitey.gpu.Binding> needs { bitey.gpu.Gpu } {
+    if b is .Row {
+        if p.row.is_empty() {
+            core.problem("the pass ${p.name} binds its row and has none; call set_pass_row")
+            return .None
+        }
+        return .Some(bitey.gpu.Binding.buffer(p.made.row.id, bitey.gpu.round_up(p.row.len(), 4) * 4))
+    }
+    bind_value("the pass ${p.name}", mut core, owned, assets, b, t)
+}
+
+fn bind_value(
+    name: str,
+    mut core: Core,
+    owned: Owned,
+    assets: bitey.content.World,
+    b: Bind,
+    t: Targets,
+) -> Option<bitey.gpu.Binding> needs { bitey.gpu.Gpu } {
+    match b {
+        .Light => .Some(bitey.gpu.Binding.texture(t.color))
+        .Depth => .Some(bitey.gpu.Binding.texture(t.depth))
+        .DepthBefore => .None
+        .Surface { part } => .Some(bitey.gpu.Binding.texture(t.surfaces.part(part)))
+        .Normals => .Some(bitey.gpu.Binding.texture(t.normals))
+        .Motion => .Some(bitey.gpu.Binding.texture(t.motion))
+        .Read { buffer } | .Write { buffer } => {
+            if !owned.buffers.has(buffer) {
+                core.problem("$name binds a buffer that was dropped")
+                return .None
+            }
+            .Some(bitey.gpu.Binding.buffer(owned.buffers.rows[buffer.index].id, owned.buffers.rows[buffer.index].words * 4))
+        }
+        .Sample { texture } | .Paint { texture } => {
+            if !owned.textures.has(texture) {
+                core.problem("$name binds a texture that was dropped")
+                return .None
+            }
+            .Some(bitey.gpu.Binding.texture(owned.texture_id(texture)))
+        }
+        .Image { image } => {
+            if assets.images.has(image) { let _ = core.load_image(assets, image.index, false) }
+            let id = core.image(image)
+            if id.is_some() && core.images[image.index].deep {
+                core.problem("$name binds an image with depth as a flat one; use Volume")
+                return .None
+            }
+            .Some(bitey.gpu.Binding.texture(id ?? core.white))
+        }
+        .Volume { image } => {
+            if assets.images.has(image) { let _ = core.load_image(assets, image.index, false) }
+            let .Some(id) = core.image(image) else { return .None }
+            if !core.images[image.index].deep {
+                core.problem("$name binds a flat image as a volume; use Image")
+                return .None
+            }
+            .Some(bitey.gpu.Binding.texture(id))
+        }
+        .Vertices => .Some(core.geometry.vertices.binding())
+        .Smooth => .Some(bitey.gpu.Binding.sampler(core.clamp))
+        .Nearest => .Some(bitey.gpu.Binding.sampler(core.nearest))
+        .Repeat => .Some(bitey.gpu.Binding.sampler(core.repeat))
+        .Other { binding, .. } => .Some(binding.clone())
+        .Picture | .Row | .Mesh { .. } => .None
+    }
+}
+
+fn bind_slots(binds: [Bind], owned: Owned, float_filter: bool) -> Vec<bitey.gpu.Slot> {
+    let out: Vec<bitey.gpu.Slot> = []
+    for b in binds {
+        let slot: bitey.gpu.Slot = match b {
+            .Picture | .Light | .Normals | .Motion | .Image { .. } => bitey.gpu.Slot.FLOAT
+            .Depth | .DepthBefore => bitey.gpu.Slot.DEPTH
+            .Surface { part } => if part == .Owner { bitey.gpu.Slot.NUMBERS } else { bitey.gpu.Slot.FLOAT }
+            .Volume { .. } => bitey.gpu.Slot.SOLID
+            .Row | .Mesh { .. } => .Uniform
+            .Read { .. } => .Storage { writable: false }
+            .Write { .. } | .Vertices => .Storage { writable: true }
+            .Sample { texture } => {
+                let format = owned.texture_format(texture)
+                let plain = !(format is (.R32Float | .Rgba32Float)) || float_filter
+                if format.is_depth() { bitey.gpu.Slot.DEPTH } else { .Texture { shape: .D2, depth: false, filterable: plain } }
+            }
+            .Paint { texture } => .Writable { format: owned.texture_format(texture), shape: .D2 }
+            .Smooth | .Nearest | .Repeat => bitey.gpu.Slot.SAMPLER
+            .Other { slot, .. } => slot
+        }
+        out.push(slot)
+    }
+    out
+}
+
+fn binding_key(b: bitey.gpu.Binding, mut out: Vec<u64>) {
+    match b {
+        .Buffer { id, offset, size } => {
+            out.push(id_key(id.index, id.generation))
+            out.push(offset)
+            out.push(size)
+        }
+        .Texture { id, mip, layer } => {
+            out.push(id_key(id.index, id.generation))
+            out.push(id_key(mip ?? std.u32.MAX, layer ?? std.u32.MAX))
+        }
+        .Textures { ids } => { for id in ids { out.push(id_key(id.index, id.generation)) } }
+        .Samplers { ids } => { for id in ids { out.push(id_key(id.index, id.generation)) } }
+        .Sampler { id } => out.push(id_key(id.index, id.generation))
+        .Scene { id } => out.push(id_key(id.index, id.generation))
+    }
+}
+priv fn id_key(index: u32, generation: u32) -> u64 { (index.to_u64() << 32) | generation.to_u64() }
+
+priv fn pass_group(mut p: GamePass, move bindings: Vec<bitey.gpu.Binding>) -> bitey.gpu.GroupId needs { bitey.gpu.Gpu } {
+    let key: Vec<u64> = []
+    for b in bindings { binding_key(b, mut key) }
+    for g in mut p.made.groups {
+        if g.key == key {
+            g.used = p.made.turn
+            return g.group
+        }
+    }
+    let group = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc { label: p.name.clone(), slots: p.made.slots.clone(), bindings: move bindings },
+    )
+    p.made.groups.push(PassGroup { key: move key, group, used: p.made.turn })
+    group
+}
+
+priv fn pass_pipeline(mut p: GamePass, mut core: Core, owned: Owned, t: Targets) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let format: Option<bitey.gpu.Format> = if p.work is .Compute { .. } {
+        .None
+    } else if p.into is .Some(texture) {
+        .Some(owned.texture_format(texture))
+    } else if picture_at(p.stage, t) is .Some((_, format)) {
+        .Some(format)
+    } else {
+        .Some(t.output_format)
+    }
+    for made in p.made.pipelines { if made.format == format && made.epoch == core.pipelines.epoch { return made.id } }
+    let id = make_pipeline(p, mut core, format)
+    let kept: Vec<PassPipeline> = []
+    for made in p.made.pipelines { if made.epoch == core.pipelines.epoch { kept.push(made) } }
+    kept.push(PassPipeline { format, epoch: core.pipelines.epoch, id })
+    p.made.pipelines = move kept
+    id
+}
+
+priv fn make_pipeline(p: GamePass, mut core: Core, format: Option<bitey.gpu.Format>) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let shader = pass_module(p.name)
+    let groups: Vec<Vec<bitey.gpu.Slot>> = if p.uses_scene() { [core.slots()] } else { [] }
+    if p.made.slots.len() > 0 { groups.push(p.made.slots.clone()) }
+    let .Some(color) = format else {
+        return core.compute(
+            shader,
+            p.conditions,
+            bitey.gpu.ComputeDesc {
+                label: p.name.clone()
+                binary: p.binary.clone()
+                entry: if p.entry.is_empty() { if p.binary.is_empty() { "cs" } else { "main" } } else { p.entry.clone() }
+                groups: move groups
+            },
+        )
+    }
+    let flags = p.conditions.clone()
+    if color == .Rgba8Unorm || color == .Bgra8Unorm { flags.push("ENCODE") }
+    let screen = p.work == .Screen
+    let held = p.draws_surfaces()
+    let depth: Option<bitey.gpu.DepthDesc> = if held {
+        .Some(p.depth ?? bitey.gpu.DepthDesc {})
+    } else if p.marks() && p.depth is .Some(d) {
+        .Some(bitey.gpu.DepthDesc { format: .Depth24Stencil8, ..d })
+    } else if screen || p.into.is_some() || p.stage == .Overlay {
+        .None
+    } else {
+        p.depth
+    }
+    if p.work is .Mesh { .. } {
+        return core.mesh_pipeline(shader, flags, bitey.gpu.MeshDesc {
+            label: p.name.clone()
+            task: if p.task.is_empty() { .None } else { .Some(p.task.clone()) }
+            mesh: if p.entry.is_empty() { "ms" } else { p.entry.clone() }
+            groups: move groups
+            colors: if held { surface_targets() } else { [bitey.gpu.ColorDesc { format: color, blend: p.blend }] }
+            depth
+            cull: p.cull
+        })
+    }
+    core.pipeline(shader, flags, bitey.gpu.RenderDesc {
+        label: p.name.clone()
+        binary: p.binary.clone()
+        fragment_binary: p.fragment_binary.clone()
+        vertex: if p.binary.len() > 0 { "main" } else if screen { "screen_vertex" } else { "vs" }
+        fragment: .Some(
+            if p.entry.is_empty() {
+                if p.binary.is_empty() && p.fragment_binary.is_empty() { "fs" } else { "main" }
+            } else {
+                p.entry.clone()
+            },
+        )
+        groups: move groups
+        colors: if held { surface_targets() } else { [bitey.gpu.ColorDesc { format: color, blend: p.blend }] }
+        depth
+        cull: if screen { .None } else { p.cull }
+        topology: p.topology
+    })
+}
+
+pub fn Renderer.pass_wants(mut r: Renderer) {
+    r.core.asked.clear()
+    for p in r.passes {
+        if !p.on { continue }
+        let wants = Wants {}
+        for b in p.binds {
+            if b is .Normals { wants.normals = true }
+            if b is .Motion { wants.motion = true }
+        }
+        if wants.normals || wants.motion { r.core.asked.push(AskedWants { camera: p.camera, wants }) }
+    }
+}

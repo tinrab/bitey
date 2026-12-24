@@ -1,0 +1,101 @@
+namespace asset.compressed_image_saver
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub images: Vec<bitey.Handle<bitey.content.Image>> = []
+}
+
+fn painting() -> bitey.content.Image {
+    let image = bitey.content.Image.new(256, 256, .Rgba8Srgb)
+    for y in 0..256u32 { for x in 0..256u32 {
+        let at = bitey.Vec2 { x: x.to_f32() / 128.0 - 1.0, y: y.to_f32() / 128.0 - 1.0 }
+        let swirl = std.f32.atan2(at.y, at.x) + at.length() * 5.0
+        let band = (swirl * 3.0).sin() * 0.5 + 0.5
+        image.set_pixel(x, y, bitey.Color.hsv(200.0 + at.length() * 100.0, 0.6, 0.35 + band * 0.6))
+    } }
+    image.build_mips()
+    image
+}
+
+fn in_tiles(tile: bitey.content.AstcTile) -> bitey.content.Image {
+    let image = painting()
+    match (try image.packed(.Astc { tile }, bitey.content.ImageReads.PHONE)) {
+        .Ok(packed) => move packed
+        .Err(_) => image
+    }
+}
+
+fn place(k: u64) -> bitey.Vec2 { bitey.Vec2 { x: (k % 3).to_f32() * 330.0 - 330.0, y: if k < 3 { 190.0 } else { -130.0 } } }
+
+fn format_name(format: bitey.content.ImageFormat) -> str {
+    match format {
+        .AstcSrgb(tile) => {
+            let (across, down) = tile.size()
+            "ASTC $across by $down"
+        }
+        .Rgba8Srgb => "RGBA"
+        .Bc1Srgb => "BC1"
+        .Bc3Srgb => "BC3"
+        .Bc7Srgb => "BC7"
+        _ => "$format"
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.images = [
+            s.assets.load_image("painting.png")
+            s.assets.load_image("painting.png", pack: .Some(.Small))
+            s.assets.load_image("painting.png", pack: .Some(.Fine))
+            s.assets.load_image("everywhere.ktx2")
+            s.assets.load_image("six.ktx2")
+            s.assets.load_image("twelve.ktx2")
+        ]
+        for k in 0..w.images.len() {
+            let _ = bitey.render.spawn_sprite(
+                mut w.engine,
+                mut w.scene,
+                bitey.render.Sprite { image: w.images[k], size: bitey.Vec2 { x: 240.0, y: 240.0 } },
+                bitey.Transform.new(place(k).x, place(k).y, 0.0),
+            )
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let titles = [
+            "As painted", "Packed small on import", "Packed fine on import", "One file for every GPU", "ASTC in tiles of 6 by 6", "ASTC in tiles of 12 by 12"
+        ]
+        for k in 0..w.images.len() {
+            let .Some(image) = s.assets.images.get(w.images[k]) else { continue }
+            let facts = "${format_name(image.format)}, ${image.width} pixels, ${image.bytes.len() / 1024} KiB"
+            s.ui.pin(
+                k + 1,
+                bitey.Vec2 { x: 0.5, y: 0.5 },
+                bitey.Vec2 { x: place(k).x, y: 152.0 - place(k).y },
+                .Col,
+                gap: 4.0,
+                align: .Center,
+            ) { u =>
+                u.label(titles[k])
+                u.caption(facts)
+            }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    try {
+        std.r#test.with_temp_dir("squeezed") { folder =>
+            let made = bitey.content.World.new(folder)
+            let image = made.images.add(painting())
+            try {
+                made.save_image("painting.png", image)?
+                made.save_universal_image("everywhere.ktx2", image)?
+                for (name, tile) in [("six.ktx2", bitey.content.AstcTile.T6x6), ("twelve.ktx2", bitey.content.AstcTile.T12x12)] {
+                    made.save_image(name, made.images.add(in_tiles(tile)))?
+                }
+            } catch { e => std.sys.Stdio.eprintln(e.message()) }
+            show.run<World>(show.Options { assets: folder, ..show.flat("Images packed into blocks that the GPU reads") })
+        }?
+    } catch { e => asset.failed(e) }
+}

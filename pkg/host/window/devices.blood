@@ -1,0 +1,369 @@
+namespace bitey.host
+
+priv const PART_HAPTIC: sdl.InitFlags = sdl.InitFlags { bits: 0x1000 }
+priv const PART_SENSOR: sdl.InitFlags = sdl.InitFlags { bits: 0x8000 }
+
+@derive(Copy) priv struct PadSeat { id: sdl.JoystickID, handle: sdl.Gamepad }
+@derive(Copy) priv struct StickSeat {
+    id: sdl.JoystickID
+    handle: sdl.Joystick
+    haptic: Option<sdl.Haptic> = .None
+    features: u32 = 0
+    looked: bool = false
+    asked: bitey.Force = bitey.Force {}
+    effects: [Option<sdl.HapticEffectID>; 6] = [.None; 6]
+}
+@derive(Copy) priv struct SensorSeat { id: sdl.SensorID, handle: sdl.Sensor, kind: sdl.SensorType }
+
+pub struct Hands {
+    pads: Vec<PadSeat> = []
+    sticks: Vec<StickSeat> = []
+    sensors: Vec<SensorSeat> = []
+    haptics: bool = false
+    sensing: bool = false
+}
+
+priv fn hashed(text: str, more: [u64]) -> u64 {
+    let h = std.hash.fnv1a(text)
+    for m in more { h = bitey.hash_mix(h, m) }
+    if h == 0 { 1 } else { h }
+}
+priv fn pad_id(id: sdl.JoystickID) -> bitey.PadId { bitey.PadId { id: id.bits } }
+priv fn stick_id(id: sdl.JoystickID) -> bitey.StickId { bitey.StickId { id: id.bits } }
+priv fn count_of(n: i32) -> u8 { std.num.clamp(n, 0, 255).to_u8() }
+
+priv fn pad_info(p: PadSeat) -> bitey.PadInfo needs { sdl.Api } {
+    let name = text_of(sdl.Api.get_gamepad_name(p.handle))
+    let serial = text_of(sdl.Api.get_gamepad_serial(p.handle))
+    let maker = sdl.Api.get_gamepad_vendor(p.handle)
+    let product = sdl.Api.get_gamepad_product(p.handle)
+    let props = sdl.Api.get_gamepad_properties(p.handle)
+    let kind: bitey.PadKind = match sdl.Api.get_gamepad_type(p.handle).bits {
+        2 | 3 => .Xbox
+        4 | 5 | 6 => .PlayStation
+        7 | 10 => .Switch
+        8 => .JoyConLeft
+        9 => .JoyConRight
+        11 => .GameCube
+        _ => .Other
+    }
+    bitey.PadInfo {
+        pad: pad_id(p.id)
+        make: bitey.Make { maker, product, mark: hashed(if serial.len() > 0 { serial } else { name }, [maker.to_u64(), product.to_u64()]) }
+        name
+        kind
+        turns: sdl.Api.gamepad_has_sensor(p.handle, sdl.SensorType.SENSOR_GYRO)
+        pushes: sdl.Api.gamepad_has_sensor(p.handle, sdl.SensorType.SENSOR_ACCEL)
+        touchpads: count_of(sdl.Api.get_num_gamepad_touchpads(p.handle))
+        light: sdl.Api.get_boolean_property(props, c"SDL.joystick.cap.rgb_led", false)
+        rumble: sdl.Api.get_boolean_property(props, c"SDL.joystick.cap.rumble", false)
+        trigger_rumble: sdl.Api.get_boolean_property(props, c"SDL.joystick.cap.trigger_rumble", false)
+    }
+}
+priv fn stick_info(p: StickSeat) -> bitey.StickInfo needs { sdl.Api } {
+    let name = text_of(sdl.Api.get_joystick_name(p.handle))
+    let serial = text_of(sdl.Api.get_joystick_serial(p.handle))
+    let maker = sdl.Api.get_joystick_vendor(p.handle)
+    let product = sdl.Api.get_joystick_product(p.handle)
+    let kind: bitey.StickKind = match sdl.Api.get_joystick_type(p.handle).bits {
+        2 => .Wheel
+        3 | 8 => .Arcade
+        4 => .Flight
+        5 => .Dance
+        6 => .Guitar
+        7 => .Drums
+        9 => .Throttle
+        _ => .Other
+    }
+    bitey.StickInfo {
+        stick: stick_id(p.id)
+        make: bitey.Make { maker, product, mark: hashed(if serial.len() > 0 { serial } else { name }, [maker.to_u64(), product.to_u64()]) }
+        name
+        kind
+        axes: count_of(sdl.Api.get_num_joystick_axes(p.handle))
+        buttons: count_of(sdl.Api.get_num_joystick_buttons(p.handle))
+        hats: count_of(sdl.Api.get_num_joystick_hats(p.handle))
+        balls: count_of(sdl.Api.get_num_joystick_balls(p.handle))
+        force: sdl.Api.is_joystick_haptic(p.handle)
+        rumble: sdl.Api.get_boolean_property(sdl.Api.get_joystick_properties(p.handle), c"SDL.joystick.cap.rumble", false)
+    }
+}
+
+fn Hands.has_stick(h: Hands, id: bitey.StickId) -> bool { h.sticks.any({ p => p.id.bits == id.id }) }
+fn Hands.greet(mut h: Hands, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    for p in h.pads {
+        out.push(.PadAdded { pad: pad_id(p.id), info: pad_info(p) })
+        tell_pad(p, mut out)
+    }
+    for p in h.sticks {
+        out.push(.StickAdded { stick: stick_id(p.id), info: stick_info(p) })
+        tell_stick(p, mut out)
+    }
+}
+fn Hands.repeat(h: Hands, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    for p in h.pads { tell_pad(p, mut out) }
+    for p in h.sticks { tell_stick(p, mut out) }
+}
+priv fn tell_pad(p: PadSeat, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    for code in 0u8..22 {
+        if sdl.Api.get_gamepad_button(p.handle, sdl.GamepadButton { bits: code.to_i32() }) {
+            out.push(.PadButton { pad: pad_id(p.id), button: bitey.PadButton { code }, down: true })
+        }
+    }
+    for code in 0u8..6 {
+        let value = axis_value(sdl.Api.get_gamepad_axis(p.handle, sdl.GamepadAxis { bits: code.to_i32() }))
+        if value != 0.0 { out.push(.PadAxis { pad: pad_id(p.id), axis: bitey.PadAxis { code }, value }) }
+    }
+    let percent = [-1i32]
+    let state = sdl.Api.get_gamepad_power_info(p.handle, mut percent)
+    if state.bits > 0 { out.push(battery_event(pad_id(p.id), state, percent[0])) }
+}
+priv fn tell_stick(p: StickSeat, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    for code in 0u8..std.num.min(count_of(sdl.Api.get_num_joystick_axes(p.handle)), 16) {
+        let value = axis_value(sdl.Api.get_joystick_axis(p.handle, code.to_i32()))
+        if value != 0.0 { out.push(.StickAxis { stick: stick_id(p.id), axis: bitey.StickAxis { code }, value }) }
+    }
+    for code in 0u8..std.num.min(count_of(sdl.Api.get_num_joystick_buttons(p.handle)), 128) {
+        if sdl.Api.get_joystick_button(p.handle, code.to_i32()) {
+            out.push(.StickButton { stick: stick_id(p.id), button: bitey.StickButton { code }, down: true })
+        }
+    }
+    for hat in 0u8..std.num.min(count_of(sdl.Api.get_num_joystick_hats(p.handle)), 4) {
+        let value = sdl.Api.get_joystick_hat(p.handle, hat.to_i32())
+        if value != 0 { tell_hat(stick_id(p.id), hat, value, 0, mut out) }
+    }
+}
+priv fn tell_hat(stick: bitey.StickId, hat: u8, value: u8, time: u64, mut out: Vec<bitey.Event>) {
+    if hat >= 4 { return }
+    for way in 0u8..4 { out.push(.StickButton { stick, button: bitey.StickButton.hat(hat, way), down: (value >> way) & 1 == 1, time }) }
+}
+priv fn battery_event(pad: bitey.PadId, state: sdl.PowerState, percent: i32) -> bitey.Event {
+    let full = state == sdl.PowerState.POWERSTATE_CHARGED
+    let level: Option<f32> = if percent >= 0 { .Some(percent.to_f32() / 100.0) } else if full { .Some(1.0) } else { .None }
+    .PadBattery { pad, level, charging: full || state == sdl.PowerState.POWERSTATE_CHARGING }
+}
+
+fn Hands.seat_pad(mut h: Hands, id: sdl.JoystickID, time: u64, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    if h.pads.any({ p => p.id == id }) { return }
+    let .Some(handle) = sdl.Api.open_gamepad(id) else { return }
+    let seat = PadSeat { id, handle }
+    h.pads.push(seat)
+    out.push(.PadAdded { pad: pad_id(id), info: pad_info(seat), time })
+    tell_pad(seat, mut out)
+}
+fn Hands.unseat_pad(mut h: Hands, id: sdl.JoystickID, time: u64, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    let kept: Vec<PadSeat> = []
+    for p in h.pads {
+        if p.id == id {
+            sdl.Api.close_gamepad(p.handle)
+            out.push(.PadRemoved { pad: pad_id(id), time })
+        } else {
+            kept.push(p)
+        }
+    }
+    h.pads = move kept
+}
+fn Hands.seat_stick(mut h: Hands, id: sdl.JoystickID, time: u64, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    if sdl.Api.is_gamepad(id) || h.sticks.any({ p => p.id == id }) { return }
+    let .Some(handle) = sdl.Api.open_joystick(id) else { return }
+    let seat = StickSeat { id, handle }
+    if !h.haptics { h.haptics = sdl.Api.init_sub_system(PART_HAPTIC) }
+    h.sticks.push(seat)
+    out.push(.StickAdded { stick: stick_id(id), info: stick_info(seat), time })
+    tell_stick(seat, mut out)
+}
+fn Hands.unseat_stick(mut h: Hands, id: sdl.JoystickID, time: u64, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    let kept: Vec<StickSeat> = []
+    for p in h.sticks {
+        if p.id == id {
+            close_stick_seat(p)
+            out.push(.StickRemoved { stick: stick_id(id), time })
+        } else {
+            kept.push(p)
+        }
+    }
+    h.sticks = move kept
+}
+priv fn close_stick_seat(p: StickSeat) needs { sdl.Api } {
+    if p.haptic is .Some(haptic) {
+        for e in p.effects { if e is .Some(effect) { sdl.Api.destroy_haptic_effect(haptic, effect) } }
+        sdl.Api.close_haptic(haptic)
+    }
+    sdl.Api.close_joystick(p.handle)
+}
+fn Hands.let_go(mut h: Hands) needs { sdl.Api } {
+    for p in h.pads { sdl.Api.close_gamepad(p.handle) }
+    for p in h.sticks { close_stick_seat(p) }
+    for s in h.sensors { sdl.Api.close_sensor(s.handle) }
+    h.pads.clear()
+    h.sticks.clear()
+    h.sensors.clear()
+    if h.haptics { sdl.Api.quit_sub_system(PART_HAPTIC) }
+    if h.sensing { sdl.Api.quit_sub_system(PART_SENSOR) }
+    h.haptics = false
+    h.sensing = false
+}
+
+fn Hands.shake(h: Hands, id: bitey.PadId, r: bitey.Rumble) needs { sdl.Api } {
+    let (strong, weak, time) = (motor_power(r.strong), motor_power(r.weak), motor_time(r.seconds))
+    for p in h.pads {
+        if p.id.bits != id.id { continue }
+        let _ = sdl.Api.rumble_gamepad(p.handle, strong, weak, time)
+        let _ = sdl.Api.rumble_gamepad_triggers(p.handle, motor_power(r.left_trigger), motor_power(r.right_trigger), time)
+    }
+    for p in h.sticks { if p.id.bits == id.id { let _ = sdl.Api.rumble_joystick(p.handle, strong, weak, time) } }
+}
+fn Hands.sense(mut h: Hands, on: bool) -> bool needs { sdl.Api, sdl.Memory } {
+    if !on {
+        for s in h.sensors { sdl.Api.close_sensor(s.handle) }
+        h.sensors.clear()
+        return false
+    }
+    if h.sensors.len() > 0 { return true }
+    if !h.sensing { h.sensing = sdl.Api.init_sub_system(PART_SENSOR) }
+    if !h.sensing { return false }
+    let count = [0i32]
+    let .Some(at) = sdl.Api.get_sensors(mut count) else { return false }
+    let ids: Vec<sdl.SensorID> = Vec.filled(std.num.max(count[0], 0).to_u64(), sdl.SensorID { bits: 0 })
+    if ids.len() > 0 { at.read_all(mut ids.view_of_mut()) }
+    sdl.Api.free(at.address())
+    for id in ids {
+        if sdl.Api.open_sensor(id) is .Some(handle) { h.sensors.push(SensorSeat { id, handle, kind: sdl.Api.get_sensor_type(handle) }) }
+    }
+    h.sensors.len() > 0
+}
+priv fn sensor_of(kind: sdl.SensorType) -> Option<bitey.Sensor> {
+    match kind.bits {
+        1 => .Some(.Push)
+        2 => .Some(.Turn)
+        3 => .Some(.PushLeft)
+        4 => .Some(.TurnLeft)
+        5 => .Some(.PushRight)
+        6 => .Some(.TurnRight)
+        _ => .None
+    }
+}
+
+priv const FORCE_PUSH: u32 = 1
+priv const FORCE_SINE: u32 = 2
+priv const FORCE_SPRING: u32 = 128
+priv const FORCE_DAMPER: u32 = 256
+priv const FORCE_INERTIA: u32 = 512
+priv const FORCE_FRICTION: u32 = 1024
+priv const FORCE_CENTER: u32 = 131072
+priv const FOREVER: u32 = 0xFFFF_FFFF
+priv const WHEEL_AXIS: sdl.HapticDirection = sdl.HapticDirection { type_: sdl.HapticDirectionType { bits: 3 } }
+
+priv fn force_level(v: f32) -> i16 { if v.is_finite() { (std.num.clamp(v, -1.0, 1.0) * 32767.0).round().to_i16() } else { 0 } }
+priv fn force_kind(kind: u32) -> sdl.HapticEffectType { sdl.HapticEffectType { bits: kind.to_u16() } }
+
+priv fn force_push(level: f32) -> sdl.HapticEffect needs { sdl.Memory } {
+    sdl.HapticEffect.of_constant(sdl.HapticConstant {
+        type_: force_kind(FORCE_PUSH)
+        direction: WHEEL_AXIS
+        length: FOREVER
+        level: force_level(level)
+    })
+}
+priv fn force_shake(level: f32, hertz: f32) -> sdl.HapticEffect needs { sdl.Memory } {
+    let period: f32 = if hertz > 0.0 { std.num.clamp(1000.0 / hertz, 1.0, 10000.0) } else { 50.0 }
+    sdl.HapticEffect.of_periodic(sdl.HapticPeriodic {
+        type_: force_kind(FORCE_SINE)
+        direction: WHEEL_AXIS
+        length: FOREVER
+        period: period.round().to_u16()
+        magnitude: force_level(level)
+    })
+}
+priv fn force_hold(kind: u32, strength: f32, center: f32) -> sdl.HapticEffect needs { sdl.Memory } {
+    let level = force_level(std.num.max(strength, 0.0))
+    sdl.HapticEffect.of_condition(sdl.HapticCondition {
+        type_: force_kind(kind)
+        direction: WHEEL_AXIS
+        length: FOREVER
+        right_sat: [0xFFFF; 3]
+        left_sat: [0xFFFF; 3]
+        right_coeff: [level; 3]
+        left_coeff: [level; 3]
+        center: [force_level(center); 3]
+    })
+}
+
+fn Hands.feel(mut h: Hands, id: bitey.StickId, f: bitey.Force) -> bool needs { sdl.Api, sdl.Memory } {
+    for p in mut h.sticks {
+        if p.id.bits != id.id { continue }
+        if !p.looked {
+            p.looked = true
+            p.haptic = sdl.Api.open_haptic_from_joystick(p.handle)
+            if p.haptic is .Some(opened) {
+                p.features = sdl.Api.get_haptic_features(opened)
+                if p.features & FORCE_CENTER != 0 { let _ = sdl.Api.set_haptic_autocenter(opened, 0) }
+            }
+        }
+        let .Some(haptic) = p.haptic else { return false }
+        let old = p.asked
+        let can = p.features
+        p.asked = f
+        if f.push != old.push { p.effects[0] = put_effect(haptic, can & FORCE_PUSH != 0, p.effects[0], f.push != 0.0, force_push(f.push)) }
+        if f.spring != old.spring || f.center != old.center {
+            p.effects[1] = put_effect(
+                haptic,
+                can & FORCE_SPRING != 0,
+                p.effects[1],
+                f.spring > 0.0,
+                force_hold(FORCE_SPRING, f.spring, f.center),
+            )
+        }
+        if f.damper != old.damper {
+            p.effects[2] = put_effect(
+                haptic,
+                can & FORCE_DAMPER != 0,
+                p.effects[2],
+                f.damper > 0.0,
+                force_hold(FORCE_DAMPER, f.damper, 0.0),
+            )
+        }
+        if f.friction != old.friction {
+            p.effects[3] = put_effect(
+                haptic,
+                can & FORCE_FRICTION != 0,
+                p.effects[3],
+                f.friction > 0.0,
+                force_hold(FORCE_FRICTION, f.friction, 0.0),
+            )
+        }
+        if f.inertia != old.inertia {
+            p.effects[4] = put_effect(
+                haptic,
+                can & FORCE_INERTIA != 0,
+                p.effects[4],
+                f.inertia > 0.0,
+                force_hold(FORCE_INERTIA, f.inertia, 0.0),
+            )
+        }
+        if f.shake != old.shake || f.shake_hertz != old.shake_hertz {
+            p.effects[5] = put_effect(haptic, can & FORCE_SINE != 0, p.effects[5], f.shake != 0.0, force_shake(f.shake, f.shake_hertz))
+        }
+        return true
+    }
+    false
+}
+
+priv fn put_effect(
+    haptic: sdl.Haptic,
+    able: bool,
+    old: Option<sdl.HapticEffectID>,
+    on: bool,
+    effect: sdl.HapticEffect,
+) -> Option<sdl.HapticEffectID> needs { sdl.Api } {
+    if !able { return .None }
+    if old is .Some(playing) {
+        if on && sdl.Api.update_haptic_effect(haptic, playing, effect) { return old }
+        sdl.Api.destroy_haptic_effect(haptic, playing)
+    }
+    if !on { return .None }
+    let made = sdl.Api.create_haptic_effect(haptic, effect)
+    if made.bits < 0 { return .None }
+    let _ = sdl.Api.run_haptic_effect(haptic, made, FOREVER)
+    .Some(made)
+}

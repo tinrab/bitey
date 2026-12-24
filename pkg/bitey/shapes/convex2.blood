@@ -1,0 +1,200 @@
+namespace bitey
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Push2 {
+    pub normal: Vec2 = Vec2 { y: 1.0 }
+    pub depth: f32 = 0.0
+    pub at: Vec2 = Vec2 {}
+}
+
+pub trait Convex2 {
+    fn corners(s: Self) -> Vec<Vec2>
+    fn rounding(s: Self) -> f32
+}
+impl Convex2 for Vec2 {
+    fn corners(s: Vec2) -> Vec<Vec2> { [s] }
+    fn rounding(s: Vec2) -> f32 { 0.0 }
+}
+impl Convex2 for Circle {
+    fn corners(s: Circle) -> Vec<Vec2> { [s.center] }
+    fn rounding(s: Circle) -> f32 { s.radius }
+}
+impl Convex2 for Capsule2 {
+    fn corners(s: Capsule2) -> Vec<Vec2> { if s.a == s.b { [s.a] } else { [s.a, s.b] } }
+    fn rounding(s: Capsule2) -> f32 { s.radius }
+}
+impl Convex2 for Rect {
+    fn corners(s: Rect) -> Vec<Vec2> { [s.min, Vec2 { x: s.max.x, y: s.min.y }, s.max, Vec2 { x: s.min.x, y: s.max.y }] }
+    fn rounding(s: Rect) -> f32 { 0.0 }
+}
+impl Convex2 for Obb2 {
+    fn corners(s: Obb2) -> Vec<Vec2> { s.points().to_vec() }
+    fn rounding(s: Obb2) -> f32 { 0.0 }
+}
+impl Convex2 for Polygon {
+    fn corners(s: Polygon) -> Vec<Vec2> {
+        if polygon_area(s.points) >= 0.0 { return s.points.clone() }
+        let n = s.points.len()
+        [s.points[n - 1 - i] for i in 0..n]
+    }
+    fn rounding(s: Polygon) -> f32 { 0.0 }
+}
+
+priv fn convex2_lowest(p: [Vec2]) -> u64 {
+    let best: u64 = 0
+    for i in 1..p.len() { if p[i].y < p[best].y || (p[i].y == p[best].y && p[i].x < p[best].x) { best = i } }
+    best
+}
+
+priv fn convex2_upper(v: Vec2) -> bool { v.y > 0.0 || (v.y == 0.0 && v.x > 0.0) }
+
+priv fn convex2_order(a: Vec2, b: Vec2) -> f32 {
+    let (p, q) = (convex2_upper(a), convex2_upper(b))
+    if p != q { return if p { 1.0 } else { -1.0 } }
+    a.cross(b)
+}
+
+priv fn convex2_reach_of(a: [Vec2], b: [Vec2]) -> Vec<Vec2> {
+    let back: Vec<Vec2> = [p.neg() for p in a]
+    let (n, m) = (back.len(), b.len())
+    let out: Vec<Vec2> = Vec.with_capacity(n + m)
+    if n == 0 || m == 0 { return out }
+    let (i0, j0) = (convex2_lowest(back), convex2_lowest(b))
+    let (most_i, most_j): (u64, u64) = (if n > 1 { n } else { 0 }, if m > 1 { m } else { 0 })
+    if most_i + most_j == 0 { out.push(back[0].add(b[0])) }
+    let (i, j): (u64, u64) = (0, 0)
+    while i < most_i || j < most_j {
+        let (p, q) = (back[(i0 + i) % n], b[(j0 + j) % m])
+        out.push(p.add(q))
+        let order = if j == most_j {
+            1.0
+        } else if i == most_i {
+            -1.0
+        } else {
+            convex2_order(back[(i0 + i + 1) % n].sub(p), b[(j0 + j + 1) % m].sub(q))
+        }
+        if order >= 0.0 { i += 1 }
+        if order <= 0.0 { j += 1 }
+    }
+    out
+}
+
+priv fn convex2_closest(points: [Vec2]) -> Vec2 {
+    let n = points.len()
+    let best = points[0]
+    for i in 0..n {
+        let c = closest_on_line2(points[i], points[(i + 1) % n], Vec2.ZERO)
+        if c.length_squared() < best.length_squared() { best = c }
+    }
+    best
+}
+
+priv fn convex2_side(points: [Vec2], normal: Vec2) -> (f32, f32, f32) {
+    let along = normal.perp()
+    let top = std.f32.NEG_INFINITY
+    for p in points { top = math_max(top, p.dot(normal)) }
+    let slack = 0.0001f32 * (1.0 + top.abs())
+    let (lo, hi) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for p in points {
+        if p.dot(normal) < top - slack { continue }
+        lo = math_min(lo, p.dot(along))
+        hi = math_max(hi, p.dot(along))
+    }
+    (top, lo, hi)
+}
+
+priv fn convex2_contact(a: [Vec2], b: [Vec2], rounding: f32, normal: Vec2) -> Vec2 {
+    let (_, back_lo, back_hi) = convex2_side(a, normal.neg())
+    let (top, lo, hi) = convex2_side(b, normal)
+    let middle = (math_max(lo, -back_hi) + math_min(hi, -back_lo)) * 0.5
+    normal.scaled(top + rounding).add_scaled(normal.perp(), middle)
+}
+
+pub fn Convex2.gap<A: Convex2, B: Convex2>(a: A, b: B) -> f32 {
+    let around = convex2_reach_of(a.corners(), b.corners())
+    if around.len() == 0 { return std.f32.INFINITY }
+    if around.len() > 2 && polygon_contains(around, Vec2.ZERO) { return 0.0 }
+    math_max(convex2_closest(around).length() - Convex2.rounding(a) - Convex2.rounding(b), 0.0)
+}
+
+pub fn Convex2.nearest<A: Convex2, B: Convex2>(a: A, b: B) -> (Vec2, Vec2) {
+    if Convex2.push(a, b) is .Some(p) { return (p.at, p.at) }
+    let (mine, other) = (a.corners(), b.corners())
+    let around = convex2_reach_of(mine, other)
+    if around.len() == 0 { return (Vec2.ZERO, Vec2.ZERO) }
+    let near = convex2_closest(around)
+    let normal = near.neg().normalized_or(Vec2.Y)
+    let at = convex2_contact(mine, other, Convex2.rounding(b), normal)
+    (at.add_scaled(normal, math_max(near.length() - Convex2.rounding(a) - Convex2.rounding(b), 0.0)), at)
+}
+
+priv fn convex2_cast(points: [Vec2], rounding: f32, by: Vec2) -> Option<Hit2> {
+    let n = points.len()
+    let slope = -0.0001f32 * by.length()
+    let best: Option<Hit2> = .None
+    for i in 0..n {
+        let (p, q) = (points[i], points[(i + 1) % n])
+        let edge = q.sub(p)
+        let normal = edge.perp().neg().normalized()
+        let into = normal.dot(by)
+        if into < slope {
+            let t = (normal.dot(p) + rounding) / into
+            let along = by.scaled(t).sub(p).dot(edge)
+            if t >= 0.0 && along >= 0.0 && along <= edge.length_squared() {
+                best = ray2_sooner(best, .Some(Hit2 { t, at: Vec2 {}, normal }))
+            }
+        }
+        if rounding > 0.0 && ray2_circle(Ray2 { origin: Vec2.ZERO, direction: by }, Circle.new(p, rounding)) is .Some(h) {
+            if h.normal.dot(by) < slope { best = ray2_sooner(best, .Some(h)) }
+        }
+    }
+    best
+}
+
+pub fn Convex2.sweep<A: Convex2, B: Convex2>(a: A, by: Vec2, b: B) -> Option<Hit2> {
+    let (mine, other) = (a.corners(), b.corners())
+    let around = convex2_reach_of(mine, other)
+    if around.len() == 0 { return .None }
+    if Convex2.push(a, b) is .Some(p) {
+        return if p.normal.dot(by) < -0.0001f32 * by.length() { .Some(Hit2 { t: 0.0, at: p.at, normal: p.normal }) } else { .None }
+    }
+    let .Some(h) = convex2_cast(around, Convex2.rounding(a) + Convex2.rounding(b), by) else { return .None }
+    if !(h.t <= 1.0) { return .None }
+    for p in mut mine { p = p.add_scaled(by, h.t) }
+    .Some(Hit2 { t: h.t, at: convex2_contact(mine, other, Convex2.rounding(b), h.normal), normal: h.normal })
+}
+
+pub fn Convex2.push<A: Convex2, B: Convex2>(a: A, b: B) -> Option<Push2> {
+    let (mine, other) = (a.corners(), b.corners())
+    let around = convex2_reach_of(mine, other)
+    let n = around.len()
+    if n == 0 { return .None }
+    let rounding = Convex2.rounding(a) + Convex2.rounding(b)
+    if n > 2 && polygon_contains(around, Vec2.ZERO) {
+        let best = Push2 { depth: std.f32.INFINITY }
+        for i in 0..n {
+            let edge = around[(i + 1) % n].sub(around[i])
+            if edge.length_squared() == 0.0 { continue }
+            let normal = edge.perp().neg().normalized()
+            let depth = normal.dot(around[i])
+            if depth < best.depth { best = Push2 { normal, depth, at: Vec2 {} } }
+        }
+        return .Some(
+            Push2 {
+                depth: math_max(best.depth, 0.0) + rounding
+                at: convex2_contact(mine, other, Convex2.rounding(b), best.normal)
+                ..best
+            },
+        )
+    }
+    let near = convex2_closest(around)
+    let away = near.length()
+    if away >= rounding { return .None }
+    let flat = if n > 1 { around[1].sub(around[0]).perp().normalized_or(Vec2.Y) } else { Vec2.Y }
+    let normal = near.neg().normalized_or(flat)
+    .Some(Push2 { normal, depth: rounding - away, at: convex2_contact(mine, other, Convex2.rounding(b), normal) })
+}
+
+pub fn Rect.moved_until<B: Convex2>(r: Rect, by: Vec2, b: B) -> Rect {
+    let part = match Convex2.sweep(r, by, b) { .Some(h) => h.t, .None => 1.0 }
+    r.moved(by.scaled(part))
+}

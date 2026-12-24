@@ -1,0 +1,112 @@
+namespace bitey
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Ray2 { pub origin: Vec2 = Vec2 {}, pub direction: Vec2 = Vec2 { x: 1.0 } }
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Hit2 { pub t: f32 = 0.0, pub at: Vec2 = Vec2 {}, pub normal: Vec2 = Vec2 {} }
+
+@inline
+pub fn Ray2.new(origin: Vec2, direction: Vec2) -> Ray2 { Ray2 { origin, direction: direction.normalized() } }
+
+@inline
+pub fn Ray2.between(from: Vec2, to: Vec2) -> Ray2 { Ray2.new(from, to.sub(from)) }
+
+@inline
+pub fn Ray2.at(r: Ray2, t: f32) -> Vec2 { r.origin.add_scaled(r.direction, t) }
+
+pub fn Ray2.closest(r: Ray2, p: Vec2) -> Vec2 {
+    let d = r.direction.length_squared()
+    if d == 0.0 { r.origin } else { r.at(math_max(p.sub(r.origin).dot(r.direction) / d, 0.0)) }
+}
+
+priv fn ray2_inside(r: Ray2) -> Option<Hit2> { .Some(Hit2 { t: 0.0, at: r.origin, normal: r.direction.neg().normalized() }) }
+
+priv fn ray2_sooner(a: Option<Hit2>, b: Option<Hit2>) -> Option<Hit2> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if x.t <= y.t { a } else { b }
+}
+
+priv fn ray2_segment(r: Ray2, a: Vec2, b: Vec2) -> Option<Hit2> {
+    let u = b.sub(a)
+    let det = r.direction.cross(u)
+    if det == 0.0 { return .None }
+    let w = a.sub(r.origin)
+    let t = w.cross(u) / det
+    let s = w.cross(r.direction) / det
+    if !(t >= 0.0 && s >= 0.0 && s <= 1.0) { return .None }
+    let side = u.perp().normalized()
+    .Some(Hit2 { t, at: a.add_scaled(u, s), normal: if side.dot(r.direction) > 0.0 { side.neg() } else { side } })
+}
+
+priv fn ray2_circle(r: Ray2, c: Circle) -> Option<Hit2> {
+    if c.contains(r.origin) { return ray2_inside(r) }
+    let d = r.direction.length_squared()
+    if d == 0.0 { return .None }
+    let v = r.origin.sub(c.center)
+    let middle = -v.dot(r.direction) / d
+    let room = c.radius * c.radius - v.add_scaled(r.direction, middle).length_squared()
+    if !(room >= 0.0) { return .None }
+    let t = middle - std.f32.sqrt(room / d)
+    if !(t >= 0.0) { return .None }
+    let out = r.at(t).sub(c.center).normalized()
+    .Some(Hit2 { t, at: c.center.add_scaled(out, c.radius), normal: out })
+}
+
+priv fn ray2_rect(r: Ray2, b: Rect) -> Option<Hit2> {
+    if !(b.min.x <= b.max.x && b.min.y <= b.max.y) { return .None }
+    let x = span_slab(SPAN_ALL, r.origin.x, r.direction.x, b.min.x, b.max.x)
+    let y = span_slab(SPAN_ALL, r.origin.y, r.direction.y, b.min.y, b.max.y)
+    let near = math_max(x.near, y.near)
+    if !(near <= math_min(x.far, y.far) && math_min(x.far, y.far) >= 0.0) { return .None }
+    if near < 0.0 { return ray2_inside(r) }
+    let normal = if x.near >= y.near {
+        Vec2 { x: if r.direction.x > 0.0 { -1.0 } else { 1.0 } }
+    } else {
+        Vec2 { y: if r.direction.y > 0.0 { -1.0 } else { 1.0 } }
+    }
+    .Some(Hit2 { t: near, at: r.at(near), normal })
+}
+
+priv fn ray2_obb(r: Ray2, o: Obb2) -> Option<Hit2> {
+    let local = Ray2 { origin: o.to_local(r.origin), direction: r.direction.rotated(-o.angle) }
+    let .Some(h) = ray2_rect(local, Rect { min: o.half.neg(), max: o.half }) else { return .None }
+    .Some(Hit2 { t: h.t, at: r.at(h.t), normal: h.normal.rotated(o.angle) })
+}
+
+priv fn ray2_capsule(r: Ray2, c: Capsule2) -> Option<Hit2> {
+    if c.contains(r.origin) { return ray2_inside(r) }
+    let first = ray2_circle(r, Circle { center: c.a, radius: c.radius })
+    let ends = ray2_sooner(first, ray2_circle(r, Circle { center: c.b, radius: c.radius }))
+    let side = c.b.sub(c.a).perp().normalized()
+    if side == Vec2.ZERO { return ends }
+    let off = side.scaled(if side.dot(r.origin.sub(c.a)) >= 0.0 { c.radius } else { -c.radius })
+    ray2_sooner(ends, ray2_segment(r, c.a.add(off), c.b.add(off)))
+}
+
+priv fn ray2_line(r: Ray2, points: [Vec2], closed: bool) -> Option<Hit2> {
+    let n = points.len()
+    let best: Option<Hit2> = .None
+    if n < 2 { return best }
+    for i in 0..edge_count(n, closed) { best = ray2_sooner(best, ray2_segment(r, points[i], points[(i + 1) % n])) }
+    best
+}
+
+priv fn ray2_polygon(r: Ray2, points: [Vec2]) -> Option<Hit2> {
+    if polygon_contains(points, r.origin) { ray2_inside(r) } else { ray2_line(r, points, true) }
+}
+
+pub fn Ray2.polyline(r: Ray2, points: [Vec2]) -> Option<Hit2> { ray2_line(r, points, false) }
+pub fn Ray2.outline(r: Ray2, points: [Vec2]) -> Option<Hit2> { ray2_line(r, points, true) }
+
+pub trait Solid2 { fn ray(s: Self, r: Ray2) -> Option<Hit2> }
+
+pub fn Ray2.hit<S: Solid2>(r: Ray2, s: S) -> Option<Hit2> { Solid2.ray(s, r) }
+
+impl Solid2 for Circle { fn ray(s: Circle, r: Ray2) -> Option<Hit2> { ray2_circle(r, s) } }
+impl Solid2 for Rect { fn ray(s: Rect, r: Ray2) -> Option<Hit2> { ray2_rect(r, s) } }
+impl Solid2 for Obb2 { fn ray(s: Obb2, r: Ray2) -> Option<Hit2> { ray2_obb(r, s) } }
+impl Solid2 for Capsule2 { fn ray(s: Capsule2, r: Ray2) -> Option<Hit2> { ray2_capsule(r, s) } }
+impl Solid2 for Segment2 { fn ray(s: Segment2, r: Ray2) -> Option<Hit2> { ray2_segment(r, s.a, s.b) } }
+impl Solid2 for Polygon { fn ray(s: Polygon, r: Ray2) -> Option<Hit2> { ray2_polygon(r, s.points) } }
+impl Solid2 for Triangle2 { fn ray(s: Triangle2, r: Ray2) -> Option<Hit2> { ray2_polygon(r, s.points()) } }
+impl Solid2 for Rhombus { fn ray(s: Rhombus, r: Ray2) -> Option<Hit2> { ray2_polygon(r, s.points()) } }
+impl Solid2 for RegularPolygon { fn ray(s: RegularPolygon, r: Ray2) -> Option<Hit2> { ray2_polygon(r, s.points()) } }

@@ -1,0 +1,81 @@
+namespace state.sub_states
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Screen { @std.Default(default) Menu, Playing }
+fn Screen.words(x: Screen) -> str { match x { .Menu => "menu", .Playing => "playing" } }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Phase { Running, Paused }
+fn Phase.words(x: Phase) -> str { match x { .Running => "running", .Paused => "paused" } }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub only_in: bitey.Column<bitey.OnlyIn<Screen>>
+    pub only_during: bitey.Column<bitey.OnlyIn<Option<Phase>>>
+    pub screen: bitey.State<Screen> = bitey.State.new(Screen.Menu)
+    pub phase: bitey.State<Option<Phase>> = bitey.State.new(Option<Phase>.None)
+    pub ship: u64 = 0
+}
+
+const MIDDLE: bitey.Vec2 = bitey.Vec2 { x: 640.0, y: 378.0 }
+
+fn curtain(mut w: World) {
+    let i = w.spawn_sprite(
+        bitey.render.Sprite { size: bitey.Vec2 { x: 1280.0, y: 720.0 }, color: bitey.Color { r: 0.01, g: 0.02, b: 0.05, a: 0.7 } },
+        bitey.Transform.new(0.0, 0.0, 0.0),
+    )
+    w.scene.sprites.edit(i) { mut sheet => sheet.order = 10.0 }
+    w.only_during.insert(i, bitey.OnlyIn.new(Option<Phase>.Some(.Paused)))
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) { state.kit.stars(mut w.engine, mut w.scene) }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        match frame {
+            20 => [bitey.Event.button_down(bitey.Button.LEFT, MIDDLE)]
+            22 => [bitey.Event.button_up(bitey.Button.LEFT, MIDDLE)]
+            30 => [bitey.Event.key_down(bitey.Key.LEFT), bitey.Event.key_down(bitey.Key.UP)]
+            75 => [bitey.Event.key_down(bitey.Key.SPACE)]
+            76 => [bitey.Event.key_up(bitey.Key.SPACE)]
+            _ => []
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        w.screen.turn_with(w.only_in, mut w.engine.entities)
+        if w.screen.frame.entered(.Playing) {
+            w.ship = state.kit.ship(mut w.engine, mut w.scene, mut s.assets)
+            w.only_in.insert(w.ship, bitey.OnlyIn.new(Screen.Playing))
+            w.phase.set(.Some(.Running))
+        }
+        if w.screen.frame.left(.Playing) { w.phase.set(.None) }
+        w.phase.turn_with(w.only_during, mut w.engine.entities)
+        if w.phase.frame.entered(.Some(.Paused)) {
+            w.engine.time.pause()
+            curtain(mut w)
+        }
+        if w.phase.frame.left(.Some(.Paused)) { w.engine.time.resume() }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        if w.phase.is(.Some(.Running)) { state.kit.steer(mut w.engine, mut w.scene, w.ship, 300.0) }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note("Screen: ${w.screen.now.words()}")
+        if w.phase.now is .Some(phase) { s.note("Phase: ${phase.words()}, which exists only while playing") }
+        if w.screen.is(.Menu) {
+            state.kit.dialog(mut s.ui, "Main menu") { u => if state.kit.choice(mut u, 2, "Play", .Accent) { w.screen.set(.Playing) } }
+            return
+        }
+        if w.phase.is(.Some(.Paused)) {
+            state.kit.dialog(mut s.ui, "Paused") { u =>
+                if state.kit.choice(mut u, 3, "Go on", .Accent) { w.phase.set(.Some(.Running)) }
+                if state.kit.choice(mut u, 4, "To the menu", .Plain) { w.screen.set(.Menu) }
+            }
+        }
+        if w.engine.input.pressed(bitey.Key.SPACE) {
+            let next: Phase = if w.phase.is(.Some(.Paused)) { .Running } else { .Paused }
+            w.phase.set(.Some(next))
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { help: "The arrow keys steer, Space pauses", ..show.flat("States inside a state") })
+}

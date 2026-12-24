@@ -1,0 +1,106 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum GridPlane { Ground, Flat }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Grid {
+    pub plane: GridPlane = .Ground
+    pub cell: f32 = 1.0
+    pub every: u32 = 10
+    pub width: f32 = 1.0
+    pub reach: f32 = 100.0
+    pub zoom: bool = true
+    pub order: f32 = 0.0
+    pub color: bitey.Color = bitey.Color { r: 0.25, g: 0.25, b: 0.27, a: 0.35 }
+    pub major: bitey.Color = bitey.Color { r: 0.4, g: 0.4, b: 0.43, a: 0.7 }
+    pub x_axis: bitey.Color = bitey.Color { r: 0.8, g: 0.08, b: 0.1 }
+    pub y_axis: bitey.Color = bitey.Color { r: 0.1, g: 0.25, b: 0.9 }
+}
+
+@derive(Copy) pub struct GridRow { pub grid: Grid = Grid {}, pub at: bitey.Affine3 = bitey.Affine3 {}, pub layers: u32 = 1 }
+
+pub struct GridDraw {
+    pub rows: bitey.gpu.Pool = bitey.gpu.Pool.new("grid rows", bitey.gpu.BufferUsage.STORAGE)
+    pub blank: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub words: Vec<u32> = []
+}
+
+pub fn Grid.ground(cell: f32) -> Grid { Grid { cell, ..Grid {} } }
+
+pub fn Grid.flat(cell: f32) -> Grid { Grid { plane: .Flat, cell, reach: 0.0, y_axis: bitey.Color.linear(0.1, 0.6, 0.1), ..Grid {} } }
+
+fn extract_grids(mut frame: Frame, engine: bitey.engine.World, scene: World) {
+    frame.grids.clear()
+    for i in scene.grids.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(grid) = scene.grids.get(i) else { continue }
+        let shown = frame.visibility(scene, i)
+        if frame.hidden.has(i) || !(grid.cell > 0.0) { continue }
+        frame.grids.push(GridRow { grid: grid.to_owned(), at: shown_at(engine, i, engine.time.overstep), layers: shown.layers })
+    }
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct GridWords {
+    pub at: bitey.Vec3
+    pub cell: f32
+    pub along_x: bitey.Vec3
+    pub every: f32
+    pub along_y: bitey.Vec3
+    pub width: f32
+    pub color: bitey.Color
+    pub major: bitey.Color
+    pub x_axis: bitey.Color
+    pub y_axis: bitey.Color
+    pub reach: f32
+    pub zoom: bool
+    pub layers: u32
+}
+
+priv fn grid_words(row: GridRow) -> GridWords {
+    let g = row.grid
+    GridWords {
+        at: row.at.at
+        cell: g.cell
+        along_x: row.at.x
+        every: std.num.max(g.every, 2).to_f32()
+        along_y: if g.plane is .Flat { row.at.y } else { row.at.z }
+        width: g.width
+        color: g.color
+        major: g.major
+        x_axis: g.x_axis
+        y_axis: g.y_axis
+        reach: g.reach
+        zoom: g.zoom
+        layers: row.layers
+    }
+}
+
+fn GridDraw.new(mut core: Core) -> GridDraw { GridDraw {} }
+
+fn GridDraw.prepare(mut f: GridDraw, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    if frame.grids.is_empty() { return }
+    if f.pipeline.is_none() {
+        f.blank = flat_blank()
+        f.pipeline = flat_pipeline(mut core, "grid", "grid", [.Storage { writable: false }], .GreaterEqual)
+    }
+    f.words.clear()
+    for row in frame.grids { bitey.gpu.Row.push_words(grid_words(row), mut f.words) }
+    for v in 0..core.cameras {
+        let layers = core.views[v].layers
+        for i in 0..frame.grids.len() {
+            if frame.grids[i].layers & layers != 0 {
+                core.push_run(v, Run { order: frame.grids[i].grid.order, depth: std.f32.MIN, kind: .Grids, first: i.to_u32(), count: 1 })
+            }
+        }
+    }
+    if f.rows.replace(f.words) || f.group.is_none() {
+        regroup(mut f.group, bitey.gpu.GroupDesc { label: "grid", slots: [.Storage { writable: false }], bindings: [f.rows.binding()] })
+    }
+}
+
+fn GridDraw.record_run(f: GridDraw, core: Core, run: Run, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if f.pipeline.is_none() { return }
+    out.push(.SetPipeline { id: f.pipeline })
+    flat_groups(f.blank, core.surroundings(view), f.group, mut out)
+    out.push(.Draw { vertices: 3, instances: run.count, first_vertex: 0, first_instance: run.first })
+}

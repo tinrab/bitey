@@ -1,0 +1,73 @@
+namespace bitey.content
+
+priv fn mesh_turn(at: bitey.Vec3, one: bitey.Vec3, two: bitey.Vec3) -> f32 {
+    std.f32.acos(std.f32.clamp(one.sub(at).normalized().dot(two.sub(at).normalized()), -1.0, 1.0))
+}
+
+pub fn Mesh.smooth_normals(mut m: Mesh, crease: f32 = std.f32.PI) {
+    if m.triangle_count() == 0 { return }
+    let least = std.f32.clamp(crease, 0.0, std.f32.PI).cos() - 0.0001
+    m.split_faces()
+    let same = m.weld_points()
+    let faces: Vec<bitey.Vec3> = []
+    let first: Vec<u32> = Vec.filled(m.vertex_count(), std.u32.MAX)
+    let next: Vec<u32> = Vec.filled(m.vertex_count(), std.u32.MAX)
+    for t in 0..m.triangle_count() {
+        faces.push(m.position(t * 3 + 1).sub(m.position(t * 3)).cross(m.position(t * 3 + 2).sub(m.position(t * 3))).normalized())
+    }
+    for i in 0..m.vertex_count() {
+        next[i] = first[same[i]]
+        first[same[i]] = i.to_u32()
+    }
+    let turns: Vec<f32> = Vec.from_fn(m.vertex_count()) { i =>
+        mesh_turn(m.position(i), m.position(i / 3 * 3 + (i + 1) % 3), m.position(i / 3 * 3 + (i + 2) % 3))
+    }
+    for i in 0..m.vertex_count() {
+        let own = faces[i / 3]
+        let sum = bitey.Vec3 {}
+        let k = first[same[i]]
+        while k != std.u32.MAX {
+            let face = faces[k / 3]
+            if own.dot(face) >= least { sum = sum.add_scaled(face, turns[k]) }
+            k = next[k]
+        }
+        m.set_normal(i, sum.normalized_or(own))
+    }
+    m.join_vertices()
+}
+
+priv fn mesh_vertex_key(m: Mesh, i: u64) -> u64 {
+    let words: Vec<u8> = []
+    for w in 0..VERTEX_WORDS { words.push_u32_le(m.vertices[i * VERTEX_WORDS + w]) }
+    let stride = if m.skin.is_empty() { 0u64 } else { m.skin_stride() }
+    for w in 0..stride { words.push_u32_le(m.skin[i * stride + w]) }
+    if m.uv2.len() > 0 {
+        let uv = m.second_uv(i)
+        words.push_u32_le(uv.x.to_bits())
+        words.push_u32_le(uv.y.to_bits())
+    }
+    for one in m.attributes { for w in 0..one.width.to_u64() { words.push_u32_le(one.values[i * one.width.to_u64() + w].to_bits()) } }
+    for one in m.morphs {
+        if i < one.positions.len() { for v in one.positions[i].to_array() { words.push_u32_le(v.to_bits()) } }
+        if i < one.normals.len() { for v in one.normals[i].to_array() { words.push_u32_le(v.to_bits()) } }
+        if i < one.tangents.len() { for v in one.tangents[i].to_array() { words.push_u32_le(v.to_bits()) } }
+    }
+    std.hash.xxh64(words, 7)
+}
+
+pub fn Mesh.join_vertices(mut m: Mesh) {
+    m.clear_detail()
+    let known: Map<u64, u32> = Map.new()
+    let to: Vec<u32> = Vec.with_capacity(m.vertex_count())
+    for i in 0..m.vertex_count() {
+        let key = mesh_vertex_key(m, i)
+        if known.lookup(key) is .Some(at) {
+            to.push(at)
+            continue
+        }
+        known.insert(key, i.to_u32())
+        to.push(i.to_u32())
+    }
+    for index in mut m.indices { index = to[index] }
+    m.remove_unused()
+}

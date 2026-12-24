@@ -1,0 +1,120 @@
+namespace bitey
+
+pub const CELL: f32 = 2048.0
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Place { pub cell: IVec3 = IVec3 {}, pub rides: bool = false }
+
+@derive(Copy, std.Eq, Default, std.Json) pub struct Origin {
+    pub cell: IVec3 = IVec3 {}
+    pub size: f32 = CELL
+    pub follow: bitey.Entity = bitey.Entity {}
+}
+
+@inline
+pub fn Place.at(cell: IVec3) -> Place { Place { cell, rides: false } }
+
+pub const Place.RIDING: Place = Place { cell: IVec3 { x: 0, y: 0, z: 0 }, rides: true }
+
+priv fn cell_axis(cell: i32, by: f64) -> i32 { (cell.to_f64() + by).to_i32_sat() }
+
+priv fn cell_moved(cell: IVec3, by: DVec3) -> IVec3 {
+    IVec3 { x: cell_axis(cell.x, by.x), y: cell_axis(cell.y, by.y), z: cell_axis(cell.z, by.z) }
+}
+
+@inline
+pub fn Origin.between(o: Origin, from: IVec3, to: IVec3) -> Vec3 {
+    if from == to { return Vec3 {} }
+    to.to_double().sub(from.to_double()).scaled(o.size.to_f64()).to_vec()
+}
+
+@inline
+pub fn Origin.start(o: Origin, cell: IVec3) -> Vec3 { o.between(o.cell, cell) }
+
+@inline
+pub fn Origin.at(o: Origin) -> DVec3 { o.cell.to_double().scaled(o.size.to_f64()) }
+
+@inline
+pub fn Origin.whole(o: Origin, shown: Vec3) -> DVec3 { o.at().add(shown.to_double()) }
+
+@inline
+pub fn Origin.shown(o: Origin, whole: DVec3) -> Vec3 { whole.sub(o.at()).to_vec() }
+
+@inline
+pub fn Origin.join(o: Origin, cell: IVec3, at: Vec3) -> DVec3 { cell.to_double().scaled(o.size.to_f64()).add(at.to_double()) }
+
+pub fn Origin.split(o: Origin, whole: DVec3) -> (IVec3, Vec3) {
+    if !(o.size > 0.0) || !whole.is_finite() { return (IVec3 {}, whole.to_vec()) }
+    let size = o.size.to_f64()
+    let cell = cell_moved(IVec3 {}, whole.scaled(1.0 / size).round())
+    (cell, whole.sub(cell.to_double().scaled(size)).to_vec())
+}
+
+pub fn Origin.place(o: Origin, whole: DVec3) -> (Place, Transform) {
+    let (cell, at) = o.split(whole)
+    (Place { cell, rides: false }, Transform.from_translation(at))
+}
+
+fn root_start(places: bitey.Column<Place>, origin: Origin, root: u64) -> Vec3 {
+    if places.get(root) is .Some(place) { if place.rides { Vec3 {} } else { origin.start(place.cell) } } else { origin.start(IVec3 {}) }
+}
+
+priv fn axis_past(at: Vec3, most: f32) -> bool { at.x.abs() > most || at.y.abs() > most || at.z.abs() > most }
+
+priv fn settle(
+    mut transforms: bitey.Column<Transform>,
+    mut places: bitey.Column<Place>,
+    children: bitey.Tree<ChildOf>,
+    origin: Origin,
+    words: [u32],
+) {
+    let size = origin.size.to_f64()
+    for word in words {
+        let w = word.to_u64()
+        let (p, k) = (w / bitey.WORDS, w % bitey.WORDS)
+        let bits = transforms.page(p).marks.bits[k] & places.page(p).marks.bits[k] & (tree_word(children.bits, w) ^ std.u64.MAX)
+        while bits != 0 {
+            let i = w * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            let at = transforms.pages[p].at[i % bitey.PAGE].translation
+            if !axis_past(at, origin.size * 0.55) || !at.is_finite() { continue }
+            let place = places.pages[p].at[i % bitey.PAGE]
+            if place.rides { continue }
+            let whole = at.to_double()
+            let cell = cell_moved(place.cell, whole.scaled(1.0 / size).round())
+            let left = whole.sub(cell.to_double().sub(place.cell.to_double()).scaled(size)).to_vec()
+            places.insert(i, Place { cell, rides: false })
+            let local = transforms.on(i)
+            for t in mut local { t.translation = left }
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn follow_origin(
+    entities: bitey.Entities,
+    mut transforms: bitey.Column<Transform>,
+    mut places: bitey.Column<Place>,
+    children: bitey.Tree<ChildOf>,
+    mut marks: TransformMarks,
+    mut origin: Origin,
+) {
+    if !(origin.size > 0.0) { return }
+    if places.pages.len() > 0 {
+        let words = join_words(transforms.news_words(mut marks.settled), places.news_words(mut marks.housed))
+        settle(mut transforms, mut places, children, origin, words)
+    }
+    let .Some(i) = entities.row(origin.follow) else { return }
+    let root = children.root(i)
+    if places.get(root) is .Some(place) { if place.rides { return } }
+    let at = if transforms.get(i) is .Some(t) { DAffine3.from_transform(t) } else { DAffine3 {} }
+    let up = children.parent(i)
+    while up is .Some(a) {
+        if transforms.get(a) is .Some(t) { at = DAffine3.from_transform(t).mul(at) }
+        up = children.parent(a)
+    }
+    let start = if places.get(root) is .Some(place) { place.cell } else { IVec3 {} }
+    let size = origin.size.to_f64()
+    let from = start.to_double().sub(origin.cell.to_double()).scaled(size).add(at.at)
+    if !from.is_finite() || from.abs().max_element() <= size * 0.75 { return }
+    origin.cell = cell_moved(origin.cell, from.scaled(1.0 / size).round())
+}

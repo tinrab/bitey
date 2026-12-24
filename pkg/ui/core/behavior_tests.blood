@@ -1,0 +1,430 @@
+namespace bitey.ui
+
+priv fn tr_frame(mut u: Ui, mut out: bitey.render.Overlay, draw: (mut Ui) -> ()) {
+    let now = u.now + 0.1
+    u.begin(bitey.Vec2 { x: 400.0, y: 300.0 }, 1.0, now)
+    draw(mut u)
+    u.finish(mut out)
+}
+priv fn tr_click(x: f32, y: f32) -> Vec<bitey.Event> { [test_move(x, y), test_button(x, y, true), test_button(x, y, false)] }
+priv fn tr_tap(key: bitey.Key) -> Vec<bitey.Event> { [test_key(key, true), test_key(key, false)] }
+priv fn tr_box(u: Ui, id: Id) -> str {
+    let r = u.rect_of(id)
+    "${r.min.x.to_i32()} ${r.min.y.to_i32()} ${r.width().to_i32()} ${r.height().to_i32()}"
+}
+
+test "number fields read sums and units" {
+    let own = [OwnUnit { name: "px", scale: 2.0 }]
+    assert number_read("3*4", 0.0, .Bare, own) == .Some(12.0)
+    assert number_read("50%", 0.0, .Percent, own) == .Some(50.0)
+    assert number_read("50%", 0.0, .Bare, own) == .Some(0.5)
+    assert std.f64.abs((number_read("90 deg", 0.0, .Degrees, own) ?? 0.0) - 90.0) < 0.001
+    assert std.f64.abs((number_read("90 deg", 0.0, .Bare, own) ?? 0.0) - std.f64.HALF_PI) < 0.001
+    assert std.f64.abs((number_read("2*(3+4) m + 50 cm", 0.0, .Meters, own) ?? 0.0) - 14.5) < 0.001
+    assert number_read("5 kg", 0.0, .Meters, own) == .None
+    assert number_read("5 px", 0.0, .Own(0), own) == .Some(5.0)
+    assert number_read("+=2", 5.0, .Bare, own) == .Some(7.0)
+    assert number_read("*2", 5.0, .Meters, own) == .Some(10.0)
+    assert number_read("-3", 5.0, .Bare, own) == .Some(-3.0)
+    assert number_read("2^3-1e2", 5.0, .Bare, own) == .Some(-92.0)
+    assert number_read("3*", 5.0, .Bare, own) == .None
+    assert number_read("abc", 5.0, .Bare, own) == .None
+    assert Range.degrees().held(190.0) == -170.0
+}
+
+test "rows wrap, and grids place areas and spans" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    for _ in 0..2u32 {
+        tr_frame(mut u, mut out) { u =>
+            let _ = u.open(1, .Wrap, Box { w: .Fixed(100.0), gap: 10.0, line_gap: 5.0 }, Flags.TRACK)
+            for i in 0..5u64 {
+                let _ = u.open(i, .Col, Box { w: .Fixed(40.0), h: .Fixed(20.0) }, Flags.TRACK)
+                u.end()
+            }
+            u.end()
+        }
+    }
+    let wrap = u.tree.nodes[0].id.child(1)
+    assert tr_box(u, wrap) == "0 0 100 70" && tr_box(u, wrap.child(4)) == "0 50 40 20"
+    for _ in 0..2u32 {
+        tr_frame(mut u, mut out) { u =>
+            let plan = GridPlan {
+                columns: [Track.fixed(50.0), Track.fill(1.0), Track.of(0.25, 0.0)]
+                rows: [Track.fixed(30.0), Track.fill(1.0)]
+                areas: ["a a b", "c d b"]
+            }
+            u.grid(1, plan, w: .Fixed(400.0), h: .Fixed(200.0), gap: 10.0) { u =>
+                for name in ["a", "b", "c", "d"] {
+                    let _ = u.open(key(name), .Col, Box { place: .Some(Place.in_area(name)), ..Box.full() }, Flags.TRACK)
+                    u.end()
+                }
+            }
+        }
+    }
+    let grid = u.tree.nodes[0].id.child(1)
+    assert tr_box(u, grid.child(key("a"))) == "0 0 290 30" && tr_box(u, grid.child(key("b"))) == "300 0 100 200"
+    for _ in 0..2u32 {
+        tr_frame(mut u, mut out) { u =>
+            u.grid(1, .fitting(90.0), w: .Fixed(300.0), gap: 10.0) { u =>
+                for i in 0..5u64 {
+                    let place: Option<Place> = if i == 1 { .Some(Place.over(2, 2)) } else { .None }
+                    let _ = u.open(i, .Col, Box { w: FILL, h: .Fixed(20.0), place }, Flags.TRACK)
+                    u.end()
+                }
+            }
+        }
+    }
+    let fit = u.tree.nodes[0].id.child(1)
+    assert u.rect_of(fit.child(1)).size().x > 190.0
+}
+
+test "a dialog taller than the window scrolls" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    let open = true
+    let body = Id.NONE
+    for k in 0..12u32 {
+        tr_frame(mut u, mut out) { u =>
+            u.modal(1, "Long", mut open, w: 300.0) { u =>
+                body = u.current()
+                for i in 0..40u64 { let _ = u.button("Row $i", key: .Some(i)) }
+                u.footer { u => let _ = u.button("Fine", tone: .Accent) }
+            }
+        }
+        let events: Vec<bitey.Event> = if k == 4 { [test_move(200.0, 150.0), .Wheel { by: bitey.Vec2 { x: 0.0, y: -3.0 } }] } else { [] }
+        let _ = u.route(move events)
+    }
+    let s = u.scrolled(body)
+    assert s.content.y > s.view.y && s.at.y > 0.0
+}
+
+test "unfinished text stays with its field" {
+    for sent in [false, true] {
+        let u = Ui.new()
+        let out = bitey.render.Overlay {}
+        let a = "x"
+        let b = ""
+        for k in 0..12u32 {
+            tr_frame(mut u, mut out) { u =>
+                u.col(1, Box.full()) { u =>
+                    u.text_field(1, mut a, w: .Fixed(200.0))
+                    u.gap(60.0)
+                    u.text_field(2, mut b, w: .Fixed(200.0))
+                }
+            }
+            let events: Vec<bitey.Event> = match k {
+                1 => tr_click(100.0, 10.0)
+                3 => tr_tap(bitey.Key.END)
+                5 => [.Composing { text: "ka", start: 0, length: 0 }]
+                _ => []
+            }
+            if k == 7 {
+                events = [test_button(300.0, 250.0, true), test_button(300.0, 250.0, false)]
+                if sent { events.push(.Text { text: "KA" }) }
+            }
+            let _ = u.route(move events)
+        }
+        assert a == if sent { "xKA" } else { "xka" }
+    }
+}
+
+priv fn tr_digits(mut u: Ui, mut text: str) { u.text_field(1, mut text, allow: .Some(allow_digits)) }
+
+test "a field takes only what its filter allows" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    let text = ""
+    for k in 0..6u32 {
+        tr_frame(mut u, mut out) { u => tr_digits(mut u, mut text) }
+        let events: Vec<bitey.Event> = match k {
+            1 => tr_click(100.0, 10.0)
+            3 => [.Text { text: "a1b2" }]
+            _ => []
+        }
+        let _ = u.route(move events)
+    }
+    assert text == "12"
+}
+
+test "down reaches rows that are scrolled out of view" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    u.nav = true
+    let seen: Vec<Id> = []
+    for k in 0..34u32 {
+        tr_frame(mut u, mut out) { u =>
+            u.scroll(1, w: .Fixed(200.0), h: .Fixed(100.0)) { u =>
+                for g in 0..5u64 {
+                    u.col(g, w: FILL) { u =>
+                        for _ in 0..3u64 { let _ = u.button("Row") }
+                    }
+                }
+            }
+        }
+        seen.push(u.focus)
+        let _ = u.route(tr_tap(bitey.Key.DOWN))
+    }
+    let kinds: Set<Id> = Set.new()
+    for s in seen { if s != bitey.ui.Id.NONE { let _ = kinds.insert(s) } }
+    assert kinds.len() == 15
+}
+
+test "reveal moves every scroll area around a box" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    let outer = Id.NONE
+    let inner = Id.NONE
+    let aim = Id.NONE
+    for k in 0..30u32 {
+        tr_frame(mut u, mut out) { u =>
+            u.scroll(1, w: .Fixed(200.0), h: .Fixed(100.0)) { u =>
+                outer = u.current()
+                u.gap(500.0)
+                u.scroll(2, w: FILL, h: .Fixed(80.0)) { u =>
+                    inner = u.current()
+                    u.gap(300.0)
+                    aim = u.id(3)
+                    let _ = u.open(3, .Col, Box { w: FILL, h: .Fixed(20.0) }, Flags.TRACK)
+                    u.end()
+                    u.gap(300.0)
+                }
+                u.gap(500.0)
+            }
+            if k == 3 { u.reveal(aim) }
+        }
+    }
+    assert u.scrolled(outer).at.y > 400.0 && u.scrolled(inner).at.y > 200.0
+}
+
+test "east on a pad reaches the game, also from a button with the focus" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    let go = Id.NONE
+    u.nav = true
+    tr_frame(mut u, mut out) { u =>
+        go = u.id(1)
+        let _ = u.button("Go", key: .Some(1))
+    }
+    let back = u.route([.PadButton { pad: bitey.PadId { id: 0 }, button: bitey.PadButton.EAST, down: true }])
+    assert back.len() == 1
+    u.set_focus(go)
+    tr_frame(mut u, mut out) { u => let _ = u.button("Go", key: .Some(1)) }
+    assert u.focus == go
+    assert u.route(
+        [.PadButton { pad: bitey.PadId { id: 1 }, button: bitey.PadButton.EAST, down: true }, test_key(bitey.Key.ESCAPE, true)],
+    ).len() == 2
+}
+
+test "a disabled button shows its hint, and a click closes it" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    let shown: Vec<bool> = []
+    for k in 0..30u32 {
+        tr_frame(mut u, mut out) { u =>
+            u.disabled(k < 12) { u => let _ = u.button("Go", key: .Some(1)) }
+            u.tooltip(1, "Why")
+        }
+        shown.push(u.work.layers.len() > 0)
+        let events: Vec<bitey.Event> = match k {
+            1 => [test_move(10.0, 10.0)]
+            16 => tr_click(10.0, 10.0)
+            _ => []
+        }
+        let _ = u.route(move events)
+    }
+    assert shown[10] && shown[14] && !shown[18] && !shown[28]
+}
+
+test "looks and gradients that are no longer used are forgotten" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    for k in 0..3000u32 {
+        tr_frame(mut u, mut out) { u =>
+            let look = u.look(bitey.render.QuadLook { fill: 0xFF00_0000 + k })
+            u.rect(FILL, FILL, look)
+            let g = u.gradient(bitey.render.Gradient { stops: [bitey.render.GradientStop { color: 0xFF00_0000 + k }] })
+            let l = u.look(bitey.render.QuadLook { gradient: g })
+            u.rect(FILL, FILL, l)
+        }
+    }
+    assert u.looks.list.len() < 2500 && u.looks.gradients.len() < 1000
+}
+
+test "two equal labels in one frame have two keys" {
+    let u = Ui.new()
+    let a = u.unique(5)
+    let b = u.unique(5)
+    assert a != b
+}
+
+test "a popover without room below hangs above" {
+    let screen = bitey.Vec2 { x: 400.0, y: 300.0 }
+    let r = bitey.Rect { min: bitey.Vec2 { x: 100.0, y: 250.0 }, max: bitey.Vec2 { x: 150.0, y: 270.0 } }
+    let (at, side) = hang_at(Hang {}, r, bitey.Vec2 { x: 80.0, y: 60.0 }, screen)
+    assert side is .Above && at.y == 186.0
+}
+
+priv fn tr_part(mut u: Ui, keep: bool, stamp: u64) -> bool {
+    let b = Box {
+        w: .Fixed(300.0)
+        gap: 4.0
+        look: u.theme.skin.card
+        place: .Some(Place { margin: bitey.render.Sides { left: 30.0, top: 12.0 } })
+    }
+    let drawn = false
+    if keep {
+        u.kept(7, stamp, .Col, b) { u =>
+            tr_inside(mut u, stamp)
+            drawn = true
+        }
+    } else {
+        let _ = ui_open(mut u, 7, .Col, b, TRACK)
+        tr_inside(mut u, stamp)
+        u.end()
+        drawn = true
+    }
+    let _ = u.button("After")
+    drawn
+}
+
+priv fn tr_inside(mut u: Ui, stamp: u64) {
+    u.paragraph("A long text that is wrapped because the box is not as wide as the words need it to be, number $stamp")
+    u.grid(1, .tracks([Track.fit(), Track.fill(1.0)]), w: FILL, gap: 4.0) { u =>
+        for i in 0..4u64 { u.label("Cell $i") }
+    }
+    let _ = u.button("Go")
+}
+
+test "a kept part draws the same as a new one" {
+    let a = Ui.new()
+    let b = Ui.new()
+    let x = bitey.render.Overlay {}
+    let y = bitey.render.Overlay {}
+    let drawn: u32 = 0
+    for k in 0..20u64 {
+        let stamp = k / 8
+        tr_frame(mut a, mut x) { u => let _ = tr_part(mut u, false, stamp) }
+        tr_frame(mut b, mut y) { u => if tr_part(mut u, true, stamp) { drawn += 1 } }
+        assert x.quads.len() == y.quads.len()
+        for i in 0..x.quads.len() {
+            let p = x.quads[i]
+            let q = y.quads[i]
+            assert p.x == q.x && p.y == q.y && p.width == q.width && p.uv == q.uv
+        }
+    }
+    assert drawn < 8
+}
+
+test "text is there in the first frame of another window" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    tr_frame(mut u, mut out) { u => u.label("Hello") }
+    let first = out.quads.len()
+    out.window = bitey.WindowId { id: 5 }
+    tr_frame(mut u, mut out) { u => u.label("Hello") }
+    assert out.quads.len() == first && out.glyphs.len() >= 4
+}
+
+test "tabs move, stay on escape, and pass to another list" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    let tabs: Vec<Tab> = [Tab.new(1, "One"), Tab.new(2, "Two"), Tab.new(3, "Three")]
+    let more: Vec<Tab> = [Tab.new(9, "Nine")]
+    let chosen: u64 = 1
+    let other: u64 = 9
+    let moved: u32 = 0
+    let came: u32 = 0
+    for k in 0..40u32 {
+        tr_frame(mut u, mut out) { u =>
+            u.col(1, Box.full()) { u =>
+                let a = u.tab_strip(1, mut tabs, mut chosen, group: 1)
+                u.gap(40.0)
+                let b = u.tab_strip(2, mut more, mut other, group: 1)
+                if a.moved { moved += 1 }
+                if b.came is .Some(_) { came += 1 }
+            }
+        }
+        let page = u.tree.nodes[0].id.child(1)
+        let at = u.rect_of(page.child(1).child(1))
+        let last = u.rect_of(page.child(1).child(3))
+        let there = u.rect_of(page.child(2))
+        let x = at.min.x + 8.0
+        let events: Vec<bitey.Event> = match k {
+            2 => [test_move(x, 10.0), test_button(x, 10.0, true)]
+            4 => [test_move(last.max.x - 2.0, 12.0)]
+            6 => [test_button(last.max.x - 2.0, 12.0, false)]
+            10 => [test_move(8.0, 10.0), test_button(8.0, 10.0, true)]
+            12 => [test_move(200.0, 12.0)]
+            14 => tr_tap(bitey.Key.ESCAPE)
+            16 => [test_button(200.0, 12.0, false)]
+            20 => [test_move(8.0, 10.0), test_button(8.0, 10.0, true)]
+            22 => [test_move(20.0, there.min.y + 5.0)]
+            24 => [test_button(20.0, there.min.y + 5.0, false)]
+            _ => []
+        }
+        let _ = u.route(move events)
+    }
+    assert moved == 1 && came == 1
+    assert tabs.len() == 2 && more.len() == 2 && tabs[1].name == "One"
+}
+
+test "a disabled part stays disabled around an inner one" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    tr_frame(mut u, mut out) { u =>
+        u.disabled(true) { u =>
+            u.disabled(false) { u => assert u.is_off() }
+            u.disabled(true) { u => assert u.is_off() }
+            assert u.is_off()
+        }
+        assert !u.is_off() && u.alpha == 1.0
+    }
+    assert !u.is_off()
+}
+
+test "two progress bars and spinners in one box have ids of their own" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    tr_frame(mut u, mut out) { u =>
+        for _ in 0..2u32 {
+            u.progress(0.5)
+            u.progress(0.5, text: "half")
+            u.busy()
+        }
+        let seen: Set<Id> = Set.new()
+        let boxes: u64 = 0
+        for n in u.tree.nodes {
+            if n.id == Id.NONE { continue }
+            boxes += 1
+            let _ = seen.insert(n.id)
+        }
+        assert seen.len() == boxes
+    }
+    assert u.tree.nodes.len() > 6
+}
+
+test "the pointer lands on a UI in the scene below the smallest zoom" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    u.set_zoom(0.05)
+    tr_frame(mut u, mut out) { _ => {} }
+    let _ = u.route_onto([test_move(1.0, 1.0)], [.Some(bitey.Vec2 { x: 0.5, y: 0.5 })])
+    assert std.f32.abs(u.pointer.x - u.size.x * 0.5) < 0.5
+}
+
+test "a part of a caller is never a scroll bar" {
+    let u = Ui.new()
+    let out = bitey.render.Overlay {}
+    for _ in 0..3u32 {
+        tr_frame(mut u, mut out) { u =>
+            let me = Id.NONE
+            u.scroll(1, w: .Fixed(100.0), h: .Fixed(50.0)) { u =>
+                me = u.current()
+                u.gap(500.0)
+            }
+            for n in u.tree.nodes { assert n.id != me.part(1) && n.id != me.part(2) }
+        }
+    }
+    assert u.tree.nodes.len() > 1
+}

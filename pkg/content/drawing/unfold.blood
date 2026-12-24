@@ -1,0 +1,119 @@
+namespace bitey.content
+
+priv const DRAWING_MOST_TILES: i64 = 4096
+
+@derive(Default) priv struct Unfolded { drawing: Drawing = Drawing {}, places: Vec<u32> = [] }
+
+pub fn Drawing.unfolded(d: Drawing) -> Drawing {
+    let out = drawing_unfold(d)
+    std.mem.take(mut out.drawing)
+}
+
+priv fn paint_tiles(p: Paint) -> Option<u32> { if p is .Tiles { index } { .Some(index) } else { .None } }
+
+priv fn drawing_unfold(d: Drawing) -> Unfolded {
+    let out = Unfolded {
+        drawing: Drawing {
+            size: d.size
+            view: d.view
+            blends: d.blends.clone()
+            clips: d.clips.clone()
+            masks: d.masks.clone()
+            filters: d.filters.clone()
+            problems: d.problems.clone()
+        }
+    }
+    for e in d.elements {
+        let own = e.clone()
+        if e.up is .Some(up) { own.up = .Some(out.places[up]) }
+        let index = out.drawing.elements.len().to_u32()
+        out.places.push(index)
+        if paint_tiles(e.fill) is .None && paint_tiles(e.stroke) is .None {
+            out.drawing.elements.push(move own)
+            continue
+        }
+        own.path = bitey.Path {}
+        own.fill = .None
+        own.stroke = .None
+        out.drawing.elements.push(move own)
+        for turn in [false, true] {
+            let stroked = turn != e.stroke_first
+            let paint = if stroked { e.stroke } else { e.fill }
+            if paint == .None || (stroked && !(e.style.width > 0.0)) { continue }
+            if paint is .Tiles { index: tiles } {
+                if tiles.to_u64() >= d.tiles.len() { continue }
+                let path = if stroked { e.path.stroked(e.style) } else { e.path.clone() }
+                tiles_unfold(mut out.drawing, d.tiles[tiles], index, path, if stroked { .Winding } else { e.rule })
+                continue
+            }
+            out.drawing.elements.push(
+                Element {
+                    up: .Some(index)
+                    path: e.path.clone()
+                    fill: if stroked { .None } else { paint }
+                    stroke: if stroked { paint } else { .None }
+                    rule: e.rule
+                    style: e.style.clone()
+                },
+            )
+        }
+    }
+    out
+}
+
+priv fn tiles_unfold(mut out: Drawing, t: TilePaint, up: u32, move path: bitey.Path, rule: bitey.FillRule) {
+    let size = t.area.size()
+    if !(size.x > 0.0) || !(size.y > 0.0) || t.drawing.elements.is_empty() || path.is_empty() { return }
+    let box = t.place.inverse().bounds(path.bounds())
+    let low = box.min.sub(t.area.min).div(size).floor()
+    let high = box.max.sub(t.area.min).div(size).ceil()
+    if !low.is_finite() || !high.is_finite() || low.abs().max_element() > 1.0e6 || high.abs().max_element() > 1.0e6 { return }
+    let holder = out.elements.len().to_u32()
+    out.clips.push(Clip2 { path: move path, rule })
+    out.elements.push(Element { up: .Some(up), opacity: t.fade, clip: .Some((out.clips.len() - 1).to_u32()) })
+    let own = t.drawing.unfolded()
+    let blends = out.blends.len().to_u32()
+    let clips = out.clips.len().to_u32()
+    for b in own.blends { out.blends.push(b.clone()) }
+    for c in own.clips {
+        let next = c.clone()
+        if c.up is .Some(k) { next.up = .Some(k + clips) }
+        out.clips.push(move next)
+    }
+    let fits = bitey.Rect { max: size }
+    let over = false
+    for i in 0..own.elements.len() {
+        if own.elements[i].path.is_empty() { continue }
+        let r = own.path_of(i.to_u32()).bounds()
+        if own.elements[i].stroke != .None { r = r.grown(own.elements[i].style.width) }
+        if !fits.encloses(r) { over = true }
+    }
+    let cut: Option<u32> = .None
+    if over {
+        let edge = bitey.Path {}
+        edge.rect(fits)
+        out.clips.push(Clip2 { path: move edge })
+        cut = .Some((out.clips.len() - 1).to_u32())
+    }
+    let count: i64 = 0
+    for y in low.y.to_i64()..high.y.to_i64() {
+        for x in low.x.to_i64()..high.x.to_i64() {
+            count += 1
+            if count > DRAWING_MOST_TILES { return }
+            let tile = out.elements.len().to_u32()
+            let at = t.area.min.add(bitey.Vec2 { x: x.to_f32(), y: y.to_f32() }.mul(size))
+            out.elements.push(Element { up: .Some(holder), place: t.place.mul(bitey.Affine2 { at }), clip: cut })
+            for e in own.elements {
+                let next = e.clone()
+                next.id = ""
+                next.up = .Some(if e.up is .Some(k) { tile + 1 + k } else { tile })
+                if e.clip is .Some(k) { next.clip = .Some(k + clips) }
+                if e.fill is .Blend { index } { next.fill = .Blend { index: index + blends } }
+                if e.stroke is .Blend { index } { next.stroke = .Blend { index: index + blends } }
+                next.mask = .None
+                next.filter = .None
+                out.elements.push(move next)
+            }
+        }
+    }
+}

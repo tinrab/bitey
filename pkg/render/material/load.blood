@@ -1,0 +1,159 @@
+namespace bitey.render
+
+priv struct RowField { name: str, ty: str }
+priv struct RowShape { name: str, fields: Vec<RowField> }
+@derive(Copy) priv struct WordSpan { align: u32, size: u32 }
+
+priv fn row_field(text: str) -> Option<RowField> {
+    let at = try { text.find(":")? } catch { std.NotFound { .. } => { return .None } }
+    let name = text[0..at].trim()
+    if name.is_empty() || name.contains("@") { return .None }
+    .Some(RowField { name, ty: text[(at + 1)..text.len()].trim() })
+}
+
+priv fn row_shapes(text: str) -> Option<Vec<RowShape>> {
+    let out: Vec<RowShape> = []
+    let parts = text.split("struct ")
+    for k in 1..parts.len() {
+        let part = parts[k].clone()
+        let open = try { part.find("{")? } catch { std.NotFound { .. } => { return .None } }
+        let close = try { part.find("}")? } catch { std.NotFound { .. } => { return .None } }
+        if close < open { return .None }
+        let shape = RowShape { name: part[0..open].trim(), fields: [] }
+        let from = open + 1
+        let depth: u32 = 0
+        for i in (open + 1)..=close {
+            let b = part.byte(i)
+            if b == '<' { depth += 1 }
+            if b == '>' && depth > 0 { depth -= 1 }
+            if i != close && !(b == ',' && depth == 0) { continue }
+            let piece = part[from..i].trim()
+            from = i + 1
+            if piece.is_empty() { continue }
+            let .Some(field) = row_field(piece) else { return .None }
+            shape.fields.push(field)
+        }
+        out.push(move shape)
+    }
+    .Some(out)
+}
+
+priv fn scalar_of(ty: str) -> str {
+    if ty.ends_with("f") || ty.contains("f32") { return "f32" }
+    if ty.ends_with("i") || ty.contains("i32") { return "i32" }
+    "u32"
+}
+
+priv fn vector_size(ty: str) -> u32 {
+    for n in 2u32..5 { if ty.starts_with("vec$n") { return n } }
+    0
+}
+
+priv fn matrix_size(ty: str) -> (u32, u32) {
+    for x in 2u32..5 { for y in 2u32..5 { if ty.starts_with("mat${x}x$y") { return (x, y) } } }
+    (0, 0)
+}
+
+priv fn array_of(ty: str) -> Option<(str, u32)> {
+    if !ty.starts_with("array<") || !ty.ends_with(">") { return .None }
+    let body = ty[6..(ty.len() - 1)].clone()
+    let at: u64 = 0
+    for i in 0..body.len() { if body.byte(i) == ',' { at = i } }
+    if at == 0 { return .None }
+    let count = body[(at + 1)..body.len()].trim()
+    if count.ends_with("u") { count = count[0..(count.len() - 1)].clone() }
+    let n = std.num.parse_u64(count) catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    if n > std.u32.MAX.to_u64() { return .None }
+    .Some((body[0..at].trim(), n.to_u32()))
+}
+
+priv fn up_to(n: u32, align: u32) -> u32 { (n + align - 1) / align * align }
+
+priv fn vector_span(n: u32) -> WordSpan { WordSpan { align: if n == 2 { 2 } else { 4 }, size: n } }
+
+priv fn span_of(shapes: Vec<RowShape>, ty: str) -> Option<WordSpan> {
+    if ty == "f32" || ty == "u32" || ty == "i32" { return .Some(WordSpan { align: 1, size: 1 }) }
+    let n = vector_size(ty)
+    if n > 0 { return .Some(vector_span(n)) }
+    let (columns, rows) = matrix_size(ty)
+    if columns > 0 {
+        let one = vector_span(rows)
+        return .Some(WordSpan { align: one.align, size: up_to(one.size, one.align) * columns })
+    }
+    if array_of(ty) is .Some((inner, count)) {
+        let .Some(one) = span_of(shapes, inner) else { return .None }
+        return .Some(WordSpan { align: one.align, size: up_to(one.size, one.align) * count })
+    }
+    for s in shapes {
+        if s.name != ty { continue }
+        let out = WordSpan { align: 1, size: 0 }
+        for f in s.fields {
+            let .Some(one) = span_of(shapes, f.ty) else { return .None }
+            out.align = std.num.max(out.align, one.align)
+            out.size = up_to(out.size, one.align) + one.size
+        }
+        return .Some(WordSpan { align: out.align, size: up_to(out.size, out.align) })
+    }
+    .None
+}
+
+priv fn load_vector(ty: str, n: u32, at: str, offset: u32) -> str {
+    let words: Vec<str> = [if offset + k == 0 { "material_words[$at]" } else { "material_words[$at + ${offset + k}u]" } for k in 0u32..n]
+    let kind = scalar_of(ty)
+    if n == 1 { return if kind == "u32" { words[0].clone() } else { "bitcast<$kind>(${words[0]})" } }
+    let all = std.text.join(words, ", ")
+    if kind == "u32" { "vec$n<u32>($all)" } else { "bitcast<vec$n<$kind>>(vec$n<u32>($all))" }
+}
+
+priv fn push_load(shapes: Vec<RowShape>, target: str, ty: str, at: str, offset: u32, depth: u32, mut out: str) {
+    let pad = "    "
+    for _ in 0..depth { pad.push("    ") }
+    let (columns, rows) = matrix_size(ty)
+    if array_of(ty) is .Some((inner, count)) {
+        let .Some(one) = span_of(shapes, inner) else { return }
+        let i = "i$depth"
+        let next = "at$depth"
+        out.push(
+            "${pad}for (var $i = 0u; $i < ${count}u; $i += 1u) {\n$pad    let $next = $at + ${offset}u + $i * ${up_to(one.size, one.align)}u;\n",
+        )
+        push_load(shapes, "$target[$i]", inner, next, 0, depth + 1, mut out)
+        out.push("$pad}\n")
+        return
+    }
+    if columns > 0 {
+        let step = up_to(rows, vector_span(rows).align)
+        for k in 0u32..columns { out.push("$pad$target[$k] = ${load_vector(scalar_of(ty), rows, at, offset + k * step)};\n") }
+        return
+    }
+    for s in shapes {
+        if s.name != ty { continue }
+        let place = offset
+        for f in s.fields {
+            let .Some(one) = span_of(shapes, f.ty) else { return }
+            place = up_to(place, one.align)
+            push_load(shapes, "$target.${f.name}", f.ty, at, place, depth, mut out)
+            place += one.size
+        }
+        return
+    }
+    out.push("$pad$target = ${load_vector(ty, std.num.max(vector_size(ty), 1), at, offset)};\n")
+}
+
+pub fn row_words(row: str) -> u32 {
+    let .Some(shapes) = row_shapes(row) else { return 0 }
+    if shapes.is_empty() { return 0 }
+    match span_of(shapes, shapes[shapes.len() - 1].name) { .Some(s) => s.size, .None => 0 }
+}
+
+fn row_loader(row: str) -> Option<str> {
+    let .Some(shapes) = row_shapes(row) else { return .None }
+    if shapes.is_empty() { return .None }
+    let name = shapes[shapes.len() - 1].name.clone()
+    if span_of(shapes, name).is_none() { return .None }
+    let body = ""
+    push_load(shapes, "row", name, "at", 0, 0, mut body)
+    .Some("fn kind_row(material: u32) -> $name {\n    let at = materials[material].extra;\n    var row: $name;\n$body    return row;\n}\n")
+}

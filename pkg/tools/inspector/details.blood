@@ -1,0 +1,285 @@
+namespace bitey.tools
+
+pub fn Inspector.details(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    n.pad.name_w = std.f32.max((n.right - 30.0) * 0.36, 64.0)
+    if n.asset.clone() is .Some(a) {
+        n.asset_details(mut ui, a)
+        return
+    }
+    match n.tab {
+        .World => n.resource_details(mut ui)
+        .Assets => ui.text("Pick an asset", ui.theme.muted())
+        _ => n.entity_details(mut ui)
+    }
+}
+
+priv fn Inspector.edited(
+    mut n: Inspector,
+    mut ui: bitey.ui.Ui,
+    key: u64,
+    ty: str,
+    name: str,
+    note: bitey.FieldNote,
+    text: str,
+) -> Option<str> {
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => {
+            ui.text(text, ui.theme.muted())
+            return .None
+        }
+    }
+    let next: Option<std.json.Value> = .None
+    ui.col(key, w: .Fill(1.0), gap: 2.0, left: 4.0) { ui =>
+        let form = form_of(n.shelf.types, ty, v)
+        let whole = is_line(n.shelf.types, ty, name, v)
+            || form is .Choice
+            || form is .Option
+            || form is .List
+            || form is .Map
+            || form is .Array
+        ui.disabled(note.fixed) { ui =>
+            if whole {
+                next = n.pad.field(n.shelf, mut ui, Spot { key: 1, name: name.clone(), ty: ty.clone(), note: note.clone() }, v)
+            } else {
+                next = n.pad.body(n.shelf, mut ui, ty, name, v)
+            }
+        }
+        if n.pad.reset {
+            n.pad.reset = false
+            next = .Some(n.shelf.types.blank(ty))
+        }
+    }
+    if next is .Some(found) { .Some(found.encode()) } else { .None }
+}
+
+priv fn ago(seconds: f64) -> str {
+    if seconds < 1.0 { return "now" }
+    let whole = seconds.to_u64()
+    if whole < 60 { "$whole s ago" } else if whole < 3600 { "${whole / 60} min ago" } else { "${whole / 3600} h ago" }
+}
+
+priv fn Inspector.dated(n: Inspector, path: str) -> (Option<f64>, str) {
+    let seen: Option<f64> = if n.news.lookup(path) is .Some(at) { .Some(n.now - at) } else { .None }
+    for d in n.dates {
+        if d.path != path { continue }
+        let since = n.clock.tick.saturating_sub(d.at.changed).to_f64() * n.clock.length.to_f64()
+        if seen is .Some(s) { since = std.f64.min(since, s) }
+        return (.Some(since), "Added at tick ${d.at.added}, last changed at tick ${d.at.changed}")
+    }
+    (seen, "When the game last changed it, since you picked this entity")
+}
+
+priv fn part_title(l: bitey.Leaf) -> str {
+    if l.label.len() > 0 { return l.label.clone() }
+    if is_watch(l.component) || l.kind is .Dynamic | .Graph { return spaced_words(short_name(l.path)) }
+    if l.component.contains(".") { spaced_words(short_name(l.component)) } else { spaced_words(short_name(l.path)) }
+}
+
+priv fn Inspector.entity_details(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    let .Some(e) = n.entity else {
+        ui.text("Nothing is picked", theme.muted())
+        ui.paragraph("Click something in the game or in the list. Add makes something new.")
+        return
+    }
+    let names = leaf_of(n.shelf.leaves, "bitey.Name")
+    ui.row(1, w: .Fill(1.0), gap: 5.0, align: .Center) { ui =>
+        if names.len() > 0 {
+            let now: str = ""
+            for p in n.parts {
+                if p.path != names { continue }
+                let said = std.json.Value.parse(p.value) ?? std.json.Value.Null
+                if said.get_view("text") is .Some(text) { now = text.as_str() ?? "" }
+            }
+            if n.pad.text(
+                mut ui,
+                bitey.ui.part(tree_id(e), 1),
+                now,
+                bitey.ui.FieldOptions { hint: row_name(n.shelf.rows, e), most: 200 },
+            ) is .Some(next) {
+                if next.len() == 0 {
+                    n.acts.push(.Remove { entities: [e], path: names.clone() })
+                } else {
+                    n.acts.push(.Write { entities: [e], path: names.clone(), value: "{\"text\":${std.json.encode<str>(next)}}" })
+                }
+            }
+        } else { ui.text(row_name(n.shelf.rows, e), theme.body(), bitey.ui.FILL) }
+        ui.text("${e.index}:${e.generation}", theme.faint())
+    }
+    ui.row(2, w: .Fill(1.0), gap: 4.0, align: .Center) { ui =>
+        n.add_part(mut ui)
+        if ui.button("Copy", key: .Some(2)) { n.acts.push(.Copy { entities: n.picked.clone() }) }
+        ui.tooltip(2, "Ctrl+D")
+        if ui.button("Delete", tone: .Quiet, key: .Some(3)) { n.acts.push(.Despawn { entities: n.picked.clone() }) }
+        ui.space()
+        if n.picked.len() > 1 { ui.text("${n.picked.len()} picked", theme.muted()) }
+    }
+    ui.text("${n.parts.len()} parts, group ${n.group}", theme.faint())
+    let found: Vec<Act> = []
+    ui.scroll(3, bitey.ui.Box { gap: 4.0, ..bitey.ui.Box.full() }) { ui =>
+        for i in 0..n.parts.len() {
+            let path = n.parts[i].path.clone()
+            if path == names { continue }
+            let .Some(l) = leaf_at(n.shelf.leaves, path) else { continue }
+            let key = bitey.ui.part(bitey.ui.key(path), tree_id(e))
+            let folded = n.pad.closed.contains(bitey.ui.key(path))
+            ui.row(
+                key,
+                bitey.ui.Box { w: .Fill(1.0), h: .Fixed(theme.control), look: theme.skin.card, gap: 5.0, align: .Center }.pad(6.0, 0.0),
+            ) { ui =>
+                let (since, when) = n.dated(path)
+                let hit = ui.pressable(1, .Row, bitey.ui.Box { w: .Fill(1.0), h: .Fixed(theme.row), gap: 6.0, align: .Center }) { ui =>
+                    ui.mark(if folded { .Right } else { .Down }, 9.0, theme.skin.mark_faint)
+                    let fresh = if since is .Some(s) { s < 0.6 } else { false }
+                    ui.text(
+                        part_title(l),
+                        if fresh { bitey.text.Style { color: theme.palette.accent, ..theme.body() } } else { theme.body() },
+                        bitey.ui.FILL,
+                    )
+                }
+                if hit {
+                    if folded { let _ = n.pad.closed.remove(bitey.ui.key(path)) } else { let _ = n.pad.closed.insert(bitey.ui.key(path)) }
+                }
+                ui.tooltip(1, if l.tip.len() > 0 { "${l.tip}\n$path" } else { path })
+                if since is .Some(s) {
+                    let _ = ui.open(4, .Row, bitey.ui.Box { align: .Center }, bitey.ui.Flags.SENSE)
+                    ui.text(ago(s), theme.faint())
+                    ui.end()
+                    ui.tooltip(4, when)
+                }
+                if ui.mark_button(3, .Copy) { ui.copy_text(path) }
+                ui.name_last("Copy the path of ${part_title(l)}")
+                ui.tooltip(3, "Copy the path, for a search, a level, or the port")
+                if !l.fixed {
+                    if ui.mark_button(2, .Cross) { found.push(.Remove { entities: n.picked.clone(), path: path.clone() }) }
+                    ui.name_last("Remove ${part_title(l)}")
+                    ui.tooltip(2, "Take this part away")
+                }
+            }
+            if folded { continue }
+            let value = n.parts[i].value.clone()
+            let tree = l.kind is .Tree | .Links
+            let note = bitey.FieldNote { fixed: l.fixed }
+            if n.edited(
+                mut ui,
+                bitey.ui.part(key, 2),
+                if tree { "bitey.Entity" } else if l.kind is .Graph { "" } else { l.component.clone() },
+                if tree { "parent" } else { short_name(path) },
+                note,
+                value,
+            ) is .Some(next) {
+                let none = tree && next == "\"#0:0\""
+                if none { found.push(.Remove { entities: n.picked.clone(), path: path.clone() }) } else {
+                    n.parts[i].value = next.clone()
+                    found.push(.Write { entities: n.picked.clone(), path: path.clone(), value: next.clone() })
+                }
+            }
+        }
+    }
+    for a in move found { n.acts.push(move a) }
+}
+priv fn leaf_at(leaves: [bitey.Leaf], path: str) -> Option<bitey.Leaf> {
+    for l in leaves { if l.path == path { return .Some(l.clone()) } }
+    .None
+}
+
+priv fn Inspector.part_rows(n: Inspector, mut ui: bitey.ui.Ui) -> Option<u64> {
+    let chosen: Option<u64> = .None
+    for turn in 0..2u32 {
+        for i in 0..n.shelf.leaves.len() {
+            let l = n.shelf.leaves[i].clone()
+            if !l.kind.per_entity() || l.fixed || l.kind is .Entities | .Tree | .Links { continue }
+            if l.kind is .Graph && n.picked.len() < 2 { continue }
+            if l.component.starts_with("bitey.") != (turn == 1) || n.parts.any({ p => p.path == l.path }) { continue }
+            if !matches(n.pad.find, part_title(l)) { continue }
+            if picker_row(mut ui, i, part_title(l), "", false) { chosen = .Some(i) }
+        }
+    }
+    chosen
+}
+
+priv fn Inspector.add_part(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    ui.popover("Add a part") { ui =>
+        ui.text_field(1, mut n.pad.find, hint: "Find a part", w: .Fixed(230.0))
+        let chosen: Option<u64> = .None
+        let room = picker_box(ui)
+        ui.scroll(2, room) { ui => chosen = n.part_rows(mut ui) }
+        if chosen is .Some(i) {
+            n.pad.find = ""
+            let l = n.shelf.leaves[i].clone()
+            let blank = n.shelf.types.blank(l.component).encode()
+            let who = n.picked.clone()
+            if l.kind is .Dynamic { blank = "{\"value\":0}" }
+            if l.kind is .Graph {
+                let to = n.picked[0]
+                blank = "[{\"to\":${std.json.encode<bitey.Entity>(to)},\"value\":$blank}]"
+                who = [n.picked[n.picked.len() - 1]]
+            }
+            n.acts.push(.Write { entities: move who, path: l.path.clone(), value: move blank })
+            ui.close()
+        }
+    }
+}
+
+priv fn Inspector.resource_details(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    let .Some(l) = leaf_at(n.shelf.leaves, n.resource) else {
+        ui.text("Pick a value of the world", theme.muted())
+        return
+    }
+    ui.heading(if l.label.len() > 0 { l.label.clone() } else { capital(spaced_words(short_name(l.path))) })
+    ui.text(l.path, theme.faint())
+    if l.tip.len() > 0 { ui.paragraph(l.tip) }
+    ui.scroll(3, bitey.ui.Box { gap: 4.0, ..bitey.ui.Box.full() }) { ui =>
+        if l.kind is .Events {
+            let draft = n.drafts.lookup(l.path) ?? n.shelf.types.blank(l.component).encode()
+            if n.edited(mut ui, bitey.ui.key(l.path), l.component, short_name(l.path), bitey.FieldNote {}, draft) is .Some(next) {
+                n.drafts.insert(l.path.clone(), next.clone())
+                draft = next.clone()
+            }
+            if ui.button("Send this event", tone: .Accent, key: .Some(1)) { n.acts.push(.Send { path: l.path.clone(), value: move draft }) }
+        } else {
+            let text = n.resource_text.clone()
+            if text.len() > 0 && n.edited(
+                mut ui,
+                bitey.ui.key(l.path),
+                l.component,
+                short_name(l.path),
+                bitey.FieldNote { fixed: l.fixed },
+                text,
+            ) is .Some(next) {
+                n.acts.push(.Write { entities: [], path: l.path.clone(), value: next.clone() })
+            }
+        }
+    }
+}
+
+priv fn Inspector.asset_details(mut n: Inspector, mut ui: bitey.ui.Ui, a: AssetRow) {
+    let theme = ui.theme
+    ui.row(1, w: .Fill(1.0), gap: 6.0, align: .Center) { ui =>
+        if ui.mark_button(1, .Left) { n.asset = .None }
+        ui.name_last("Back")
+        ui.tooltip(1, "Back")
+        ui.text(short_asset(a.name), theme.heading(), bitey.ui.FILL)
+        ui.text(a.kind, theme.faint())
+    }
+    if a.name.contains("/") {
+        ui.paragraph("This comes from `${a.name}`, and a level remembers only its name. Make a new material to keep changes.")
+    }
+    ui.scroll(3, bitey.ui.Box { gap: 4.0, ..bitey.ui.Box.full() }) { ui =>
+        let text = n.asset_text.clone()
+        if text.len() == 0 { ui.text("nothing to change here", theme.muted()) } else {
+            let fixed = a.kind != "material"
+            if n.edited(
+                mut ui,
+                a.id,
+                if fixed { "" } else { "bitey.content.Material" },
+                "",
+                bitey.FieldNote { fixed },
+                text,
+            ) is .Some(next) {
+                n.acts.push(.Asset { kind: a.kind.clone(), id: a.id, value: next.clone() })
+            }
+        }
+    }
+}

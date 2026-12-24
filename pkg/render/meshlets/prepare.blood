@@ -1,0 +1,420 @@
+namespace bitey.render
+
+const BY_MESHLETS: u32 = 0xFFFF_FFFE
+priv const MESHLET_STRIDE: u64 = 768
+priv const MESHLET_STATE_WORDS: u64 = 64
+priv const MESHLET_ARGUMENT_WORDS: u64 = 64
+priv const MESHLET_KINDS: u32 = 1000
+priv const ITEM_BOTH_SIDES: u32 = 1
+priv const ITEM_CASTS: u32 = 2
+priv const ITEM_ALWAYS: u32 = 4
+priv const ITEM_BACK_SIDE: u32 = 8
+priv const ITEM_FORWARD: u32 = 16
+priv const MESHLET_SHADOW: u32 = 1
+priv const MESHLET_SMALL: u32 = 2
+priv const MESHLET_FRESH: u32 = 8
+
+fn MeshletDraws.new(mut core: Core) -> MeshletDraws { MeshletDraws {} }
+
+pub fn Core.allow_meshlets(mut c: Core, frame: Frame) {
+    let on = frame.settings.meshlets.on && !c.binds_pictures && c.limits.storage_buffers >= 24
+    for view in frame.views { if sample_count(view, c.limits) > 1 { on = false } }
+    if on == c.meshlets { return }
+    c.meshlets = on
+    c.batches.pairs_stale = true
+}
+
+pub fn Core.uses_meshlets(c: Core, instance: Instance, row: u32, material: u32) -> bool {
+    if !c.meshlets || !c.geometry.mesh_infos[row].meshlets || !c.material_infos[material].solid { return false }
+    instance.flags & (InstanceFlags.RANGED | InstanceFlags.FACES | InstanceFlags.UPRIGHT) == 0
+        && instance.flags >> BAKED_MAP == 0
+        && (c.geometry.own_meshes.len() == 0 || c.geometry.own_meshes.lookup(instance.entity).is_none())
+}
+
+fn material_solid(key: BatchKey, kind: MaterialKind) -> bool {
+    key.surface is .Opaque
+        && !key.transmits
+        && !key.uv2
+        && !key.placed
+        && kind.displace.is_none()
+        && kind.compiled.is_empty()
+        && kind.binds.is_empty()
+        && !key.is_blended()
+        && !key.marks
+        && key.kind < MESHLET_KINDS
+}
+
+priv fn MeshletDraws.sync(mut f: MeshletDraws, mut core: Core, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    for mesh in core.geometry.changed_meshes {
+        while f.spans.len() <= mesh.to_u64() { f.spans.push(MeshletSpan {}) }
+        let old = f.spans[mesh]
+        let span = MeshletSpan {}
+        if assets.meshes.at(mesh.to_u64()) is .Some(m) {
+            let count = m.meshlets.words.len().to_u32()
+            if count > 0 {
+                if count != old.count { let _ = f.ranges.release(old.at, old.count) }
+                if count != old.count && !f.ranges.fits(count, core.limits.buffer / 4) {
+                    core.problem("the meshlets of the meshes need more memory than one buffer of this gpu can hold")
+                    f.spans[mesh] = span
+                    continue
+                }
+                span = MeshletSpan {
+                    at: if count == old.count { old.at } else { f.ranges.alloc(count) }
+                    count
+                    meshlets: m.meshlets.count
+                    nodes: m.meshlets.nodes
+                    depth: m.meshlets.depth
+                }
+                let _ = f.words.write(span.at.to_u64(), m.meshlets.words)
+            }
+        }
+        if span.count == 0 { let _ = f.ranges.release(old.at, old.count) }
+        f.spans[mesh] = span
+    }
+}
+
+priv fn meshlet_room(wanted: u64, most: u64) -> u32 {
+    let room: u64 = 1024
+    while room < wanted && room < most { room *= 2 }
+    room.to_u32()
+}
+
+priv fn MeshletDraws.note(mut f: MeshletDraws, key: BatchKey) {
+    for k in 0..f.shades.len() {
+        let known = f.shades[k].key
+        if known.kind != key.kind || known.fogless != key.fogless || known.forward != key.forward { continue }
+        if key.layered { f.shades[k].key.layered = true }
+        return
+    }
+    f.shades.push(MeshletShade { key: BatchKey { sides: .Front, ..key } })
+}
+
+priv fn MeshletDraws.list(mut f: MeshletDraws, core: Core, frame: Frame) -> Vec<u32> {
+    let words: Vec<u32> = []
+    let nodes: u64 = 0
+    let meshlets: u64 = 0
+    f.depth = 0
+    f.shades.clear()
+    for i in 0..core.batches.pairs.of.len() {
+        if core.batches.pairs.of[i] != BY_MESHLETS { continue }
+        let one: view Instance = frame.instances[i]
+        if one.mesh.to_u64() >= f.spans.len() { continue }
+        let span = f.spans[one.mesh]
+        if span.count == 0 { continue }
+        let own = core.material_infos[core.material_row(one)].key
+        let key = BatchKey {
+            kind: own.kind
+            sides: own.sides
+            layered: own.layered
+            fogless: own.fogless
+            forward: own.forward || one.flags & InstanceFlags.FORWARD != 0
+        }
+        let flags: u32 = if key.sides == .Both { ITEM_BOTH_SIDES } else if key.sides == .Back { ITEM_BACK_SIDE } else { 0 }
+        if one.flags & InstanceFlags.CASTS != 0 { flags |= ITEM_CASTS }
+        if one.flags & InstanceFlags.ALWAYS != 0 { flags |= ITEM_ALWAYS }
+        if key.forward { flags |= ITEM_FORWARD }
+        words.push(i.to_u32())
+        words.push(span.at)
+        words.push(flags)
+        words.push(one.layers)
+        nodes += span.nodes.to_u64()
+        meshlets += span.meshlets.to_u64()
+        f.depth = std.num.max(f.depth, span.depth)
+        f.note(key)
+    }
+    f.items = (words.len() / 4).to_u32()
+    let most = std.num.min(std.num.max(frame.settings.meshlets.most, 1024).to_u64(), core.limits.buffer / 32)
+    f.rooms = [meshlet_room(nodes, most), meshlet_room(meshlets, most), meshlet_room(meshlets, most)]
+    words
+}
+
+priv fn MeshletHistory.release(mut h: MeshletHistory) needs { bitey.gpu.Gpu } {
+    h.pyramid.release()
+    h.ids.release()
+    h.kinds.release()
+}
+
+priv fn MeshletDraws.history(mut f: MeshletDraws, core: Core, v: u64) -> u64 needs { bitey.gpu.Gpu } {
+    let t = core.targets[v]
+    for k in 0..f.histories.len() {
+        let h: view MeshletHistory = f.histories[k]
+        if h.entity == core.views[v].entity && h.depth == t.depth && h.width == t.width && h.height == t.height && !h.used {
+            f.histories[k].used = true
+            return k
+        }
+    }
+    let (width, height) = (t.width, t.height)
+    let pyramid = DepthPyramid.new()
+    let _ = pyramid.fit(t.depth, width, height)
+    f.histories.push(MeshletHistory {
+        entity: core.views[v].entity
+        depth: t.depth
+        width
+        height
+        pyramid: move pyramid
+        ids: bitey.gpu.Gpu.create_texture(
+            bitey.gpu.TextureDesc {
+                label: "meshlet ids"
+                width
+                height
+                format: .R32Uint
+                usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+            },
+        )
+        kinds: bitey.gpu.Gpu.create_texture(
+            bitey.gpu.TextureDesc { label: "meshlet kinds", width, height, format: .Depth32Float, usage: bitey.gpu.TextureUsage.TARGET },
+        )
+        used: true
+    })
+    f.histories.len() - 1
+}
+
+priv fn row_length(m: bitey.Mat4, row: u32) -> f32 {
+    let v = if row == 1 { bitey.Vec3 { x: m.x.y, y: m.y.y, z: m.z.y } } else { bitey.Vec3 { x: m.x.w, y: m.y.w, z: m.z.w } }
+    v.length()
+}
+
+priv fn MeshletDraws.view_row(f: MeshletDraws, core: Core, v: u64, work: MeshletWork, settings: MeshletSettings) -> MeshletViewRow {
+    let view = core.views[v]
+    let levels: [bitey.Vec4; 16] = [bitey.Vec4 {}; 16]
+    let count: u64 = 0
+    let last_view = view.world_to_view
+    let last_clip = view.view_to_clip
+    let flags: u32 = if work.camera { 0 } else { MESHLET_SHADOW }
+    if work.camera {
+        let h: view MeshletHistory = f.histories[work.history]
+        if settings.occlusion {
+            count = std.num.min(h.pyramid.levels.len(), 16)
+            for i in 0..count {
+                let level = h.pyramid.levels[i]
+                levels[i] = bitey.Vec4 {
+                    x: f32.from_bits(level.to_offset)
+                    y: f32.from_bits(level.to_width)
+                    z: f32.from_bits(level.to_height)
+                }
+            }
+        }
+        if h.seen {
+            last_view = h.world_to_view
+            last_clip = h.view_to_clip
+        } else {
+            flags |= MESHLET_FRESH
+        }
+        if f.small { flags |= MESHLET_SMALL }
+    }
+    let half = view.height.to_f32() * 0.5
+    let across = row_length(view.world_to_clip, 3)
+    MeshletViewRow {
+        world_to_view: view.world_to_view
+        view_to_clip: view.view_to_clip
+        last_world_to_view: last_view
+        last_view_to_clip: last_clip
+        planes: view.frustum.planes
+        levels
+        eye: view.eye
+        near: std.f32.max(view.near, 1.0e-4)
+        size: bitey.Vec2 { x: view.width.to_f32(), y: view.height.to_f32() }
+        scale: row_length(view.world_to_clip, 1) * half / std.f32.max(settings.pixels, 0.01)
+        flat_view: if across > 0.0 { 0 } else { 1 }
+        items: f.items
+        layers: view.layers
+        level_count: count.to_u32()
+        flags
+        node_room: f.rooms[0]
+        meshlet_room: f.rooms[1]
+        shown_room: f.rooms[2]
+        small: settings.small / std.f32.max(settings.pixels, 0.01)
+    }
+}
+
+priv fn MeshletDraws.forget(mut f: MeshletDraws) { for h in mut f.histories { h.seen = false } }
+
+fn MeshletDraws.prepare(
+    mut f: MeshletDraws,
+    mut core: Core,
+    frame: Frame,
+    assets: bitey.content.World,
+    materials: MaterialPasses,
+) needs { bitey.gpu.Gpu } {
+    f.sync(mut core, assets)
+    f.active = false
+    core.batches.meshlet_keys.clear()
+    if !core.meshlets {
+        f.forget()
+        return
+    }
+    let words = f.list(core, frame)
+    if f.items == 0 {
+        f.forget()
+        return
+    }
+    let settings = frame.settings.meshlets
+    f.fetch(mut core, settings)
+    if !f.pipelines.ready() {
+        f.forget()
+        return
+    }
+    f.fetch_shades(materials, mut core, settings.show)
+    for s in f.shades { core.batches.meshlet_keys.push(s.key) }
+    for h in mut f.histories { h.used = false }
+    let work: Vec<MeshletWork> = []
+    for v in 0..core.views.len() {
+        let one = MeshletWork { on: core.views[v].layers != 0, camera: core.kinds[v] is .Camera }
+        if one.on && one.camera { one.history = f.history(core, v) }
+        work.push(one)
+    }
+    f.drop_unused(mut work)
+    let rows: Vec<u32> = []
+    for v in 0..work.len() {
+        bitey.gpu.Row.push_words(f.view_row(core, v, work[v], settings), mut rows)
+        bitey.gpu.pad(mut rows, MESHLET_STRIDE / 4)
+    }
+    for v in 0..work.len() {
+        if !work[v].on || !work[v].camera { continue }
+        let k = work[v].history
+        f.histories[k].world_to_view = core.views[v].world_to_view
+        f.histories[k].view_to_clip = core.views[v].view_to_clip
+        f.histories[k].seen = true
+    }
+    let _ = f.views.write(0, rows)
+    let _ = f.listed.write(0, words)
+    let _ = f.last_places.reserve(core.instances.pool.capacity)
+    let _ = f.state.reserve(MESHLET_STATE_WORDS)
+    let _ = f.arguments.reserve(MESHLET_ARGUMENT_WORDS)
+    let _ = f.queue.reserve((f.rooms[0].to_u64() * 3 + f.rooms[1].to_u64() * 2) * 2)
+    let _ = f.shown.reserve(f.rooms[2].to_u64() * 6)
+    if f.corners.capacity == 0 {
+        let corners: Vec<u32> = []
+        for k in 0..bitey.content.MESHLET_TRIANGLES * 3 { corners.push(k.to_u32()) }
+        let _ = f.corners.write(0, corners)
+    }
+    if f.small {
+        let most: u64 = 0
+        for v in 0..core.cameras { most = std.num.max(most, core.targets[v].width.to_u64() * core.targets[v].height.to_u64()) }
+        if most * 8 > core.limits.buffer { f.small = false } else { let _ = f.pixels.reserve(most * 2) }
+    }
+    f.bind(core, materials, move work)
+    f.active = true
+}
+
+priv fn MeshletDraws.drop_unused(mut f: MeshletDraws, mut work: Vec<MeshletWork>) needs { bitey.gpu.Gpu } {
+    let all = std.mem.take(mut f.histories)
+    let places: Vec<u64> = []
+    for h in move all {
+        places.push(f.histories.len())
+        if h.used { f.histories.push(move h) } else { h.release() }
+    }
+    for w in mut work { if w.on && w.camera { w.history = places[w.history] } }
+}
+
+priv fn MeshletDraws.drop_groups(mut f: MeshletDraws) needs { bitey.gpu.Gpu } {
+    for w in f.work {
+        w.cull.release()
+        w.fill.release()
+        w.kind.release()
+        w.shade.release()
+    }
+    f.draw_group.release()
+    f.raster_group.release()
+    f.resolve_group.release()
+    f.draw_group = bitey.gpu.GroupId {}
+    f.raster_group = bitey.gpu.GroupId {}
+    f.resolve_group = bitey.gpu.GroupId {}
+    f.work.clear()
+}
+
+priv fn MeshletDraws.bind(
+    mut f: MeshletDraws,
+    core: Core,
+    materials: MaterialPasses,
+    move work: Vec<MeshletWork>,
+) needs { bitey.gpu.Gpu } {
+    let bound: Vec<bitey.gpu.BufferId> = [
+        f.words.id, f.views.id, f.listed.id, f.last_places.id, f.state.id, f.queue.id, f.shown.id, f.arguments.id,
+        f.pixels.id, core.instances.pool.id,
+    ]
+    let pictures: Vec<bitey.gpu.TextureId> = []
+    for w in work {
+        pictures.push(
+            if w.on && w.camera {
+                f.histories[w.history].ids
+            } else if w.on {
+                bitey.gpu.TextureId { index: 1 }
+            } else {
+                bitey.gpu.TextureId {}
+            },
+        )
+    }
+    if bound == f.bound && pictures == f.pictures {
+        for v in 0..work.len() {
+            let old = f.work[v]
+            work[v].cull = old.cull
+            work[v].fill = old.fill
+            work[v].kind = old.kind
+            work[v].shade = old.shade
+        }
+        f.work = move work
+        return
+    }
+    f.drop_groups()
+    f.bound = move bound
+    f.pictures = move pictures
+    let size = bitey.gpu.stride_bytes<MeshletViewRow>()
+    for v in 0..work.len() {
+        if !work[v].on { continue }
+        let row = f.views.row(v, MESHLET_STRIDE, size)
+        let pyramid = if work[v].camera { f.histories[work[v].history].pyramid.values.binding() } else { f.listed.binding() }
+        work[v].cull = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+            label: "meshlet cull"
+            slots: MESHLET_CULL_SLOTS.to_vec()
+            bindings: [
+                row.clone(), f.words.binding(), core.instances.pool.binding(), f.last_places.binding(),
+                f.listed.binding(), f.state.binding(), f.queue.binding(), f.shown.binding(), pyramid,
+            ]
+        })
+        work[v].fill = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc {
+                label: "meshlet fill"
+                slots: MESHLET_FILL_SLOTS.to_vec()
+                bindings: [row, f.state.binding(), f.arguments.binding()]
+            },
+        )
+        if !work[v].camera { continue }
+        let ids = f.histories[work[v].history].ids
+        work[v].kind = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+            label: "meshlet kinds"
+            slots: MESHLET_KIND_SLOTS.to_vec()
+            bindings: [f.shown.binding(), bitey.gpu.Binding.texture(ids)]
+        })
+        let bindings: Vec<bitey.gpu.Binding> = [
+            f.words.binding(),
+            f.shown.binding(),
+            bitey.gpu.Binding.texture(ids),
+            f.views.row(v, MESHLET_STRIDE, size),
+            f.last_places.binding(),
+        ]
+        work[v].shade = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc { label: "meshlet shading", slots: meshlet_shade_slots(), bindings: move bindings },
+        )
+    }
+    f.draw_group = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc {
+            label: "meshlet draw"
+            slots: MESHLET_DRAW_SLOTS.to_vec()
+            bindings: [f.words.binding(), f.shown.binding(), f.arguments.binding()]
+        },
+    )
+    if f.pixels.id.is_some() {
+        f.raster_group = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc {
+                label: "small meshlets"
+                slots: MESHLET_RASTER_SLOTS.to_vec()
+                bindings: [f.words.binding(), f.shown.binding(), f.arguments.binding(), f.pixels.binding()]
+            },
+        )
+        f.resolve_group = bitey.gpu.Gpu.create_group(
+            bitey.gpu.GroupDesc { label: "small meshlets", slots: MESHLET_RESOLVE_SLOTS.to_vec(), bindings: [f.pixels.binding()] },
+        )
+    }
+    f.work = move work
+}

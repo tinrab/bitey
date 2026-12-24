@@ -1,0 +1,362 @@
+namespace bitey.content
+
+@deriver(bitey.content.derive_packed)
+pub trait Packed {
+    fn pack(x: Self, mut to: Packer)
+    fn unpack(mut from: Unpacker) -> Self
+    fn least() -> u64
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_packed(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { packed_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+priv fn packed_in_bulk(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Scalar> {
+    let .Some(item) = std.meta.instance_item(s, ty, "std.Vec") else { return .None }
+    let std.meta.TyNode.Scalar { kind } = std.meta.ty_node(s, item) else { return .None }
+    .Some(kind)
+}
+priv fn packed_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "only a struct is packed field by field; write the three functions for this type" }
+    }
+    if fields.len() == 0 { fail std.meta.Refused { field: "", reason: "a struct without fields has nothing to pack" } }
+    let me = s.trait_def
+    let b = std.meta.builder(s)
+    let (p0, p1) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let packs: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let least = quote { 0u64 }
+    for f in fields {
+        let name = f.name.clone()
+        least = quote { $least + $me.least::<$(f.ty)>() }
+        match packed_in_bulk(s, f.ty) {
+            .Some(std.meta.Scalar.U8) => {
+                packs.push(quote { bitey.content.pack_bytes($p0.$(name), mut $p1) })
+                inits.push(std.meta.FieldInit { name, value: quote { bitey.content.unpack_bytes(mut $p0) } })
+            }
+            .Some(std.meta.Scalar.U32) => {
+                packs.push(quote { bitey.content.pack_words($p0.$(name), mut $p1) })
+                inits.push(std.meta.FieldInit { name, value: quote { bitey.content.unpack_words(mut $p0) } })
+            }
+            .Some(std.meta.Scalar.F32) => {
+                packs.push(quote { bitey.content.pack_floats($p0.$(name), mut $p1) })
+                inits.push(std.meta.FieldInit { name, value: quote { bitey.content.unpack_floats(mut $p0) } })
+            }
+            _ => {
+                packs.push(quote { $me.pack::<$(f.ty)>($p0.$(name), mut $p1) })
+                inits.push(std.meta.FieldInit { name, value: quote { $me.unpack::<$(f.ty)>(mut $p0) } })
+            }
+        }
+    }
+    let whole = std.meta.quote_record(mut b, s.target, inits)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "pack", overflow: .Default, body: std.meta.block_stmts(mut b, packs) },
+        std.meta.ImplFn { name: "unpack", overflow: .Default, body: whole },
+        std.meta.ImplFn { name: "least", overflow: .Default, body: least },
+    ])
+}
+
+pub fn pack_bytes(x: Vec<u8>, mut to: Packer) { to.raw(x) }
+pub fn pack_words(x: Vec<u32>, mut to: Packer) { to.words(x) }
+pub fn pack_floats(x: Vec<f32>, mut to: Packer) { to.floats(x) }
+pub fn unpack_bytes(mut from: Unpacker) -> Vec<u8> { from.raw() }
+pub fn unpack_words(mut from: Unpacker) -> Vec<u32> { from.words() }
+pub fn unpack_floats(mut from: Unpacker) -> Vec<f32> { from.floats() }
+
+impl Packed for bool {
+    fn pack(x: Self, mut to: Packer) { to.flag(x) }
+    fn unpack(mut from: Unpacker) -> Self { from.flag() }
+    fn least() -> u64 { 1 }
+}
+impl Packed for u8 {
+    fn pack(x: Self, mut to: Packer) { to.u8(x) }
+    fn unpack(mut from: Unpacker) -> Self { from.u8() }
+    fn least() -> u64 { 1 }
+}
+impl Packed for u32 {
+    fn pack(x: Self, mut to: Packer) { to.u32(x) }
+    fn unpack(mut from: Unpacker) -> Self { from.u32() }
+    fn least() -> u64 { 4 }
+}
+impl Packed for u64 {
+    fn pack(x: Self, mut to: Packer) { to.u64(x) }
+    fn unpack(mut from: Unpacker) -> Self { from.u64() }
+    fn least() -> u64 { 8 }
+}
+impl Packed for f32 {
+    fn pack(x: Self, mut to: Packer) { to.f32(x) }
+    fn unpack(mut from: Unpacker) -> Self { from.f32() }
+    fn least() -> u64 { 4 }
+}
+impl Packed for str {
+    fn pack(x: Self, mut to: Packer) { to.text(x) }
+    fn unpack(mut from: Unpacker) -> Self { from.text() }
+    fn least() -> u64 { 8 }
+}
+impl<T: Packed> Packed for Option<T> {
+    fn pack(x: Self, mut to: Packer) {
+        to.flag(x is .Some(_))
+        if x is .Some(value) { Packed.pack<T>(value, mut to) }
+    }
+    fn unpack(mut from: Unpacker) -> Self { if from.flag() { .Some(Packed.unpack<T>(mut from)) } else { .None } }
+    fn least() -> u64 { 1 }
+}
+impl<T: Packed> Packed for Vec<T> {
+    fn pack(x: Self, mut to: Packer) {
+        to.u64(x.len())
+        for value in x { Packed.pack<T>(value, mut to) }
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let n = from.count(Packed.least<T>())
+        let out: Vec<T> = Vec.with_capacity(n)
+        for _ in 0..n { out.push(Packed.unpack<T>(mut from)) }
+        out
+    }
+    fn least() -> u64 { 8 }
+}
+impl<T> Packed for bitey.Handle<T> {
+    fn pack(x: Self, mut to: Packer) {
+        to.u32(x.index)
+        to.u32(x.generation)
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let index = from.u32()
+        let generation = from.u32()
+        bitey.Handle<T> { index, generation }
+    }
+    fn least() -> u64 { 8 }
+}
+impl Packed for bitey.Vec2 {
+    fn pack(x: Self, mut to: Packer) {
+        Packed.pack<f32>(x.x, mut to)
+        Packed.pack<f32>(x.y, mut to)
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let x = Packed.unpack<f32>(mut from)
+        let y = Packed.unpack<f32>(mut from)
+        bitey.Vec2 { x, y }
+    }
+    fn least() -> u64 { 8 }
+}
+impl Packed for bitey.Vec3 {
+    fn pack(x: Self, mut to: Packer) {
+        Packed.pack<f32>(x.x, mut to)
+        Packed.pack<f32>(x.y, mut to)
+        Packed.pack<f32>(x.z, mut to)
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let x = Packed.unpack<f32>(mut from)
+        let y = Packed.unpack<f32>(mut from)
+        let z = Packed.unpack<f32>(mut from)
+        bitey.Vec3 { x, y, z }
+    }
+    fn least() -> u64 { 12 }
+}
+impl Packed for bitey.Quat {
+    fn pack(x: Self, mut to: Packer) {
+        Packed.pack<f32>(x.x, mut to)
+        Packed.pack<f32>(x.y, mut to)
+        Packed.pack<f32>(x.z, mut to)
+        Packed.pack<f32>(x.w, mut to)
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let x = Packed.unpack<f32>(mut from)
+        let y = Packed.unpack<f32>(mut from)
+        let z = Packed.unpack<f32>(mut from)
+        let w = Packed.unpack<f32>(mut from)
+        bitey.Quat { x, y, z, w }
+    }
+    fn least() -> u64 { 16 }
+}
+impl Packed for bitey.Color {
+    fn pack(x: Self, mut to: Packer) {
+        Packed.pack<f32>(x.r, mut to)
+        Packed.pack<f32>(x.g, mut to)
+        Packed.pack<f32>(x.b, mut to)
+        Packed.pack<f32>(x.a, mut to)
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let r = Packed.unpack<f32>(mut from)
+        let g = Packed.unpack<f32>(mut from)
+        let b = Packed.unpack<f32>(mut from)
+        let a = Packed.unpack<f32>(mut from)
+        bitey.Color { r, g, b, a }
+    }
+    fn least() -> u64 { 16 }
+}
+impl Packed for bitey.Affine2 {
+    fn pack(x: Self, mut to: Packer) {
+        Packed.pack<bitey.Vec2>(x.x, mut to)
+        Packed.pack<bitey.Vec2>(x.y, mut to)
+        Packed.pack<bitey.Vec2>(x.at, mut to)
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let x = Packed.unpack<bitey.Vec2>(mut from)
+        let y = Packed.unpack<bitey.Vec2>(mut from)
+        let at = Packed.unpack<bitey.Vec2>(mut from)
+        bitey.Affine2 { x, y, at }
+    }
+    fn least() -> u64 { 24 }
+}
+impl Packed for bitey.Affine3 {
+    fn pack(x: Self, mut to: Packer) {
+        Packed.pack<bitey.Vec3>(x.x, mut to)
+        Packed.pack<bitey.Vec3>(x.y, mut to)
+        Packed.pack<bitey.Vec3>(x.z, mut to)
+        Packed.pack<bitey.Vec3>(x.at, mut to)
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let x = Packed.unpack<bitey.Vec3>(mut from)
+        let y = Packed.unpack<bitey.Vec3>(mut from)
+        let z = Packed.unpack<bitey.Vec3>(mut from)
+        let at = Packed.unpack<bitey.Vec3>(mut from)
+        bitey.Affine3 { x, y, z, at }
+    }
+    fn least() -> u64 { 48 }
+}
+impl Packed for bitey.Aabb {
+    fn pack(x: Self, mut to: Packer) {
+        Packed.pack<bitey.Vec3>(x.min, mut to)
+        Packed.pack<bitey.Vec3>(x.max, mut to)
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let min = Packed.unpack<bitey.Vec3>(mut from)
+        let max = Packed.unpack<bitey.Vec3>(mut from)
+        bitey.Aabb { min, max }
+    }
+    fn least() -> u64 { 24 }
+}
+impl Packed for bitey.Transform {
+    fn pack(x: Self, mut to: Packer) {
+        Packed.pack<bitey.Vec3>(x.translation, mut to)
+        Packed.pack<bitey.Quat>(x.rotation, mut to)
+        Packed.pack<bitey.Vec3>(x.scale, mut to)
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let translation = Packed.unpack<bitey.Vec3>(mut from)
+        let rotation = Packed.unpack<bitey.Quat>(mut from)
+        let scale = Packed.unpack<bitey.Vec3>(mut from)
+        bitey.Transform { translation, rotation, scale }
+    }
+    fn least() -> u64 { 40 }
+}
+
+priv const PACKED_WRAPS: [Wrap; 6] = [
+    .Repeat,
+    .Mirror,
+    .Clamp,
+    .Border { color: .Clear },
+    .Border { color: .Black },
+    .Border { color: .White },
+]
+priv const PACKED_FILTERS: [Filter; 3] = [.Smooth, .Crisp, .CrispNear]
+priv const PACKED_SHAPES: [MeshShape; 3] = [.Triangles, .Lines, .Points]
+priv const PACKED_SURFACES: [Surface; 6] = [.Opaque, .Mask, .Alpha, .Premultiplied, .Add, .Multiply]
+priv const PACKED_SIDES: [Sides; 3] = [.Front, .Back, .Both]
+priv const PACKED_PARALLAXES: [Parallax; 2] = [.Relief, .Occlusion]
+priv const PACKED_LIGHTS: [ModelLightKind; 3] = [.Directional, .Point, .Spot]
+priv const PACKED_INTERPOLATIONS: [Interpolation; 3] = [.Step, .Linear, .Cubic]
+priv const PACKED_CHANNELS: [Channel; 6] = [.Translation, .Rotation, .Scale, .Weights, .Field, .Turn]
+
+priv fn pack_code<T: std.Eq>(all: [T], x: T) -> u32 {
+    for i in 0..all.len() { if all[i] == x { return i.to_u32() } }
+    0
+}
+priv fn unpack_code<T: std.Copy>(mut p: Unpacker, all: [T]) -> T {
+    let code = p.u32()
+    if code < all.len() { return all[code] }
+    p.broken = true
+    all[0]
+}
+impl Packed for Wrap {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(PACKED_WRAPS, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, PACKED_WRAPS) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for Filter {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(PACKED_FILTERS, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, PACKED_FILTERS) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for MeshShape {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(PACKED_SHAPES, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, PACKED_SHAPES) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for Surface {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(PACKED_SURFACES, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, PACKED_SURFACES) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for Sides {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(PACKED_SIDES, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, PACKED_SIDES) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for Parallax {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(PACKED_PARALLAXES, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, PACKED_PARALLAXES) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for TextureRole {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(TEXTURE_ROLES, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, TEXTURE_ROLES) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for ModelLightKind {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(PACKED_LIGHTS, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, PACKED_LIGHTS) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for Interpolation {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(PACKED_INTERPOLATIONS, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, PACKED_INTERPOLATIONS) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for Channel {
+    fn pack(x: Self, mut to: Packer) { to.u32(pack_code(PACKED_CHANNELS, x)) }
+    fn unpack(mut from: Unpacker) -> Self { unpack_code(mut from, PACKED_CHANNELS) }
+    fn least() -> u64 { 4 }
+}
+impl Packed for ImageSet {
+    fn pack(x: Self, mut to: Packer) { for role in TEXTURE_ROLES { to.flag(x.has(role)) } }
+    fn unpack(mut from: Unpacker) -> Self {
+        let out = ImageSet {}
+        for role in TEXTURE_ROLES {
+            let on = from.flag()
+            out.set(role, on)
+        }
+        out
+    }
+    fn least() -> u64 { 16 }
+}
+impl Packed for ModelView {
+    fn pack(x: Self, mut to: Packer) {
+        let (flat, a, b, near, far) = match x {
+            .Perspective { fov_y, aspect, near, far } => (false, fov_y, aspect ?? 0.0, near, far ?? 0.0)
+            .Orthographic { width, height, near, far } => (true, width, height, near, far)
+        }
+        to.flag(flat)
+        for value in [a, b, near, far] { to.f32(value) }
+    }
+    fn unpack(mut from: Unpacker) -> Self {
+        let flat = from.flag()
+        let (a, b, near, far) = (from.f32(), from.f32(), from.f32(), from.f32())
+        if flat {
+            .Orthographic { width: a, height: b, near, far }
+        } else {
+            .Perspective { fov_y: a, aspect: above_zero(b), near, far: above_zero(far) }
+        }
+    }
+    fn least() -> u64 { 17 }
+}
+impl Packed for ImageFormat {
+    fn pack(x: Self, mut to: Packer) { to.u32(image_format_code(x)) }
+    fn unpack(mut from: Unpacker) -> Self {
+        let found = image_format_of(from.u32())
+        if found.is_none() { from.broken = true }
+        found ?? ImageFormat.Rgba8
+    }
+    fn least() -> u64 { 4 }
+}

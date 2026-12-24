@@ -1,0 +1,321 @@
+namespace bitey.audio
+
+priv const BLOCK: u64 = 256
+priv const SHORTEST_FADE: u64 = 96
+priv const WIDTH: f32 = 0.9
+
+@derive(Copy, Default) priv struct Gains { ll: f32 = 0.0, lr: f32 = 0.0, rl: f32 = 0.0, rr: f32 = 0.0 }
+
+@derive(Copy, std.Eq) priv enum Life { @std.Default(default) Idle, Fresh, Playing, Stopping, Finished }
+
+@derive(Copy, Default) priv struct Span {
+    looped: bool = false
+    end: Option<f64> = .None
+    loop_from: f64 = 0.0
+    loop_to: Option<f64> = .None
+    turned: bool = false
+    wraps: u64 = 0
+    wrap_end: f64 = 0.0
+    wrap_from: f64 = 0.0
+}
+
+@derive(Copy, Default) priv struct Spot {
+    pan: f32 = 0.0
+    at: Option<bitey.Vec3> = .None
+    near: f32 = 1.0
+    far: f32 = 50.0
+    doppler: f32 = 0.0
+    range: Option<f64> = .None
+    drift: f64 = 0.0
+}
+
+@derive(Default) priv struct Tape {
+    left: Vec<f32> = []
+    right: Vec<f32> = []
+    head: u64 = 0
+    part: f64 = 0.0
+    next: u64 = 0
+    padded: u64 = 0
+    over: bool = false
+    aimed: bool = false
+}
+
+@derive(Default) priv struct Flow {
+    samples: Vec<f32> = []
+    at: u64 = 0
+    decoder: Decoder = Decoder {}
+    opened: bool = false
+    length: u64 = 0
+}
+
+@derive(Copy, Default) priv struct Fed { channels: u32 = 1, rate: u32 = RATE, last: bool = false }
+
+@derive(Default) priv struct Slot {
+    generation: u32 = 0
+    life: Life = .Idle
+    paused: bool = false
+    frozen: bool = false
+    kept: bool = false
+    curved: bool = false
+    kind: Kind = .File
+    priority: u8 = 0
+    bus: u32 = 0
+    sound: bitey.Handle<Sound> = bitey.Handle {}
+    waited: u64 = 0
+    when: u64 = 0
+    speed: f64 = 1.0
+    pace: f64 = 0.0
+    start: f64 = 0.0
+    seek: Option<f64> = .None
+    place: f64 = 0.0
+    rate: f64 = own_rate()
+    span: Span = Span {}
+    spot: Spot = Spot {}
+    volume: Glide = Glide {}
+    fade: Glide = Glide {}
+    gains: Gains = Gains {}
+    filter: Filter = Filter {}
+    tape: Tape = Tape {}
+    flow: Flow = Flow {}
+    fed: Fed = Fed {}
+    note: Note = Note {}
+}
+
+priv fn own_rate() -> f64 { RATE.to_f64() }
+
+@derive(Copy) priv struct Hearing { ears: Listener, sound_speed: f32 }
+
+priv fn slot_starts(s: Slot) -> bool { s.life == .Fresh || s.life == .Playing }
+
+priv fn slot_level(s: Slot) -> f32 {
+    let level = glide_value(s.fade)
+    if s.curved { (level * std.f32.HALF_PI).sin() } else { level }
+}
+
+priv fn slot_fade(mut s: Slot, to: f32, frames: u64, curved: bool) {
+    let level = slot_level(s).clamp(0.0, 1.0)
+    let from = if curved { level.asin() / std.f32.HALF_PI } else { level }
+    s.curved = curved
+    s.fade = Glide { from, to, length: frames, done: 0 }
+}
+
+priv fn slot_stop(mut s: Slot, frames: u64, curved: bool) {
+    if s.life == .Fresh || s.life == .Finished {
+        s.life = .Finished
+        return
+    }
+    let length = std.num.max(frames, SHORTEST_FADE)
+    if s.life == .Stopping && s.fade.length - s.fade.done <= length { return }
+    slot_fade(mut s, 0.0, length, curved)
+    s.life = .Stopping
+}
+
+priv fn length_of(v: bitey.Vec3) -> f32 {
+    let most = v.x.abs().max(v.y.abs()).max(v.z.abs())
+    if !(most > 0.0) || !most.is_finite() { return most }
+    let x = v.x / most
+    let y = v.y / most
+    let z = v.z / most
+    (x * x + y * y + z * z).sqrt() * most
+}
+
+priv fn away(at: bitey.Vec3, ears: Listener) -> bitey.Vec3 {
+    bitey.Vec3 { x: at.x - ears.at.x, y: at.y - ears.at.y, z: at.z - ears.at.z }
+}
+
+priv fn spot_heard(at: bitey.Vec3, near: f32, far: f32, ears: Listener) -> (f32, f32) {
+    let to = away(at, ears)
+    let distance = length_of(to)
+    if !(distance < far) { return (0.0, 0.0) }
+    let loudness: f32 = 1.0
+    if distance > near {
+        let t = (distance - near) / (far - near)
+        let window = 1.0 - t * t * t * t
+        loudness = near / distance * window * window
+    }
+    let side = length_of(ears.right)
+    if !(side > 0.0) || !side.is_finite() || !(distance > 0.0) { return (loudness, 0.0) }
+    let toward = (to.x / distance * (ears.right.x / side)) + (to.y / distance * (ears.right.y / side)) + (
+        to.z / distance * (ears.right.z / side)
+    )
+    let spread = (distance / near).min(1.0)
+    (loudness, sane(toward * spread * WIDTH, -1.0, 1.0, 0.0))
+}
+
+priv fn slot_doppler(mut s: Slot, hearing: Hearing) -> f64 {
+    let .Some(at) = s.spot.at else { return 1.0 }
+    if !(s.spot.doppler > 0.0) { return 1.0 }
+    let target = length_of(away(at, hearing.ears)).to_f64()
+    let limit = std.num.max(hearing.sound_speed, 0.001).to_f64()
+    if !target.is_finite() { return 1.0 }
+    let range = s.spot.range ?? std.f64.MAX
+    if (target - range).abs() > limit * 0.25 {
+        s.spot.range = .Some(target)
+        s.spot.drift = 0.0
+        return 1.0
+    }
+    let step = BLOCK.to_f64() / RATE.to_f64()
+    let stiff: f64 = 25.0
+    s.spot.drift += (stiff * stiff * (target - range) - 2.0 * stiff * s.spot.drift) * step
+    s.spot.range = .Some(range + s.spot.drift * step)
+    1.0 / (1.0 + std.num.clamp(s.spot.drift * s.spot.doppler.to_f64() / limit, -0.5, 1.0))
+}
+
+priv fn slot_loudness(s: Slot, ears: Listener) -> f32 {
+    let volume = glide_value(s.volume)
+    let .Some(at) = s.spot.at else { return volume }
+    volume * spot_heard(at, s.spot.near, s.spot.far, ears).0
+}
+
+priv fn slot_gains(s: Slot, stereo: bool, ears: Listener) -> Gains {
+    let volume = glide_value(s.volume)
+    let pan = s.spot.pan
+    if s.spot.at is .Some(at) {
+        let (loudness, side) = spot_heard(at, s.spot.near, s.spot.far, ears)
+        volume *= loudness
+        pan = side
+    }
+    if volume == 0.0 { return Gains {} }
+    if stereo && s.spot.at.is_none() {
+        if pan == 0.0 { return Gains { ll: volume, rr: volume } }
+        if pan < 0.0 {
+            let (sin, cos) = ((pan + 1.0) * std.f32.HALF_PI).sin_cos()
+            return Gains { ll: volume, rl: volume * cos, rr: volume * sin }
+        }
+        let (sin, cos) = (pan * std.f32.HALF_PI).sin_cos()
+        return Gains { ll: volume * cos, lr: volume * sin, rr: volume }
+    }
+    let left = volume
+    let right = volume
+    if pan != 0.0 {
+        let (sin, cos) = ((pan + 1.0) * 0.25 * std.f32.PI).sin_cos()
+        left = volume * cos * 1.4142135
+        right = volume * sin * 1.4142135
+    }
+    if stereo { return Gains { ll: left * 0.5, lr: right * 0.5, rl: left * 0.5, rr: right * 0.5 } }
+    Gains { ll: left, lr: right }
+}
+
+priv fn gains_between(a: Gains, b: Gains, t: f32, scale: f32) -> Gains {
+    Gains {
+        ll: (a.ll + (b.ll - a.ll) * t) * scale
+        lr: (a.lr + (b.lr - a.lr) * t) * scale
+        rl: (a.rl + (b.rl - a.rl) * t) * scale
+        rr: (a.rr + (b.rr - a.rr) * t) * scale
+    }
+}
+
+priv fn gains_silent(g: Gains) -> bool { g.ll == 0.0 && g.lr == 0.0 && g.rl == 0.0 && g.rr == 0.0 }
+
+priv fn gains_mix(input: [f32], wide: u64, mut out: [f32], from: Gains, to: Gains) {
+    let frames = input.len() / wide
+    let step = 1.0 / frames.to_f32()
+    let a = from.ll
+    let b = from.lr
+    let da = (to.ll - from.ll) * step
+    let db = (to.lr - from.lr) * step
+    if wide == 1 {
+        for i in 0..frames {
+            let x = input[i]
+            out[i * 2] += x * a
+            out[i * 2 + 1] += x * b
+            a += da
+            b += db
+        }
+        return
+    }
+    let c = from.rl
+    let d = from.rr
+    let dc = (to.rl - from.rl) * step
+    let dd = (to.rr - from.rr) * step
+    for i in 0..frames {
+        let x = input[i * 2]
+        let y = input[i * 2 + 1]
+        out[i * 2] += x * a + y * c
+        out[i * 2 + 1] += x * b + y * d
+        a += da
+        b += db
+        c += dc
+        d += dd
+    }
+}
+
+priv fn slot_turn(mut s: Slot, pace: f64, after: Gains, hop: bool) {
+    if s.life == .Fresh {
+        s.life = .Playing
+        s.gains = after
+        s.pace = pace
+        s.place = s.start * s.rate
+    }
+    if hop { return }
+    if s.seek is .Some(to) {
+        s.place = to * s.rate
+        s.tape.aimed = false
+    }
+    s.seek = .None
+}
+
+priv fn slot_place(mut s: Slot, heard: [f32], wide: u64, count: u64, before: Gains, after: Gains, mut out: [f32]) {
+    let filled = heard.len() / wide
+    let silent = gains_silent(before) && gains_silent(after)
+    let at: u64 = 0
+    while at < filled {
+        let run = filled - at
+        if glide_moving(s.fade) { run = std.num.min(run, s.fade.length - s.fade.done) }
+        let level = slot_level(s)
+        s.fade = glide_later(s.fade, run)
+        let next = slot_level(s)
+        if !silent {
+            let first = gains_between(before, after, at.to_f32() / count.to_f32(), level)
+            let last = gains_between(before, after, (at + run).to_f32() / count.to_f32(), next)
+            gains_mix(heard[at * wide..(at + run) * wide], wide, mut out[at * 2..(at + run) * 2], first, last)
+        }
+        at += run
+        if s.life == .Stopping && !glide_moving(s.fade) {
+            s.life = .Finished
+            return
+        }
+    }
+}
+
+priv fn slot_mix<M: Maker>(mut s: Slot, sound: Sound, k: Kernel, hearing: Hearing, halted: bool, mut scratch: [f32], mut out: [f32]) {
+    if s.kind == .File && sound.frames() == 0 && sound.stream.is_none() {
+        s.life = .Finished
+        return
+    }
+    let count = out.len() / 2
+    s.rate = slot_rate(s, sound)
+    let wide: u64 = if slot_wide(s, sound) { 2 } else { 1 }
+    let hop = s.seek.is_some() && s.life != .Fresh
+    s.volume = glide_later(s.volume, count)
+    let after = if halted || hop { Gains {} } else { slot_gains(s, wide == 2, hearing.ears) }
+    if s.kind == .File && sound.gain != 1.0 { after = gains_between(after, after, 0.0, sane_volume(sound.gain)) }
+    let pace = std.num.clamp(s.speed * slot_doppler(mut s, hearing) * s.rate / RATE.to_f64(), 0.001, 400.0)
+    slot_turn(mut s, pace, after, hop)
+    let life = s.life
+    let before = s.gains
+    let from = s.pace
+    s.pace = pace
+    s.gains = after
+    s.frozen = halted
+    let filled = count
+    let silent = gains_silent(before) && gains_silent(after)
+    if silent && s.kind == .File {
+        s.filter.running = false
+        slot_skip(mut s, sound, pace * count.to_f64())
+    } else {
+        if !s.tape.aimed {
+            let place = s.place
+            slot_aim(mut s, sound, place)
+        }
+        filled = slot_read<M>(mut s, sound, k, from, pace, mut scratch, count)
+        if !silent { filter_run(mut s.filter, mut scratch[0..filled * wide], wide) }
+    }
+    if hop {
+        if s.seek is .Some(to) { s.place = to * s.rate }
+        s.seek = .None
+        s.tape.aimed = false
+        s.life = life
+    }
+    slot_place(mut s, scratch[0..filled * wide], wide, count, before, after, mut out)
+}

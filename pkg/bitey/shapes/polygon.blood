@@ -1,0 +1,137 @@
+namespace bitey
+
+@derive(std.Eq, Default, std.Json) pub struct Polygon { pub points: Vec<Vec2> = [] }
+
+priv fn outline_closest(points: [Vec2], p: Vec2) -> Vec2 {
+    let n = points.len()
+    if n == 0 { return p }
+    let best = points[0]
+    for i in 0..n {
+        let at = closest_on_line2(points[i], points[(i + 1) % n], p)
+        if at.distance_squared(p) < best.distance_squared(p) { best = at }
+    }
+    best
+}
+pub fn Polygon.new(points: [Vec2]) -> Polygon { Polygon { points: points.to_vec() } }
+pub fn Polygon.signed_area(g: Polygon) -> f32 { polygon_area(g.points) }
+pub fn Polygon.center(g: Polygon) -> Vec2 { polygon_center(g.points) }
+pub fn Polygon.inset(g: Polygon, by: f32) -> Polygon { Polygon { points: outline_inset(g.points, by) } }
+pub fn Polygon.intersects(a: Polygon, b: Polygon) -> bool { convex_overlap(a.points, b.points) }
+pub fn Polygon.closest(g: Polygon, p: Vec2) -> Vec2 { if polygon_contains(g.points, p) { p } else { outline_closest(g.points, p) } }
+pub fn Polygon.contains(g: Polygon, p: Vec2) -> bool { polygon_contains(g.points, p) }
+pub fn Polygon.bounds(g: Polygon) -> Rect { Rect.from_points(g.points) }
+pub fn Polygon.is_simple(g: Polygon) -> bool { polygon_simple(g.points) }
+pub fn Polygon.is_convex(g: Polygon) -> bool { polygon_convex(g.points) }
+
+priv fn polygon_simple(points: [Vec2]) -> bool {
+    let n = points.len()
+    if n < 3 { return false }
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by { i, j =>
+        let (p, q) = (math_min(points[i].x, points[(i + 1) % n].x), math_min(points[j].x, points[(j + 1) % n].x))
+        if p < q { .Less } else if p > q { .Greater } else { i.cmp(j) }
+    }
+    for k in 0..n {
+        let i = order[k]
+        let (a, b) = (points[i], points[(i + 1) % n])
+        if a == b { return false }
+        let end = math_max(a.x, b.x)
+        for m in (k + 1)..n {
+            let j = order[m]
+            let (c, d) = (points[j], points[(j + 1) % n])
+            if math_min(c.x, d.x) > end { break }
+            if (i + 1) % n == j {
+                if b.sub(a).cross(d.sub(c)) == 0.0 && b.sub(a).dot(d.sub(c)) < 0.0 { return false }
+                continue
+            }
+            if (j + 1) % n == i {
+                if d.sub(c).cross(b.sub(a)) == 0.0 && d.sub(c).dot(b.sub(a)) < 0.0 { return false }
+                continue
+            }
+            if edges_touch(a, b, c, d) { return false }
+        }
+    }
+    true
+}
+priv fn edge_holds(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    p.x >= math_min(a.x, b.x) && p.x <= math_max(a.x, b.x) && p.y >= math_min(a.y, b.y) && p.y <= math_max(a.y, b.y)
+}
+priv fn edges_touch(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let (p, q) = (b.sub(a).cross(c.sub(a)), b.sub(a).cross(d.sub(a)))
+    let (r, s) = (d.sub(c).cross(a.sub(c)), d.sub(c).cross(b.sub(c)))
+    if ((p > 0.0 && q < 0.0) || (p < 0.0 && q > 0.0)) && ((r > 0.0 && s < 0.0) || (r < 0.0 && s > 0.0)) { return true }
+    (p == 0.0 && edge_holds(a, b, c))
+        || (q == 0.0 && edge_holds(a, b, d))
+        || (r == 0.0 && edge_holds(c, d, a))
+        || (s == 0.0 && edge_holds(c, d, b))
+}
+priv fn polygon_convex(points: [Vec2]) -> bool {
+    let n = points.len()
+    if n < 3 { return false }
+    let (left, right, turn) = (false, false, 0.0f32)
+    for i in 0..n {
+        let (p, q) = (points[(i + 1) % n].sub(points[i]), points[(i + 2) % n].sub(points[(i + 1) % n]))
+        let k = p.cross(q)
+        left = left || k > 0.0
+        right = right || k < 0.0
+        turn += p.angle_to(q)
+    }
+    left != right && (turn.abs() - std.f32.TAU).abs() < 0.01
+}
+
+priv fn outline_inset(points: [Vec2], by: f32) -> Vec<Vec2> {
+    let n = points.len()
+    let out: Vec<Vec2> = []
+    if n < 3 { return out }
+    let side: f32 = if polygon_area(points) < 0.0 { -by } else { by }
+    for i in 0..n {
+        let p = points[i]
+        let (u, v) = (p.sub(points[(i + n - 1) % n]).normalized(), points[(i + 1) % n].sub(p).normalized())
+        let (a, b) = (u.perp(), v.perp())
+        let k = 1.0 + a.dot(b)
+        out.push(if k > 0.01 { p.add_scaled(a.add(b), side / k) } else { p.add_scaled(b, side) })
+    }
+    out
+}
+
+priv fn polygon_area(points: [Vec2]) -> f32 {
+    let n = points.len()
+    let twice: f32 = 0.0
+    for i in 0..n { twice += points[i].cross(points[(i + 1) % n]) }
+    twice * 0.5
+}
+
+priv fn polygon_contains(points: [Vec2], p: Vec2) -> bool {
+    let n = points.len()
+    let inside = false
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) { inside = !inside }
+    }
+    inside
+}
+
+priv fn polygon_reach(points: [Vec2], axis: Vec2) -> Vec2 {
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for p in points {
+        let d = p.dot(axis)
+        lo = math_min(lo, d)
+        hi = math_max(hi, d)
+    }
+    Vec2 { x: lo, y: hi }
+}
+
+priv fn polygon_split(a: [Vec2], b: [Vec2]) -> bool {
+    let n = a.len()
+    for i in 0..n {
+        let axis = a[(i + 1) % n].sub(a[i]).perp()
+        let p = polygon_reach(a, axis)
+        let q = polygon_reach(b, axis)
+        if p.x > q.y || q.x > p.y { return true }
+    }
+    false
+}
+
+priv fn convex_overlap(a: [Vec2], b: [Vec2]) -> bool { a.len() > 0 && b.len() > 0 && !polygon_split(a, b) && !polygon_split(b, a) }

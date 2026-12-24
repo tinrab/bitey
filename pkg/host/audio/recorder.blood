@@ -1,0 +1,76 @@
+namespace bitey.host
+
+priv const RECORDING: u32 = 0xFFFF_FFFE
+
+@derive(Copy) priv struct OpenEar { id: u32, stream: sdl.AudioStream }
+@derive(Default) priv struct Ears { open: Vec<OpenEar> = [], started: bool = false }
+
+pub layer SdlRecorder: bitey.audio.Recorder needs { Extra, sdl.Api, sdl.Memory, bitey.host.c.C } {
+    let ears: std.sync.Mutex<Ears> = std.sync.Mutex.new(Ears {})
+    defer ears_close(move ears)
+    fn microphones() -> Vec<bitey.audio.Microphone> {
+        if !ears_start(ears) { return [] }
+        let out: Vec<bitey.audio.Microphone> = []
+        let count = [0i32]
+        let .Some(at) = sdl.Api.get_audio_recording_devices(mut count) else { return out }
+        let ids: Vec<sdl.AudioDeviceID> = Vec.filled(std.num.max(count[0], 0).to_u64(), sdl.AudioDeviceID { bits: 0 })
+        if ids.len() > 0 { at.read_all(mut ids.view_of_mut()) }
+        sdl.Api.free(at.address())
+        for id in ids {
+            let name = if sdl.Api.get_audio_device_name(id) is .Some(n) { (n.to_str() ?? "microphone").clone() } else { "microphone" }
+            out.push(bitey.audio.Microphone { id: id.bits, name })
+        }
+        out
+    }
+    fn listen(id: u32) fails { bitey.audio.RecordError } {
+        if ear_of(ears, id).is_some() { return }
+        if !ears_start(ears) { fail .Refused { why: sdl_error() } }
+        let spec = sdl.AudioSpec { format: sdl.AudioFormat.AUDIO_F32LE, channels: 1, freq: bitey.audio.RATE.to_i32() }
+        let device = sdl.AudioDeviceID { bits: if id == 0 { RECORDING } else { id } }
+        let .Some(stream) = sdl.Api.open_audio_device_stream(device, spec, .None, 0) else { fail .Refused { why: sdl_error() } }
+        if !sdl.Api.resume_audio_stream_device(stream) {
+            let why = sdl_error()
+            sdl.Api.destroy_audio_stream(stream)
+            fail .Refused { why }
+        }
+        ears.with { mut e => e.open.push(OpenEar { id, stream }) }
+    }
+    fn hear(id: u32, mut out: Vec<f32>) -> u64 {
+        let .Some(stream) = ear_of(ears, id) else { return 0 }
+        let total: u64 = 0
+        let part: Vec<f32> = Vec.filled(2048, 0.0f32)
+        loop {
+            let got = std.num.max(Extra.get_samples(stream, mut part, 8192), 0).to_u64() / 4
+            for i in 0..got { out.push(part[i]) }
+            total += got
+            if got < 2048 { return total }
+        }
+    }
+    fn quiet(id: u32) {
+        let .Some(stream) = ear_of(ears, id) else { return }
+        ears.with { mut e => e.open.retain { x => x.id != id } }
+        sdl.Api.destroy_audio_stream(stream)
+    }
+}
+
+priv fn ear_of(ears: std.sync.Mutex<Ears>, id: u32) -> Option<sdl.AudioStream> {
+    ears.with { mut e =>
+        let found: Option<sdl.AudioStream> = .None
+        for x in e.open { if x.id == id { found = .Some(x.stream) } }
+        found
+    }
+}
+
+priv fn ears_start(ears: std.sync.Mutex<Ears>) -> bool needs { sdl.Api } {
+    let started = ears.with { mut e => e.started }
+    if started { return true }
+    if !sdl.Api.init_sub_system(PART_AUDIO) { return false }
+    ears.with { mut e => { e.started = true } }
+    true
+}
+
+priv fn ears_close(move ears: std.sync.Mutex<Ears>) needs { sdl.Api } {
+    let held = std.sync.Mutex.into_inner(move ears)
+    for x in held.open { sdl.Api.destroy_audio_stream(x.stream) }
+    if held.started { sdl.Api.quit_sub_system(PART_AUDIO) }
+}

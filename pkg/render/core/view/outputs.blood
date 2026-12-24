@@ -1,0 +1,241 @@
+namespace bitey.render
+
+@derive(Copy) priv struct ViewOutput {
+    key: u32 = 0
+    texture: bitey.gpu.TextureId
+    format: bitey.gpu.Format
+    width: u32
+    height: u32
+    peak: f32 = 1.0
+}
+
+pub fn Core.begin(
+    mut c: Core,
+    frame: Frame,
+    views: Vec<View>,
+    assets: bitey.content.World,
+    texture: bitey.gpu.TextureId,
+    width: u32,
+    height: u32,
+) needs { bitey.gpu.Gpu } {
+    c.sync_assets(frame, assets)
+    c.views.clear()
+    c.kinds.clear()
+    c.targets.clear()
+    c.looks = frame.looks.clone()
+    c.runs.clear()
+    for set in mut c.sets { set.used = false }
+    let main = ViewOutput { texture, format: c.format, width, height, peak: c.peak }
+    for view in views {
+        let .Some(output) = c.output_of(frame, view, assets, main) else { continue }
+        c.add_camera(frame, view, output)
+    }
+    c.cameras = c.views.len()
+    c.lay_views()
+    c.counts_overdraw = false
+    for v in c.views { if v.debug.view == .Overdraw { c.counts_overdraw = true } }
+    c.link_views()
+    c.keep_views(frame.time.frame)
+    c.settle_outputs()
+    c.drop_unused_sets()
+}
+
+priv fn Core.sync_assets(mut c: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    c.begin_uploads(assets.upload_most ?? 0)
+    c.shift_views(frame.shift)
+    c.sync_images(assets)
+    c.sync_meshes(assets)
+}
+
+priv fn Core.output_of(
+    mut c: Core,
+    frame: Frame,
+    view: View,
+    assets: bitey.content.World,
+    main: ViewOutput,
+) -> Option<ViewOutput> needs { bitey.gpu.Gpu } {
+    let out = main
+    if view.image is .Some(image) {
+        let .Some(texture) = c.load_image(assets, image, true) else { return .None }
+        let info = c.images[image]
+        out = ViewOutput { key: image + 1, texture, format: info.format, width: info.width, height: info.height }
+    }
+    if !view.window.is_main() {
+        let .Some(at) = side_at(frame.sides, view.window) else { return .None }
+        let s = frame.sides[at].surface
+        out = ViewOutput {
+            key: SIDE_KEY | view.window.id
+            texture: s.texture
+            format: s.format
+            width: s.width
+            height: s.height
+            peak: frame.sides[at].peak
+        }
+    }
+    if view.image.is_some() || out.format != .Rgba16Float { out.peak = 1.0 }
+    .Some(out)
+}
+
+priv fn Core.add_camera(mut c: Core, frame: Frame, view: View, output: ViewOutput) needs { bitey.gpu.Gpu } {
+    let shown = c.follow_view(view, frame.time.frame)
+    let wants = view_wants(shown, frame.looks[shown.look])
+    for a in c.asked {
+        if a.camera is .Some(camera) { if view.entity != .Some(camera) { continue } }
+        wants.normals = wants.normals || a.wants.normals
+        wants.motion = wants.motion || a.wants.motion
+    }
+    let bright = view.image.is_none() && output.format == .Rgba16Float
+    let set = c.target_set(output.key, view, wants, if bright { output.format } else { LDR })
+    c.views.push(shown)
+    c.kinds.push(.Camera)
+    c.targets.push(Targets {
+        peak: output.peak
+        output: output.texture
+        output_format: output.format
+        output_width: output.width
+        output_height: output.height
+        ..set.made
+    })
+}
+
+priv fn Core.link_views(mut c: Core) {
+    for k in 1..c.cameras {
+        let .Some(v) = c.view_below(k) else { continue }
+        if c.views[k].tone_map != .Auto
+            && c.views[k].tone_map != c.tone_map_of(v)
+            && c.views[k].tone_map != .Light
+            && c.tone_map_of(v) != .Light {
+            c.targets[v].hands_to_next = true
+            c.targets[k].takes_from = .Some(v.to_u32())
+            c.targets[k].keeps_look = c.views[k].look == c.views[v].look
+        } else {
+            c.targets[v].finishes = false
+        }
+    }
+    for v in 0..c.cameras { c.views[v].exposure = c.views[c.finisher(v)].exposure }
+}
+
+priv fn Core.settle_outputs(mut c: Core) {
+    for v in 0..c.cameras {
+        let first = c.targets[v].finishes && !c.targets[v].hands_to_next
+        for k in 0..v {
+            if c.targets[k].finishes && !c.targets[k].hands_to_next && c.targets[k].output == c.targets[v].output { first = false }
+        }
+        c.targets[v].output_clear = first
+        c.targets[v].tone_map = c.tone_map_of(v)
+    }
+}
+
+priv fn Core.drop_unused_sets(mut c: Core) needs { bitey.gpu.Gpu } {
+    let kept: Vec<TargetSet> = []
+    for s in c.sets { if s.used { kept.push(s) } else { release_targets(s.made) } }
+    c.sets = kept
+}
+
+priv fn Core.lay_views(mut c: Core) {
+    for v in 0..c.cameras {
+        if c.views[v].clear.is_some() { continue }
+        let below = false
+        for k in 0..v {
+            if c.targets[k].color == c.targets[v].color {
+                c.targets[v].layers_over = true
+                c.targets[v].see_through = c.targets[k].see_through
+            }
+            if c.targets[k].output == c.targets[v].output { below = true }
+        }
+        if below && !c.targets[v].layers_over {
+            c.targets[v].layers_over = true
+            c.targets[v].see_through = true
+            c.targets[v].starts_clear = true
+        }
+    }
+}
+
+pub fn Core.finisher(c: Core, view: u64) -> u64 {
+    for k in view..c.cameras { if c.targets[k].color == c.targets[view].color && c.targets[k].finishes { return k } }
+    view
+}
+
+pub fn Core.lays(c: Core, view: u64) -> bitey.gpu.Blend { if c.targets[view].see_through { .Premultiplied } else { .Opaque } }
+
+pub fn Core.view_below(c: Core, view: u64) -> Option<u64> {
+    if c.views[view].clear.is_some() { return .None }
+    for back in 1..=view { if c.targets[view - back].color == c.targets[view].color { return .Some(view - back) } }
+    .None
+}
+
+pub fn Core.tone_map_of(c: Core, view: u64) -> ToneMap {
+    if c.views[view].tone_map != .Auto { return c.views[view].tone_map }
+    for back in 0..=view {
+        let k = view - back
+        if c.targets[k].color != c.targets[view].color { continue }
+        if !c.views[k].is_orthographic() { return .Curve }
+        if c.views[k].clear.is_some() { break }
+    }
+    .None
+}
+
+priv const SIDE_KEY: u32 = 0x8000_0000
+
+priv fn release_targets(t: Targets) needs { bitey.gpu.Gpu } {
+    t.color.release()
+    t.depth.release()
+    t.ldr.release()
+    if t.wants.normals { t.normals.release() }
+    if t.wants.motion { t.motion.release() }
+    if t.wants.occlusion { t.occlusion.release() }
+    if t.wants.history { t.history.release() }
+}
+
+priv fn TargetSet.fits(s: TargetSet, image: u32, view: View, wants: Wants, format: bitey.gpu.Format) -> bool {
+    let (ldr_width, ldr_height) = view.post_size()
+    let t = s.made
+    if s.image != image || s.x != view.x || s.y != view.y || t.wants != wants { return false }
+    t.width == view.width && t.height == view.height && t.ldr_format == format && t.ldr_width == ldr_width && t.ldr_height == ldr_height
+}
+
+priv fn Core.target_set(
+    mut c: Core,
+    image: u32,
+    view: View,
+    wants: Wants,
+    format: bitey.gpu.Format,
+) -> TargetSet needs { bitey.gpu.Gpu } {
+    for k in 0..c.sets.len() {
+        if !c.sets[k].fits(image, view, wants, format) { continue }
+        c.sets[k].used = true
+        return c.sets[k]
+    }
+    let (ldr_width, ldr_height) = view.post_size()
+    let (width, height) = (view.width, view.height)
+    let usage = bitey.gpu.TextureUsage { sampled: true, target: true, copied: true }
+    let stored = bitey.gpu.TextureUsage { writable: true, ..usage }
+    let made = Targets {
+        width
+        height
+        ldr_width
+        ldr_height
+        ldr_format: format
+        wants
+        color: target_texture("hdr", width, height, HDR, stored)
+        depth: target_texture("depth", width, height, DEPTH, usage)
+        ldr: target_texture("ldr", ldr_width, ldr_height, format, usage)
+        normals: if wants.normals { target_texture("normals", width, height, NORMALS, usage) } else { c.flat }
+        motion: if wants.motion { target_texture("motion", width, height, MOTION, usage) } else { c.black }
+        occlusion: if wants.occlusion { target_texture("occlusion", width, height, .R8Unorm, usage) } else { c.white }
+        history: if wants.history { target_texture("history", width, height, HDR, stored) } else { c.black }
+    }
+    let s = TargetSet { image, x: view.x, y: view.y, used: true, made }
+    c.sets.push(s)
+    s
+}
+
+priv fn target_texture(
+    label: str,
+    width: u32,
+    height: u32,
+    format: bitey.gpu.Format,
+    usage: bitey.gpu.TextureUsage,
+) -> bitey.gpu.TextureId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc { label: label.clone(), width, height, format, usage })
+}

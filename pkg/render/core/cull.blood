@@ -1,0 +1,397 @@
+namespace bitey.render
+
+@derive(Copy) pub struct Pair { pub row: u32 = 0, pub key: BatchKey = BatchKey {}, pub blended: bool = false }
+pub struct Pairs {
+    pub all: Vec<Pair> = []
+    pub index: Map<(u32, u32), u32> = Map.new()
+    pub order: Vec<u32> = []
+    pub of: Vec<u32> = []
+    pub materials: Vec<MaterialInfo> = []
+}
+const NO_PAIR: u32 = 0xFFFF_FFFF
+@derive(Copy) priv struct Far { key: u64, entity: u32, pair: u32, fade: u32 = 0, level: u64 = 0 }
+@derive(Copy) pub struct FarItem { pub pair: u32, pub slot: u32, pub level: u32 = 0, pub fades: bool = false, pub sorted: bool = false }
+priv const LEVEL_SHIFT: u64 = 28
+
+fn BatchKey.mixes(k: BatchKey) -> bool {
+    k.transmits || k.surface is .Alpha || k.surface is .Premultiplied || k.surface is .Add || k.surface is .Multiply
+}
+fn BatchKey.is_blended(k: BatchKey) -> bool { !k.marks && (k.sorted || k.mixes()) }
+fn BatchKey.dims(k: BatchKey) -> bool { !(k.surface is .Add) }
+fn BatchKey.cull(k: BatchKey) -> bitey.gpu.Cull {
+    match k.sides {
+        .Both => .None
+        .Front => if k.mirrored { .Front } else { .Back }
+        .Back => if k.mirrored { .Back } else { .Front }
+    }
+}
+fn BatchKey.plain(k: BatchKey) -> BatchKey { BatchKey { pictures: 0, ..k } }
+priv fn ranked(rank: u64, bits: u64, value: u64) -> u64 { (rank << bits) | value }
+priv fn ranked_if(rank: u64, on: bool) -> u64 { ranked(rank, 1, if on { 1 } else { 0 }) }
+fn BatchKey.rank(k: BatchKey) -> u64 {
+    let rank = ranked_if(0, k.is_blended())
+    rank = ranked_if(rank, k.placed)
+    rank = ranked_if(rank, k.baked)
+    rank = ranked_if(rank, k.uv2)
+    rank = ranked_if(rank, k.forward)
+    rank = ranked_if(rank, k.fades)
+    rank = ranked_if(rank, k.transmits)
+    rank = ranked(rank, 3, match k.surface { .Opaque => 0, .Mask => 1, .Alpha => 2, .Premultiplied => 3, .Add => 4, .Multiply => 5 })
+    rank = ranked_if(rank, k.fogless)
+    rank = ranked_if(rank, k.layered)
+    rank = ranked(rank, 2, match k.sides { .Front => 0, .Both => 1, .Back => 2 })
+    rank = ranked_if(rank, k.mirrored)
+    rank = ranked(rank, 12, k.kind.to_u64() & 0xFFF)
+    ranked(rank, 12, k.pictures.to_u64() & 0xFFF)
+}
+
+pub fn Core.material_row(c: Core, instance: Instance) -> u32 {
+    if instance.material.to_u64() < c.material_infos.len() && c.material_infos[instance.material].ready { instance.material } else { 0 }
+}
+
+priv fn Core.pair_for(mut c: Core, instance: Instance) -> u32 {
+    if instance.entity.to_u64() >= c.instance_room() { return NO_PAIR }
+    if instance.layers == 0 || instance.flags & InstanceFlags.HOLLOW != 0 { return NO_PAIR }
+    let row = c.instance_row(instance)
+    if row == NO_MESH || !c.geometry.mesh_infos[row].ready { return NO_PAIR }
+    let material = c.material_row(instance)
+    if c.uses_meshlets(instance, row, material) { return BY_MESHLETS }
+    let key = c.material_infos[material].key
+    key.mirrored = instance.flags & InstanceFlags.MIRRORED != 0 && key.sides != .Both
+    key.forward = key.forward || instance.flags & InstanceFlags.FORWARD != 0
+    key.baked = instance.flags >> BAKED_MAP != 0
+    let look = (if key.mirrored { material | 0x8000_0000 } else { material }) | (
+        if instance.flags & InstanceFlags.FORWARD != 0 { 0x4000_0000u32 } else { 0 }
+    ) | (if key.baked { 0x2000_0000u32 } else { 0 })
+    if c.batches.pairs.index.lookup((look, row)) is .Some(p) { return p }
+    let p = c.batches.pairs.all.len().to_u32()
+    c.batches.pairs.all.push(Pair { row, key, blended: key.is_blended() })
+    c.batches.pairs.index.insert((look, row), p)
+    p
+}
+
+priv fn Core.refresh_pairs(mut c: Core, frame: Frame) {
+    c.allow_meshlets(frame)
+    let all = c.batches.pairs_stale
+        || c.batches.pairs.materials.len() != c.material_infos.len()
+        || c.batches.pairs.all.len() > 4096 + frame.instances.len() * 2
+    if !all {
+        for k in 0..c.material_infos.len() {
+            if c.batches.pairs.materials[k].ready != c.material_infos[k].ready
+                || c.batches.pairs.materials[k].key != c.material_infos[k].key
+                || c.batches.pairs.materials[k].solid != c.material_infos[k].solid {
+                all = true
+                break
+            }
+        }
+    }
+    c.batches.pairs_stale = false
+    let known = c.batches.pairs.all.len()
+    if all {
+        c.batches.pairs.all.clear()
+        c.batches.pairs.index = Map.new()
+        c.batches.pairs.of.clear()
+        for i in 0..frame.instances.len() {
+            let m = frame.instances[i].material.to_u64()
+            let was = m < c.batches.pairs.materials.len() && c.batches.pairs.materials[m].ready
+            let now = m < c.material_infos.len() && c.material_infos[m].ready
+            if frame.instances[i].layers != 0 && was != now { c.geometry.moved_rows.push(i.to_u32()) }
+        }
+        c.batches.pairs.materials = c.material_infos.clone()
+        for i in 0..frame.instances.len() {
+            let p = c.pair_for(frame.instances[i])
+            c.batches.pairs.of.push(p)
+        }
+    } else {
+        while c.batches.pairs.of.len() < frame.instances.len() { c.batches.pairs.of.push(NO_PAIR) }
+        for i in frame.changed {
+            let p = c.pair_for(frame.instances[i])
+            c.batches.pairs.of[i] = p
+        }
+        let moved = c.geometry.moved_rows.clone()
+        for i in moved {
+            if i.to_u64() >= frame.instances.len() { continue }
+            let p = c.pair_for(frame.instances[i])
+            c.batches.pairs.of[i] = p
+        }
+    }
+    if known != c.batches.pairs.all.len() || all {
+        let order: Vec<u32> = [k.to_u32() for k in 0..c.batches.pairs.all.len()]
+        let pairs = c.batches.pairs.all.clone()
+        order.sort_by { a, b => pair_rank(pairs[a]).cmp(pair_rank(pairs[b])) }
+        c.batches.pairs.order = order
+    }
+}
+priv fn pair_rank(p: Pair) -> u64 { (p.key.rank() << 22) | (p.row.to_u64() & 0x3F_FFFF) }
+
+priv fn Core.write_instance(mut c: Core, instance: Instance) {
+    let a = instance.now
+    let row = c.instance_row(instance)
+    let words: [u32; 16] = [
+        a.x.x.to_bits(), a.y.x.to_bits(), a.z.x.to_bits(), a.at.x.to_bits(),
+        a.x.y.to_bits(), a.y.y.to_bits(), a.z.y.to_bits(), a.at.y.to_bits(),
+        a.x.z.to_bits(), a.y.z.to_bits(), a.z.z.to_bits(), a.at.z.to_bits(),
+        row, c.material_row(instance), instance.flags, instance.layers
+    ]
+    c.instances.set(instance.entity.to_u64() * INSTANCE_WORDS, words)
+}
+
+priv fn view_zoom(view: View, pixels: f32) -> (f32, bool) {
+    let m = view.world_to_clip
+    let zoom = bitey.Vec3 { x: m.x.y, y: m.y.y, z: m.z.y }.length() * view.height.to_f32() * 0.5 / std.f32.max(pixels, 0.01)
+    (zoom, bitey.Vec3 { x: m.x.w, y: m.y.w, z: m.z.w }.length() == 0.0)
+}
+priv fn pick_level(mesh: MeshInfo, bounds: bitey.Sphere, eye: bitey.Vec3, near: f32, zoom: f32, flat: bool) -> u64 {
+    if mesh.levels == 0 { return 0 }
+    let own = mesh.bounds.max.sub(mesh.bounds.min).length() * 0.5
+    if !(own > 0.0) { return 0 }
+    let scale = bounds.radius / own * zoom
+    if !flat { scale = scale / std.f32.max(bounds.center.sub(eye).length() - bounds.radius, std.f32.max(near, 1.0e-4)) }
+    let level = mesh.levels.to_u64()
+    while level > 0 && !(mesh.level_errors[level - 1] * scale <= 1.0) { level -= 1 }
+    level
+}
+
+priv fn Core.cull_view(mut c: Core, v: u64, instances: [Instance], ranges: [RangeRow], everything: bool, pixels: f32, ordered: bool) {
+    let view = c.views[v]
+    let shadow = c.kinds[v] is .Shadow
+    let sorts = ordered && view.flat && !shadow
+    let tall: u64 = if c.leveled { bitey.content.MOST_LEVELS.to_u64() + 1 } else { 1 }
+    let (zoom, flat) = view_zoom(view, pixels)
+    let counts: Vec<u32> = [0 for _ in 0..(c.batches.pairs.all.len() * tall)]
+    let hits: Vec<u32> = []
+    let blended: Vec<Far> = []
+    let fading: Vec<Far> = []
+    let measured = if ranges.len() > 0 { c.range_view(v) } else { view }
+    for i in 0..c.batches.pairs.of.len() {
+        let pair = c.batches.pairs.of[i]
+        if pair >= BY_MESHLETS || instances[i].layers & view.layers == 0 { continue }
+        let flags = instances[i].flags
+        if shadow && flags & InstanceFlags.CASTS == 0 { continue }
+        if shadow && !c.batches.pairs.all[pair].key.dims() { continue }
+        let mixes = c.batches.pairs.all[pair].blended || (sorts && flags & InstanceFlags.FLAT != 0)
+        let far = mixes && !shadow
+        if flags & InstanceFlags.ALWAYS == 0 && (!everything || mixes) && !view.frustum.sees_sphere(instances[i].bounds) { continue }
+        let fade: u32 = 0
+        if flags & InstanceFlags.RANGED != 0 {
+            fade = range_step(ranges[i].range, range_distance(measured, ranges[i].center))
+            if fade == RANGE_GONE || (shadow && !range_casts(fade)) { continue }
+            if shadow { fade = 0 }
+        }
+        let level = if tall > 1 {
+            pick_level(c.geometry.mesh_infos[c.batches.pairs.all[pair].row], instances[i].bounds, view.eye, view.near, zoom, flat)
+        } else {
+            0
+        }
+        if far && !shadow {
+            blended.push(
+                Far {
+                    key: run_key(instances[i].order, flat_depth(view, instances[i].bounds.center))
+                    entity: i.to_u32()
+                    pair
+                    fade
+                    level
+                },
+            )
+        } else if fade != 0 {
+            fading.push(Far { key: 0, entity: i.to_u32(), pair, fade, level })
+        } else {
+            counts[pair.to_u64() * tall + level] += 1
+            hits.push(i.to_u32() | (level << LEVEL_SHIFT).to_u32())
+        }
+    }
+    let batches: Vec<Batch> = []
+    let first_visible = c.batches.visible_list.len()
+    let first_draw = c.draw_count()
+    let next = first_visible.to_u32()
+    let starts: Vec<u32> = [0 for _ in 0..counts.len()]
+    for at in 0..c.batches.pairs.order.len() {
+        let k = c.batches.pairs.order[at]
+        for level in 0..tall {
+            let n = counts[k.to_u64() * tall + level]
+            if n == 0 { continue }
+            starts[k.to_u64() * tall + level] = next
+            let mesh = c.geometry.mesh_infos[c.batches.pairs.all[k].row]
+            push_draw(mut c.batches.draw_list, mesh, level, n, next)
+            add_batch(mut batches, c.batches.pairs.all[k].key, c.draw_count() - 1)
+            next += n
+        }
+    }
+    while c.batches.visible_list.len() < next.to_u64() { c.batches.visible_list.push(0) }
+    for hit in hits {
+        let i = hit & ((1u32 << LEVEL_SHIFT.to_u32()) - 1)
+        let slot = c.batches.pairs.of[i].to_u64() * tall + (hit >> LEVEL_SHIFT.to_u32()).to_u64()
+        c.batches.visible_list[starts[slot]] = i
+        starts[slot] += 1
+    }
+    blended.sort_by { a, b => if a.key == b.key { a.entity.cmp(b.entity) } else { a.key.cmp(b.key) } }
+    if fading.len() > 0 {
+        let ranks: Vec<u64> = [pair_rank(p) for p in c.batches.pairs.all]
+        fading.sort_by { a, b =>
+            if a.pair == b.pair && a.level != b.level {
+                a.level.cmp(b.level)
+            } else if a.pair == b.pair {
+                a.entity.cmp(b.entity)
+            } else if ranks[a.pair] == ranks[b.pair] {
+                a.pair.cmp(b.pair)
+            } else {
+                ranks[a.pair].cmp(ranks[b.pair])
+            }
+        }
+        c.batch_far(fading, mut batches)
+    }
+    c.list_far(v, blended)
+    c.batches.all.push(move batches)
+    c.batches.view_draws.push(bitey.gpu.Span { at: first_draw, count: c.draw_count() - first_draw })
+    c.batches.view_visible.push(
+        bitey.gpu.Span { at: first_visible.to_u32(), count: (c.batches.visible_list.len() - first_visible).to_u32() },
+    )
+}
+
+priv fn Core.batch_far(mut c: Core, items: Vec<Far>, mut batches: Vec<Batch>) {
+    let k: u64 = 0
+    while k < items.len() {
+        let pair = items[k].pair
+        let fades = items[k].fade != 0
+        let level = items[k].level
+        let start = c.batches.visible_list.len().to_u32()
+        let n: u32 = 0
+        while k < items.len() && items[k].pair == pair && items[k].level == level && (items[k].fade != 0) == fades {
+            c.batches.visible_list.push(items[k].entity | (items[k].fade << RANGE_SHIFT))
+            n += 1
+            k += 1
+        }
+        let mesh = c.geometry.mesh_infos[c.batches.pairs.all[pair].row]
+        push_draw(mut c.batches.draw_list, mesh, level, n, start)
+        add_batch(mut batches, BatchKey { fades, ..c.batches.pairs.all[pair].key }, c.draw_count() - 1)
+    }
+}
+
+priv fn Core.list_far(mut c: Core, view: u64, items: Vec<Far>) {
+    if items.len() == 0 { return }
+    let first = c.batches.far.len().to_u32()
+    let keys: Vec<u64> = Vec.with_capacity(items.len())
+    for item in items {
+        c.batches.far.push(
+            FarItem {
+                pair: item.pair
+                slot: c.batches.visible_list.len().to_u32()
+                level: item.level.to_u32()
+                fades: item.fade != 0
+                sorted: !c.batches.pairs.all[item.pair].blended
+            },
+        )
+        c.batches.visible_list.push(item.entity | (item.fade << RANGE_SHIFT))
+        keys.push(item.key)
+    }
+    c.push_sorted(view, .Meshes, first, keys)
+}
+
+pub fn Core.split_glass(c: Core, view: u64, steps: u32) -> Vec<GlassRun> {
+    let total: u64 = 0
+    for run in c.runs.views[view] {
+        if run.kind != .Meshes { continue }
+        for k in run.first..(run.first + run.count) { if c.batches.pairs.all[c.batches.far[k].pair].key.transmits { total += 1 } }
+    }
+    let parts = std.num.min(std.num.clamp(steps, 1, 16).to_u64(), std.num.max(total, 1))
+    let seen: u64 = 0
+    let out: Vec<GlassRun> = []
+    for run in c.runs.views[view] {
+        if run.kind != .Meshes || parts == 1 {
+            out.push(GlassRun { run })
+            continue
+        }
+        let from = run.first
+        let looks = false
+        for k in run.first..(run.first + run.count) {
+            if !c.batches.pairs.all[c.batches.far[k].pair].key.transmits { continue }
+            if seen > 0 && seen * parts / total != (seen - 1) * parts / total {
+                if k > from { out.push(GlassRun { run: Run { first: from, count: k - from, ..run }, looks }) }
+                from = k
+                looks = true
+            }
+            seen += 1
+        }
+        out.push(GlassRun { run: Run { first: from, count: run.first + run.count - from, ..run }, looks })
+    }
+    out
+}
+
+pub fn Core.run_transmits(c: Core, run: Run) -> bool {
+    for k in run.first..(run.first + run.count) { if c.batches.pairs.all[c.batches.far[k].pair].key.transmits { return true } }
+    false
+}
+
+pub fn Core.far_key(c: Core, item: FarItem) -> BatchKey {
+    BatchKey { fades: item.fades, sorted: item.sorted || c.batches.pairs.all[item.pair].key.sorted, ..c.batches.pairs.all[item.pair].key }
+}
+
+pub fn Core.draw_far(c: Core, item: FarItem, instances: u32, mut out: Vec<bitey.gpu.Command>) {
+    let mesh = c.geometry.mesh_infos[c.batches.pairs.all[item.pair].row]
+    let (first_index, indices) = level_part(mesh, item.level.to_u64())
+    out.push(.DrawIndexed { indices, instances, first_index, base_vertex: mesh.first_vertex.to_i32(), first_instance: item.slot })
+}
+
+pub fn Core.draw_count(c: Core) -> u32 { (c.batches.draw_list.len() / DRAW_WORDS).to_u32() }
+priv fn level_part(mesh: MeshInfo, level: u64) -> (u32, u32) {
+    let end = mesh.first_index + mesh.indices
+    if level == 0 { return (mesh.first_index, mesh.indices) }
+    let begin = if level == 1 { end } else { mesh.level_ends[level - 2] }
+    (begin, mesh.level_ends[level - 1] - begin)
+}
+priv fn push_draw(mut out: Vec<u32>, mesh: MeshInfo, level: u64, instances: u32, first: u32) {
+    let (begin, count) = level_part(mesh, level)
+    out.push(count)
+    out.push(instances)
+    out.push(begin)
+    out.push(mesh.first_vertex)
+    out.push(first)
+}
+priv fn add_batch(mut batches: Vec<Batch>, key: BatchKey, draw: u32) {
+    let last = batches.len()
+    if last > 0 && batches[last - 1].key == key {
+        batches[last - 1].draws += 1
+        return
+    }
+    batches.push(Batch { key, first_draw: draw, draws: 1 })
+}
+
+pub fn Core.cull(mut c: Core, frame: Frame) needs { bitey.gpu.Gpu } {
+    c.sweep_own(frame)
+    c.refresh_pairs(frame)
+    let room = c.instance_room()
+    if frame.instances.len() > room { c.problem("this gpu can hold $room meshes at once, and the rest is left out") }
+    for i in frame.changed { c.write_instance_at(frame, i.to_u64()) }
+    let moved = std.mem.take(mut c.geometry.moved_rows)
+    for i in moved { c.write_instance_at(frame, i.to_u64()) }
+    c.batches.visible_list.clear()
+    c.batches.draw_list.clear()
+    c.batches.all.clear()
+    c.batches.far.clear()
+    c.batches.view_draws.clear()
+    c.batches.view_visible.clear()
+    c.direct = !c.limits.first_instance || (c.binds_pictures && !frame.settings.gpu_culling)
+    for v in 0..c.views.len() {
+        c.cull_view(v, frame.instances, frame.ranges, frame.settings.gpu_culling && !c.direct, frame.settings.level_pixels, frame.ordered)
+    }
+    if c.instances.words.len() == 0 { c.instances.set(0, [0u32; 16]) }
+    if c.geometry.meshes.words.len() == 0 { c.geometry.meshes.set(0, [0u32; 16]) }
+    if c.instances.flush() { c.stale = true }
+    if c.geometry.meshes.flush() { c.stale = true }
+    let shown = std.num.min(c.batches.visible_list.len(), c.limits.buffer / 4)
+    if shown < c.batches.visible_list.len() { c.problem("this gpu can list $shown visible meshes at once, and the rest is left out") }
+    if c.batches.visible.write(0, c.batches.visible_list.view_of()[0..shown]) { c.stale = true }
+    if !c.direct { let _ = c.batches.draws.write(0, c.batches.draw_list) }
+    let words: Vec<u32> = []
+    for v in c.views {
+        words.append_copy(view_words(v, frame))
+        while words.len() % (VIEW_STRIDE / 4) != 0 { words.push(0) }
+    }
+    if c.uniforms.write(0, words) { c.stale = true }
+}
+priv fn Core.instance_room(c: Core) -> u64 { c.limits.buffer / (INSTANCE_WORDS * 4) }
+
+priv fn Core.write_instance_at(mut c: Core, frame: Frame, i: u64) {
+    if i >= c.instance_room() { return }
+    if i < frame.instances.len() && frame.instances[i].layers != 0 { c.write_instance(frame.instances[i]) }
+}

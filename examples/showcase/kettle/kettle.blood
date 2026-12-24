@@ -1,0 +1,702 @@
+namespace showcase.kettle
+
+priv const PUFFS: u64 = 3
+const RUN: f32 = 104.0
+const HOP: f32 = 236.0
+const PUFF: f32 = 214.0
+const FALL: f32 = 640.0
+const HALF: f32 = 6.0
+const HIGH: f32 = 14.0
+const PRICE: f32 = 0.3
+const PUFF_PRICE: f32 = 0.12
+const LENS: bitey.Vec2 = bitey.Vec2 { x: 426.7, y: 240.0 }
+
+@derive(Copy, Default) pub struct Kettle {
+    pub row: u64 = 0
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub velocity: bitey.Vec2 = bitey.Vec2 {}
+    pub safe: bitey.Vec2 = bitey.Vec2 {}
+    pub left: bool = false
+    pub water: f32 = 0.55
+    pub footing: f32 = 0.0
+    pub wish: f32 = 0.0
+    pub pouring: f32 = 0.0
+    pub hurt: f32 = 0.0
+}
+@derive(Copy, Default) pub struct Cup { pub full: bool = false, pub age: f32 = 0.0 }
+@derive(Copy, Default) pub struct Leaf { pub home: bitey.Vec2 = bitey.Vec2 {} }
+@derive(Copy, Default) pub struct Dove { pub speed: f32 = 24.0, pub away: f32 = 0.0 }
+@derive(Copy, Default) pub struct Puff {
+    pub velocity: bitey.Vec2 = bitey.Vec2 {}
+    pub life: f32 = 0.6
+    pub left: f32 = 0.6
+    pub size: f32 = 8.0
+}
+@derive(Copy, Default) pub struct Tally {
+    pub cups: u32 = 0
+    pub leaves: u32 = 0
+    pub seconds: f32 = 0.0
+    pub done: bool = false
+    pub waits: bool = false
+}
+@derive(Copy) pub enum Cue { Hop, Steam, Leaf, Pour, Coo, Ouch, Drip, Done }
+@derive(Default) pub struct Town {
+    pub map: u64 = 0
+    pub eye: u64 = 0
+    pub first: bitey.Vec2 = bitey.Vec2 {}
+    pub door: bitey.Vec2 = bitey.Vec2 {}
+    pub cups: Vec<bitey.Vec2> = []
+    pub leaves: Vec<bitey.Vec2> = []
+    pub doves: Vec<bitey.Vec2> = []
+    pub barrels: Vec<bitey.Vec2> = []
+    pub lamps: Vec<bitey.Vec2> = []
+    pub sky: u64 = 0
+    pub far: u64 = 0
+    pub near: u64 = 0
+    pub mist: u64 = 0
+    pub look: bitey.Vec2 = bitey.Vec2 {}
+}
+
+@derive(bitey.World, Default) pub struct World {
+    pub cups: bitey.Column<Cup>
+    pub leaves: bitey.Column<Leaf>
+    pub doves: bitey.Column<Dove>
+    pub puffs: bitey.Column<Puff>
+    pub kettle: Kettle
+    pub tally: Tally
+    pub town: Town
+    pub art: Art
+    pub cues: bitey.FrameEvents<Cue>
+}
+
+fn body(at: bitey.Vec2) -> bitey.Rect {
+    bitey.Rect { min: bitey.Vec2 { x: at.x - HALF, y: at.y }, max: bitey.Vec2 { x: at.x + HALF, y: at.y + HIGH } }
+}
+
+fn puff(
+    mut engine: bitey.engine.World,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    mut puffs: bitey.Column<Puff>,
+    art: Art,
+    at: bitey.Vec2,
+    way: bitey.Vec2,
+    wild: bitey.Vec2,
+    most: f32,
+    size: f32,
+) {
+    let velocity = way.add(bitey.Vec2 { x: engine.random.range(-wild.x, wild.x), y: engine.random.range(-wild.y, wild.y) })
+    let life = most * engine.random.range(0.7, 1.0)
+    let i = engine.entities.spawn_in(PUFFS)
+    engine.transforms.insert(i, bitey.Transform.from_translation(at.extend(0.0)))
+    sprites.insert(i, bitey.render.Sprite { image: art.puff, size: bitey.Vec2.splat(size), order: 8.0, crisp: true })
+    puffs.insert(i, Puff { velocity, life, left: life, size })
+}
+
+@derive(bitey.System)
+pub fn walk(
+    mut kettle: Kettle,
+    maps: bitey.Column<bitey.render.TileMap>,
+    mut engine: bitey.engine.World,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    mut puffs: bitey.Column<Puff>,
+    town: Town,
+    art: Art,
+    tally: Tally,
+    mut cues: bitey.FrameEvents<Cue>,
+) {
+    let .Some(map) = maps.get(town.map) else { return }
+    let dt = engine.time.delta
+    let go: f32 = 0.0
+    let hop = engine.input.pressed(bitey.Key.SPACE) || engine.input.pressed(bitey.Key.UP) || engine.input.pressed(bitey.Key.W)
+    let held = engine.input.held(bitey.Key.SPACE) || engine.input.held(bitey.Key.UP) || engine.input.held(bitey.Key.W)
+    let sinks = engine.input.held(bitey.Key.DOWN) || engine.input.held(bitey.Key.S)
+    if engine.input.held(bitey.Key.RIGHT) || engine.input.held(bitey.Key.D) { go += 1.0 }
+    if engine.input.held(bitey.Key.LEFT) || engine.input.held(bitey.Key.A) { go -= 1.0 }
+    kettle.pouring = std.num.max(kettle.pouring - dt, 0.0)
+    kettle.hurt = std.num.max(kettle.hurt - dt, 0.0)
+    kettle.footing -= dt
+    kettle.wish = if hop { 0.12 } else { kettle.wish - dt }
+    if kettle.pouring > 0.0 || kettle.hurt > 0.6 || tally.done {
+        go = 0.0
+        kettle.wish = 0.0
+    }
+    if go != 0.0 { kettle.left = go < 0.0 }
+    let v = kettle.velocity
+    let grip: f32 = if kettle.hurt > 0.6 { 120.0 } else if kettle.footing > 0.0 { 900.0 } else { 620.0 }
+    v.x = bitey.move_towards(v.x, go * RUN, grip * dt)
+    if kettle.wish > 0.0 && kettle.footing > 0.0 {
+        v.y = HOP
+        kettle.wish = 0.0
+        kettle.footing = 0.0
+        cues.send(.Hop)
+        for k in 0..3 {
+            puff(
+                mut engine,
+                mut sprites,
+                mut puffs,
+                art,
+                kettle.at,
+                bitey.Vec2 { x: k.to_f32() * 22.0 - 22.0, y: 8.0 },
+                bitey.Vec2 {},
+                0.35,
+                4.0,
+            )
+        }
+    } else if hop && kettle.footing <= 0.0 && kettle.water >= PUFF_PRICE {
+        v.y = PUFF
+        kettle.wish = 0.0
+        kettle.water -= PUFF_PRICE
+        cues.send(.Steam)
+        for k in 0..9 {
+            puff(
+                mut engine,
+                mut sprites,
+                mut puffs,
+                art,
+                kettle.at.add(bitey.Vec2 { x: (k % 3).to_f32() * 5.0 - 5.0, y: 1.0 }),
+                bitey.Vec2 { y: -60.0 },
+                bitey.Vec2 { x: 34.0, y: 30.0 },
+                0.75,
+                5.0 + (k % 4).to_f32(),
+            )
+        }
+    }
+    if v.y > 0.0 && !held && kettle.hurt <= 0.0 { v.y -= FALL * dt * 1.2 }
+    v.y = std.num.max(v.y - FALL * dt, -330.0)
+    let slid = map.slide(body(kettle.at), v.scaled(dt), bitey.render.TileMove { drop: sinks, climb: 3.0 })
+    kettle.at = kettle.at.add(slid.moved)
+    kettle.at.x = std.num.clamp(kettle.at.x, HALF, TOWN_SIZE.x - HALF)
+    if slid.left || slid.right { v.x = 0.0 }
+    if slid.up { v.y = std.num.min(v.y, 0.0) }
+    if slid.down {
+        if kettle.footing < -0.2 {
+            for k in 0..2 {
+                puff(
+                    mut engine,
+                    mut sprites,
+                    mut puffs,
+                    art,
+                    kettle.at,
+                    bitey.Vec2 { x: k.to_f32() * 50.0 - 25.0, y: 6.0 },
+                    bitey.Vec2 {},
+                    0.35,
+                    4.0,
+                )
+            }
+        }
+        v.y = 0.0
+        kettle.footing = 0.09
+        if map.solid_at(kettle.at.add(bitey.Vec2 { x: -10.0, y: -4.0 })) && map.solid_at(kettle.at.add(bitey.Vec2 { x: 10.0, y: -4.0 })) {
+            kettle.safe = kettle.at
+        }
+    }
+    kettle.velocity = v
+    if kettle.at.y < -40.0 {
+        kettle.at = kettle.safe
+        kettle.velocity = bitey.Vec2 {}
+        kettle.hurt = 1.0
+        kettle.water = std.num.max(kettle.water - 0.15, 0.0)
+        cues.send(.Ouch)
+    }
+    let cell = map.tile_at(kettle.at.add(bitey.Vec2 { y: 6.0 }))
+    let shown = map.get(cell) ?? 0
+    if shown == WATER && kettle.water < 1.0 {
+        kettle.water = std.num.min(kettle.water + dt * 0.8, 1.0)
+        if engine.time.tick % 9 == 0 {
+            cues.send(.Drip)
+            puff(
+                mut engine,
+                mut sprites,
+                mut puffs,
+                art,
+                kettle.at.add(bitey.Vec2 { y: 12.0 }),
+                bitey.Vec2 { y: 40.0 },
+                bitey.Vec2 { x: 20.0 },
+                0.45,
+                3.0,
+            )
+        }
+    }
+    let steaming = kettle.water > 0.0 && engine.time.tick % 11 == 0 && !tally.done
+    let spout: f32 = if kettle.left { -13.0 } else { 13.0 }
+    if steaming {
+        puff(
+            mut engine,
+            mut sprites,
+            mut puffs,
+            art,
+            kettle.at.add(bitey.Vec2 { x: spout, y: 16.0 }),
+            bitey.Vec2 { x: -v.x * 0.1, y: 22.0 },
+            bitey.Vec2 { x: 3.0 },
+            0.8,
+            2.0 + kettle.water * 3.0,
+        )
+    }
+}
+
+@derive(bitey.System)
+pub fn serve(
+    mut kettle: Kettle,
+    mut cups: bitey.Column<Cup>,
+    mut leaves: bitey.Column<Leaf>,
+    mut maps: bitey.Column<bitey.render.TileMap>,
+    mut engine: bitey.engine.World,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    mut puffs: bitey.Column<Puff>,
+    town: Town,
+    art: Art,
+    mut tally: Tally,
+    mut cues: bitey.FrameEvents<Cue>,
+) {
+    if tally.done { return }
+    tally.seconds += engine.time.delta
+    let heart = kettle.at.add(bitey.Vec2 { y: 7.0 })
+    for i in cups.rows() {
+        let .Some(place) = engine.transforms.get(i) else { continue }
+        let at = place.translation.xy()
+        let one = cups.on(i)
+        if one[0].full {
+            one[0].age += engine.time.delta
+            if (engine.time.tick + i) % 14 == 0 {
+                puff(
+                    mut engine,
+                    mut sprites,
+                    mut puffs,
+                    art,
+                    at.add(bitey.Vec2 { x: -1.0, y: 8.0 }),
+                    bitey.Vec2 { x: 2.0, y: 16.0 },
+                    bitey.Vec2 { x: 5.0 },
+                    1.0,
+                    4.0,
+                )
+            }
+            continue
+        }
+        if at.distance(heart) > 15.0 || kettle.water < PRICE || kettle.footing <= 0.0 { continue }
+        one[0].full = true
+        kettle.water -= PRICE
+        kettle.pouring = 0.55
+        kettle.velocity.x = 0.0
+        kettle.left = at.x < kettle.at.x
+        tally.cups += 1
+        cues.send(.Pour)
+        let on_map = maps.on(town.map)
+        for map in mut on_map {
+            let cell = map.tile_at(at)
+            for y in -2i32..18 {
+                for dx in -8i32..9 {
+                    let shown = map.get(bitey.IVec2 { x: cell.x + dx, y }) ?? 0
+                    if shown == WINDOW_DARK { map.set(bitey.IVec2 { x: cell.x + dx, y }, WINDOW_LIT) }
+                }
+            }
+        }
+    }
+    for i in leaves.rows() {
+        let .Some(leaf) = leaves.get(i) else { continue }
+        if leaf.home.distance(heart) > 15.0 { continue }
+        tally.leaves += 1
+        cues.send(.Leaf)
+        for k in 0..4 {
+            puff(
+                mut engine,
+                mut sprites,
+                mut puffs,
+                art,
+                leaf.home,
+                bitey.Vec2.from_angle(k.to_f32() * 1.57 + 0.78).scaled(46.0),
+                bitey.Vec2 {},
+                0.3,
+                3.0,
+            )
+        }
+        engine.entities.despawn(i)
+    }
+    let near = town.door.distance(kettle.at) < 14.0
+    tally.waits = near && tally.cups < town.cups.len().to_u32()
+    if near && !tally.waits {
+        tally.done = true
+        cues.send(.Done)
+    }
+}
+
+@derive(bitey.System)
+pub fn flock(
+    mut doves: bitey.Column<Dove>,
+    mut kettle: Kettle,
+    maps: bitey.Column<bitey.render.TileMap>,
+    mut engine: bitey.engine.World,
+    town: Town,
+    mut cues: bitey.FrameEvents<Cue>,
+) {
+    let .Some(map) = maps.get(town.map) else { return }
+    let dt = engine.time.delta
+    for i in doves.rows() {
+        let one = doves.on(i)
+        let place = engine.transforms.on(i)
+        if place.len() == 0 { continue }
+        let at = place[0].translation.xy()
+        if one[0].away > 0.0 {
+            one[0].away += dt
+            place[0].translation = at.add(bitey.Vec2 { x: one[0].speed * dt, y: 74.0 * dt }).extend(0.0)
+            if one[0].away > 4.0 { engine.entities.despawn(i) }
+            continue
+        }
+        let front: f32 = if one[0].speed > 0.0 { 9.0 } else { -9.0 }
+        let ahead = at.x + front
+        if map.solid_at(bitey.Vec2 { x: ahead, y: at.y + 4.0 }) || !map.solid_at(bitey.Vec2 { x: ahead, y: at.y - 4.0 }) {
+            one[0].speed = -one[0].speed
+        }
+        at.x += one[0].speed * dt
+        place[0].translation = at.extend(0.0)
+        let by = kettle.at.sub(at)
+        if by.x.abs() > 12.0 || by.y < -10.0 || by.y > 11.0 { continue }
+        let scared = by.y > 4.0 || kettle.velocity.y < -40.0
+        one[0].away = 0.01
+        one[0].speed = if by.x > 0.0 { -90.0 } else { 90.0 }
+        cues.send(.Coo)
+        if scared {
+            kettle.velocity.y = 170.0
+        } else if kettle.hurt <= 0.0 {
+            kettle.hurt = 1.0
+            kettle.water = std.num.max(kettle.water - 0.2, 0.0)
+            let back: f32 = if by.x > 0.0 { 110.0 } else { -110.0 }
+            kettle.velocity = bitey.Vec2 { x: back, y: 130.0 }
+            kettle.footing = 0.0
+            cues.send(.Ouch)
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn drift(mut puffs: bitey.Column<Puff>, mut sprites: bitey.Column<bitey.render.Sprite>, mut engine: bitey.engine.World) {
+    let dt = engine.time.delta
+    for i in puffs.rows() {
+        let one = puffs.on(i)
+        one[0].left -= dt
+        one[0].velocity = one[0].velocity.scaled(1.0 - 2.4 * dt).add(bitey.Vec2 { y: 26.0 * dt })
+        let share = bitey.saturate(one[0].left / one[0].life)
+        engine.transforms.edit(i) { mut t => t.translation = t.translation.add(one[0].velocity.scaled(dt).extend(0.0)) }
+        sprites.edit(i) { mut s =>
+            s.size = bitey.Vec2.splat(std.num.max((one[0].size * (0.5 + 0.9 * (1.0 - share))).round(), 1.0))
+            s.color = bitey.Color.WHITE.with_alpha(share * 0.85)
+        }
+        if one[0].left <= 0.0 { engine.entities.despawn(i) }
+    }
+}
+
+fn clip(first: u32, count: u32, rate: f32) -> bitey.render.SheetClip { bitey.render.SheetClip { first, count, rate } }
+
+@derive(bitey.System)
+pub fn dress(
+    kettle: Kettle,
+    cups: bitey.Column<Cup>,
+    doves: bitey.Column<Dove>,
+    leaves: bitey.Column<Leaf>,
+    mut players: bitey.Column<bitey.render.SpritePlayer>,
+    mut sprites: bitey.Column<bitey.render.Sprite>,
+    mut transforms: bitey.Column<bitey.Transform>,
+    time: bitey.Time,
+) {
+    let turned: u32 = if kettle.left { POSES } else { 0 }
+    let flying: u32 = if kettle.velocity.y > 0.0 { 4 } else { 5 }
+    let pose: u32 = if kettle.pouring > 0.0 { 6 } else if kettle.hurt > 0.6 { 7 } else if kettle.footing <= 0.0 { flying } else { 0 }
+    let runs = pose == 0 && kettle.velocity.x.abs() > 12.0
+    let shown = if runs { clip(turned, 4, 11.0) } else { clip(turned + pose, 1, 1.0) }
+    players.edit(kettle.row) { mut p => p.play(shown) }
+    transforms.edit(kettle.row) { mut t => t.translation = kettle.at.extend(0.0) }
+    let blink: f32 = if kettle.hurt > 0.0 && (kettle.hurt * 14.0).to_u32() % 2 == 0 { 0.45 } else { 1.0 }
+    sprites.edit(kettle.row) { mut s => s.color = bitey.Color.WHITE.with_alpha(blink) }
+    for i in cups.rows() {
+        let .Some(cup) = cups.get(i) else { continue }
+        let filled: u32 = if cup.full { 1 } else { 0 }
+        let pop: f32 = if cup.full { 1.0 + 0.35 * std.f32.exp(-6.0 * cup.age) } else { 1.0 }
+        players.edit(i) { mut p => p.play(clip(filled, 1, 1.0)) }
+        sprites.edit(i) { mut s => s.size = bitey.Vec2 { x: 16.0 / pop, y: 10.0 * pop } }
+    }
+    for i in doves.rows() {
+        let .Some(dove) = doves.get(i) else { continue }
+        let side: u32 = if dove.speed < 0.0 { 4 } else { 0 }
+        let shown = if dove.away > 0.0 { clip(side + 2, 2, 12.0) } else { clip(side, 2, 5.0) }
+        players.edit(i) { mut p => p.play(shown) }
+    }
+    for i in leaves.rows() {
+        let .Some(leaf) = leaves.get(i) else { continue }
+        transforms.edit(i) { mut t =>
+            t.translation = leaf.home.add(
+                bitey.Vec2 { y: ((time.elapsed.to_f32() * 3.0 + leaf.home.x * 0.05).sin() * 2.0).round() },
+            ).extend(0.0)
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn follow(mut town: Town, kettle: Kettle, mut transforms: bitey.Column<bitey.Transform>, time: bitey.Time) {
+    let low = LENS.scaled(0.5)
+    let ahead: f32 = if kettle.left { -34.0 } else { 34.0 }
+    let goal = bitey.Vec2 { x: kettle.at.x + ahead, y: kettle.at.y + 34.0 }
+    goal = bitey.Vec2 { x: std.num.clamp(goal.x, low.x, TOWN_SIZE.x - low.x), y: std.num.clamp(goal.y, low.y, TOWN_SIZE.y - low.y) }
+    town.look = if town.look == bitey.Vec2.ZERO {
+        goal
+    } else {
+        bitey.Vec2 { x: bitey.damp(town.look.x, goal.x, 3.2, time.delta), y: bitey.damp(town.look.y, goal.y, 2.6, time.delta) }
+    }
+    let at = bitey.Vec2 { x: (town.look.x * 3.0).round() / 3.0, y: (town.look.y * 3.0).round() / 3.0 }
+    let from = at.sub(low)
+    let places: [(u64, bitey.Vec2, f32); 5] = [
+        (town.eye, at, 1000.0)
+        (town.sky, at, 0.0)
+        (town.far, bitey.Vec2 { x: at.x - low.x + 380.0 - (from.x * 0.2).round(), y: at.y + 2.0 - (from.y * 0.4).round() }, 0.0)
+        (town.near, bitey.Vec2 { x: at.x - low.x + 565.0 - (from.x * 0.45).round(), y: at.y + 2.0 - (from.y * 0.7).round() }, 0.0)
+        (town.mist, bitey.Vec2 { x: at.x, y: 24.0 }, 0.0)
+    ]
+    for (row, spot, z) in places {
+        transforms.edit(row) { mut t => t.translation = spot.extend(z) }
+    }
+}
+
+@derive(bitey.Systems)
+pub service Systems {
+    fn world(mut game: World, mut engine: bitey.engine.World, mut scene: bitey.render.World)
+    @bitey.add(call: walk) fn walk(p: walk.Inputs)
+    @bitey.add(call: flock) fn flock(p: flock.Inputs)
+    @bitey.add(call: serve) fn serve(p: serve.Inputs)
+    @bitey.add(call: drift) fn drift(p: drift.Inputs)
+    @bitey.add(call: dress) fn dress(p: dress.Inputs)
+    @bitey.add(call: follow) fn follow(p: follow.Inputs)
+}
+
+fn actor(
+    mut engine: bitey.engine.World,
+    mut scene: bitey.render.World,
+    image: bitey.Handle<bitey.content.Image>,
+    sheet: bitey.content.Sheet,
+    at: bitey.Vec2,
+    order: f32,
+) -> u64 {
+    let size = bitey.Vec2 { x: sheet.tile.x.to_f32(), y: sheet.tile.y.to_f32() }
+    let i = bitey.render.spawn_sprite(
+        mut engine,
+        mut scene,
+        bitey.render.Sprite { image, size, anchor: bitey.Vec2 { x: 0.5, y: 0.0 }, order, crisp: true },
+        bitey.Transform.from_translation(at.extend(0.0)),
+    )
+    scene.sprite_players.insert(i, bitey.render.SpritePlayer.new(sheet, clip(0, 1, 1.0)))
+    i
+}
+
+fn backdrop(
+    mut engine: bitey.engine.World,
+    mut scene: bitey.render.World,
+    image: bitey.Handle<bitey.content.Image>,
+    wide: f32,
+    high: f32,
+    order: f32,
+) -> u64 {
+    bitey.render.spawn_sprite(
+        mut engine,
+        mut scene,
+        bitey.render.Sprite { image, size: bitey.Vec2 { x: wide, y: high }, order, crisp: true },
+        bitey.Transform {},
+    )
+}
+
+pub fn settle(mut game: World, mut engine: bitey.engine.World, mut scene: bitey.render.World, eye: u64) {
+    let art = game.art.clone()
+    let town = Town { eye }
+    let map = build_town(mut town, art)
+    town.map = engine.entities.spawn()
+    engine.transforms.insert(town.map, bitey.Transform {})
+    scene.tile_maps.insert(town.map, move map)
+    let back = engine.entities.spawn()
+    engine.transforms.insert(back, bitey.Transform {})
+    scene.tile_maps.insert(back, build_back(art))
+    town.sky = backdrop(mut engine, mut scene, art.sky, 434.0, 244.0, -20.0)
+    town.far = backdrop(mut engine, mut scene, art.far, 760.0, 244.0, -16.0)
+    town.near = backdrop(mut engine, mut scene, art.near, 1130.0, 244.0, -12.0)
+    town.mist = bitey.render.spawn_sprite(
+        mut engine,
+        mut scene,
+        bitey.render.Sprite { image: art.mist, size: bitey.Vec2 { x: 440.0, y: 48.0 }, order: 12.0 },
+        bitey.Transform {},
+    )
+    for at in town.lamps {
+        let _ = bitey.render.spawn_sprite(
+            mut engine,
+            mut scene,
+            bitey.render.Sprite { image: art.glow, size: bitey.Vec2.splat(96.0), order: 1.0 },
+            bitey.Transform.new(at.x, at.y + 12.0, 0.0),
+        )
+    }
+    for at in town.cups {
+        game.cups.insert(
+            actor(
+                mut engine,
+                mut scene,
+                art.cup,
+                bitey.content.Sheet.new(bitey.UVec2 { x: 32, y: 10 }, bitey.UVec2 { x: 16, y: 10 }),
+                at,
+                3.0,
+            ),
+            Cup {},
+        )
+    }
+    for at in town.leaves {
+        game.leaves.insert(
+            bitey.render.spawn_sprite(
+                mut engine,
+                mut scene,
+                bitey.render.Sprite { image: art.leaf, size: bitey.Vec2.splat(9.0), order: 4.0, crisp: true },
+                bitey.Transform.from_translation(at.extend(0.0)),
+            ),
+            Leaf { home: at },
+        )
+    }
+    for at in town.doves {
+        game.doves.insert(
+            actor(
+                mut engine,
+                mut scene,
+                art.dove,
+                bitey.content.Sheet.new(bitey.UVec2 { x: 64, y: 22 }, bitey.UVec2 { x: 16, y: 11 }),
+                at,
+                5.0,
+            ),
+            Dove { speed: -24.0 },
+        )
+    }
+    let row = actor(
+        mut engine,
+        mut scene,
+        art.kettle,
+        bitey.content.Sheet.new(bitey.UVec2 { x: CELL * POSES, y: TALL * 2 }, bitey.UVec2 { x: CELL, y: TALL }),
+        town.first,
+        6.0,
+    )
+    game.kettle = Kettle { row, at: town.first, safe: town.first }
+    game.tally = Tally {}
+    game.town = move town
+}
+
+pub fn sing(game: World, noises: Noises, mut s: show.Stage) {
+    for cue in game.cues.now {
+        match cue {
+            .Hop => s.play(noises.hop, 0.5, 1.0)
+            .Steam => s.play(noises.steam, 0.7, 1.0)
+            .Leaf => s.play(noises.leaf, 0.7, 1.0 + (game.tally.leaves % 5).to_f32() * 0.12)
+            .Pour => s.play(noises.pour, 0.8, 1.0)
+            .Coo => s.play(noises.coo, 0.6, 1.0)
+            .Ouch => s.play(noises.ouch, 0.8, 1.0)
+            .Drip => s.play(noises.drip, 0.4, 0.8 + game.kettle.water * 0.6)
+            .Done => s.play(noises.done, 0.9, 1.0)
+        }
+    }
+}
+
+fn nearest(all: [bitey.Vec2], at: bitey.Vec2) -> bitey.Vec2 {
+    let best = bitey.Vec2 { x: 100000.0 }
+    for p in all { if p.distance(at) < best.distance(at) { best = p } }
+    best
+}
+
+pub fn autopilot(game: World, engine: bitey.engine.World, scene: bitey.render.World) -> Vec<bitey.Event> {
+    let out: Vec<bitey.Event> = []
+    let .Some(map) = scene.tile_maps.get(game.town.map) else { return out }
+    let k = game.kettle
+    let goal = game.town.door
+    for i in game.cups.rows() {
+        let .Some(cup) = game.cups.get(i) else { continue }
+        let .Some(place) = engine.transforms.get(i) else { continue }
+        if !cup.full && place.translation.x < goal.x { goal = place.translation.xy() }
+    }
+    let barrel = nearest(game.town.barrels, k.at)
+    let thirsty = k.water < 0.9 && barrel.distance(k.at) < 20.0
+    if game.tally.cups < game.town.cups.len().to_u32() && (k.water < PRICE || thirsty) { goal = barrel }
+    let way: f32 = if goal.x > k.at.x { 1.0 } else { -1.0 }
+    let still = (goal.x - k.at.x).abs() < 5.0 || game.tally.done
+    let front = k.at.x + way * 10.0
+    let wall = map.solid_at(bitey.Vec2 { x: front, y: k.at.y + 6.0 })
+        || map.solid_at(bitey.Vec2 { x: k.at.x + way * 15.0, y: k.at.y + 20.0 })
+    let landing = false
+    for d in 0..4 {
+        if map.marked_at(
+            bitey.Vec2 { x: front, y: k.at.y - 3.0 - d.to_f32() * 15.0 },
+            bitey.content.TILE_SOLID | bitey.content.TILE_LEDGE,
+        ) {
+            landing = true
+        }
+    }
+    let dove = false
+    for i in game.doves.rows() {
+        let .Some(one) = game.doves.get(i) else { continue }
+        let .Some(place) = engine.transforms.get(i) else { continue }
+        let by = place.translation.xy().sub(k.at)
+        if one.away == 0.0 && by.x * way > 0.0 && by.x.abs() < 34.0 && by.y.abs() < 12.0 { dove = true }
+    }
+    let grounded = k.footing > 0.0
+    let hop = if grounded {
+        wall || !landing || dove
+    } else {
+        k.velocity.y > 20.0 || (k.velocity.y < -30.0 && (!landing || wall) && k.water > PUFF_PRICE && !engine.input.held(bitey.Key.SPACE))
+    }
+    for (key, wanted) in [
+        (bitey.Key.RIGHT, way > 0.0 && !still),
+        (bitey.Key.LEFT, way < 0.0 && !still),
+        (bitey.Key.SPACE, hop && !still),
+    ] {
+        if engine.input.held(key) != wanted { out.push(if wanted { bitey.Event.key_down(key) } else { bitey.Event.key_up(key) }) }
+    }
+    out
+}
+
+pub fn hud(mut u: bitey.ui.Ui, game: World) {
+    let plate = u.look(bitey.render.QuadLook { fill: bitey.ui.ink_alpha(0x1D1838, 225), radius: 10.0 })
+    let trough = u.look(bitey.render.QuadLook { fill: bitey.ui.ink(0x3A3160), radius: 7.0 })
+    let water = u.look(bitey.render.QuadLook { fill: bitey.ui.ink(0x6CC7EA), radius: 7.0 })
+    let full = u.look(bitey.render.QuadLook { fill: bitey.ui.ink(0xF2A03D), radius: 5.0 })
+    let empty = u.look(bitey.render.QuadLook { border: bitey.ui.ink(0x8A7FB5), width: 2.0, radius: 5.0 })
+    let label = bitey.text.Style { size: 17.0, color: bitey.ui.ink(0xD5CCF0) }
+    u.pin(
+        bitey.ui.key("tea"),
+        bitey.Vec2 {},
+        bitey.Vec2 { x: 16.0, y: 16.0 },
+        .Row,
+        bitey.ui.Box { look: plate, gap: 12.0, align: .Center }.pad(16.0, 10.0),
+    ) { u =>
+        u.text("Water", label)
+        u.stack(1, w: .Fixed(150.0), h: .Fixed(14.0)) { u =>
+            u.rect_at(bitey.Rect.sized(bitey.Vec2.new(0.0, 0.0), bitey.Vec2.new(150.0, 14.0)), trough)
+            if game.kettle.water > 0.05 {
+                u.rect_at(bitey.Rect.sized(bitey.Vec2.new(0.0, 0.0), bitey.Vec2.new(150.0 * game.kettle.water, 14.0)), water)
+            }
+        }
+        u.gap(8.0)
+        u.text("Cups", label)
+        for k in 0..game.town.cups.len() { u.rect(.Fixed(16.0), .Fixed(14.0), if k.to_u32() < game.tally.cups { full } else { empty }) }
+        u.gap(8.0)
+        u.text("Leaves", label)
+        u.text(
+            "${game.tally.leaves} of ${game.town.leaves.len()}",
+            bitey.text.Style { size: 17.0, color: bitey.ui.ink(0xB9E27A), font: .Bold },
+        )
+    }
+    let left = game.town.cups.len().to_u32() - game.tally.cups
+    let hint = if game.tally.waits {
+        "The guests wait: $left ${if left == 1 { "cup is" } else { "cups are" }} still empty"
+    } else if left == 0 && !game.tally.done {
+        "Every cup is full. Go home"
+    } else if game.kettle.water < PRICE && !game.tally.done {
+        "Too little water for a cup. Stand in a barrel to fill up"
+    } else {
+        ""
+    }
+    if hint.is_empty() { return }
+    u.pin(
+        bitey.ui.key("hint"),
+        bitey.Vec2 { x: 0.5, y: 0.0 },
+        bitey.Vec2 { x: 0.0, y: 76.0 },
+        .Row,
+        bitey.ui.Box { look: plate }.pad(16.0, 9.0),
+    ) { u =>
+        u.text(hint, bitey.text.Style { size: 17.0, color: bitey.ui.ink(0xFFE2B4) })
+    }
+}

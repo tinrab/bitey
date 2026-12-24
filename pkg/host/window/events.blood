@@ -1,0 +1,220 @@
+namespace bitey.host
+
+priv struct Folded {
+    event: Option<bitey.Event> = .None
+    geometry: bool = false
+    away: Option<bool> = .None
+    pad_in: Option<sdl.JoystickID> = .None
+    pad_out: Option<sdl.JoystickID> = .None
+    global: bool = false
+    stick_in: Option<sdl.JoystickID> = .None
+    stick_out: Option<sdl.JoystickID> = .None
+    hat: Option<(bitey.StickId, u8, u8)> = .None
+    time: u64 = 0
+    over: bool = false
+    asleep: Option<bool> = .None
+}
+@derive(Copy) priv struct Around { units: f32 = 1.0, locked: bool = false, size: bitey.UVec2 = bitey.UVec2 {}, since: i64 = 0 }
+
+priv fn told(move event: bitey.Event) -> Folded { Folded { event: .Some(move event) } }
+priv fn logical(x: f32, y: f32, units: f32) -> bitey.Vec2 { bitey.Vec2 { x: x / units, y: y / units } }
+priv fn axis_value(raw: i16) -> f32 { std.num.max(raw.to_f32() / 32767.0, -1.0) }
+priv fn small(code: u32) -> u8 { std.num.min(code, 255).to_u8() }
+
+priv fn everywhere(move event: bitey.Event) -> Folded { Folded { event: .Some(move event), global: true } }
+
+priv fn moment(since: i64, stamp: u64) -> u64 {
+    let at = since + std.num.min(stamp, 1u64 << 62).to_i64()
+    if at > 0 { at.to_u64() } else { 0 }
+}
+priv fn mouse_of(id: sdl.MouseID) -> u32 { if id.bits >= 0xFFFF_FFFE { 0 } else { id.bits } }
+
+priv fn touch_phase(kind: u32) -> Option<bitey.TouchPhase> {
+    if kind == sdl.EventType.EVENT_FINGER_DOWN.bits { return .Some(.Down) }
+    if kind == sdl.EventType.EVENT_FINGER_MOTION.bits { return .Some(.Moved) }
+    if kind == sdl.EventType.EVENT_FINGER_UP.bits { return .Some(.Up) }
+    if kind == sdl.EventType.EVENT_FINGER_CANCELED.bits { return .Some(.Cancelled) }
+    .None
+}
+
+priv fn fold_event(ev: sdl.Event, around: Around) -> Folded needs { sdl.Api, sdl.Memory, bitey.host.c.C } {
+    let units = around.units
+    let locked = around.locked
+    let kind = ev.type_()
+    let time = moment(around.since, ev.words[1])
+    if kind == sdl.EventType.EVENT_MOUSE_MOTION.bits {
+        let m = ev.motion()
+        let by = if locked { bitey.Vec2 { x: m.xrel, y: m.yrel } } else { logical(m.xrel, m.yrel, units) }
+        return told(.PointerMoved { at: logical(m.x, m.y, units), by, device: mouse_of(m.which), time })
+    }
+    if kind == sdl.EventType.EVENT_KEY_DOWN.bits || kind == sdl.EventType.EVENT_KEY_UP.bits {
+        let k = ev.key()
+        if k.scancode.bits == 0 || k.scancode.bits > 511 { return Folded {} }
+        let key = bitey.Key { code: k.scancode.bits.to_u16() }
+        return told(.Key { key, down: k.down, repeated: k.repeat, means: key_meaning(k.key.bits, key), device: k.which.bits, time })
+    }
+    if kind == sdl.EventType.EVENT_MOUSE_BUTTON_DOWN.bits || kind == sdl.EventType.EVENT_MOUSE_BUTTON_UP.bits {
+        let b = ev.button()
+        return told(
+            .PointerButton {
+                button: bitey.Button { code: b.button }
+                down: b.down
+                at: logical(b.x, b.y, units)
+                device: mouse_of(b.which)
+                time
+            },
+        )
+    }
+    if kind == sdl.EventType.EVENT_MOUSE_WHEEL.bits {
+        let w = ev.wheel()
+        return told(
+            .Wheel { by: bitey.Vec2 { x: w.x, y: w.y }, fine: w.x != w.x.round() || w.y != w.y.round(), device: mouse_of(w.which), time },
+        )
+    }
+    if kind == sdl.EventType.EVENT_TEXT_INPUT.bits { return told(.Text { text: bitey.host.c.c_text(ev.text().text) }) }
+    if kind == sdl.EventType.EVENT_TEXT_EDITING.bits {
+        let e = ev.edit()
+        return told(
+            .Composing {
+                text: bitey.host.c.c_text(e.text)
+                start: std.num.max(e.start, 0).to_u32()
+                length: std.num.max(e.length, 0).to_u32()
+            },
+        )
+    }
+    if kind == sdl.EventType.EVENT_GAMEPAD_AXIS_MOTION.bits {
+        let a = ev.gaxis()
+        return everywhere(.PadAxis { pad: pad_id(a.which), axis: bitey.PadAxis { code: a.axis }, value: axis_value(a.value), time })
+    }
+    if kind == sdl.EventType.EVENT_GAMEPAD_BUTTON_DOWN.bits || kind == sdl.EventType.EVENT_GAMEPAD_BUTTON_UP.bits {
+        let b = ev.gbutton()
+        if b.button > 21 { return Folded {} }
+        return everywhere(.PadButton { pad: pad_id(b.which), button: bitey.PadButton { code: b.button }, down: b.down, time })
+    }
+    if kind == sdl.EventType.EVENT_GAMEPAD_ADDED.bits { return Folded { pad_in: .Some(ev.gdevice().which), time } }
+    if kind == sdl.EventType.EVENT_GAMEPAD_REMOVED.bits { return Folded { pad_out: .Some(ev.gdevice().which), time } }
+    if kind >= sdl.EventType.EVENT_JOYSTICK_AXIS_MOTION.bits && kind <= sdl.EventType.EVENT_GAMEPAD_STEAM_HANDLE_UPDATED.bits {
+        return fold_device(ev, kind, time)
+    }
+    if kind == sdl.EventType.EVENT_KEYMAP_CHANGED.bits { return everywhere(.LayoutChanged) }
+    if kind == sdl.EventType.EVENT_KEYBOARD_ADDED.bits {
+        let id = ev.kdevice().which.bits
+        return everywhere(
+            .DeviceAdded { device: id, kind: .Keyboard, name: text_of(sdl.Api.get_keyboard_name_for_id(sdl.KeyboardID { bits: id })) },
+        )
+    }
+    if kind == sdl.EventType.EVENT_KEYBOARD_REMOVED.bits {
+        return everywhere(.DeviceRemoved { device: ev.kdevice().which.bits, kind: .Keyboard })
+    }
+    if kind == sdl.EventType.EVENT_MOUSE_ADDED.bits {
+        let id = ev.mdevice().which.bits
+        return everywhere(.DeviceAdded { device: id, kind: .Mouse, name: text_of(sdl.Api.get_mouse_name_for_id(sdl.MouseID { bits: id })) })
+    }
+    if kind == sdl.EventType.EVENT_MOUSE_REMOVED.bits {
+        return everywhere(.DeviceRemoved { device: ev.mdevice().which.bits, kind: .Mouse })
+    }
+    if kind == sdl.EventType.EVENT_PINCH_UPDATE.bits { return told(.Pinched { by: ev.pinch().scale, time }) }
+    if kind == sdl.EventType.EVENT_WINDOW_FOCUS_GAINED.bits { return Folded { event: .Some(.Focused { gained: true }), over: true } }
+    if kind == sdl.EventType.EVENT_WINDOW_FOCUS_LOST.bits { return told(.Focused { gained: false }) }
+    if kind == sdl.EventType.EVENT_QUIT.bits || kind == sdl.EventType.EVENT_TERMINATING.bits { return everywhere(.Quit) }
+    if kind == sdl.EventType.EVENT_LOW_MEMORY.bits { return everywhere(.LowMemory) }
+    if kind == sdl.EventType.EVENT_WILL_ENTER_BACKGROUND.bits { return Folded { event: .Some(.Asleep), global: true, asleep: .Some(true) } }
+    if kind == sdl.EventType.EVENT_DID_ENTER_FOREGROUND.bits { return Folded { event: .Some(.Awake), global: true, asleep: .Some(false) } }
+    if kind == sdl.EventType.EVENT_SCREEN_KEYBOARD_SHOWN.bits { return everywhere(.ScreenKeyboard { shown: true }) }
+    if kind == sdl.EventType.EVENT_SCREEN_KEYBOARD_HIDDEN.bits { return everywhere(.ScreenKeyboard { shown: false }) }
+    if kind == sdl.EventType.EVENT_WINDOW_SAFE_AREA_CHANGED.bits { return Folded { geometry: true } }
+    if kind == sdl.EventType.EVENT_WINDOW_CLOSE_REQUESTED.bits { return told(.Quit) }
+    if kind == sdl.EventType.EVENT_WINDOW_MOVED.bits {
+        let w = ev.window()
+        return told(.Moved { at: bitey.IVec2 { x: w.data1, y: w.data2 } })
+    }
+    if touch_phase(kind) is .Some(phase) {
+        let t = ev.tfinger()
+        let size = bitey.Vec2 { x: around.size.x.to_f32(), y: around.size.y.to_f32() }
+        return told(
+            .Touch {
+                id: t.finger_id.bits
+                phase
+                at: bitey.Vec2 { x: t.x * size.x, y: t.y * size.y }
+                by: bitey.Vec2 { x: t.dx * size.x, y: t.dy * size.y }
+                force: t.pressure
+                time
+            },
+        )
+    }
+    if kind >= sdl.EventType.EVENT_DISPLAY_FIRST.bits && kind <= sdl.EventType.EVENT_DISPLAY_LAST.bits {
+        return everywhere(.MonitorsChanged)
+    }
+    if kind == sdl.EventType.EVENT_WINDOW_OCCLUDED.bits { return Folded { away: .Some(true) } }
+    if kind == sdl.EventType.EVENT_WINDOW_EXPOSED.bits { return Folded { geometry: true, away: .Some(false) } }
+    if kind == sdl.EventType.EVENT_WINDOW_MINIMIZED.bits { return Folded { event: .Some(.State { state: .Minimized }), away: .Some(true) } }
+    if kind == sdl.EventType.EVENT_WINDOW_RESTORED.bits {
+        return Folded { event: .Some(.State { state: .Normal }), geometry: true, away: .Some(false) }
+    }
+    if kind == sdl.EventType.EVENT_WINDOW_MAXIMIZED.bits {
+        return Folded { event: .Some(.State { state: .Maximized }), geometry: true, away: .Some(false) }
+    }
+    if kind == sdl.EventType.EVENT_WINDOW_RESIZED.bits
+        || kind == sdl.EventType.EVENT_WINDOW_PIXEL_SIZE_CHANGED.bits
+        || kind == sdl.EventType.EVENT_WINDOW_DISPLAY_SCALE_CHANGED.bits
+        || kind == sdl.EventType.EVENT_WINDOW_DISPLAY_CHANGED.bits {
+        return Folded { geometry: true }
+    }
+    fold_place(ev, around)
+}
+
+priv fn fold_device(ev: sdl.Event, kind: u32, time: u64) -> Folded needs { sdl.Memory } {
+    if kind == sdl.EventType.EVENT_JOYSTICK_ADDED.bits { return Folded { stick_in: .Some(ev.jdevice().which), time } }
+    if kind == sdl.EventType.EVENT_JOYSTICK_REMOVED.bits { return Folded { stick_out: .Some(ev.jdevice().which), time } }
+    if kind == sdl.EventType.EVENT_JOYSTICK_AXIS_MOTION.bits {
+        let a = ev.jaxis()
+        return everywhere(
+            .StickAxis { stick: stick_id(a.which), axis: bitey.StickAxis { code: a.axis }, value: axis_value(a.value), time },
+        )
+    }
+    if kind == sdl.EventType.EVENT_JOYSTICK_BUTTON_DOWN.bits || kind == sdl.EventType.EVENT_JOYSTICK_BUTTON_UP.bits {
+        let b = ev.jbutton()
+        if b.button >= 128 { return Folded {} }
+        return everywhere(.StickButton { stick: stick_id(b.which), button: bitey.StickButton { code: b.button }, down: b.down, time })
+    }
+    if kind == sdl.EventType.EVENT_JOYSTICK_HAT_MOTION.bits {
+        let h = ev.jhat()
+        return Folded { hat: .Some((stick_id(h.which), h.hat, h.value)), time }
+    }
+    if kind == sdl.EventType.EVENT_JOYSTICK_BALL_MOTION.bits {
+        let b = ev.jball()
+        return everywhere(
+            .StickBall { stick: stick_id(b.which), ball: b.ball, by: bitey.Vec2 { x: b.xrel.to_f32(), y: b.yrel.to_f32() }, time },
+        )
+    }
+    if kind == sdl.EventType.EVENT_JOYSTICK_BATTERY_UPDATED.bits {
+        let b = ev.jbattery()
+        return everywhere(battery_event(pad_id(b.which), b.state, b.percent))
+    }
+    if kind == sdl.EventType.EVENT_GAMEPAD_TOUCHPAD_DOWN.bits
+        || kind == sdl.EventType.EVENT_GAMEPAD_TOUCHPAD_MOTION.bits
+        || kind == sdl.EventType.EVENT_GAMEPAD_TOUCHPAD_UP.bits {
+        let t = ev.gtouchpad()
+        if t.finger < 0 || t.finger > 3 || t.touchpad < 0 || t.touchpad > 1 { return Folded {} }
+        let finger = if t.touchpad == 1 { 1 } else { t.finger }
+        return everywhere(
+            .PadTouched {
+                pad: pad_id(t.which)
+                finger: finger.to_u8()
+                down: kind != sdl.EventType.EVENT_GAMEPAD_TOUCHPAD_UP.bits
+                at: bitey.Vec2 { x: t.x, y: t.y }
+                force: t.pressure
+                time
+            },
+        )
+    }
+    if kind == sdl.EventType.EVENT_GAMEPAD_SENSOR_UPDATE.bits {
+        let g = ev.gsensor()
+        if sensor_of(sdl.SensorType { bits: g.sensor }) is .Some(sensor) {
+            return everywhere(
+                .PadSensed { pad: pad_id(g.which), sensor, value: bitey.Vec3 { x: g.data[0], y: g.data[1], z: g.data[2] }, time },
+            )
+        }
+    }
+    Folded {}
+}

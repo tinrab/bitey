@@ -1,0 +1,159 @@
+namespace bitey.audio
+
+priv const LINES: u64 = 8
+priv const LENGTHS: [f32; 8] = [1433.0, 1601.0, 1867.0, 2053.0, 2251.0, 2399.0, 2617.0, 2797.0]
+priv const SMEARS: [u64; 4] = [113, 337, 149, 283]
+priv const LONGEST_WAIT: u64 = RATE.to_u64()
+
+priv struct Ring { line: Vec<f32> = [], at: u64 = 0 }
+
+priv fn ring_new(length: u64) -> Ring { Ring { line: Vec.filled(std.num.max(length, 1), 0.0) } }
+
+@inline priv fn ring_read(r: Ring) -> f32 { r.line[r.at] }
+
+@inline priv fn ring_write(mut r: Ring, x: f32) {
+    r.line[r.at] = filter_settle(x)
+    r.at += 1
+    if r.at >= r.line.len() { r.at = 0 }
+}
+
+priv struct Room {
+    set: Reverb
+    before: Vec<Ring>
+    smears: Vec<Ring>
+    lines: Vec<Ring>
+    gains: [f32; 8]
+    soft: [f32; 8] = [0.0; 8]
+    wet: Glide
+    dry: Glide
+    leaves: bool = false
+}
+
+priv fn room_size(r: Reverb) -> f32 { sane(r.size, 0.1, 4.0, 1.0) }
+
+priv fn room_gains(r: Reverb) -> [f32; 8] {
+    let gains: [f32; 8] = [0.0; 8]
+    let seconds = sane(r.seconds, 0.05, 60.0, 1.6)
+    for i in 0..LINES { gains[i] = (-9.96578428 * LENGTHS[i] * room_size(r) / (seconds * RATE.to_f32())).exp2() }
+    gains
+}
+
+priv fn room_new(r: Reverb) -> Room {
+    let wait = std.num.min(frames_of(r.delay), LONGEST_WAIT)
+    Room {
+        set: r
+        before: [ring_new(wait), ring_new(wait)]
+        smears: [ring_new(SMEARS[k]) for k in 0..4]
+        lines: [ring_new((LENGTHS[k] * room_size(r)).to_u64()) for k in 0..LINES]
+        gains: room_gains(r)
+        wet: glide_toward(glide_at(0.0), sane_volume(r.wet), 480)
+        dry: glide_toward(glide_at(1.0), sane_volume(r.dry), 480)
+    }
+}
+
+priv fn room_change(mut room: Room, r: Reverb) -> bool {
+    if room_size(r) != room_size(room.set) || r.delay != room.set.delay { return false }
+    room.set = r
+    room.gains = room_gains(r)
+    room.wet = glide_toward(room.wet, sane_volume(r.wet), 960)
+    room.dry = glide_toward(room.dry, sane_volume(r.dry), 960)
+    true
+}
+
+priv const LEAVING: u64 = 2400
+
+priv fn room_leave(mut room: Room) {
+    if room.leaves { return }
+    room.leaves = true
+    room.wet = glide_toward(room.wet, 0.0, LEAVING)
+    room.dry = glide_toward(room.dry, 1.0, LEAVING)
+}
+
+priv fn repeat_leave(mut r: Repeat) {
+    if r.leaves { return }
+    r.leaves = true
+    r.wet = glide_toward(r.wet, 0.0, LEAVING)
+}
+
+priv fn smear(mut r: Ring, x: f32) -> f32 {
+    let held = ring_read(r)
+    let y = held - 0.6 * x
+    ring_write(mut r, x + 0.6 * y)
+    y
+}
+
+priv fn room_run(mut r: Room, mut samples: [f32]) {
+    let damp = sane(r.set.damp, 0.0, 0.99, 0.4)
+    for i in 0..samples.len() / 2 {
+        r.wet = glide_later(r.wet, 1)
+        r.dry = glide_later(r.dry, 1)
+        let left = ring_read(r.before[0])
+        let right = ring_read(r.before[1])
+        ring_write(mut r.before[0], samples[i * 2])
+        ring_write(mut r.before[1], samples[i * 2 + 1])
+        left = smear(mut r.smears[0], left)
+        left = smear(mut r.smears[1], left)
+        right = smear(mut r.smears[2], right)
+        right = smear(mut r.smears[3], right)
+        let out: [f32; 8] = [0.0; 8]
+        let sum: f32 = 0.0
+        for k in 0..LINES {
+            r.soft[k] = ring_read(r.lines[k]) * (1.0 - damp) + r.soft[k] * damp
+            out[k] = r.soft[k] * r.gains[k]
+            sum += out[k]
+        }
+        sum *= 0.25
+        for k in 0..LINES { ring_write(mut r.lines[k], out[k] - sum + (if k % 2 == 0 { left } else { right })) }
+        let wet = glide_value(r.wet) * 0.5
+        let dry = glide_value(r.dry)
+        samples[i * 2] = samples[i * 2] * dry + (out[0] - out[2] + out[4] - out[6]) * wet
+        samples[i * 2 + 1] = samples[i * 2 + 1] * dry + (out[1] - out[3] + out[5] - out[7]) * wet
+    }
+}
+
+priv struct Repeat { set: Echo, left: Ring, right: Ring, soft: [f32; 2] = [0.0; 2], wet: Glide, leaves: bool = false }
+
+priv fn repeat_frames(e: Echo) -> u64 { std.num.clamp(frames_of(e.seconds), 48, 480000) }
+
+priv fn repeat_new(e: Echo) -> Repeat {
+    let frames = repeat_frames(e)
+    Repeat { set: e, left: ring_new(frames), right: ring_new(frames), wet: glide_toward(glide_at(0.0), sane_volume(e.wet), 480) }
+}
+
+priv fn repeat_change(mut r: Repeat, e: Echo) -> bool {
+    if repeat_frames(e) != repeat_frames(r.set) { return false }
+    r.set = e
+    r.wet = glide_toward(r.wet, sane_volume(e.wet), 960)
+    true
+}
+
+priv fn repeat_run(mut r: Repeat, mut samples: [f32]) {
+    let again = sane(r.set.again, 0.0, 0.98, 0.4)
+    let keep = 1.0 - (-std.f32.TAU * filter_hertz(r.set.lowpass, OPEN) / RATE.to_f32()).exp()
+    for i in 0..samples.len() / 2 {
+        r.wet = glide_later(r.wet, 1)
+        r.soft[0] += (ring_read(r.left) - r.soft[0]) * keep
+        r.soft[1] += (ring_read(r.right) - r.soft[1]) * keep
+        let left = samples[i * 2]
+        let right = samples[i * 2 + 1]
+        if r.set.across {
+            ring_write(mut r.left, (left + right) * 0.5 + r.soft[1] * again)
+            ring_write(mut r.right, r.soft[0])
+        } else {
+            ring_write(mut r.left, left + r.soft[0] * again)
+            ring_write(mut r.right, right + r.soft[1] * again)
+        }
+        let wet = glide_value(r.wet)
+        samples[i * 2] = left + r.soft[0] * wet
+        samples[i * 2 + 1] = right + r.soft[1] * wet
+    }
+}
+
+@derive(Copy) priv struct Ducking { set: Duck, gain: f32 = 1.0, leaves: bool = false }
+
+priv fn ducking_turn(mut d: Ducking, level: f32) {
+    let target = if level > d.set.above { sane(d.set.to, 0.0, 1.0, 1.0) } else { 1.0 }
+    let seconds = if target < d.gain { d.set.attack } else { d.set.release }
+    let blocks = std.num.max(sane(seconds, 0.0, 60.0, 0.1) * RATE.to_f32() / BLOCK.to_f32(), 0.01)
+    d.gain += (target - d.gain) * (1.0 - (-3.0 / blocks).exp())
+}

@@ -1,0 +1,142 @@
+namespace bitey.render
+
+pub fn Core.source(mut c: Core, shader: str, flags: [str], ready: bool) -> Option<bitey.shader.Built> {
+    if ready { return .Some(bitey.shader.Built {}) }
+    let set: Set<str> = Set.new()
+    for f in flags { let _ = set.insert(f.clone()) }
+    if c.binds_pictures { let _ = set.insert("BOUND") }
+    if !c.has_wide_groups { let _ = set.insert("NARROW") }
+    let built: Result<bitey.shader.Built, bitey.shader.Error> = try bitey.shader.build_mapped(shader, c.modules, set)
+    match built {
+        .Ok(b) => .Some(b.clone())
+        .Err(e) => {
+            c.problem("shader $shader: ${e.message()}")
+            .None
+        }
+    }
+}
+
+priv fn joined_flags(flags: [str]) -> str { std.text.join(flags.to_vec(), " ") }
+
+priv fn Core.text_for(
+    mut c: Core,
+    label: str,
+    shader: str,
+    flags: [str],
+    groups: [Vec<bitey.gpu.Slot>],
+    ready: bool,
+) -> Option<bitey.shader.Built> {
+    if !c.fits(label, shader, groups) { return .None }
+    c.source(shader, flags, ready)
+}
+
+pub fn Core.made_pipeline(
+    mut c: Core,
+    what: str,
+    shader: str,
+    built: bitey.shader.Built,
+    result: Result<bitey.gpu.PipelineId, bitey.gpu.Error>,
+) -> bitey.gpu.PipelineId {
+    match result {
+        .Ok(id) => id
+        .Err(e) => {
+            c.problem("$what $shader: ${built.explain(gpu_error_text(e))}")
+            bitey.gpu.PipelineId {}
+        }
+    }
+}
+
+pub fn Core.pipeline(
+    mut c: Core,
+    shader: str,
+    flags: [str],
+    move desc: bitey.gpu.RenderDesc,
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let key = PipelineKey {
+        label: desc.label.clone()
+        shader: shader.clone()
+        flags: joined_flags(flags)
+        colors: desc.colors.clone()
+        depth: desc.depth
+        cull: desc.cull
+        topology: desc.topology
+    }
+    if c.pipelines.made.lookup(key) is .Some(id) { return id }
+    let made = bitey.gpu.PipelineId {}
+    if c.text_for(desc.label, shader, flags, desc.groups, desc.binary.len() > 0) is .Some(built) {
+        desc.source = built.text.clone()
+        desc.build = if c.pipelines.sampled && desc.depth.is_some() && desc.colors.len() > 0 && desc.samples == 1 {
+            .Later
+        } else {
+            c.build_kind()
+        }
+        made = c.made_pipeline("pipeline", shader, built, bitey.gpu.Gpu.create_render(desc))
+        if made.is_some() { c.begun(made) }
+        c.keep_recipe(made, shader, flags, desc, built.text)
+    }
+    c.pipelines.made.insert(move key, made)
+    made
+}
+
+pub fn Core.mesh_pipeline(
+    mut c: Core,
+    shader: str,
+    flags: [str],
+    move desc: bitey.gpu.MeshDesc,
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let key = PipelineKey {
+        label: "${desc.label} mesh"
+        shader: shader.clone()
+        flags: joined_flags(flags)
+        colors: desc.colors.clone()
+        depth: desc.depth
+        cull: desc.cull
+    }
+    if c.pipelines.made.lookup(key) is .Some(id) { return id }
+    let made = bitey.gpu.PipelineId {}
+    if c.text_for(desc.label, shader, flags, desc.groups, false) is .Some(built) {
+        desc.source = built.text.clone()
+        made = c.made_pipeline("mesh pipeline", shader, built, bitey.gpu.Gpu.create_mesh(desc))
+    }
+    c.pipelines.made.insert(move key, made)
+    made
+}
+
+pub fn Core.compute(
+    mut c: Core,
+    shader: str,
+    flags: [str],
+    move desc: bitey.gpu.ComputeDesc,
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let key = PipelineKey { label: "${desc.label} ${desc.entry}", shader: shader.clone(), flags: joined_flags(flags) }
+    if c.pipelines.made.lookup(key) is .Some(id) { return id }
+    let made = bitey.gpu.PipelineId {}
+    if c.text_for(key.label, shader, flags, desc.groups, desc.binary.len() > 0) is .Some(built) {
+        desc.source = built.text.clone()
+        desc.build = c.build_kind()
+        made = c.made_pipeline("compute", shader, built, bitey.gpu.Gpu.create_compute(desc))
+        if made.is_some() { c.begun(made) }
+    }
+    c.pipelines.made.insert(move key, made)
+    made
+}
+
+fn gpu_error_text(e: bitey.gpu.Error) -> str {
+    match e { .Refused { text } => text.clone(), .Lost => "the device was lost", .Stale => "a stale id was used" }
+}
+
+pub fn Core.forget_shader(mut c: Core, shader: str) needs { bitey.gpu.Gpu } {
+    c.forget_variants()
+    let kept: Map<PipelineKey, bitey.gpu.PipelineId> = Map.new()
+    for key in c.pipelines.made.keys_view() {
+        let .Some(id) = c.pipelines.made.lookup(key) else { continue }
+        if key.shader != shader {
+            kept.insert(key.clone(), id)
+        } else if id.is_some() {
+            let _ = c.pipelines.recipes.remove(id)
+            id.release()
+        }
+    }
+    c.pipelines.made = move kept
+    c.pipelines.epoch += 1
+}

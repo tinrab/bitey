@@ -1,0 +1,156 @@
+namespace shaders.mesh_shader_intro
+
+const GRASS: str = """
+enable wgpu_mesh_shader;
+#import bitey::core
+
+const ACROSS: u32 = 48u;
+const BLADES: u32 = 12u;
+
+struct Row {
+    time: f32,
+}
+
+@group(1) @binding(0) var<uniform> row: Row;
+
+struct Tufts {
+    tuft: array<u32, 16>,
+}
+
+struct Tip {
+    @builtin(position) position: vec4f,
+    @location(0) color: vec3f,
+}
+
+struct Side {
+    @builtin(triangle_indices) corners: vec3u,
+}
+
+struct Tuft {
+    @builtin(vertices) points: array<Tip, 60>,
+    @builtin(primitives) sides: array<Side, 36>,
+    @builtin(vertex_count) point_count: u32,
+    @builtin(primitive_count) side_count: u32,
+}
+
+var<task_payload> kept: Tufts;
+var<workgroup> count: atomic<u32>;
+var<workgroup> made: Tuft;
+
+fn chance(seed: u32) -> f32 {
+    var x = seed * 0x9e3779b1u;
+    x = (x ^ (x >> 15u)) * 0x85ebca77u;
+    x = (x ^ (x >> 13u)) * 0xc2b2ae3du;
+    return f32((x ^ (x >> 16u)) & 0xffffffu) / 16777216.0;
+}
+
+fn tuft_place(tuft: u32) -> vec3f {
+    let cell = vec2f(vec2u(tuft % ACROSS, tuft / ACROSS)) + vec2f(chance(tuft * 2u + 1u), chance(tuft * 2u + 2u));
+    let at = (cell / f32(ACROSS) - 0.5) * 12.0;
+    return vec3f(at.x, 0.0, at.y);
+}
+
+@task @payload(kept) @workgroup_size(16)
+fn choose(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) -> @builtin(mesh_task_size) vec3u {
+    if local == 0u {
+        atomicStore(&count, 0u);
+    }
+    workgroupBarrier();
+    let tuft = group.x * 16u + local;
+    let clip = view.world_to_clip * vec4f(tuft_place(tuft) + vec3f(0.0, 0.3, 0.0), 1.0);
+    if tuft < ACROSS * ACROSS && all(abs(clip.xy) < vec2f(clip.w + 0.6)) {
+        kept.tuft[atomicAdd(&count, 1u)] = tuft;
+    }
+    workgroupBarrier();
+    return vec3u(atomicLoad(&count), 1u, 1u);
+}
+
+@mesh(made) @payload(kept) @workgroup_size(12)
+fn grow(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) blade: u32) {
+    made.point_count = BLADES * 5u;
+    made.side_count = BLADES * 3u;
+    let tuft = kept.tuft[group.x];
+    let seed = tuft * 97u + blade * 13u + 5u;
+    let turn = chance(seed) * 6.2832;
+    let out = vec2f(cos(turn), sin(turn));
+    let root = tuft_place(tuft) + vec3f(out.x, 0.0, out.y) * 0.1 * chance(seed + 1u);
+    let tall = 0.35 + 0.45 * chance(seed + 2u);
+    let wind = sin(row.time * 1.8 + root.x * 0.9 + root.z * 0.6) * 0.12;
+    let across = vec3f(-out.y, 0.0, out.x) * 0.018;
+    let green = mix(vec3f(0.1, 0.32, 0.05), vec3f(0.35, 0.5, 0.1), chance(seed + 3u));
+    for (var k = 0u; k < 5u; k += 1u) {
+        let up = f32(k / 2u) * 0.5;
+        let lean = up * up * vec3f(out.x * 0.16 + wind, 0.0, out.y * 0.16 + wind * 0.4);
+        let side = select(select(-1.0, 1.0, (k & 1u) == 1u), 0.0, k == 4u);
+        let point = root + vec3f(0.0, tall * up, 0.0) + lean + across * side * (1.0 - up * 0.5);
+        made.points[blade * 5u + k].position = view.world_to_clip * vec4f(point, 1.0);
+        made.points[blade * 5u + k].color = green * (0.35 + 1.1 * up);
+    }
+    let first = blade * 5u;
+    made.sides[blade * 3u].corners = vec3u(first, first + 1u, first + 2u);
+    made.sides[blade * 3u + 1u].corners = vec3u(first + 1u, first + 3u, first + 2u);
+    made.sides[blade * 3u + 2u].corners = vec3u(first + 2u, first + 3u, first + 4u);
+}
+
+@fragment
+fn fs(in: Tip) -> @location(0) vec4f {
+    return vec4f(in.color, 1.0);
+}
+"""
+
+@derive(bitey.gpu.Row) pub struct Row { pub time: f32 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub grass_pass: bitey.render.PassOf<Row>
+    pub grows: bool = false
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(12.6, 1))
+        let stone = s.assets.meshes.add(bitey.content.Mesh.ico_sphere(0.7, 3))
+        let (soil, gray) = (
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x3B3222), roughness: 0.6 }),
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x8B9099), roughness: 0.6 }),
+        )
+        let _ = w.spawn_mesh(ground, soil, bitey.Transform {})
+        for k in 0..3 { let _ = w.spawn_mesh(stone, gray, bitey.Transform.new(k.to_f32() * 3.0 - 3.0, 0.2, k.to_f32() * -1.4 + 1.0)) }
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        w.grows = r.core.limits.mesh_shaders
+        w.grass_pass = r.add_pass_of<Row>(bitey.render.GamePass {
+            shader: GRASS
+            scene: true
+            task: "choose"
+            entry: "grow"
+            binds: [.Row]
+            row: bitey.gpu.words_of(Row { time: 0.0 })
+            depth: .Some(bitey.gpu.DepthDesc {})
+            cull: .None
+            ..bitey.render.GamePass.new("grass", .Opaque, .Mesh { x: 144, y: 1, z: 1 })
+        })
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        r.set_pass_row(w.grass_pass, Row { time: w.engine.time.elapsed.to_f32() })
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note(
+            if w.grows {
+                "The GPU chooses the tufts in view and makes every blade; no mesh is stored"
+            } else {
+                "This GPU has no mesh shaders, so no grass grows here"
+            },
+        )
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 2.0, z: 6.5 }, target: bitey.Vec3 { y: 0.2 } }
+            ..show.solid("Grass from a mesh shader")
+        },
+    )
+}

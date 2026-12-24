@@ -1,0 +1,76 @@
+namespace ecs.generic_system
+
+pub trait Fades { fn fade(mut x: Self) -> bool }
+
+@derive(Copy, Default) pub struct Poison { pub turns: u32 = 3 }
+@derive(Copy, Default) pub struct Glow { pub light: f32 = 1.0 }
+@derive(Copy, Default) pub struct Fear { pub steps: u32 = 2, pub brave: bool = false }
+
+impl Fades for Poison {
+    fn fade(mut x: Self) -> bool {
+        x.turns -= 1
+        x.turns == 0
+    }
+}
+impl Fades for Glow {
+    fn fade(mut x: Self) -> bool {
+        x.light *= 0.5
+        x.light < 0.1
+    }
+}
+impl Fades for Fear {
+    fn fade(mut x: Self) -> bool {
+        x.steps -= if x.brave { std.num.min(x.steps, 2) } else { 1 }
+        x.steps == 0
+    }
+}
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub poison: bitey.Column<Poison>
+    pub glow: bitey.Column<Glow>
+    pub fear: bitey.Column<Fear>
+}
+
+pub fn fade_all<T: Fades + Default + std.Storable>(mut column: bitey.Column<T>) {
+    for i in column.rows() {
+        let over = false
+        column.edit(i) { mut x => over = Fades.fade(mut x) }
+        if over { column.remove(i) }
+    }
+}
+
+@derive(bitey.Each)
+pub fn shiver(mut fear: Fear, @bitey.Each(any: "harm") _poison: bitey.With<Poison>, @bitey.Each(any: "harm") _glow: bitey.With<Glow>) {
+    fear.steps += 1
+}
+
+@derive(bitey.System) pub fn fade_poison(mut poison: bitey.Column<Poison>) { fade_all(mut poison) }
+@derive(bitey.System) pub fn fade_glow(mut glow: bitey.Column<Glow>) { fade_all(mut glow) }
+@derive(bitey.System) pub fn fade_fear(mut fear: bitey.Column<Fear>) { fade_all(mut fear) }
+
+@derive(bitey.Systems)
+pub service Turn {
+    fn world(mut w: World)
+    @bitey.add(call: fade_poison) fn poison(p: fade_poison.Inputs)
+    @bitey.add(call: fade_glow) fn glow(p: fade_glow.Inputs)
+    @bitey.add(call: fade_fear) fn fear(p: fade_fear.Inputs)
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    for k in 0..6 {
+        let i = w.entities.spawn()
+        if k % 2 == 0 { w.poison.insert(i, Poison {}) }
+        if k % 3 == 0 { w.glow.insert(i, Glow {}) }
+        w.fear.insert(i, Fear { brave: k > 2 })
+    }
+    shiver.each(mut w.fear, w.poison, w.glow)
+    show.print(
+        "steps of fear, one more for the poisoned or glowing: ${std.text.join(["${f.steps}" for f in [w.fear.owned(i) ?? Fear {} for i in 0..6]], " ")}",
+    )
+    for turn in 0..5 {
+        show.print("turn $turn: ${w.poison.count()} poisoned, ${w.glow.count()} glowing, ${w.fear.count()} afraid")
+        Turn.step(mut w)
+    }
+}

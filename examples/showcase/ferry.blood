@@ -1,0 +1,310 @@
+namespace showcase.ferry
+
+@derive(Copy, Default, std.Eq) pub enum Page { @std.Default(default) Splash, Main, Settings, Sailing }
+@derive(Copy) pub struct Choices {
+    pub sounds: f32 = 0.8
+    pub music: f32 = 0.5
+    pub sea: u32 = 1
+    pub look: u32 = 0
+    pub large: bool = false
+    pub gulls: bool = true
+    pub horn: bitey.Chord = bitey.Chord.key(bitey.Key.H)
+}
+impl std.Default for Choices { fn default() -> Choices { Choices {} } }
+@derive(Default) pub struct Sounds {
+    pub tick: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub horn: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+    pub music: bitey.Handle<bitey.audio.Sound> = bitey.Handle {}
+}
+
+@derive(Default, bitey.World, bitey.render.Staged) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub page: bitey.State<Page> = bitey.State.new<Page>(.Splash)
+    pub choices: Choices
+    pub sounds: Sounds
+    pub since: f32 = 0.0
+    pub boat: u64 = 0
+    pub moon: u64 = 0
+    pub waves: Vec<u64> = []
+    pub gulls: Vec<u64> = []
+    pub skies: Vec<u64> = []
+    pub boat_x: f32 = 170.0
+    pub swell: f32 = 0.0
+}
+
+fn wave_height(sea: u32) -> f32 { match sea { 0 => 5.0, 1 => 14.0, _ => 30.0 } }
+
+fn draw_scene(mut w: World, mut s: show.Stage) {
+    for (top, low) in [(0x0A1430u32, 0x3B4A78u32), (0x5AA9D6, 0xF6E3BE)] {
+        let image = s.assets.images.add(
+            show.drawing(32, 180) { _, y => bitey.Color.hex(low).lerp(bitey.Color.hex(top), bitey.saturate(y * 0.7 + 0.45)) },
+        )
+        w.skies.push(
+            w.spawn_sprite(bitey.render.Sprite { image, size: bitey.Vec2 { x: 1300.0, y: 760.0 }, order: -20.0 }, bitey.Transform {}),
+        )
+    }
+    let disc = s.assets.images.add(show.drawing(256, 256) { x, y =>
+        let d = std.f32.sqrt(x * x + y * y)
+        bitey.Color { a: std.num.max(show.cover(d - 0.42, 0.015), 0.35 * bitey.saturate(1.0 - d) * bitey.saturate(1.0 - d)) }
+    })
+    w.moon = w.spawn_sprite(
+        bitey.render.Sprite { image: disc, size: bitey.Vec2.splat(330.0), order: -18.0 },
+        bitey.Transform.new(330.0, 180.0, 0.0),
+    )
+    let crest = s.assets.images.add(show.drawing(1600, 200) { x, y =>
+        let top = 0.62 + 0.22 * (x * std.f32.PI).sin()
+        let foam = show.cover((y - top + 0.05).abs() - 0.025, 0.02)
+        let v = 0.72 + 0.28 * bitey.saturate(0.6 + y * 0.6)
+        bitey.Color {
+            r: bitey.lerp(v, 1.5, foam)
+            g: bitey.lerp(v, 1.4, foam)
+            b: bitey.lerp(v, 1.2, foam)
+            a: show.cover(y - top, 0.015)
+        }
+    })
+    for k in 0..5 {
+        w.waves.push(
+            w.spawn_sprite(
+                bitey.render.Sprite { image: crest, size: bitey.Vec2 { x: 1600.0, y: 200.0 }, order: k.to_f32() * 2.0 },
+                bitey.Transform.new(0.0, -140.0 - k.to_f32() * 52.0, 0.0),
+            ),
+        )
+    }
+    let hull = s.assets.images.add(show.drawing(640, 360) { x, y => paint_boat(x, y) })
+    w.boat = w.spawn_sprite(
+        bitey.render.Sprite { image: hull, size: bitey.Vec2 { x: 420.0, y: 236.0 }, order: 3.0 },
+        bitey.Transform.new(170.0, -40.0, 0.0),
+    )
+    let bird = s.assets.images.add(
+        show.drawing(96, 48) { x, y =>
+            bitey.Color {
+                a: show.cover(
+                    (y - 0.55 * std.f32.sqrt(std.num.max(1.0 - (x.abs() - 0.8) * (x.abs() - 0.8), 0.0)) + 0.2).abs() - 0.09,
+                    0.05,
+                ) * show.cover(x.abs() - 1.6, 0.05)
+            }
+        },
+    )
+    for k in 0..4 {
+        w.gulls.push(
+            w.spawn_sprite(bitey.render.Sprite { image: bird, size: bitey.Vec2 { x: 40.0, y: 20.0 }, order: 2.5 }, bitey.Transform {}),
+        )
+    }
+}
+
+fn paint_boat(x: f32, y: f32) -> bitey.Color {
+    let c = bitey.Color { a: 0.0 }
+    let parts: [(f32, f32, f32, f32, u32); 5] = [
+        (0.5, 0.42, 0.13, 0.36, 0xC7503C),
+        (0.5, 0.66, 0.135, 0.06, 0x1D2436),
+        (0.05, 0.02, 0.98, 0.2, 0xF2EBDD),
+        (0.15, 0.32, 0.66, 0.15, 0xE4D9C4),
+        (-0.62, 0.42, 0.18, 0.12, 0xF2EBDD),
+    ]
+    for (px, py, half_x, half_y, color) in parts {
+        c = bitey.Color.hex(color).faded(show.cover(show.box_distance(x - px, y - py, half_x, half_y, 0.04), 0.012)).over(c)
+    }
+    for row in 0..2 {
+        let y0 = 0.04 + row.to_f32() * 0.29
+        let panes: f32 = if row == 0 { 4.0 } else { 2.0 }
+        let along = (x - (if row == 0 { 0.05f32 } else { 0.15 })) * 5.0
+        let near = along - along.round()
+        let pane = show.box_distance(near * 0.2, y - y0, 0.06, 0.06, 0.02)
+        if along.round().abs() <= panes { c = bitey.Color.hex(0xF0A93C).faded(show.cover(pane, 0.012)).over(c) }
+    }
+    let side = std.num.max(std.num.max(y + 0.16, -0.78 - y), x.abs() - 1.36 - (y + 0.5) * 0.42)
+    c = bitey.Color.hex(0x24406A).faded(show.cover(side, 0.012)).over(c)
+    bitey.Color.hex(0xF2EBDD).faded(show.cover(std.num.max((y + 0.27).abs() - 0.022, side), 0.012)).over(c)
+}
+
+fn sail(mut w: World, seconds: f32) {
+    let now = w.engine.time.real_elapsed.to_f32()
+    let day = w.choices.look == 1
+    let tints: [u32; 5] = if day {
+        [0x6FB8C8, 0x57A5BC, 0x3F90AE, 0x2D7A9C, 0x20668A]
+    } else {
+        [0x2C3C6A, 0x24325E, 0x1C2850, 0x151F42, 0x0F1734]
+    }
+    w.swell = bitey.damp(w.swell, wave_height(w.choices.sea), 1.5, seconds)
+    for k in 0..w.waves.len() {
+        let t = w.engine.transforms.on(w.waves[k])
+        let speed = 26.0 + k.to_f32() * 22.0
+        t[0].translation.x = bitey.fract(now * speed / 200.0) * 200.0 - 100.0 + (if k % 2 == 0 { 0.0 } else { 60.0 })
+        t[0].translation.y = -134.0 - k.to_f32() * 50.0 + w.swell * 0.5 * (now * 1.3 + k.to_f32() * 1.9).sin()
+        let swell = w.swell
+        w.scene.sprites.edit(w.waves[k]) { mut p =>
+            p.color = bitey.Color.hex(tints[k])
+            p.size.y = 160.0 + swell * 3.0
+        }
+    }
+    let leaving = w.page.now is .Sailing
+    let goal: f32 = if leaving { 900.0 } else { 170.0 }
+    if leaving {
+        w.boat_x = bitey.move_towards(w.boat_x, goal, 130.0 * seconds)
+    } else {
+        w.boat_x = if w.boat_x > 850.0 { -900.0 } else { bitey.damp(w.boat_x, goal, 1.6, seconds) }
+    }
+    let at = bitey.Vec3 { x: w.boat_x, y: -112.0 + w.swell * 0.6 * (now * 1.3).sin(), z: 0.0 }
+    let tilt = w.swell * 0.004 * (now * 1.1 + 0.8).sin()
+    w.engine.transforms.edit(w.boat) { mut b =>
+        b.translation = at
+        b.rotation = bitey.Quat.from_rotation_z(tilt)
+    }
+    w.scene.sprites.edit(w.skies[0]) { mut dusk =>
+        dusk.color.a = bitey.damp(dusk.color.a, if day { 0.0 } else { 1.0 }, 4.0, seconds)
+        dusk.order = -19.0
+    }
+    w.scene.sprites.edit(w.moon) { mut m => m.color = if day { bitey.Color.linear(1.3, 1.1, 0.7) } else { bitey.Color.hex(0xE8ECFF) } }
+    for k in 0..w.gulls.len() {
+        let t = w.engine.transforms.on(w.gulls[k])
+        let a = now * (0.35 + k.to_f32() * 0.06) + k.to_f32() * 1.7
+        t[0].translation = bitey.Vec3 { x: w.boat_x + 260.0 * a.cos(), y: 170.0 + k.to_f32() * 24.0 + 46.0 * (a * 2.0).sin(), z: 0.0 }
+        t[0].scale = bitey.Vec3 { x: 1.0, y: 0.6 + 0.5 * (now * 6.0 + k.to_f32()).sin(), z: 1.0 }
+        let shown: f32 = if w.choices.gulls { 1.0 } else { 0.0 }
+        w.scene.sprites.edit(w.gulls[k]) { mut p =>
+            p.color = (if day { bitey.Color.hex(0xFFFFFF) } else { bitey.Color.hex(0x93A3D0) }).with_alpha(shown)
+        }
+    }
+}
+
+fn entry(mut u: bitey.ui.Ui, key: u64, text: str, size: f32) -> bool {
+    let warm = u.look(bitey.render.QuadLook { fill: bitey.ui.ink_alpha(0xFFC46B, 38), radius: 8.0 })
+    let t = u.press(
+        key,
+        .Row,
+        bitey.ui.Box { w: .Fixed(320.0), look: bitey.ui.Look.NONE.with_hot(warm).with_held(warm), align: .Center }.pad(14.0, 8.0),
+        bitey.ui.Flags.FOCUS,
+    ) { u, t =>
+        let bright = u.flag(t.id, t.hot || t.focused, 0.15)
+        u.gap(bright * 14.0)
+        u.text(text, bitey.text.Style { size, color: bitey.ui.packed_lerp(bitey.ui.ink(0xF2EBDD), bitey.ui.ink(0xFFC46B), bright) })
+    }
+    t.clicked
+}
+
+fn main_page(mut w: World, mut s: show.Stage) {
+    let size: f32 = if w.choices.large { 30.0 } else { 24.0 }
+    let leaves = false
+    s.ui.pin(1, bitey.Vec2 {}, bitey.Vec2 { x: 70.0, y: 90.0 }, .Col, gap: 4.0) { u =>
+        u.text("Night Ferry", bitey.text.Style { size: 64.0, font: .Bold, color: bitey.ui.ink(0xFFF6E4) })
+        u.text("the last boat over", bitey.text.Style { size: 20.0, color: bitey.ui.ink(0xFFE2B0) })
+        u.gap(34.0)
+        if entry(mut u, 1, "Cast off", size) { w.page.set(.Sailing) }
+        if entry(mut u, 2, "Settings", size) { w.page.set(.Settings) }
+        if entry(mut u, 3, "Go ashore", size) { leaves = true }
+    }
+    if leaves { s.quit() }
+}
+
+fn settings_page(mut w: World, mut s: show.Stage) {
+    let theme = s.ui.theme
+    s.ui.pin(
+        1,
+        bitey.Vec2 { x: 0.0, y: 0.5 },
+        bitey.Vec2 { x: 70.0, y: 0.0 },
+        .Col,
+        bitey.ui.Box { w: .Fixed(470.0), ..theme.panel() }.pad(24.0, 20.0).spaced(12.0),
+    ) { u =>
+        u.heading("Settings")
+        u.setting(1, "Sounds") { u => u.slider(1, mut w.choices.sounds, bitey.ui.Range.new(0.0, 1.0)) }
+        u.setting(2, "Music") { u => u.slider(1, mut w.choices.music, bitey.ui.Range.new(0.0, 1.0)) }
+        u.setting(3, "The sea") { u => u.dropdown(1, bitey.ui.numbered(["Calm", "Fresh", "Wild"]), mut w.choices.sea) }
+        u.setting(4, "Look") { u => u.dropdown(1, bitey.ui.numbered(["Night", "Day", "High contrast"]), mut w.choices.look) }
+        u.setting(5, "Horn") { u => u.key_bind(1, mut w.choices.horn, bitey.ui.FILL) }
+        u.toggle("Large text", mut w.choices.large)
+        u.toggle("Gulls", mut w.choices.gulls)
+        u.row(8, gap: 8.0) { u =>
+            if u.button("Done", tone: .Accent) { w.page.set(.Main) }
+            if u.button("Put everything back") { w.choices = Choices {} }
+        }
+    }
+    if s.ui.take_key(bitey.Key.ESCAPE) { w.page.set(.Main) }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.scene.settings.look.bloom.strength = 0.1
+        draw_scene(mut w, mut s)
+        w.sounds.tick = s.assets.sounds.add(
+            bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.05, from: 700.0, to: 500.0, grit: 0.1, volume: 0.4 }),
+        )
+        w.sounds.horn = s.assets.sounds.add(
+            bitey.audio.Sound.tune(
+                [
+                    bitey.audio.Tone { hertz: 116.54, seconds: 1.8, volume: 0.4 },
+                    bitey.audio.Tone { hertz: 146.83, seconds: 1.8, volume: 0.35 },
+                    bitey.audio.Tone { hertz: 174.61, seconds: 1.8, volume: 0.25 },
+                ],
+            ),
+        )
+        let notes: Vec<bitey.audio.Tone> = []
+        let tune: [f32; 16] = [
+            220.0, 261.63, 329.63, 261.63, 196.0, 246.94, 293.66, 246.94, 174.61, 220.0, 261.63, 220.0, 196.0, 246.94,
+            329.63, 293.66,
+        ]
+        for k in 0..16 { notes.push(bitey.audio.Tone { from: k.to_f32() * 0.5, hertz: tune[k], seconds: 1.4, volume: 0.09 }) }
+        for k in 0..4 { notes.push(bitey.audio.Tone { from: k.to_f32() * 2.0, hertz: tune[k * 4] * 0.5, seconds: 2.0, volume: 0.12 }) }
+        w.sounds.music = s.assets.sounds.add(bitey.audio.Sound.tune(notes))
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let out: Vec<bitey.Event> = []
+        let steps: [(u64, bitey.Key); 11] = [
+            (250, bitey.Key.DOWN), (260, bitey.Key.DOWN), (270, bitey.Key.ENTER), (300, bitey.Key.TAB),
+            (310, bitey.Key.LEFT), (600, bitey.Key.ESCAPE), (620, bitey.Key.ESCAPE), (632, bitey.Key.DOWN),
+            (640, bitey.Key.ENTER), (760, bitey.Key.H), (1400, bitey.Key.DOWN),
+        ]
+        for (at, key) in steps { for e in show.tap(key, frame, at) { out.push(e.clone()) } }
+        out
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let dt = w.engine.time.real_delta
+        if w.page.turn() {
+            w.since = 0.0
+            s.play(w.sounds.tick, 1.0, 1.0)
+            s.ui.blur()
+        }
+        w.since += dt
+        sail(mut w, dt)
+        s.mixer.set_bus_volume(bitey.audio.Bus.MASTER, w.choices.sounds, 0.1)
+        s.mixer.set_bus_volume(bitey.audio.Bus.MUSIC, w.choices.music, 0.1)
+        let _ = s.mixer.play_music(bitey.audio.Play { sound: w.sounds.music, bus: bitey.audio.Bus.MUSIC, looped: true, priority: 9 }, 2.0)
+        let input = w.engine.input
+        match w.page.now {
+            .Splash => if w.since > 3.0 || (w.since > 0.3 && input.any_pressed()) { w.page.set(.Main) }
+            .Main => {}
+            .Settings => if input.pressed(bitey.Key.ESCAPE) { w.page.set(.Main) }
+            .Sailing => {
+                if w.choices.horn.pressed(input) { s.play(w.sounds.horn, 1.0, 1.0) }
+                if w.boat_x >= 900.0 || input.pressed(bitey.Key.ESCAPE) { w.page.set(.Main) }
+            }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let base = match w.choices.look { 1 => bitey.ui.Theme.light(), 2 => bitey.ui.Theme.contrast(), _ => bitey.ui.Theme.dark() }
+        s.ui.set_theme(if w.choices.large { base.scaled(1.25) } else { base })
+        s.ui.nav = w.page.now is .Main || w.page.now is .Settings
+        match w.page.now {
+            .Splash => {
+                let shown = bitey.saturate(w.since * 1.5) * bitey.saturate((3.0 - w.since) * 2.0)
+                let size = s.ui.size
+                s.ui.color_at(
+                    bitey.Rect { max: size },
+                    bitey.ui.packed_fade(bitey.ui.ink(0x05070F), bitey.saturate((3.0 - w.since) * 2.0)),
+                )
+                s.ui.pin(1, bitey.Vec2.splat(0.5), bitey.Vec2 {}, .Col, gap: 8.0, align: .Center) { u =>
+                    u.text(
+                        "a small harbour",
+                        bitey.text.Style { size: 46.0, font: .Bold, color: bitey.ui.packed_fade(bitey.ui.ink(0xFFC46B), shown) },
+                    )
+                    u.text("presents", bitey.text.Style { size: 20.0, color: bitey.ui.packed_fade(bitey.ui.ink(0xB8C0DC), shown) })
+                }
+            }
+            .Main => main_page(mut w, mut s)
+            .Settings => settings_page(mut w, mut s)
+            .Sailing => s.note("Crossing. ${w.choices.horn.name()} sounds the horn, Escape turns back.")
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } { show.run<World>(show.Options { escape: false, ..show.flat("Night Ferry") }) }

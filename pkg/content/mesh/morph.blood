@@ -1,0 +1,66 @@
+namespace bitey.content
+
+@derive(bitey.content.Packed) pub struct Morph {
+    pub name: str = ""
+    pub positions: Vec<bitey.Vec3> = []
+    pub normals: Vec<bitey.Vec3> = []
+    pub tangents: Vec<bitey.Vec3> = []
+}
+
+priv fn mesh_groups(m: Mesh) -> Vec<u32> {
+    let count = m.vertex_count()
+    let same = m.weld_points()
+    let next: Vec<u32> = Vec.filled(count, std.u32.MAX)
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = same[i].to_u64()
+        let own = i.to_u32()
+        let n = m.normal(i)
+        while at < i {
+            if m.normal(at).dot(n) > 0.996 {
+                own = at.to_u32()
+                break
+            }
+            if next[at] == std.u32.MAX {
+                next[at] = i.to_u32()
+                break
+            }
+            at = next[at].to_u64()
+        }
+        out.push(own)
+    }
+    out
+}
+
+priv fn mesh_corner_push(mut sums: Vec<bitey.Vec3>, a: bitey.Vec3, b: bitey.Vec3, c: bitey.Vec3, to: (u32, u32, u32)) {
+    let face = b.sub(a).cross(c.sub(a)).normalized()
+    sums[to.0] = sums[to.0].add_scaled(face, mesh_turn(a, b, c))
+    sums[to.1] = sums[to.1].add_scaled(face, mesh_turn(b, c, a))
+    sums[to.2] = sums[to.2].add_scaled(face, mesh_turn(c, a, b))
+}
+
+pub fn Mesh.add_morph(mut m: Mesh, name: str, change: (bitey.Vec3) -> bitey.Vec3) {
+    let count = m.vertex_count()
+    let groups = mesh_groups(m)
+    let morph = Morph { name: name.clone() }
+    for i in 0..count { morph.positions.push(change(m.position(i)).sub(m.position(i))) }
+    let old: Vec<bitey.Vec3> = Vec.filled(count, bitey.Vec3 {})
+    let new: Vec<bitey.Vec3> = Vec.filled(count, bitey.Vec3 {})
+    for t in 0..m.triangle_count() {
+        let a = m.indices[t * 3]
+        let b = m.indices[t * 3 + 1]
+        let c = m.indices[t * 3 + 2]
+        let to = (groups[a], groups[b], groups[c])
+        let (pa, pb, pc) = (m.position(a.to_u64()), m.position(b.to_u64()), m.position(c.to_u64()))
+        mesh_corner_push(mut old, pa, pb, pc, to)
+        mesh_corner_push(mut new, pa.add(morph.positions[a]), pb.add(morph.positions[b]), pc.add(morph.positions[c]), to)
+    }
+    for i in 0..count {
+        let k = groups[i]
+        let n = m.normal(i)
+        let from = old[k].normalized_or(n)
+        let to = new[k].normalized_or(from)
+        morph.normals.push(bitey.Quat.from_rotation_arc(from, to).rotate(n).sub(n))
+    }
+    m.morphs.push(move morph)
+}

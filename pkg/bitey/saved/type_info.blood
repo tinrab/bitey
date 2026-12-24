@@ -1,0 +1,375 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Json) pub enum TypeForm {
+    Flag
+    Whole
+    Real
+    Text
+    Struct
+    Choice
+    Option
+    List
+    Array
+    Map
+    Tuple
+    Handle
+    Entity
+    Other
+}
+@derive(std.Eq, Default, std.Json) pub struct FieldNote {
+    pub label: str = ""
+    pub tip: str = ""
+    pub unit: str = ""
+    pub low: Option<f64> = .None
+    pub high: Option<f64> = .None
+    pub step: f64 = 0.0
+    pub digits: Option<u32> = .None
+    pub start: str = ""
+    pub fixed: bool = false
+    pub angle: bool = false
+    pub bits: bool = false
+}
+@derive(std.Eq, std.Json) pub struct FieldInfo { pub name: str, pub ty: str, pub needed: bool = false, pub note: Option<FieldNote> = .None }
+@derive(std.Eq, std.Json) pub struct VariantInfo { pub name: str, pub fields: Vec<FieldInfo> = [] }
+@derive(std.Eq, std.Json) pub struct TypeInfo {
+    pub name: str
+    pub form: TypeForm
+    pub item: str = ""
+    pub count: u64 = 0
+    pub signed: bool = true
+    pub fields: Vec<FieldInfo> = []
+    pub variants: Vec<VariantInfo> = []
+}
+@derive(Default) pub struct Types { pub all: Vec<TypeInfo> = [], priv places: Map<str, u64> = Map.new() }
+priv const TYPES_DEEPEST: u32 = 12
+
+pub fn types<W: bitey.Saved>() -> bitey.Types {
+    let texts: Vec<str> = []
+    bitey.Saved.types<W>(mut texts)
+    let out = Types {}
+    for text in texts { out.add_text(text) }
+    out
+}
+pub fn Types.new() -> Types { Types {} }
+pub fn Types.add(mut t: Types, info: TypeInfo) {
+    if t.places.contains(info.name) { return }
+    t.places.insert(info.name.clone(), t.all.len())
+    t.all.push(info.clone())
+}
+pub fn Types.add_text(mut t: Types, text: str) {
+    let found = try std.json.decode<Vec<TypeInfo>>(text)
+    for info in (move found).unwrap_or([]) { t.add(info) }
+}
+pub fn Types.get(t: Types, name: str) -> Option<view TypeInfo> {
+    match t.places.lookup(name) { .Some(at) => t.all.get_view(at), .None => .None }
+}
+pub fn Types.form(t: Types, name: str) -> TypeForm { if t.get(name) is .Some(info) { info.form } else { .Other } }
+pub fn Types.json(t: Types) -> str { std.json.encode<Vec<TypeInfo>>(t.all) }
+pub fn Types.choices(t: Types, name: str) -> Vec<str> {
+    if t.get(name) is .Some(info) { [v.name.clone() for v in info.variants] } else { [] }
+}
+
+pub fn Types.blank(t: Types, name: str) -> std.json.Value { std.json.Value.parse(t.blank_text(name, .None, 0)) ?? std.json.Value.Null }
+pub fn Types.blank_of(t: Types, field: FieldInfo) -> std.json.Value {
+    std.json.Value.parse(t.blank_text(field.ty, field.note, 0)) ?? std.json.Value.Null
+}
+pub fn Types.blank_choice(t: Types, name: str, choice: str) -> std.json.Value {
+    let .Some(info) = t.get(name) else { return .Null }
+    for v in info.variants { if v.name == choice { return std.json.Value.parse(t.blank_variant(v, 0)) ?? std.json.Value.Null } }
+    .Null
+}
+priv fn Types.blank_variant(t: Types, v: VariantInfo, depth: u32) -> str {
+    let name = std.json.encode<str>(v.name)
+    if v.fields.len() == 0 { name } else { "{$name:${t.blank_fields(v.fields, depth)}}" }
+}
+priv fn Types.blank_fields(t: Types, fields: [FieldInfo], depth: u32) -> str {
+    let out: str = "{"
+    for f in fields {
+        if !f.needed { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("${std.json.encode<str>(f.name)}:${t.blank_text(f.ty, f.note, depth + 1)}")
+    }
+    out.push("}")
+    out
+}
+priv fn Types.blank_text(t: Types, name: str, note: Option<FieldNote>, depth: u32) -> str {
+    let (low, high) = (0.0f64, 0.0f64)
+    if note is .Some(n) {
+        if n.start.len() > 0 { return n.start.clone() }
+        low = n.low ?? 0.0
+        high = n.high ?? std.f64.max(low, 0.0)
+    }
+    let .Some(info) = t.get(name) else { return "null" }
+    if depth > TYPES_DEEPEST { return "null" }
+    match info.form {
+        .Flag => "false"
+        .Whole => "${std.f64.max(std.f64.min(0.0, high), low).to_i64()}"
+        .Real => std.json.encode<f64>(std.f64.max(std.f64.min(0.0, high), low))
+        .Text => "\"\""
+        .Struct | .Tuple => t.blank_fields(info.fields, depth)
+        .Choice => {
+            if info.variants.len() == 0 { return "null" }
+            for v in info.variants { if v.fields.len() == 0 { return t.blank_variant(v, depth) } }
+            t.blank_variant(info.variants[0], depth)
+        }
+        .List => "[]"
+        .Map => "{}"
+        .Array => {
+            let one = t.blank_text(info.item, .None, depth + 1)
+            let all: Vec<str> = [one.clone() for _ in 0..std.num.min(info.count, 4096)]
+            "[${std.text.join(all, ",")}]"
+        }
+        .Handle => "{\"@${info.item}\":0}"
+        .Entity => "\"#0:0\""
+        .Option | .Other => "null"
+    }
+}
+
+pub fn Types.misfit(t: Types, name: str, value: std.json.Value) -> Option<str> { t.misfit_at(name, value, "", 0) }
+priv fn misfit_say(at: str, what: str) -> Option<str> { .Some(if at.len() == 0 { what.clone() } else { "`$at`: $what" }) }
+priv fn misfit_inside(at: str, name: str) -> str { if at.len() == 0 { name.clone() } else { "$at.$name" } }
+priv fn Types.misfit_fields(t: Types, fields: [FieldInfo], value: std.json.Value, at: str, depth: u32) -> Option<str> {
+    for f in fields {
+        let place = misfit_inside(at, f.name)
+        if value.get_view(f.name) is .Some(inner) {
+            let found = t.misfit_at(f.ty, inner, place, depth + 1)
+            if found.is_some() { return found }
+        } else if f.needed && t.form(f.ty) != .Option { return misfit_say(place, "a value is missing") }
+    }
+    .None
+}
+priv fn Types.misfit_at(t: Types, name: str, value: std.json.Value, at: str, depth: u32) -> Option<str> {
+    let .Some(info) = t.get(name) else { return .None }
+    if depth > TYPES_DEEPEST { return .None }
+    match info.form {
+        .Flag => if value.is_bool() { .None } else { misfit_say(at, "expected true or false") }
+        .Whole => {
+            if value.as_i64().is_none() && value.as_u64().is_none() { return misfit_say(at, "expected a whole number") }
+            if !info.signed && value.as_u64().is_none() { return misfit_say(at, "expected a whole number that isn't negative") }
+            .None
+        }
+        .Real => if value.is_number() { .None } else { misfit_say(at, "expected a number") }
+        .Text => if value.is_str() { .None } else { misfit_say(at, "expected text") }
+        .Entity => {
+            if value.as_str() is .Some(text) && bitey.Entity.parse(text).is_some() { return .None }
+            misfit_say(at, "expected an entity such as \"#12:1\"")
+        }
+        .Struct => {
+            if !value.is_object() { return misfit_say(at, "expected an object with fields") }
+            t.misfit_fields(info.fields, value, at, depth)
+        }
+        .Option => if value.is_null() { .None } else { t.misfit_at(info.item, value, at, depth + 1) }
+        .List | .Array => {
+            let .List { items } = value else { return misfit_say(at, "expected a list") }
+            if info.form is .Array && items.len() != info.count { return misfit_say(at, "expected ${info.count} values") }
+            for i in 0..items.len() {
+                let found = t.misfit_at(info.item, items[i], misfit_inside(at, "$i"), depth + 1)
+                if found.is_some() { return found }
+            }
+            .None
+        }
+        .Choice => {
+            let names: Vec<str> = [v.name.clone() for v in info.variants]
+            let wanted = "expected one of `${std.text.join(names, "`, `")}`"
+            let chosen: str = ""
+            let inner = std.json.Value.Null
+            if value.as_str() is .Some(text) { chosen = text.clone() }
+            if value is .Object {
+                keys, values
+            } {
+                if keys.len() == 1 {
+                    chosen = keys[0].clone()
+                    inner = values[0].clone()
+                }
+            }
+            for v in info.variants {
+                if v.name != chosen { continue }
+                if v.fields.len() == 0 { return .None }
+                return t.misfit_fields(v.fields, inner, misfit_inside(at, v.name), depth)
+            }
+            misfit_say(at, wanted)
+        }
+        _ => .None
+    }
+}
+
+priv struct TypeWalk { out: Vec<TypeInfo>, seen: Map<str, u64>, wait: Vec<(str, std.meta.Ty)>, at: u64 }
+
+priv fn type_text(b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match b.types[ty.id] {
+        std.meta.TyNode.Bool => "bool"
+        std.meta.TyNode.Str => "str"
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.U8 => "u8"
+            std.meta.Scalar.U16 => "u16"
+            std.meta.Scalar.U32 => "u32"
+            std.meta.Scalar.U64 => "u64"
+            std.meta.Scalar.I8 => "i8"
+            std.meta.Scalar.I16 => "i16"
+            std.meta.Scalar.I32 => "i32"
+            std.meta.Scalar.I64 => "i64"
+            std.meta.Scalar.F16 => "f16"
+            std.meta.Scalar.F32 => "f32"
+            std.meta.Scalar.F64 => "f64"
+            std.meta.Scalar.Bool => "bool"
+        }
+        std.meta.TyNode.Named { def, args } => {
+            let out = std.meta.def_info(s, def).path.clone()
+            if args.len() == 0 { return out }
+            let inner: Vec<str> = [type_text(b, s, a) for a in args]
+            "$out<${std.text.join(inner, ", ")}>"
+        }
+        std.meta.TyNode.Array { elem, len } => "[${type_text(b, s, elem)}; $len]"
+        std.meta.TyNode.Tuple { items } => {
+            let inner: Vec<str> = [type_text(b, s, a) for a in items]
+            "(${std.text.join(inner, ", ")})"
+        }
+        _ => "?"
+    }
+}
+fn TypeWalk.want(mut w: TypeWalk, b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    let name = type_text(b, s, ty)
+    if w.seen.contains(name) { return name }
+    w.seen.insert(name.clone(), 1)
+    w.wait.push((name.clone(), ty))
+    name
+}
+fn TypeWalk.fields(
+    mut w: TypeWalk,
+    b: std.meta.Builder,
+    s: std.meta.Schema,
+    fields: Vec<std.meta.Field>,
+) -> Vec<FieldInfo> fails { std.meta.Refused } {
+    let out: Vec<FieldInfo> = []
+    for f in fields {
+        let ty = if f.refined is .Some(r) { r.base } else { f.ty }
+        out.push(
+            FieldInfo { name: f.name.clone(), ty: w.want(b, s, ty), needed: f.default is std.meta.Default.Required, note: type_note(f)? },
+        )
+    }
+    out
+}
+priv fn type_number(field: str, key: str, text: str) -> Option<f64> fails { std.meta.Refused } {
+    if text.len() == 0 { return .None }
+    let found: Option<f64> = try std.num.parse_f64(text)
+    if found.is_none() { fail std.meta.Refused { field: field.clone(), reason: "`$key` holds `$text`, which isn't a number" } }
+    found
+}
+priv fn type_digits(field: str, digits: i64) -> Option<u32> fails { std.meta.Refused } {
+    if digits == -1 { return .None }
+    if digits < 0 || digits > 9 { fail std.meta.Refused { field: field.clone(), reason: "`digits` is a whole number from 0 to 9" } }
+    .Some(digits.to_u32())
+}
+priv fn type_told(doc: str) -> str { std.text.join([line.trim() for line in doc.lines()], " ").trim() }
+priv fn type_note(f: std.meta.Field) -> Option<FieldNote> fails { std.meta.Refused } {
+    let told = type_told(f.doc)
+    if f.attrs.len() == 0 && told.len() == 0 { return .None }
+    let range = std.meta.attr_str(f.attrs, "range", "")?
+    let n = FieldNote {
+        label: std.meta.attr_str(f.attrs, "label", "")?
+        tip: std.meta.attr_str(f.attrs, "tip", told)?
+        unit: std.meta.attr_str(f.attrs, "unit", "")?
+        step: type_number(f.name, "step", std.meta.attr_str(f.attrs, "step", "")?)? ?? 0.0
+        digits: type_digits(f.name, std.meta.attr_int(f.attrs, "digits", -1)?)?
+        start: std.meta.attr_str(f.attrs, "start", "")?
+        fixed: std.meta.attr_bool(f.attrs, "fixed")?
+        angle: std.meta.attr_bool(f.attrs, "angle")?
+        bits: std.meta.attr_bool(f.attrs, "bits")?
+    }
+    if range.len() > 0 {
+        let ends: Vec<str> = range.split("..")
+        if ends.len() != 2 {
+            fail std.meta.Refused { field: f.name.clone(), reason: "`range` is two numbers such as \"0..10\"; either may be left out" }
+        }
+        n.low = type_number(f.name, "range", ends[0])?
+        n.high = type_number(f.name, "range", ends[1])?
+        if n.low is .Some(low) && n.high is .Some(high) && low > high {
+            fail std.meta.Refused { field: f.name.clone(), reason: "`range` starts above its end" }
+        }
+    }
+    if n == (FieldNote {}) { return .None }
+    .Some(move n)
+}
+fn TypeWalk.one(mut w: TypeWalk, mut b: std.meta.Builder, s: std.meta.Schema, name: str, ty: std.meta.Ty) fails { std.meta.Refused } {
+    let info = TypeInfo { name: name.clone(), form: .Other }
+    let node = b.types[ty.id].clone()
+    match node {
+        std.meta.TyNode.Bool => info.form = .Flag
+        std.meta.TyNode.Str => info.form = .Text
+        std.meta.TyNode.Scalar { .. } => {
+            info.form = if name == "bool" { .Flag } else if name.starts_with("f") { .Real } else { .Whole }
+            info.signed = !name.starts_with("u")
+        }
+        std.meta.TyNode.Array { elem, len } => {
+            info.form = .Array
+            info.count = len.to_u64()
+            info.item = w.want(b, s, elem)
+        }
+        std.meta.TyNode.Tuple { items } => {
+            info.form = .Tuple
+            for i in 0..items.len() { info.fields.push(FieldInfo { name: "$i", ty: w.want(b, s, items[i]), needed: true }) }
+        }
+        std.meta.TyNode.Named { def, args } => {
+            let known = std.meta.def_info(s, def)
+            match known.path {
+                "std.Option" => {
+                    info.form = .Option
+                    info.item = w.want(b, s, args[0])
+                }
+                "std.Vec" | "std.Set" => {
+                    info.form = .List
+                    info.item = w.want(b, s, args[0])
+                }
+                "std.Map" | "std.OrderedMap" => {
+                    info.form = .Map
+                    info.item = w.want(b, s, args[1])
+                }
+                "bitey.Entity" => info.form = .Entity
+                "bitey.Handle" => {
+                    info.form = .Handle
+                    info.item = type_link(type_text(b, s, args[0]))
+                }
+                _ => {
+                    if !known.path.starts_with("std.") {
+                        match std.meta.instantiated_shape(mut b, s, def, args) {
+                            std.meta.DefShape.Struct { fields, .. } => {
+                                info.form = .Struct
+                                info.fields = w.fields(b, s, fields)?
+                            }
+                            std.meta.DefShape.Enum { variants, .. } => {
+                                info.form = .Choice
+                                for v in variants {
+                                    info.variants.push(VariantInfo { name: v.name.clone(), fields: w.fields(b, s, v.fields)? })
+                                }
+                            }
+                            std.meta.DefShape.Refined { refined } => {
+                                let base = refined.base
+                                w.one(mut b, s, name, base)?
+                                return
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    w.out.push(move info)
+}
+priv fn type_link(name: str) -> str {
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { from = i + 1 } }
+    std.text.lower(name[from..name.len()])
+}
+pub fn types_text(s: std.meta.Schema, roots: Vec<std.meta.Ty>) -> str fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let w = TypeWalk { out: [], seen: Map.new(), wait: [], at: 0 }
+    for ty in roots { let _ = w.want(b, s, ty) }
+    while w.at < w.wait.len() {
+        let (name, ty) = (w.wait[w.at].0.clone(), w.wait[w.at].1)
+        w.at += 1
+        w.one(mut b, s, name, ty)?
+    }
+    std.json.encode<Vec<TypeInfo>>(w.out)
+}

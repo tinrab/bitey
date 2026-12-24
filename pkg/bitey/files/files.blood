@@ -1,0 +1,62 @@
+namespace bitey
+
+@derive(std.Eq) pub enum FileError {
+    BadName { name: str }
+    NoHome
+    Read { path: str, reason: str }
+    Write { path: str, reason: str }
+    Malformed { path: str, line: u64, column: u64, reason: str }
+}
+
+pub fn FileError.message(e: FileError) -> str {
+    match e {
+        .BadName { name } => "`$name` can't be the name of a folder"
+        .NoHome => "the environment names no home folder"
+        .Read { path, reason } => "can't read $path: $reason"
+        .Write { path, reason } => "can't write $path: $reason"
+        .Malformed { path, line, column, reason } => "$path:$line:$column: $reason"
+    }
+}
+impl std.Show for FileError { fn show(x: Self, mut s: str) { s.push(x.message()) } }
+
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } fails { FileError } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => .None
+        std.sys.IoError { kind, .. } => fail FileError.Read { path: path.clone(), reason: kind.message() }
+        std.Malformed { .. } => fail FileError.Read { path: path.clone(), reason: "it isn't UTF-8 text" }
+    }
+}
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { FileError } {
+    try {
+        let folder = std.path.parent(path) ?? ""
+        if folder.len() > 0 { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_atomic(path, text)?
+    } catch { std.sys.IoError { kind, .. } => fail FileError.Write { path: path.clone(), reason: kind.message() } }
+}
+pub fn malformed(path: str, text: str, bad: std.json.Bad) -> FileError {
+    let at = bad.location(text)
+    let inside = if bad.field is .Some(name) { " in `$name`" } else { "" }
+    .Malformed {
+        path: path.clone()
+        line: at.line
+        column: at.column
+        reason: "expected ${bad.expected}$inside, found ${json_token(bad.found)}"
+    }
+}
+priv fn json_token(t: std.json.Token) -> str {
+    match t {
+        .Open => "`{`"
+        .Close => "`}`"
+        .OpenList => "`[`"
+        .CloseList => "`]`"
+        .Comma => "`,`"
+        .Colon => "`:`"
+        .Str => "text"
+        .Number => "a number"
+        .True | .False => "a boolean"
+        .Null => "null"
+        .End => "the end of the file"
+        .Missing => "nothing"
+        .Other => "something that isn't JSON"
+    }
+}

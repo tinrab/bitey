@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "$0")/shared"
+
+if [ "$1" = simulator ]; then
+	target=ios-sim-arm64 triple=arm64-apple-ios17.0-simulator sdk=iphonesimulator platform=iPhoneSimulator
+	path=${BLOOD_IOS_SIMULATOR_SDK:-}
+else
+	target=ios-arm64 triple=arm64-apple-ios17.0 sdk=iphoneos platform=iPhoneOS
+	path=${BLOOD_IOS_SDK:-}
+fi
+if ! command -v xcrun >/dev/null; then
+	echo "an iOS app needs a Mac with Xcode, for its SDK, its archiver, and its signature" >&2
+	exit 1
+fi
+if [ -z "$path" ]; then path=$(xcrun --sdk "$sdk" --show-sdk-path); fi
+libraries=$(libraries_of "$target")
+label=$(label_of)
+app=$out/Payload/$label.app
+mkdir -p "$app/Frameworks"
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+
+entry=$(phone_of)
+$blood build "$entry" --release --emit staticlib --target "$target" -o "$work/game.a"
+cc=${BLOOD_CC:-$(xcrun --sdk "$sdk" --find clang)}
+echo '#include <SDL3/SDL_main.h>' | "$cc" -target "$triple" -isysroot "$path" -F "$libraries" -x c -c - -o "$work/main.o"
+"$cc" -target "$triple" -isysroot "$path" -F "$libraries" -Wl,-dead_strip -Wl,-rpath,@executable_path/Frameworks \
+	"$work/main.o" "$work/game.a" "$libraries/libwgpu_native.a" -framework SDL3 -framework Foundation -framework UIKit -framework Metal \
+	-framework QuartzCore -framework CoreGraphics -framework IOSurface -lobjc -lc++ \
+	-Wl,-alias,_main,_NSAccessibilityPostNotification -Wl,-alias,_main,_NSAccessibilityPostNotificationWithUserInfo -o "$app/$name"
+cp -R "$libraries/SDL3.framework" "$app/Frameworks/"
+rm -rf "${app:?}/Frameworks/SDL3.framework/Headers"
+pack png "$icon" "$name" 120 "$app/Icon@2x.png"
+pack png "$icon" "$name" 180 "$app/Icon@3x.png"
+pack png "$icon" "$name" 152 "$app/Icon@2x~ipad.png"
+copy_assets "$app/assets"
+fill "$ship/ios.plist" "$app/Info.plist" "NAME=$name" "LABEL=$(text_of "$label")" "PLATFORM=$platform" "IDENTIFIER=$(identifier_of)" "VERSION=$(version_of)"
+
+who=${BITEY_SIGNER:--}
+if [ "$1" != simulator ]; then
+	if [ -z "${BITEY_PROFILE:-}" ] || [ "$who" = - ]; then
+		echo "not signed for a phone: set BITEY_SIGNER to your identity and BITEY_PROFILE to your provisioning profile" >&2
+	else
+		cp "$BITEY_PROFILE" "$app/embedded.mobileprovision"
+		security cms -D -i "$BITEY_PROFILE" >"$work/profile.plist"
+		plutil -extract Entitlements xml1 -o "$work/rights.plist" "$work/profile.plist"
+	fi
+fi
+codesign --force --sign "$who" "$app/Frameworks/SDL3.framework"
+if [ -e "$work/rights.plist" ]; then
+	codesign --force --sign "$who" --entitlements "$work/rights.plist" "$app"
+else
+	codesign --force --sign "$who" "$app"
+fi
+(cd "$out" && pack zip Payload "$out.ipa" Payload)
+echo "$out.ipa: $(du -h "$out.ipa" | cut -f 1)"
+if [ "$1" = simulator ]; then echo "xcrun simctl install booted '$app' && xcrun simctl launch --console booted $(identifier_of)"; fi

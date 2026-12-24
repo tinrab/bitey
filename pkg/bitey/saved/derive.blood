@@ -1,0 +1,355 @@
+namespace bitey
+
+pub struct SavedAttrs {
+    pub skip: bool = false
+    pub send: bool = false
+    pub needs: str = ""
+    pub label: str = ""
+    pub tip: str = ""
+    pub unit: str = ""
+    pub range: str = ""
+    pub step: str = ""
+    pub digits: i64 = -1
+    pub start: str = ""
+    pub fixed: bool = false
+    pub angle: bool = false
+    pub bits: bool = false
+}
+
+@deriver(
+    bitey.derive_saved,
+    attrs: bitey.SavedAttrs,
+    uses: [
+        std.Option, std.Vec, bitey.Column, bitey.Sparse, bitey.Maybe, bitey.Tree, bitey.Links, bitey.Events,
+        bitey.Late, bitey.FrameEvents, bitey.Entities, bitey.Dynamic, bitey.Graph, bitey.Dated, bitey.Leaf,
+        bitey.LeafKind, bitey.Restore,
+    ],
+)
+pub trait Saved {
+    fn leaves(prefix: str, mut out: Vec<bitey.Leaf>)
+    fn types(mut out: Vec<str>)
+    fn held(w: Self, i: u64, mut at: u64, mut out: Vec<u64>)
+    fn read(w: Self, path: str, i: u64) -> Option<str>
+    fn write(mut w: Self, path: str, i: u64, text: str) -> bool
+    fn remove(mut w: Self, path: str, i: u64) -> bool
+    fn send(mut w: Self, path: str, text: str) -> bool
+    fn store(w: Self, prefix: str, mut out: std.json.Writer)
+    fn lost(w: Self, prefix: str, mut out: Vec<str>)
+    fn restore(mut w: Self, path: str, data: [u8], mut state: bitey.Restore) -> bool fails { bitey.SaveError }
+}
+
+@budget(max_steps: 200000000)
+pub fn derive_saved(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { saved_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv struct SavedParts {
+    lists: Vec<std.meta.Expr> = []
+    types: Vec<std.meta.Expr> = []
+    helds: Vec<std.meta.Expr> = []
+    reads: Vec<std.meta.Expr> = []
+    writes: Vec<std.meta.Expr> = []
+    removes: Vec<std.meta.Expr> = []
+    sends: Vec<std.meta.Expr> = []
+    stores: Vec<std.meta.Expr> = []
+    losses: Vec<std.meta.Expr> = []
+    restores: Vec<std.meta.Expr> = []
+}
+priv struct SavedField { name: str, kind: LeafKind, item: std.meta.Ty }
+
+priv fn saved_stores(s: std.meta.Schema) -> Vec<(u64, LeafKind)> fails { std.meta.Refused } {
+    let out: Vec<(u64, LeafKind)> = []
+    out.push((std.meta.declared_use(s, "bitey.Entities")?.id, LeafKind.Entities))
+    out.push((std.meta.declared_use(s, "bitey.Dynamic")?.id, LeafKind.Dynamic))
+    out.push((std.meta.declared_use(s, "bitey.Column")?.id, LeafKind.Column))
+    out.push((std.meta.declared_use(s, "bitey.Sparse")?.id, LeafKind.Sparse))
+    out.push((std.meta.declared_use(s, "bitey.Maybe")?.id, LeafKind.Maybe))
+    out.push((std.meta.declared_use(s, "bitey.Tree")?.id, LeafKind.Tree))
+    out.push((std.meta.declared_use(s, "bitey.Links")?.id, LeafKind.Links))
+    out.push((std.meta.declared_use(s, "bitey.Graph")?.id, LeafKind.Graph))
+    out.push((std.meta.declared_use(s, "bitey.Dated")?.id, LeafKind.Dated))
+    out.push((std.meta.declared_use(s, "bitey.Events")?.id, LeafKind.Events))
+    out.push((std.meta.declared_use(s, "bitey.Late")?.id, LeafKind.Events))
+    out.push((std.meta.declared_use(s, "bitey.FrameEvents")?.id, LeafKind.Events))
+    out
+}
+priv fn saved_field(s: std.meta.Schema, stores: [(u64, LeafKind)], f: std.meta.Field) -> SavedField {
+    let out = SavedField { name: f.name.clone(), kind: .Resource, item: f.ty }
+    let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, f.ty) else { return out }
+    for (id, kind) in stores {
+        if id != def.id { continue }
+        out.kind = kind
+        if args.len() == 1 { out.item = args[0] }
+    }
+    out
+}
+
+priv fn saved_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "only a world or a resource struct can be saved field by field" }
+    }
+    let stores = saved_stores(s)?
+    let b = std.meta.builder(s)
+    let (prefix, lost) = (std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let walk = LostWalk { option: std.meta.declared_use(s, "std.Option")?, prefix, out: lost }
+    let roots: Vec<std.meta.Ty> = []
+    let o = SavedParts {}
+    for f in fields {
+        if std.meta.attr_bool(f.attrs, "skip")? { continue }
+        let one = saved_field(s, stores, f)
+        match one.kind {
+            .Events => {
+                if !std.meta.attr_bool(f.attrs, "send")? { continue }
+                roots.push(one.item)
+                saved_events(s, mut b, one, mut walk, mut o)?
+            }
+            .Dated => saved_dates(s, mut b, one, mut o)
+            .Resource => {
+                if std.meta.has_impl(s, f.ty) {
+                    saved_inside(s, mut b, one, mut o)
+                    continue
+                }
+                if is_open(s, b, f.ty) {
+                    fail std.meta.Refused {
+                        field: f.name.clone()
+                        reason: "a nested world needs `@derive(bitey.Saved)`, or `@bitey.Saved(skip: true)` on this field"
+                    }
+                }
+                roots.push(one.item)
+                saved_resource(s, mut b, one, mut walk, mut o)?
+                saved_notes(mut b, f, mut o)?
+            }
+            _ => {
+                if !(one.kind is .Entities | .Dynamic | .Tree | .Links) { roots.push(one.item) }
+                saved_store(s, mut b, one, f.ty, mut o)
+                saved_losses(s, mut b, one, mut walk, mut o)?
+                saved_notes(mut b, f, mut o)?
+            }
+        }
+    }
+    let described = bitey.types_text(s, roots)?
+    let p0 = std.meta.param(mut b, 0)
+    o.types.push(quote { bitey.Derived.leaf_types(mut $p0, $described) })
+    saved_emit(s, mut b, o)?
+}
+
+priv fn saved_notes(mut b: std.meta.Builder, f: std.meta.Field, mut o: SavedParts) fails { std.meta.Refused } {
+    let p1 = std.meta.param(mut b, 1)
+    let needs = std.meta.attr_str(f.attrs, "needs", "")?
+    if needs.len() > 0 { o.lists.push(quote { bitey.Derived.leaf_needs(mut $p1, $needs) }) }
+    let .Some(note) = type_note(f)? else { return }
+    let (label, tip, fixed) = (note.label.clone(), note.tip.clone(), note.fixed)
+    o.lists.push(quote { bitey.Derived.leaf_noted(mut $p1, $label, $tip, $fixed) })
+}
+
+priv fn saved_events(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    one: SavedField,
+    mut walk: LostWalk,
+    mut o: SavedParts,
+) fails { std.meta.Refused } {
+    let (p0, p1, p2, p3) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 3))
+    let (found, done) = (std.meta.local(mut b, "found"), std.meta.local(mut b, "done"))
+    let (name, event) = (one.name.clone(), one.item)
+    let shown = type_text(b, s, event)
+    let (queue, count) = (quote { $p0.$(name).now }, quote { bitey.Derived.lost_len::<$(event)>($p0.$(name).now) })
+    if walk.items(mut b, s, event, queue, count, name)? is .Some(all) { o.losses.push(all) }
+    o.lists.push(quote { bitey.Derived.leaf_events(mut $p1, $p0, $name, $shown) })
+    o.helds.push(quote { bitey.Derived.leaf_held(false, mut $p2, mut $p3) })
+    o.reads.push(quote { if $p1 == $name { $found = bitey.Derived.read_events::<$(event)>($p0.$(name).now) } })
+    o.sends.push(quote { if $p1 == $name { $done = bitey.Derived.send_event::<$(event)>(mut $p0.$(name).now, $p2) } })
+}
+
+priv fn saved_dates(s: std.meta.Schema, mut b: std.meta.Builder, one: SavedField, mut o: SavedParts) {
+    let (p0, p1, p2, p3) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 3))
+    let found = std.meta.local(mut b, "found")
+    let (name, of) = (one.name.clone(), one.item)
+    let shown = type_text(b, s, of)
+    o.lists.push(quote { bitey.Derived.leaf_dates(mut $p1, $p0, $name, $shown) })
+    o.helds.push(quote { bitey.Derived.leaf_held(false, mut $p2, mut $p3) })
+    o.reads.push(quote { if $p1 == $name { $found = bitey.Derived.read_dates::<$(of)>($p0.$(name), $p2) } })
+}
+
+priv fn saved_inside(s: std.meta.Schema, mut b: std.meta.Builder, one: SavedField, mut o: SavedParts) {
+    let (p0, p1, p2, p3) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 3))
+    let (found, done) = (std.meta.local(mut b, "found"), std.meta.local(mut b, "done"))
+    let (me, name, ty) = (s.trait_def, one.name.clone(), one.item)
+    let shown = type_text(b, s, ty)
+    o.types.push(quote { $me.types::<$(ty)>(mut $p0) })
+    o.helds.push(quote { $me.held::<$(ty)>($p0.$(name), $p1, mut $p2, mut $p3) })
+    o.lists.push(quote { $me.leaves::<$(ty)>(bitey.Derived.leaf_inside($p0, $name), mut $p1) })
+    o.lists.push(quote { bitey.Derived.leaf_owned(mut $p1, bitey.Derived.leaf_inside($p0, $name), $shown) })
+    o.reads.push(quote { if bitey.leaf_under($p1, $name) { $found = $me.read::<$(ty)>($p0.$(name), bitey.leaf_rest($p1, $name), $p2) } })
+    o.writes.push(
+        quote { if bitey.leaf_under($p1, $name) { $done = $me.write::<$(ty)>(mut $p0.$(name), bitey.leaf_rest($p1, $name), $p2, $p3) } },
+    )
+    o.removes.push(
+        quote { if bitey.leaf_under($p1, $name) { $done = $me.remove::<$(ty)>(mut $p0.$(name), bitey.leaf_rest($p1, $name), $p2) } },
+    )
+    o.sends.push(
+        quote { if bitey.leaf_under($p1, $name) { $done = $me.send::<$(ty)>(mut $p0.$(name), bitey.leaf_rest($p1, $name), $p2) } },
+    )
+    o.losses.push(quote { $me.lost::<$(ty)>($p0.$(name), bitey.Derived.leaf_inside($p1, $name), mut $p2) })
+    o.stores.push(quote { $me.store::<$(ty)>($p0.$(name), bitey.Derived.leaf_inside($p1, $name), mut $p2) })
+    o.restores.push(
+        quote {
+            if bitey.leaf_under($p1, $name) { $done = $me.restore::<$(ty)>(mut $p0.$(name), bitey.leaf_rest($p1, $name), $p2, mut $p3)? }
+        },
+    )
+}
+
+priv fn saved_resource(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    one: SavedField,
+    mut walk: LostWalk,
+    mut o: SavedParts,
+) fails { std.meta.Refused } {
+    let (p0, p1, p2, p3) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 3))
+    let (found, done) = (std.meta.local(mut b, "found"), std.meta.local(mut b, "done"))
+    let (name, ty) = (one.name.clone(), one.item)
+    let shown = type_text(b, s, ty)
+    o.lists.push(quote { bitey.Derived.leaf_resource(mut $p1, $p0, $name, $shown) })
+    o.helds.push(quote { bitey.Derived.leaf_held(false, mut $p2, mut $p3) })
+    o.reads.push(quote { if $p1 == $name { $found = bitey.Derived.read_resource::<$(ty)>($p0.$(name)) } })
+    o.writes.push(quote { if $p1 == $name { $done = bitey.Derived.write_resource::<$(ty)>(mut $p0.$(name), $p3) } })
+    o.stores.push(quote { bitey.Derived.store_resource::<$(ty)>($p0.$(name), $p1, $name, mut $p2) })
+    o.restores.push(
+        quote {
+            if $p1 == $name {
+                bitey.Derived.restore_resource::<$(ty)>(mut $p0.$(name), $p2, $p3)?
+                $done = true
+            }
+        },
+    )
+    let whole = quote { $p0.$(name) }
+    if walk.check(mut b, s, ty, whole, name, false)? is .Some(body) { o.losses.push(body) }
+}
+
+priv fn saved_store(s: std.meta.Schema, mut b: std.meta.Builder, one: SavedField, ty: std.meta.Ty, mut o: SavedParts) {
+    let (p0, p1, p2, p3) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 3))
+    let (found, done) = (std.meta.local(mut b, "found"), std.meta.local(mut b, "done"))
+    let name = one.name.clone()
+    let shown = if one.kind is .Dynamic { "bitey.Dynamic" } else { type_text(b, s, one.item) }
+    o.lists.push(quote { bitey.Derived.leaf_of::<$(ty)>(mut $p1, $p0, $name, $shown) })
+    o.helds.push(quote { bitey.Derived.leaf_held(bitey.Derived.leaf_holds::<$(ty)>($p0.$(name), $p1), mut $p2, mut $p3) })
+    o.reads.push(quote { if $p1 == $name { $found = bitey.Derived.leaf_read::<$(ty)>($p0.$(name), $p2) } })
+    o.writes.push(quote { if $p1 == $name { $done = bitey.Derived.leaf_write::<$(ty)>(mut $p0.$(name), $p2, $p3) } })
+    o.removes.push(quote { if $p1 == $name { $done = bitey.Derived.leaf_remove::<$(ty)>(mut $p0.$(name), $p2) } })
+    o.stores.push(quote { bitey.Derived.leaf_store::<$(ty)>($p0.$(name), $p1, $name, mut $p2) })
+    o.restores.push(
+        quote {
+            if $p1 == $name {
+                bitey.Derived.leaf_restore::<$(ty)>(mut $p0.$(name), $p2, mut $p3)?
+                $done = true
+            }
+        },
+    )
+    if !(one.kind is .Dynamic) { return }
+    o.reads.push(
+        quote { if bitey.leaf_under($p1, $name) { $found = bitey.Derived.read_dynamic($p0.$(name), bitey.leaf_rest($p1, $name), $p2) } },
+    )
+    o.writes.push(
+        quote {
+            if bitey.leaf_under($p1, $name) {
+                $done = bitey.Derived.write_dynamic(mut $p0.$(name), bitey.leaf_rest($p1, $name), $p2, $p3)
+            }
+        },
+    )
+    o.removes.push(
+        quote {
+            if bitey.leaf_under($p1, $name) { $done = bitey.Derived.remove_dynamic(mut $p0.$(name), bitey.leaf_rest($p1, $name), $p2) }
+        },
+    )
+}
+
+priv fn saved_losses(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    one: SavedField,
+    mut walk: LostWalk,
+    mut o: SavedParts,
+) fails { std.meta.Refused } {
+    let (p0, p1, p2) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let (name, item) = (one.name.clone(), one.item)
+    let whole = quote { $p0.$(name) }
+    match one.kind {
+        .Dynamic => o.losses.push(quote { bitey.Derived.lost_dynamic($p0.$(name), $p1, $name, mut $p2) })
+        .Column | .Sparse => {
+            let dense = one.kind is .Column
+            let (k, rows, bound) = (walk.name("at"), walk.name("rows"), walk.name("row"))
+            let (at, list, row) = (std.meta.local(mut b, k), std.meta.local(mut b, rows), std.meta.local(mut b, bound))
+            let .Some(body) = walk.check(mut b, s, item, row, name, false)? else { return }
+            let held = if dense {
+                quote { bitey.Column.get::<$(item)>($whole, bitey.Derived.lost_row($list, $at)) }
+            } else {
+                quote { bitey.Sparse.get::<$(item)>($whole, bitey.Derived.lost_row($list, $at)) }
+            }
+            let all = if dense {
+                quote { bitey.Derived.lost_rows(bitey.Column.rows::<$(item)>($whole)) }
+            } else {
+                quote { bitey.Derived.lost_rows(bitey.Sparse.rows::<$(item)>($whole)) }
+            }
+            let each = some_match(mut b, walk.option, held, bound, body)
+            let count = quote { bitey.Derived.lost_len::<u32>($list) }
+            let run = walk.each(mut b, k, count, each)
+            let u32_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U32 })
+            let rows_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.Vec")?, args: [u32_ty] })
+            o.losses.push(std.meta.let_expr(mut b, rows, rows_ty, all, run))
+        }
+        .Maybe => {
+            let bound = walk.name("one")
+            let inner = std.meta.local(mut b, bound)
+            let .Some(body) = walk.check(mut b, s, item, inner, name, false)? else { return }
+            let held = quote { bitey.Maybe.get::<$(item)>($whole) }
+            o.losses.push(some_match(mut b, walk.option, held, bound, body))
+        }
+        .Graph => {
+            let (k, j) = (walk.name("at"), walk.name("edge"))
+            let (at, to) = (std.meta.local(mut b, k), std.meta.local(mut b, j))
+            let value = quote { $whole.out[$at][$to].value }
+            let .Some(body) = walk.check(mut b, s, item, value, name, false)? else { return }
+            let (ends, edges) = (
+                quote { bitey.Derived.lost_graph::<$(item)>($whole) },
+                quote { bitey.Derived.lost_edges::<$(item)>($whole, $at) },
+            )
+            let row = walk.each(mut b, j, edges, body)
+            o.losses.push(walk.each(mut b, k, ends, row))
+        }
+        _ => {}
+    }
+}
+
+priv fn saved_emit(s: std.meta.Schema, mut b: std.meta.Builder, o: SavedParts) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let text_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.Option")?, args: [str_ty] })
+    let bool_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.Bool })
+    let (found, done) = (std.meta.local(mut b, "found"), std.meta.local(mut b, "done"))
+    let none = quote { bitey.Derived.no_text() }
+    let read_body = std.meta.block_tail(mut b, o.reads, found)
+    let write_body = std.meta.block_tail(mut b, o.writes, done)
+    let remove_body = std.meta.block_tail(mut b, o.removes, done)
+    let send_body = std.meta.block_tail(mut b, o.sends, done)
+    let restore_body = std.meta.block_tail(mut b, o.restores, done)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "leaves", overflow: .Default, body: std.meta.block_stmts(mut b, o.lists) },
+        std.meta.ImplFn { name: "types", overflow: .Default, body: std.meta.block_stmts(mut b, o.types) },
+        std.meta.ImplFn { name: "held", overflow: .Default, body: std.meta.block_stmts(mut b, o.helds) },
+        std.meta.ImplFn { name: "read", overflow: .Default, body: std.meta.let_expr(mut b, "found", text_ty, none, read_body) },
+        std.meta.ImplFn { name: "write", overflow: .Default, body: std.meta.let_expr(mut b, "done", bool_ty, quote { false }, write_body) },
+        std.meta.ImplFn {
+            name: "remove"
+            overflow: .Default
+            body: std.meta.let_expr(mut b, "done", bool_ty, quote { false }, remove_body)
+        },
+        std.meta.ImplFn { name: "send", overflow: .Default, body: std.meta.let_expr(mut b, "done", bool_ty, quote { false }, send_body) },
+        std.meta.ImplFn { name: "store", overflow: .Default, body: std.meta.block_stmts(mut b, o.stores) },
+        std.meta.ImplFn { name: "lost", overflow: .Default, body: std.meta.block_stmts(mut b, o.losses) },
+        std.meta.ImplFn {
+            name: "restore"
+            overflow: .Default
+            body: std.meta.let_expr(mut b, "done", bool_ty, quote { false }, restore_body)
+        },
+    ])
+}

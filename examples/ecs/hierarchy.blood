@@ -1,0 +1,100 @@
+namespace ecs.hierarchy
+
+@derive(Copy, Default) pub struct Spin { pub speed: f32 = 1.0 }
+@derive(Copy, Default) pub struct Doomed { pub tick: u64 = 0 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub spins: bitey.Column<Spin>
+    pub doomed: bitey.Column<Doomed>
+}
+
+@derive(bitey.Each)
+pub fn spin(mut at: bitey.Transform, spin: Spin, @bitey.Each(is: .Shared) time: bitey.Time) {
+    at.rotation = bitey.Quat.from_rotation_y(spin.speed * time.elapsed.to_f32())
+}
+
+@derive(bitey.System)
+pub fn burn_out(doomed: bitey.Column<Doomed>, time: bitey.Time, mut entities: bitey.Entities) {
+    for i in doomed.rows() { if doomed.get(i) is .Some(d) && time.tick >= d.tick { entities.despawn(i) } }
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: spin.each) fn spin(p: spin.Inputs)
+    @bitey.add(call: burn_out) fn burn_out(p: burn_out.Inputs)
+}
+
+@derive(Copy) pub struct Orbit { pub around: u64, pub far: f32, pub start: f32, pub speed: f32 }
+
+pub fn add(
+    mut w: World,
+    ball: bitey.Handle<bitey.content.Mesh>,
+    color: bitey.Handle<bitey.content.Material>,
+    size: f32,
+    orbit: Orbit,
+) -> u64 {
+    let arm = w.engine.entities.spawn()
+    w.engine.transforms.insert(arm, bitey.Transform {})
+    w.spins.insert(arm, Spin { speed: orbit.speed })
+    w.engine.children.attach(arm, orbit.around)
+    let place = w.engine.entities.spawn()
+    let way = bitey.Vec2.from_angle(orbit.start)
+    w.engine.transforms.insert(place, bitey.Transform.new(way.x * orbit.far, 0.0, way.y * orbit.far))
+    w.engine.children.attach(place, arm)
+    let shape = w.spawn_mesh(ball, color, bitey.Transform {}.with_scale(bitey.Vec3 { x: size, y: size, z: size }))
+    w.engine.children.attach(shape, place)
+    place
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.scene.settings.look.bloom.strength = 0.2
+        let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(1.0, 24, 32))
+        let sun = s.assets.materials.add(
+            bitey.content.Material { color: bitey.Color.hex(0xFFC45E), emissive: bitey.Vec3 { x: 5.0, y: 2.6, z: 0.7 } },
+        )
+        let moon = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xC9D1DC), roughness: 0.6 })
+        let colors: [u32; 4] = [0xE4572E, 0x3A86C8, 0x4CB782, 0x9B6FD0]
+        let center = w.spawn_mesh(ball, sun, bitey.Transform {})
+        for k in 0..4u64 {
+            let far = 2.2 + k.to_f32() * 1.35
+            let color = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(colors[k]), roughness: 0.6 })
+            let planet = add(
+                mut w,
+                ball,
+                color,
+                0.28 + k.to_f32() * 0.06,
+                Orbit { around: center, far, start: k.to_f32() * 1.9, speed: 1.1 - k.to_f32() * 0.22 },
+            )
+            for m in 0..k + 1 {
+                let _ = add(
+                    mut w,
+                    ball,
+                    moon,
+                    0.09,
+                    Orbit { around: planet, far: 0.6 + k.to_f32() * 0.08, start: m.to_f32() * 6.283 / (k + 1).to_f32(), speed: 2.5 },
+                )
+            }
+            if k == 2 && w.engine.children.parent(planet) is .Some(arm) { w.doomed.insert(arm, Doomed { tick: 240 }) }
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) { Tick.step(mut w) }
+    fn frame(mut w: World, mut s: show.Stage) {
+        for k in 0..4 { w.scene.lines.circle(bitey.Vec3 {}, bitey.Vec3.UP, 2.2 + k.to_f32() * 1.35, bitey.Color.hex(0x3A4456)) }
+        s.note("${w.scene.meshes.count()} balls, ${w.engine.children.count()} children")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { x: 0.0, y: 7.5, z: 11.5 }, target: bitey.Vec3 { y: -0.4 } }
+            fly: true
+            help: "After four seconds the green planet goes, and its moons go with it"
+            ..show.solid("Hierarchy")
+        },
+    )
+}

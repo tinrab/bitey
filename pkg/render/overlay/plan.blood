@@ -1,0 +1,151 @@
+namespace bitey.render
+
+@derive(Copy) pub struct OverlayRun {
+    pub paint: u32 = 0
+    pub layer: u32 = 0
+    pub pictures: u32 = 0
+    pub first: u32 = 0
+    pub count: u32 = 0
+}
+pub enum OverlayStep { Back, Into { slot: u32, clear: bool, at: bitey.Rect, runs: Vec<OverlayRun> }, Onto { runs: Vec<OverlayRun> } }
+@derive(Default) pub struct OverlayPlan { pub steps: Vec<OverlayStep> = [], pub slots: Vec<u32> = [], pub deepest: u32 = 0 }
+
+priv fn quad_rect(q: Quad) -> bitey.Rect {
+    bitey.Rect { min: bitey.Vec2 { x: q.x, y: q.y }, max: bitey.Vec2 { x: q.x + q.width, y: q.y + q.height } }
+}
+
+priv fn rects_meet(a: bitey.Rect, b: bitey.Rect) -> bool {
+    a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
+}
+
+priv fn quad_blurs(overlay: Overlay, i: u64) -> bool {
+    let look = overlay.quads[i].look.to_u64()
+    look != 0 && look < overlay.looks.len() && overlay.looks[look].blur > 0.0
+}
+
+priv fn overlay_slots_of(groups: [QuadGroup], blurred: [bool]) -> Vec<u32> {
+    let slots: Vec<u32> = Vec.filled(groups.len(), 0)
+    let back = groups.len()
+    while back > 0 {
+        back -= 1
+        let g = groups[back]
+        let slot: u32 = 1
+        for k in back + 1..groups.len() {
+            if groups[k].first >= g.first && groups[k].first + groups[k].count <= g.first + g.count {
+                slot = std.num.max(slot, slots[k] + 1)
+            }
+        }
+        let free = false
+        while !free {
+            free = true
+            for k in back + 1..groups.len() {
+                if slots[k] == slot && (blurred[k] || blurred[back] || rects_meet(groups[k].at, g.at)) { free = false }
+            }
+            if !free { slot += 1 }
+        }
+        slots[back] = slot
+    }
+    slots
+}
+
+priv fn overlay_runs(overlay: Overlay, slots: [u32], from: u64, to: u64, next: u64, mut runs: Vec<OverlayRun>) {
+    let i = from
+    let g = next
+    while i < to {
+        while g < overlay.groups.len() && overlay.groups[g].first.to_u64() < i { g += 1 }
+        if g < overlay.groups.len() && overlay.groups[g].first.to_u64() == i && overlay.groups[g].count > 0 {
+            runs.push(OverlayRun { layer: slots[g], first: (overlay.quads.len() + g).to_u32(), count: 1 })
+            i += overlay.groups[g].count.to_u64()
+            g += 1
+            continue
+        }
+        push_run(mut runs, if overlay.quads[i].kind == .Paint { overlay.quads[i].paint } else { 0 }, i.to_u32())
+        i += 1
+    }
+}
+
+priv fn push_run(mut runs: Vec<OverlayRun>, paint: u32, i: u32) {
+    let n = runs.len()
+    if n > 0 && runs[n - 1].paint == paint && runs[n - 1].layer == 0 && runs[n - 1].first + runs[n - 1].count == i {
+        runs[n - 1].count += 1
+    } else {
+        runs.push(OverlayRun { paint, first: i, count: 1 })
+    }
+}
+
+priv fn overlay_into(overlay: Overlay, slots: [u32], members: [u64], deepest: u32, mut steps: Vec<OverlayStep>) {
+    for slot in 1..=deepest {
+        let clear = true
+        for g in members {
+            if slots[g] != slot { continue }
+            let first = overlay.groups[g].first.to_u64()
+            let runs: Vec<OverlayRun> = []
+            overlay_runs(overlay, slots, first, first + overlay.groups[g].count.to_u64(), g + 1, mut runs)
+            steps.push(.Into { slot, clear, at: overlay.groups[g].at, runs: move runs })
+            clear = false
+        }
+    }
+}
+
+priv fn overlay_onto(mut runs: Vec<OverlayRun>, mut steps: Vec<OverlayStep>) {
+    if runs.len() > 0 { steps.push(.Onto { runs: std.mem.take(mut runs) }) }
+}
+
+fn overlay_plan(overlay: Overlay, blurs: bool) -> OverlayPlan {
+    let blurred: Vec<bool> = []
+    for g in overlay.groups {
+        let any = false
+        if blurs { for i in g.first.to_u64()..(g.first + g.count).to_u64() { if quad_blurs(overlay, i) { any = true } } }
+        blurred.push(any)
+    }
+    let plan = OverlayPlan { slots: overlay_slots_of(overlay.groups, blurred) }
+    for s in plan.slots { plan.deepest = std.num.max(plan.deepest, s) }
+    let early: Vec<u64> = []
+    let past: u32 = 0
+    let late = false
+    for g in 0..overlay.groups.len() {
+        if overlay.groups[g].first >= past {
+            past = overlay.groups[g].first + overlay.groups[g].count
+            late = blurred[g]
+        }
+        if !late { early.push(g) }
+    }
+    overlay_into(overlay, plan.slots, early, plan.deepest, mut plan.steps)
+    let runs: Vec<OverlayRun> = []
+    let seen: u64 = 0
+    let captured = false
+    let i: u64 = 0
+    let g: u64 = 0
+    while i < overlay.quads.len() {
+        while g < overlay.groups.len() && overlay.groups[g].first.to_u64() < i { g += 1 }
+        let grouped = g < overlay.groups.len() && overlay.groups[g].first.to_u64() == i && overlay.groups[g].count > 0
+        if (grouped && blurred[g]) || (!grouped && blurs && quad_blurs(overlay, i)) {
+            let at = if grouped { overlay.groups[g].at } else { quad_rect(overlay.quads[i]) }
+            let covered = !captured
+            for k in seen..i { if !covered && rects_meet(at, quad_rect(overlay.quads[k])) { covered = true } }
+            if covered {
+                overlay_onto(mut runs, mut plan.steps)
+                plan.steps.push(.Back)
+                captured = true
+                seen = i
+            }
+        }
+        if grouped {
+            let end = overlay.groups[g].first + overlay.groups[g].count
+            if blurred[g] {
+                let members: Vec<u64> = []
+                for k in g..overlay.groups.len() { if overlay.groups[k].first < end { members.push(k) } }
+                overlay_onto(mut runs, mut plan.steps)
+                overlay_into(overlay, plan.slots, members, plan.deepest, mut plan.steps)
+            }
+            runs.push(OverlayRun { layer: plan.slots[g], first: (overlay.quads.len() + g).to_u32(), count: 1 })
+            i = end.to_u64()
+            g += 1
+            continue
+        }
+        push_run(mut runs, if overlay.quads[i].kind == .Paint { overlay.quads[i].paint } else { 0 }, i.to_u32())
+        i += 1
+    }
+    overlay_onto(mut runs, mut plan.steps)
+    plan
+}

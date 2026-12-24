@@ -1,0 +1,73 @@
+namespace bitey.render
+
+fn draw_solid(width: f32) -> bitey.content.Mesh { bitey.content.Mesh.cuboid(bitey.Vec3 { x: width, y: 1.0, z: 0.1 }) }
+
+test "outlines outlive the glyphs" {
+    let o = Overlay { outlines: true }
+    assert o.without_glyphs().outlines
+}
+
+test "a mesh that faces the eye is hit where it is drawn" {
+    let (engine, scene, assets, picker) = (bitey.engine.World.default(), World.default(), bitey.content.World.default(), Picker {})
+    let mesh = assets.meshes.add(draw_solid(2.0))
+    let place = bitey.Transform {}.with_rotation(bitey.Quat.from_rotation_y(std.f32.PI * 0.5))
+    engine.transforms.insert(3, place)
+    engine.globals.insert(3, bitey.GlobalTransform { affine: place.to_affine() })
+    scene.meshes.insert(3, MeshInstance { mesh, facing: .Camera })
+    let sight = Sight.along(bitey.Ray.new(bitey.Vec3 { x: 0.7, z: 5.0 }, bitey.Vec3 { z: -1.0 }))
+    assert picker.hit(engine, scene, assets, 3, sight).is_some()
+    scene.pointing.insert(3, Pointing.ignored())
+    assert picker.hit(engine, scene, assets, 3, sight).is_some()
+    assert picker.hits_in(engine, scene, assets, sight).len() == 0
+}
+
+test "layers of pictures keep the order that their file gives them" {
+    let (engine, scene, assets) = (bitey.engine.World.default(), World.default(), bitey.content.World.default())
+    let image = assets.images.add(bitey.content.Image.new(4, 4, .Rgba8Srgb))
+    let layer = bitey.content.MapLayer { image, visible: true }
+    layer.fields.all.push(bitey.content.MapField { name: "order", value: .Number(7.5) })
+    layer.fields.all.push(bitey.content.MapField { name: "by_row", value: .Flag(true) })
+    let tiles = assets.tiles.add(bitey.content.TileFile { layers: [move layer] })
+    let _ = spawn_tiles(mut engine, mut scene, assets, tiles, bitey.Transform {})
+    let seen: u64 = 0
+    for i in scene.sprites.rows() {
+        let .Some(s) = scene.sprites.get(i) else { continue }
+        assert s.order == 7.5 && s.by_row
+        seen += 1
+    }
+    assert seen == 1
+}
+
+test "an emitter fires the same burst twice" {
+    let plan = ParticlePlan {}
+    let row = EmitterRow { entity: 4, emitter: Emitter { rate: 0.0 } }
+    plan.advance(0.1, [row.clone()], [0])
+    assert plan.spawned == 0
+    row.emitter.fire(46)
+    plan.advance(0.1, [row.clone()], [0])
+    assert plan.spawned == 46
+    plan.advance(0.1, [row.clone()], [0])
+    assert plan.spawned == 0
+    row.emitter.fire(46)
+    plan.advance(0.1, [row.clone()], [0])
+    assert plan.spawned == 46
+}
+
+test "sprites of sleeping entities stand still" {
+    let (engine, scene, assets) = (bitey.engine.World.default(), World.default(), bitey.content.World.default())
+    let parts: Vec<bitey.content.FramePart> = [
+        bitey.content.FramePart { size: bitey.UVec2 { x: 1, y: 1 } },
+        bitey.content.FramePart { size: bitey.UVec2 { x: 1, y: 1 }, event: "step" },
+    ]
+    let clips: Vec<bitey.content.FrameClip> = [bitey.content.FrameClip { frames: [0, 1] }]
+    let frames = assets.frames.add(bitey.content.Frames { parts, clips })
+    for i in 0..2u64 {
+        let row = engine.entities.spawn_in(1)
+        scene.sprites.insert(row, Sprite {})
+        scene.frame_players.insert(row, FramePlayer.new(frames, 1.0))
+        if i == 1 { engine.asleep.insert(row, bitey.Asleep {}) }
+    }
+    play_flat(mut scene, engine, assets, 0.15)
+    let steps = [p.step for i in scene.frame_players.rows() if scene.frame_players.get(i) is .Some(p)]
+    assert steps == [1, 0]
+}

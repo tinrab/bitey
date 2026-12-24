@@ -1,0 +1,195 @@
+namespace bitey
+
+pub enum SaveError {
+    Syntax { at: u64, expected: str }
+    Leaf { path: str, at: u64, expected: str }
+    Rows { path: str }
+    Links { path: str }
+    Format { found: u64 }
+    Numbers { paths: Vec<str> }
+}
+pub struct Restore { pub path: str = "", pub entities: bool = false, pub rows: u64 = 0 }
+pub const SAVE_FORMAT: u64 = 1
+
+pub fn SaveError.message(e: SaveError) -> str {
+    match e {
+        .Syntax { at, expected } => "the save is broken at byte $at: expected $expected"
+        .Leaf { path, at, expected } => "the save has a wrong value in $path, at byte $at of it: expected $expected"
+        .Rows { path } => "the save has rows in $path that no entity has"
+        .Links { path } => "the save has a cycle or a repeated child in $path"
+        .Format { found } => "the save has format $found, and this engine reads $SAVE_FORMAT"
+        .Numbers { paths } => "a save can't hold a number that isn't finite, and there is one in `${std.text.join(paths, "`, `")}`"
+    }
+}
+
+pub fn save<W: bitey.Saved>(w: W) -> str fails { SaveError } {
+    let text = bitey.save_unchecked(w)
+    if text.contains("null") {
+        let paths = bitey.lost_numbers(w)
+        if paths.len() > 0 { fail SaveError.Numbers { paths: move paths } }
+    }
+    text
+}
+pub fn save_unchecked<W: bitey.Saved>(w: W) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_u64("format", SAVE_FORMAT)
+    out.key("leaves")
+    out.begin_object()
+    bitey.Saved.store(w, "", mut out)
+    out.end_object()
+    out.end_object()
+    (move out).finish()
+}
+pub fn digest<W: bitey.Saved>(w: W) -> u64 {
+    let text = bitey.save_unchecked(w)
+    let bytes: [u8] = text
+    let h: u64 = 0x9E37_79B9_7F4A_7C15
+    let k: u64 = 0
+    while k + 8 <= bytes.len() {
+        h = (h ^ std.bytes.load_u64_le(bytes, k)).wrapping_mul(0xFF51_AFD7_ED55_8CCD)
+        h ^= h >> 32
+        k += 8
+    }
+    h = std.hash.fnv1a_from(h, bytes[k..bytes.len()])
+    h ^= h >> 29
+    h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53)
+    h ^ (h >> 32)
+}
+
+pub fn load<W: bitey.Saved + bitey.World + std.Clone + std.Storable>(mut w: W, text: str) -> Vec<str> fails { SaveError } {
+    let next = w.clone()
+    bitey.World.clear(mut next)
+    let state = Restore { entities: true, rows: bitey.MOST_ROWS }
+    let _ = restore_all(mut next, text, mut state)?
+    state.entities = false
+    let unknown = restore_all(mut next, text, mut state)?
+    w = move next
+    unknown
+}
+priv fn restore_all<W: bitey.Saved>(mut w: W, text: str, mut state: Restore) -> Vec<str> fails { SaveError } {
+    let unknown: Vec<str> = []
+    let from = std.json.Pull.new(text)
+    try {
+        from.enter_object()?
+        while from.next_field_key()? is .Some(key) {
+            if std.json.key_eq(key, "format") {
+                let found = from.read_u64()?
+                if found != SAVE_FORMAT { fail SaveError.Format { found } }
+                continue
+            }
+            if !std.json.key_eq(key, "leaves") {
+                from.skip_value()?
+                continue
+            }
+            from.enter_object()?
+            while from.next_field_key()? is .Some(raw) {
+                let path = std.json.key_str(raw)?
+                let data = from.read_raw()?
+                state.path = path.clone()
+                if !bitey.Saved.restore(mut w, path, data, mut state)? { unknown.push(move path) }
+            }
+        }
+        if !from.at_end() { fail SaveError.Syntax { at: from.offset(), expected: "the end" } }
+    } catch {
+        std.json.Bad { at, expected, .. } => fail SaveError.Syntax { at, expected }
+        _ => ?
+    }
+    unknown
+}
+
+priv fn put_runs(mut out: std.json.Writer, rows: [u32], down: bool) {
+    out.begin_array()
+    let k: u64 = 0
+    while k < rows.len() {
+        let n: u64 = 1
+        while k + n < rows.len()
+            && (if down { rows[k + n].to_u64() + n == rows[k].to_u64() } else { rows[k + n].to_u64() == rows[k].to_u64() + n }) {
+            n += 1
+        }
+        out.u64(rows[k].to_u64())
+        out.u64(n)
+        k += n
+    }
+    out.end_array()
+}
+priv fn read_runs(mut from: std.json.Pull, down: bool, limit: u64, path: str) -> Vec<u32> fails { std.json.Bad, SaveError } {
+    let out: Vec<u32> = []
+    from.enter_array()?
+    while from.next_elem_kind()?.is_some() {
+        let first = from.read_u64()?
+        if from.next_elem_kind()?.is_none() { fail SaveError.Rows { path: path.clone() } }
+        let n = from.read_u64()?
+        if n == 0 || n > limit || first >= limit || out.len() + n > limit || (if down { n > first + 1 } else { first + n > limit }) {
+            fail SaveError.Rows { path: path.clone() }
+        }
+        for k in 0..n { out.push((if down { first - k } else { first + k }).to_u32()) }
+    }
+    out
+}
+
+pub fn Derived.store_resource<T: std.Json>(v: T, prefix: str, name: str, mut out: std.json.Writer) {
+    out.key(prefix.concat(name))
+    out.value<T>(v)
+}
+
+pub fn Derived.restore_resource<T: std.Json>(mut v: T, data: [u8], state: Restore) fails { SaveError } {
+    if state.entities { return }
+    let from = std.json.Pull.new(data)
+    v = try { from.decode<T>()? } catch { std.json.Bad { at, expected, .. } => fail leaf_error(state, at, expected) }
+}
+priv fn leaf_error(state: Restore, at: u64, expected: str) -> SaveError {
+    .Leaf { path: state.path.clone(), at, expected: expected.clone() }
+}
+
+priv fn restore_values<T: std.Json>(data: [u8], state: Restore) -> Vec<T> fails { SaveError } {
+    let from = std.json.Pull.new(data)
+    let out: Vec<T> = []
+    try {
+        from.enter_array()?
+        while from.next_elem_kind()?.is_some() { out.push(from.decode<T>()?) }
+    } catch { std.json.Bad { at, expected, .. } => fail leaf_error(state, at, expected) }
+    out
+}
+priv fn restore_rows<T: std.Json>(data: [u8], state: Restore) -> (Vec<u32>, Vec<T>) fails { SaveError } {
+    let from = std.json.Pull.new(data)
+    let (rows, values): (Vec<u32>, Vec<T>) = ([], [])
+    try {
+        from.enter_object()?
+        while from.next_field_key()? is .Some(key) {
+            if std.json.key_eq(key, "rows") { rows = read_runs(mut from, false, state.rows, state.path)? }
+            else if std.json.key_eq(key, "values") {
+                from.enter_array()?
+                while from.next_elem_kind()?.is_some() { values.push(from.decode<T>()?) }
+            }
+            else { from.skip_value()? }
+        }
+    } catch {
+        std.json.Bad { at, expected, .. } => fail leaf_error(state, at, expected)
+        _ => ?
+    }
+    if rows.len() != values.len() { fail SaveError.Rows { path: state.path.clone() } }
+    (move rows, move values)
+}
+priv fn restore_pairs(data: [u8], state: Restore) -> Vec<(u64, u64)> fails { SaveError } {
+    let from = std.json.Pull.new(data)
+    let out: Vec<(u64, u64)> = []
+    try {
+        from.enter_array()?
+        while from.next_elem_kind()?.is_some() {
+            from.enter_array()?
+            if from.next_elem_kind()?.is_none() { continue }
+            let p = from.read_u64()?
+            if p >= state.rows { fail SaveError.Rows { path: state.path.clone() } }
+            while from.next_elem_kind()?.is_some() {
+                let i = from.read_u64()?
+                if i >= state.rows { fail SaveError.Rows { path: state.path.clone() } }
+                out.push((i, p))
+            }
+        }
+    } catch {
+        std.json.Bad { at, expected, .. } => fail leaf_error(state, at, expected)
+        _ => ?
+    }
+    out
+}

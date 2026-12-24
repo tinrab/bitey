@@ -1,0 +1,280 @@
+namespace bitey.content
+
+@derive(Copy) priv struct EtcBest { word: u64 = 0, error: i32 = 0, flat: bool = false, relative: bool = false, tables: [u32; 2] = [0; 2] }
+
+priv fn etc_half(flat: bool, x: u32, y: u32) -> u32 { if (if flat { y } else { x }) < 2 { 0 } else { 1 } }
+
+priv fn etc_table_error(texels: [u8], flat: bool, half: u32, base: [i32; 3], table: u32, limit: i32, mut picks: u64) -> i32 {
+    let sum: i32 = 0
+    picks = 0
+    for x in 0..4u32 {
+        for y in 0..4u32 {
+            if etc_half(flat, x, y) != half { continue }
+            let at = (y * 4 + x) * 4
+            let near = std.i32.MAX
+            let pick: u64 = 0
+            for k in 0..4u32 {
+                let step = if k & 2 != 0 { -ETC_STEPS[table][k & 1] } else { ETC_STEPS[table][k & 1] }
+                let error: i32 = 0
+                for c in 0..3u32 {
+                    let d = std.num.clamp<i32>(base[c] + step, 0, 255) - texels[at + c].to_i32()
+                    error += d * d
+                }
+                if error < near {
+                    near = error
+                    pick = k.to_u64()
+                }
+            }
+            sum += near
+            if sum >= limit { return limit }
+            let bit = x * 4 + y
+            picks = picks | (pick >> 1) << (16 + bit) | (pick & 1) << bit
+        }
+    }
+    sum
+}
+
+priv fn etc_half_best(texels: [u8], flat: bool, half: u32, base: [i32; 3], mut picks: u64) -> (u32, i32) {
+    let least = std.i32.MAX
+    let table: u32 = 0
+    for k in 0..8u32 {
+        let found: u64 = 0
+        let error = etc_table_error(texels, flat, half, base, k, least, mut found)
+        if error < least {
+            least = error
+            table = k
+            picks = found
+        }
+    }
+    (table, least)
+}
+
+priv fn etc1_best(texels: [u8]) -> EtcBest {
+    let best = EtcBest { error: std.i32.MAX }
+    for flat in [false, true] {
+        let sums: [[f32; 3]; 2] = [[0.0; 3]; 2]
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                for c in 0..3u32 { sums[etc_half(flat, x, y)][c] += texels[(y * 4 + x) * 4 + c].to_f32() / 8.0 }
+            }
+        }
+        let fives: [[u32; 3]; 2] = [[0; 3]; 2]
+        let relative = true
+        for c in 0..3u32 {
+            for h in 0..2u32 { fives[h][c] = (sums[h][c] * 31.0 / 255.0 + 0.5).to_u32() }
+            let step = fives[1][c].to_i32() - fives[0][c].to_i32()
+            if step < -4 || step > 3 { relative = false }
+        }
+        let word: u64 = 0
+        let bases: [[i32; 3]; 2] = [[0; 3]; 2]
+        for c in 0..3u32 {
+            if relative {
+                let step = (fives[1][c].to_i32() - fives[0][c].to_i32()) & 7
+                word = word | fives[0][c].to_u64() << (59 - c * 8) | step.to_u64() << (56 - c * 8)
+                for h in 0..2u32 { bases[h][c] = etc_five(fives[h][c]) }
+            } else {
+                for h in 0..2u32 {
+                    let four = (sums[h][c] * 15.0 / 255.0 + 0.5).to_u32()
+                    word = word | four.to_u64() << (60 - c * 8 - h * 4)
+                    bases[h][c] = etc_four(four)
+                }
+            }
+        }
+        let (first, second) = (0u64, 0u64)
+        let (one, left) = etc_half_best(texels, flat, 0, bases[0], mut first)
+        let (two, right) = etc_half_best(texels, flat, 1, bases[1], mut second)
+        if left + right >= best.error { continue }
+        word = word | one.to_u64() << 37 | two.to_u64() << 34 | first | second
+        if relative { word = word | 1u64 << 33 }
+        if flat { word = word | 1u64 << 32 }
+        best = EtcBest { word, error: left + right, flat, relative, tables: [one, two] }
+    }
+    best
+}
+
+priv fn etc_planar(texels: [u8]) -> (u64, i32) {
+    let q: [[u32; 3]; 3] = [[0; 3]; 3]
+    for c in 0..3u32 {
+        let (mean, slope_x, slope_y) = (0.0f32, 0.0f32, 0.0f32)
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let v = texels[(y * 4 + x) * 4 + c].to_f32()
+                mean += v / 16.0
+                slope_x += v * (x.to_f32() - 1.5) / 20.0
+                slope_y += v * (y.to_f32() - 1.5) / 20.0
+            }
+        }
+        let origin = mean - 1.5 * slope_x - 1.5 * slope_y
+        let most: f32 = if c == 1 { 127.0 } else { 63.0 }
+        let ends: [f32; 3] = [origin, origin + slope_x * 4.0, origin + slope_y * 4.0]
+        for e in 0..3u32 { q[e][c] = (std.num.clamp<f32>(ends[e], 0.0, 255.0) * most / 255.0 + 0.5).to_u32() }
+    }
+    let error: i32 = 0
+    for c in 0..3u32 {
+        let o = if c == 1 { etc_seven(q[0][c]) } else { etc_six(q[0][c]) }
+        let h = if c == 1 { etc_seven(q[1][c]) } else { etc_six(q[1][c]) }
+        let v = if c == 1 { etc_seven(q[2][c]) } else { etc_six(q[2][c]) }
+        for y in 0..4i32 {
+            for x in 0..4i32 {
+                let d = std.num.clamp<i32>(
+                    (x * (h - o) + y * (v - o) + 4 * o + 2) >> 2,
+                    0,
+                    255,
+                ) - texels[((y * 4 + x) * 4).to_u32() + c].to_i32()
+                error += d * d
+            }
+        }
+    }
+    let (ro, go, bo) = (q[0][0].to_u64(), q[0][1].to_u64(), q[0][2].to_u64())
+    let (rh, gh, bh) = (q[1][0].to_u64(), q[1][1].to_u64(), q[1][2].to_u64())
+    let (rv, gv, bv) = (q[2][0].to_u64(), q[2][1].to_u64(), q[2][2].to_u64())
+    let word = ro << 57 | (go >> 6) << 56 | (go & 63) << 49 | (bo >> 5) << 48 | (bo >> 3 & 3) << 43 | (bo & 7) << 39
+    word = word | (rh >> 1) << 34 | 1u64 << 33 | (rh & 1) << 32 | gh << 25 | bh << 19 | rv << 13 | gv << 6 | bv
+    if etc_overflows(word, 59) { word = word | 1u64 << 63 }
+    if etc_overflows(word, 51) { word = word | 1u64 << 55 }
+    for k in 0..16u64 {
+        let tried = word | (k >> 1) << 45 | (k & 1) << 42
+        if etc_overflows(tried, 43) { return (tried, error) }
+    }
+    (word, std.i32.MAX)
+}
+
+priv fn etc_overflows(word: u64, from: u32) -> bool {
+    let step = etc_bits(word, from - 3, 3).to_i32()
+    let sum = etc_bits(word, from, 5).to_i32() + (if step > 3 { step - 8 } else { step })
+    sum < 0 || sum > 31
+}
+
+priv fn etc_store(mut out: [u8], word: u64) {
+    for k in 0..8u32 { out[k] = (word >> (56 - k * 8) & 255).to_u8() }
+}
+
+priv fn etc2_encode(texels: [u8], mask: bool, mut out: [u8]) {
+    let holes: u32 = 0
+    if mask {
+        for i in 0..16u32 { if texels[i * 4 + 3] < 128 { holes = holes | 1u32 << i } }
+    }
+    if holes != 0 {
+        etc_store(mut out, etc_holed(texels, holes))
+        return
+    }
+    let plain = etc1_best(texels)
+    let (planar, error) = etc_planar(texels)
+    if error < plain.error {
+        etc_store(mut out, planar)
+        return
+    }
+    if mask && !plain.relative {
+        etc_store(mut out, etc_holed(texels, 0))
+        return
+    }
+    etc_store(mut out, plain.word)
+}
+
+priv fn etc_holed(texels: [u8], holes: u32) -> u64 {
+    let sum: [f32; 3] = [0.0; 3]
+    let count: f32 = 0.0
+    for i in 0..16u32 {
+        if holes >> i & 1 == 1 { continue }
+        for c in 0..3u32 { sum[c] += texels[i * 4 + c].to_f32() }
+        count += 1.0
+    }
+    let base: [i32; 3] = [0; 3]
+    let word: u64 = if holes == 0 { 1u64 << 33 } else { 0 }
+    for c in 0..3u32 {
+        let five = if count > 0.0 { (sum[c] / count * 31.0 / 255.0 + 0.5).to_u32() } else { 0 }
+        base[c] = etc_five(five)
+        word = word | five.to_u64() << (59 - c * 8)
+    }
+    let least = std.i32.MAX
+    let best: u64 = 0
+    for table in 0..8u32 {
+        let error: i32 = 0
+        let picks: u64 = 0
+        for x in 0..4u32 {
+            for y in 0..4u32 {
+                let i = y * 4 + x
+                let bit = x * 4 + y
+                if holes >> i & 1 == 1 {
+                    picks = picks | 1u64 << (16 + bit)
+                    continue
+                }
+                let near = std.i32.MAX
+                let pick: u64 = 0
+                for k in 0..4u32 {
+                    if holes != 0 && k == 2 { continue }
+                    let size = if holes != 0 && k == 0 { 0 } else { ETC_STEPS[table][k & 1] }
+                    let d2: i32 = 0
+                    for c in 0..3u32 {
+                        let d = std.num.clamp<i32>(base[c] + (if k & 2 != 0 { -size } else { size }), 0, 255) - texels[i * 4 + c].to_i32()
+                        d2 += d * d
+                    }
+                    if d2 < near {
+                        near = d2
+                        pick = k.to_u64()
+                    }
+                }
+                error += near
+                picks = picks | (pick >> 1) << (16 + bit) | (pick & 1) << bit
+            }
+        }
+        if error < least {
+            least = error
+            best = picks | table.to_u64() << 37 | table.to_u64() << 34
+        }
+    }
+    word | best
+}
+
+priv fn eac_best(texels: [u8], part: u32, wide: bool) -> (u64, u32) {
+    let (least_value, most_value) = (255i32, 0i32)
+    for i in 0..16u32 {
+        let v = texels[i * 4 + part].to_i32()
+        least_value = std.num.min<i32>(least_value, v)
+        most_value = std.num.max<i32>(most_value, v)
+    }
+    if least_value == most_value && !wide { return (least_value.to_u64() << 56 | 1u64 << 52 | 13u64 << 48 | 0x9249_2492_4924, 29) }
+    let least = std.i32.MAX
+    let best: u64 = 0
+    let hint: u32 = 0
+    for table in 0..16u32 {
+        let steps = EAC_STEPS[table]
+        let span = steps[7] - steps[3]
+        let near = std.num.clamp<i32>((most_value - least_value + span / 2) / span, 1, 15)
+        for by in std.num.max<i32>(near - 1, 1)..std.num.min<i32>(near + 2, 16) {
+            let base = std.num.clamp<i32>(least_value - steps[3] * by, 0, 255)
+            let middle = std.num.clamp<i32>((least_value + most_value - (steps[7] + steps[3]) * by + 1) / 2, 0, 255)
+            for start in [base, middle] {
+                let error: i32 = 0
+                let word = start.to_u64() << 56 | by.to_u64() << 52 | table.to_u64() << 48
+                for x in 0..4u32 {
+                    for y in 0..4u32 {
+                        let v = texels[(y * 4 + x) * 4 + part].to_i32()
+                        let close = std.i32.MAX
+                        let pick: u32 = 0
+                        for k in 0..8u32 {
+                            let d = std.num.clamp<i32>(start + steps[k] * by, 0, 255) - v
+                            if d * d < close {
+                                close = d * d
+                                pick = k
+                            }
+                        }
+                        error += close
+                        word = word | pick.to_u64() << (45 - (x * 4 + y) * 3)
+                    }
+                }
+                if error < least {
+                    least = error
+                    best = word
+                    hint = table | by.to_u32() << 4
+                }
+            }
+        }
+    }
+    (best, hint)
+}
+
+priv fn eac_encode(texels: [u8], part: u32, wide: bool, mut out: [u8]) {
+    let (word, _) = eac_best(texels, part, wide)
+    etc_store(mut out, word)
+}

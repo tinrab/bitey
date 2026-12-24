@@ -1,0 +1,134 @@
+namespace stress
+
+const HIP: u32 = 0
+const CHEST: u32 = 1
+const HEAD: u32 = 2
+const ARM: u32 = 3
+const HAND: u32 = 4
+const LEG: u32 = 7
+const FOOT: u32 = 8
+
+pub struct Figure { pub model: bitey.Handle<bitey.content.Model>, pub clips: Vec<bitey.Handle<bitey.content.Clip>> }
+
+fn put_part(mut into: bitey.content.Mesh, part: bitey.content.Mesh, at: bitey.Vec3, color: u32, upper: u32, lower: u32, split: f32) {
+    let piece = part.transformed(bitey.Affine3.from_translation(at))
+    let tint = bitey.Color.hex(color)
+    for i in 0..piece.vertex_count() {
+        piece.set_color(i, tint)
+        let share = if upper == lower { 0 } else { (bitey.smoothstep(split + 0.1, split - 0.1, piece.position(i).y) * 255.0).to_u32() }
+        piece.skin.push(upper | (lower << 8))
+        piece.skin.push((255 - share) | (share << 8))
+    }
+    into.append(piece)
+}
+
+fn figure_joints() -> Vec<(u32, bitey.Vec3)> {
+    [
+        (0, bitey.Vec3 { y: 0.95 }), (0, bitey.Vec3 { y: 1.2 }), (1, bitey.Vec3 { y: 1.65 })
+        (1, bitey.Vec3 { x: 0.32, y: 1.5 }), (3, bitey.Vec3 { x: 0.32, y: 1.18 }), (1, bitey.Vec3 { x: -0.32, y: 1.5 }), (
+            5,
+            bitey.Vec3 { x: -0.32, y: 1.18 },
+        )
+        (0, bitey.Vec3 { x: 0.13, y: 0.9 }), (7, bitey.Vec3 { x: 0.13, y: 0.48 }), (0, bitey.Vec3 { x: -0.13, y: 0.9 }), (
+            9,
+            bitey.Vec3 { x: -0.13, y: 0.48 },
+        )
+    ]
+}
+
+fn figure_mesh() -> bitey.content.Mesh {
+    let m = bitey.content.Mesh {}
+    put_part(mut m, bitey.content.Mesh.capsule(0.2, 0.36, 8, 14), bitey.Vec3 { y: 1.25 }, 0xE4572E, CHEST, HIP, 1.12)
+    put_part(mut m, bitey.content.Mesh.sphere(0.19, 10, 14), bitey.Vec3 { y: 1.86 }, 0xF2C9A1, HEAD, HEAD, 0.0)
+    for side in 0u32..2 {
+        let x = if side == 0 { 1.0f32 } else { -1.0 }
+        put_part(
+            mut m,
+            bitey.content.Mesh.capsule(0.075, 0.56, 8, 10),
+            bitey.Vec3 { x: x * 0.32, y: 1.18 },
+            0xF2C9A1,
+            ARM + side * 2,
+            HAND + side * 2,
+            1.18,
+        )
+        put_part(
+            mut m,
+            bitey.content.Mesh.capsule(0.1, 0.7, 8, 10),
+            bitey.Vec3 { x: x * 0.13, y: 0.45 },
+            0x2B4A73,
+            LEG + side * 2,
+            FOOT + side * 2,
+            0.48,
+        )
+        put_part(
+            mut m,
+            bitey.content.Mesh.cuboid(bitey.Vec3 { x: 0.15, y: 0.1, z: 0.3 }),
+            bitey.Vec3 { x: x * 0.13, y: 0.05, z: 0.07 },
+            0x2A2320,
+            FOOT + side * 2,
+            FOOT + side * 2,
+            0.0,
+        )
+    }
+    m
+}
+
+fn swing(joint: u32, reach: f32, rest: f32, phase: f32, length: f32) -> bitey.content.Track {
+    let track = bitey.content.Track { node: joint + 1, channel: .Rotation }
+    for k in 0..9 {
+        let angle = rest + (k.to_f32() / 8.0 * std.f32.TAU + phase).sin() * reach
+        let q = bitey.Quat.from_rotation_x(angle)
+        track.times.push(k.to_f32() / 8.0 * length)
+        for v in [q.x, q.y, q.z, q.w] { track.values.push(v) }
+    }
+    track
+}
+
+fn gait(name: str, length: f32, reach: f32, bend: f32, lean: f32) -> bitey.content.Clip {
+    let own = ""
+    own.push(name)
+    let half = std.f32.PI
+    bitey.content.Clip { name: own, length, tracks: [
+        swing(CHEST, 0.04, lean, 0.0, length)
+        swing(ARM, reach, 0.0, 0.0, length), swing(HAND, bend * 0.3, -bend, 0.0, length)
+        swing(ARM + 2, reach, 0.0, half, length), swing(HAND + 2, bend * 0.3, -bend, half, length)
+        swing(LEG, reach, -0.1, half, length), swing(FOOT, bend * 0.6, bend * 0.6, half * 0.5, length)
+        swing(LEG + 2, reach, -0.1, 0.0, length), swing(FOOT + 2, bend * 0.6, bend * 0.6, half * 1.5, length)
+    ] }
+}
+
+pub fn add_figure(mut assets: bitey.content.World) -> Figure {
+    let paint = assets.materials.add(bitey.content.Material { roughness: 0.7 })
+    let mesh = assets.meshes.add(figure_mesh())
+    let joints = figure_joints()
+    let skin = bitey.content.Skin {}
+    let nodes: Vec<bitey.content.ModelNode> = [
+        bitey.content.ModelNode { name: "body", parts: [bitey.content.ModelPart { mesh, material: paint }], skin: .Some(0) },
+    ]
+    for k in 0..joints.len() {
+        let (above, at) = joints[k]
+        let from = if k == 0 {
+            bitey.Vec3 {}
+        } else {
+            let (_, p) = joints[above]
+            p
+        }
+        nodes.push(
+            bitey.content.ModelNode {
+                name: "joint $k"
+                parent: if k == 0 { .None } else { .Some(above + 1) }
+                transform: bitey.Transform.from_translation(at.sub(from))
+            },
+        )
+        skin.joints.push(k.to_u32() + 1)
+        skin.inverse.push(bitey.Affine3.from_translation(at.neg()))
+    }
+    let clips: Vec<bitey.Handle<bitey.content.Clip>> = [
+        assets.clips.add(gait("walk", 1.1, 0.5, 0.35, 0.05)),
+        assets.clips.add(gait("run", 0.7, 0.9, 1.0, 0.25)),
+    ]
+    Figure {
+        model: assets.models.add(bitey.content.Model { nodes: move nodes, skins: [move skin], clips: clips.clone() })
+        clips: move clips
+    }
+}

@@ -1,0 +1,189 @@
+namespace bitey.tools
+
+priv struct SearchWord { text: str, not: bool, index: Option<u64>, parts: Vec<u64> }
+priv fn holds_row(rows: [u64], row: u64) -> bool { rows.any({ r => r == row }) }
+priv const PART_SCORE: i64 = 1000
+
+priv fn Workbench.words(b: Workbench, filter: str) -> Vec<SearchWord> {
+    let out: Vec<SearchWord> = []
+    for raw in filter.trim().split(" ") {
+        let not = raw.starts_with("!")
+        let text = if not { raw[1..].clone() } else { raw.clone() }
+        if text.len() == 0 { continue }
+        if text.starts_with("#") {
+            let digits: Vec<str> = text[1..].clone().split(":")
+            out.push(SearchWord { text, not, index: .Some(std.num.parse_u64(digits[0]) ?? NOWHERE), parts: [] })
+            continue
+        }
+        let small = std.text.lower(text)
+        let parts: Vec<u64> = []
+        for i in 0..b.leaves.len() {
+            if !b.leaves[i].kind.per_entity() || b.leaves[i].kind is .Entities { continue }
+            let (kind, path) = (std.text.lower(short_name(b.leaves[i].component)), std.text.lower(b.leaves[i].path))
+            if kind.starts_with(small)
+                || std.text.lower(short_name(b.leaves[i].path)).starts_with(small)
+                || path.starts_with(small) && small.contains(".") {
+                parts.push(i)
+            }
+        }
+        out.push(SearchWord { text, not, index: .None, parts: move parts })
+    }
+    out
+}
+
+pub fn Workbench.name<W: bitey.Saved>(b: Workbench, w: W, assets: bitey.content.World, row: u64, group: u64, held: [u64]) -> (str, bool) {
+    if b.name_at is .Some(at) {
+        let given = if holds_row(held, at) { name_of(w, b.leaves[at].path, row) } else { "" }
+        if given.len() > 0 { return (given, true) }
+    }
+    let found: Option<u64> = .None
+    let rank: u32 = 0
+    for at in held {
+        if b.hints[at].rank > rank {
+            found = .Some(at)
+            rank = b.hints[at].rank
+        }
+    }
+    let .Some(best) = found else { return (if group > 0 { "group $group" } else { "empty" }, false) }
+    let label = b.hints[best].short.clone()
+    if b.mesh_at == .Some(best) && bitey.Saved.read(w, b.leaves[best].path, row) is .Some(text) {
+        if bitey.next_link(text, 0) is .Some(link) {
+            let h: bitey.Handle<bitey.content.Mesh> = bitey.Handle.from_id(link.id)
+            let path = assets.meshes.path(h)
+            if path.len() > 0 { label = short_asset(path) }
+        }
+    }
+    (label, false)
+}
+const MOST_ABOVE: u64 = 64
+
+priv fn Workbench.shaded<W: bitey.Saved>(b: Workbench, w: W, row: u64) -> bool {
+    let .Some(shown) = b.shown_at else { return false }
+    let .Some(tree) = b.tree_at else { return false }
+    let at = row
+    for _ in 0..MOST_ABOVE {
+        if bitey.Saved.read(w, b.leaves[shown].path, at) is .Some(text) {
+            if text.contains("\"shown\":\"Always\"") { return false }
+            if at != row && text.contains("\"shown\":\"Never\"") { return true }
+        }
+        let .Some(above) = bitey.Saved.read(w, b.leaves[tree].path, at) else { return false }
+        at = std.num.parse_u64(above) ?? NOWHERE
+        if at == NOWHERE { return false }
+    }
+    false
+}
+
+priv fn Workbench.shown<W: bitey.Saved>(b: Workbench, w: W, row: u64) -> Option<bool> {
+    let .Some(at) = b.shown_at else { return .None }
+    let .Some(text) = bitey.Saved.read(w, b.leaves[at].path, row) else { return .Some(true) }
+    .Some(!text.contains("\"shown\":\"Never\""))
+}
+fn search_runs(filter: str, name: str, lit: u32) -> Vec<bitey.text.Span> {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let marks: Vec<bool> = [false for _ in 0..name.len()]
+    for word in filter.trim().split(" ") {
+        if word.len() == 0 || word.starts_with("!") || word.starts_with("#") { continue }
+        if matcher.match_indices(std.bytes.of_str(word), std.bytes.of_str(name)) is .Some(hit) {
+            for p in hit.positions { if p < marks.len() { marks[p] = true } }
+        }
+    }
+    let out: Vec<bitey.text.Span> = []
+    let from: u64 = 0
+    while from < name.len() {
+        let to = from + 1
+        while to < name.len() && (marks[to] == marks[from] || !name.is_char_boundary(to)) { to += 1 }
+        let run = bitey.text.Span { text: name[from..to].clone() }
+        if marks[from] { run.color = .Some(bitey.Color.from_packed(lit)) }
+        out.push(move run)
+        from = to
+    }
+    out
+}
+fn short_asset(path: str) -> str {
+    let (from, end) = (0u64, path.len())
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if (c == '/' || c == ':') && i + 1 < path.len() { from = i + 1 }
+    }
+    path[from..end].clone()
+}
+
+pub fn Workbench.rows<W: bitey.World + bitey.Saved>(
+    b: Workbench,
+    mut w: W,
+    assets: bitey.content.World,
+    filter: str,
+    most: u64,
+) -> EntityRows {
+    let all = living_entities(mut w, 0)
+    let out = EntityRows { total: all.len() }
+    let words = b.words(filter)
+    let held: Vec<u64> = []
+    if words.len() > 0 {
+        let matcher = fuzzy.Matcher.new(.Smart)
+        let found: Vec<(i64, EntityRow)> = []
+        for e in all {
+            let row = e.index.to_u64()
+            bitey.held(w, row, mut held)
+            let (name, named) = b.name(w, assets, row, group_of(mut w, row), held)
+            let score: i64 = 0
+            let fits = for word in words {
+                let hit = false
+                if word.index is .Some(want) { hit = want == row }
+                for p in word.parts { if held.contains(p) { hit = true } }
+                if hit { score += PART_SCORE } else if word.index.is_none() {
+                    if word.not { hit = std.text.lower(name).contains(std.text.lower(word.text)) }
+                    else if matcher.score_only(std.bytes.of_str(word.text), std.bytes.of_str(name)) is .Some(s) {
+                        hit = true
+                        score += s
+                    }
+                }
+                if hit == word.not { break false }
+            } else { true }
+            if fits {
+                found.push((score, EntityRow { entity: e, name: name.clone(), named, shown: b.shown(w, row), shaded: b.shaded(w, row) }))
+            }
+        }
+        found.sort_by { x, y => if x.0 == y.0 { x.1.entity.index.cmp(y.1.entity.index) } else { y.0.cmp(x.0) } }
+        out.hidden = found.len().saturating_sub(most)
+        found.truncate(most)
+        for (_, row) in move found { out.all.push(move row) }
+        return out
+    }
+    out.hidden = all.len().saturating_sub(most)
+    all.truncate(most)
+    let place = Map.new<u64, u64>()
+    for i in 0..all.len() { place.insert(all[i].index.to_u64(), i) }
+    let kids: Vec<Vec<u64>> = [[] for _ in all]
+    let roots: Vec<u64> = []
+    for i in 0..all.len() {
+        let above: Option<u64> = .None
+        if b.tree_at is .Some(tree) {
+            if bitey.Saved.read(w, b.leaves[tree].path, all[i].index.to_u64()) is .Some(text) {
+                above = place.lookup(std.num.parse_u64(text) ?? NOWHERE)
+            }
+        }
+        match above { .Some(p) => kids[p].push(i), .None => roots.push(i) }
+    }
+    let stack: Vec<(u64, u32)> = []
+    for k in 0..roots.len() { stack.push((roots[roots.len() - 1 - k], 0)) }
+    while stack.try_pop() is .Some(top) {
+        let (i, depth) = (top.0, top.1)
+        let row = all[i].index.to_u64()
+        bitey.held(w, row, mut held)
+        let (name, named) = b.name(w, assets, row, group_of(mut w, row), held)
+        out.all.push(
+            EntityRow {
+                entity: all[i]
+                name: name.clone()
+                named
+                depth
+                kids: kids[i].len().to_u32()
+                shown: b.shown(w, row)
+                shaded: b.shaded(w, row)
+            },
+        )
+        for k in 0..kids[i].len() { stack.push((kids[i][kids[i].len() - 1 - k], depth + 1)) }
+    }
+    out
+}

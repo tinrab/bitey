@@ -1,0 +1,122 @@
+namespace ecs.error_handling
+
+@derive(Copy) pub enum RefuelError { Dry { asked: u32, left: u32 }, Leaking, NoTank }
+
+impl bitey.Problem for RefuelError {
+    fn message(e: RefuelError) -> str { reason(e) }
+}
+pub fn reason(e: RefuelError) -> str {
+    match e {
+        .Dry { asked, left } => "asked for $asked litres, and the depot has $left"
+        .Leaking => "the tank leaks"
+        .NoTank => "there is no tank to fill"
+    }
+}
+
+@derive(Copy) pub struct Late { pub hours: u32 }
+impl bitey.Problem for Late {
+    fn message(e: Late) -> str { "the delivery is ${e.hours} hours late" }
+    fn level(e: Late) -> bitey.Level { .Warn }
+}
+
+@derive(Copy, Default) pub struct Tank { pub litres: u32 = 0, pub size: u32 = 60, pub sound: bool = true }
+@derive(Copy, Default) pub struct Waiting {}
+@derive(Default) pub struct Depot { pub litres: u32 = 100, pub notes: Vec<str> = [] }
+pub struct Fault { pub who: bitey.Entity, pub text: str }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub tanks: bitey.Column<Tank>
+    pub waiting: bitey.Column<Waiting>
+    pub depot: Depot
+    pub faults: bitey.Events<Fault>
+    pub failures: bitey.Faults
+}
+
+pub fn fill(mut tanks: bitey.Column<Tank>, mut depot: Depot, i: u64) -> u32 fails { RefuelError } {
+    let tank = tanks.on(i)
+    if tank.len() == 0 { fail .NoTank }
+    if !tank[0].sound { fail .Leaking }
+    let asked = tank[0].size - tank[0].litres
+    if asked > depot.litres { fail .Dry { asked, left: depot.litres } }
+    depot.litres -= asked
+    tank[0].litres += asked
+    asked
+}
+
+@derive(bitey.System)
+pub fn refuel(
+    mut waiting: bitey.Column<Waiting>,
+    mut tanks: bitey.Column<Tank>,
+    mut depot: Depot,
+    entities: bitey.Entities,
+    mut faults: bitey.Events<Fault>,
+) {
+    for i in waiting.rows() {
+        try {
+            let _ = fill(mut tanks, mut depot, i)?
+            waiting.remove(i)
+        } catch {
+            RefuelError.Dry { .. } => return
+            e => {
+                waiting.remove(i)
+                faults.send(Fault { who: entities.at(i), text: reason(e) })
+            }
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn complain(faults: bitey.Events<Fault>) needs { std.sys.Stdio } {
+    for f in faults.now { show.print("  truck ${f.who.index} can't refuel: ${f.text}") }
+}
+
+@derive(bitey.Fallible)
+pub fn restock(mut depot: Depot) fails { Late, Malformed, std.Overflow } {
+    let note = depot.notes.try_pop() ?? ""
+    if note.starts_with("late ") { fail Late { hours: std.num.parse_u64(note[5..note.len()])?.to_u32() } }
+    depot.litres += std.num.parse_u64(note)?.to_u32()
+}
+@derive(bitey.System)
+pub fn answer(mut failures: bitey.Faults) needs { std.sys.Stdio } {
+    for f in failures.take() { show.print("  ${f.level}: the system ${f.system} failed: ${f.text}") }
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: refuel) fn refuel(p: refuel.Inputs)
+    @bitey.add(call: complain) fn complain(p: complain.Inputs)
+    @bitey.add(call: restock.tried) fn restock(p: restock.Inputs)
+    @bitey.add(call: answer) fn answer(p: answer.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World { depot: Depot { notes: ["thirty", "late 2", "30"] }, ..World.default() }
+    let tanks: Vec<Option<Tank>> = [
+        .Some(Tank {}),
+        .Some(Tank { sound: false }),
+        .None,
+        .Some(Tank { litres: 10 }),
+        .Some(Tank { litres: 55 }),
+    ]
+    for tank in tanks {
+        let i = w.entities.spawn()
+        w.waiting.insert(i, Waiting {})
+        if tank is .Some(t) { w.tanks.insert(i, t) }
+    }
+    for hour in 1..4 {
+        Tick.step(mut w)
+        show.print("hour $hour: ${w.waiting.count()} trucks wait, the depot has ${w.depot.litres} litres")
+    }
+    let ghost = try {
+        fill(mut w.tanks, mut w.depot, 900)?
+    } catch {
+        e => {
+            show.print("asking for truck 900: ${reason(e)}")
+            0
+        }
+    }
+    show.print("and $ghost litres flow")
+}

@@ -1,0 +1,76 @@
+namespace bitey.tests.axle
+
+@derive(Copy, Default, std.Json) pub struct Axle { priv grip: Option<f32> = .None }
+pub fn Axle.of(grip: Option<f32>) -> Axle { Axle { grip } }
+
+namespace bitey.tests.lost
+
+@derive(std.Json) pub enum Drive { Still, Rolling { limit: Option<f64>, name: str }, Towed(Option<f32>) }
+@derive(Default, std.Json) pub struct Cart {
+    pub top: Option<f32> = .None
+    pub axles: Vec<bitey.tests.axle.Axle> = []
+    pub drive: Drive = .Still
+    pub loads: Map<str, Option<f32>> = Map.new()
+    pub seats: Vec<Option<f32>> = []
+    pub weight: f32 = 0.0
+    pub wheels: Wheels = Wheels {}
+    pub bed: Crate = Crate {}
+}
+pub struct Wheels { pub at: [Option<f32>; 4] = [.None; 4], pub pair: (u32, f32) = no_pair() }
+fn no_pair() -> (u32, f32) { (0, 0.0) }
+impl Default for Wheels { fn default() -> Wheels { Wheels {} } }
+impl std.Json for Wheels {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let all: Vec<Option<f32>> = [x.at[k] for k in 0..4]
+        std.Json.to_json(all, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Wheels fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0u64)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Wheels fails { std.json.Bad } {
+        let all: Vec<Option<f32>> = std.Json.from_json_at(bytes, mut at, depth)?
+        let wheels = Wheels {}
+        for k in 0..std.num.min(all.len(), 4) { wheels.at[k] = all[k] }
+        wheels
+    }
+    fn absent() -> Wheels fails { std.json.Bad } { Wheels {} }
+}
+@derive(Default, std.Json) pub struct Crate { pub mass: f32 = 0.0, pub inside: Vec<Crate> = [] }
+@derive(Default, bitey.Saved) pub struct Yard {
+    pub carts: bitey.Column<Cart> = bitey.Column.new()
+    pub spare: bitey.Sparse<Cart> = bitey.Sparse.new()
+    pub ropes: bitey.Graph<Cart> = bitey.Graph.new()
+    pub first: bitey.Maybe<Cart> = bitey.Maybe.new()
+    pub open: bitey.Dynamic = bitey.Dynamic.new()
+    pub rules: Cart = Cart {}
+}
+@derive(Default, bitey.Saved) pub struct Town { pub yard: Yard = Yard {} }
+
+test "a save names every number that it can't hold" {
+    let (nan, inf) = (std.f32.NAN, std.f32.INFINITY)
+    let town = Town {}
+    town.yard.carts.insert(
+        3,
+        Cart {
+            axles: [bitey.tests.axle.Axle.of(.Some(1.0)), bitey.tests.axle.Axle.of(.None)]
+            drive: .Rolling { limit: .Some(2.0), name: "a" }
+        },
+    )
+    town.yard.open.set_number(3, "heat", 4.0)
+    assert bitey.lost_numbers(town).len() == 0
+    assert (try bitey.save(town)).is_ok()
+    town.yard.carts.insert(1500, Cart { top: .Some(nan), axles: [bitey.tests.axle.Axle.of(.None), bitey.tests.axle.Axle.of(.Some(inf))] })
+    town.yard.spare.insert(7, Cart { drive: .Rolling { limit: .Some(-std.f64.INFINITY), name: "b" } })
+    town.yard.spare.insert(8, Cart { drive: .Towed(.Some(nan)) })
+    let loads: Map<str, Option<f32>> = Map.new()
+    loads.insert("hay", .Some(nan))
+    town.yard.ropes.link(2, 5, Cart { loads: move loads })
+    town.yard.first.set(Cart { top: .Some(nan) })
+    town.yard.rules.seats = [.None, .Some(nan)]
+    town.yard.open.set_number(3, "heat", std.f64.NAN)
+    town.yard.rules.weight = inf
+    town.yard.rules.wheels.at[2] = .Some(nan)
+    town.yard.rules.wheels.pair = (1, nan)
+    town.yard.rules.bed.inside = [Crate {}, Crate { inside: [Crate { mass: nan }] }]
+    let wanted = "yard.carts.top yard.carts.axles.grip yard.spare.drive.Rolling.limit yard.spare.drive.Towed.0 yard.ropes.loads yard.first.top yard.open.heat yard.rules.seats yard.rules.weight yard.rules.wheels.at yard.rules.wheels.pair.1 yard.rules.bed"
+    assert std.text.join(bitey.lost_numbers(town), " ") == wanted
+    assert (try bitey.save(town)) is .Err(.Numbers { .. })
+}

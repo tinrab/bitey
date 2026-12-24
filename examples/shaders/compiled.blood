@@ -1,0 +1,99 @@
+namespace shaders.compiled
+
+@derive(Copy, bitey.gpu.Row) pub struct Ink { pub pitch: f32, pub turn: f32, pub edge: f32 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub ink_pass: bitey.render.PassOf<Ink>
+    pub knots: bitey.Column<f32>
+    pub pitch: f32 = 6.0
+    pub prints: bool = true
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(24.0, 1))
+        let _ = w.spawn_mesh(
+            ground,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xE9DDC7), roughness: 0.6 }),
+            bitey.Transform {},
+        )
+        let shapes = [
+            s.assets.meshes.add(bitey.content.Mesh.torus(0.75, 0.3, 32, 64))
+            s.assets.meshes.add(bitey.content.Mesh.sphere(0.95, 32, 64))
+            s.assets.meshes.add(bitey.content.Mesh.cube(1.5))
+        ]
+        let colors: [u32; 3] = [0xE4572E, 0x17BEBB, 0xFFC914]
+        for k in 0..3 {
+            let i = w.spawn_mesh(
+                shapes[k],
+                s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(colors[k]), roughness: 0.6 }),
+                bitey.Transform.new(k.to_f32() * 2.6 - 2.6, 1.2, 0.0),
+            )
+            w.knots.insert(i, 0.4 + k.to_f32() * 0.2)
+        }
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let veins = s.assets.images.add(show.drawing(128, 128) { x, y => grain(x, y) })
+        let marble = r.add_kind(bitey.render.MaterialKind {
+            name: "marble"
+            binds: [
+                bitey.render.KindBind { declare: "var veins: texture_2d<f32>", bind: .Image { image: veins } }
+                bitey.render.KindBind { declare: "var veins_sampler: sampler", bind: .Repeat }
+            ]
+            compiled: [bitey.render.KindCode { fragment: bitey.gpu.words_of_hex(shaders.MARBLE_FRAG) }]
+        })
+        let stone = s.assets.materials.add(bitey.content.Material { kind: marble })
+        let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(0.8, 48, 96))
+        let i = w.spawn_mesh(ball, stone, bitey.Transform.new(1.2, 0.8, 2.6))
+        w.knots.insert(i, 0.3)
+        w.ink_pass = r.add_pass_of<Ink>(
+            bitey.render.GamePass {
+                fragment_binary: bitey.gpu.words_of_hex(shaders.INK_FRAG)
+                binds: [.Picture, .Smooth, .Row]
+                ..bitey.render.GamePass.new("ink", .Ldr, .Screen)
+            },
+        )
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        for i in w.knots.rows() {
+            let .Some(speed) = w.knots.get(i) else { continue }
+            solid_turn(mut w.engine, i, w.engine.time.elapsed.to_f32() * speed)
+        }
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        r.set_pass_row(w.ink_pass, Ink { pitch: w.pitch, turn: 0.4, edge: 0.09 })
+        r.set_pass_on(w.ink_pass.id, w.prints)
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note("The print and the marble ball are shaders written in GLSL and compiled to SPIR-V before the game was built")
+        s.panel("Print") { s =>
+            s.ui.toggle("Print in dots", mut w.prints)
+            s.dial("Size of the dots", mut w.pitch, 4.0, 24.0)
+        }
+    }
+}
+
+priv fn grain(x: f32, y: f32) -> bitey.Color {
+    let sum: f32 = 0.0
+    for k in 1..6 {
+        let n = k.to_f32()
+        sum += ((x * n + y * (7.0 - n)) * std.f32.TAU + n * 1.7).sin() * ((x * (6.0 - n) - y * n) * std.f32.TAU + n * 2.9).cos()
+    }
+    let level = sum * 0.14 + 0.5
+    bitey.Color.linear(level, level, level)
+}
+
+priv fn solid_turn(mut engine: bitey.engine.World, i: u64, angle: f32) {
+    engine.transforms.edit(i) { mut t => t.rotation = bitey.Quat.from_euler_yxz(angle, 0.6, 0.0) }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 3.2, z: 7.0 }, target: bitey.Vec3 { y: 0.9 } }
+            ..show.solid("Compiled shaders")
+        },
+    )
+}

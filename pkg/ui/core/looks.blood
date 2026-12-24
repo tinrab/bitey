@@ -1,0 +1,228 @@
+namespace bitey.ui
+
+const LOOK_NOW: u32 = 0x8000_0000
+const LOOK_OWN: u64 = 0xFFFF_FFFF_FFFF_FFFE
+
+priv struct LookStore {
+    list: Vec<bitey.render.QuadLook> = []
+    used: Vec<u64> = [std.u64.MAX]
+    index: Map<u64, u32> = Map.new()
+    free: Vec<u32> = []
+    gradients: Vec<bitey.render.Gradient> = []
+    gradient_used: Vec<u64> = []
+    gradient_index: Map<u64, u32> = Map.new()
+    gradient_free: Vec<u32> = []
+    shadows: Vec<Vec<bitey.render.Shadow>> = []
+}
+
+const LOOKS_KEPT: u64 = 256
+const LOOK_AGE: u64 = 600
+
+priv fn look_key(l: bitey.render.QuadLook) -> u64 {
+    let h = std.hash.FNV_BASIS
+    let style: u32 = match l.style {
+        .Solid => 0
+        .Dashed => 1
+        .Dotted => 2
+        .Double => 3
+        .Groove => 4
+        .Ridge => 5
+        .Inset => 6
+        .Outset => 7
+    } + match l.blurs {
+        .Soft => 0
+        .Boxes => 8
+        .Discs => 16
+    }
+    let c = l.corners ?? bitey.render.Corners { top_left: -1.0 }
+    let d = l.down ?? bitey.render.Corners { top_left: -2.0 }
+    let s = l.sides ?? bitey.render.Sides { left: -1.0 }
+    for v in [
+        d.top_left.to_bits(), d.top_right.to_bits(), d.bottom_right.to_bits(), d.bottom_left.to_bits(),
+        c.top_left.to_bits(), c.top_right.to_bits(), c.bottom_right.to_bits(), c.bottom_left.to_bits(),
+        s.left.to_bits(), s.top.to_bits(), s.right.to_bits(), s.bottom.to_bits(), style, l.shadow_spread.to_bits(),
+        l.shadows, l.blur.to_bits(), l.fill, l.border, l.width.to_bits(), l.radius.to_bits(), l.shadow,
+        l.shadow_size.to_bits(), l.shadow_offset.x.to_bits(), l.shadow_offset.y.to_bits(), l.gradient,
+        l.border_gradient,
+    ] {
+        h = bitey.hash_mix(h, v.to_u64())
+    }
+    h
+}
+
+priv fn ui_forget(mut u: Ui) {
+    if u.frame % 64 != 0 || u.frame < LOOK_AGE { return }
+    let oldest = u.frame - LOOK_AGE
+    ui_forget_looks(mut u, oldest)
+    ui_forget_gradients(mut u, oldest)
+    ui_forget_parts(mut u, oldest)
+}
+
+priv fn ui_forget_looks(mut u: Ui, oldest: u64) {
+    if u.looks.index.len() <= LOOKS_KEPT { return }
+    let known: Vec<bool> = Vec.filled(u.looks.list.len(), false)
+    for i in u.looks.free { known[i] = true }
+    u.looks.index = Map.new()
+    for i in 1..u.looks.list.len() {
+        if known[i] { continue }
+        if u.looks.used[i] < oldest {
+            u.looks.list[i] = bitey.render.QuadLook {}
+            u.looks.used[i] = 0
+            u.looks.free.push(i.to_u32())
+            continue
+        }
+        if u.looks.used[i] == LOOK_OWN { continue }
+        let key = look_key(u.looks.list[i])
+        while u.looks.index.contains(key) { key = key.wrapping_add(1) }
+        u.looks.index.insert(key, i.to_u32())
+    }
+}
+
+priv fn ui_forget_gradients(mut u: Ui, oldest: u64) {
+    let held: Vec<bool> = Vec.filled(u.looks.gradients.len(), false)
+    for l in u.looks.list {
+        for g in [l.gradient, l.border_gradient] { if g != 0 && g & LOOK_NOW == 0 && g.to_u64() <= held.len() { held[g - 1] = true } }
+    }
+    let dropped = false
+    for i in 0..u.looks.gradients.len() {
+        if held[i] || u.looks.gradient_used[i] == 0 || u.looks.gradient_used[i] >= oldest { continue }
+        u.looks.gradients[i] = bitey.render.Gradient {}
+        u.looks.gradient_used[i] = 0
+        u.looks.gradient_free.push(i.to_u32())
+        dropped = true
+    }
+    if !dropped { return }
+    u.looks.gradient_index = Map.new()
+    for i in 0..u.looks.gradients.len() {
+        if u.looks.gradient_used[i] == 0 { continue }
+        let key = gradient_key(u.looks.gradients[i])
+        while u.looks.gradient_index.contains(key) { key = key.wrapping_add(1) }
+        u.looks.gradient_index.insert(key, i.to_u32())
+    }
+}
+
+@inline priv fn ui_use_look(mut u: Ui, look: u32) {
+    if look == 0 || look & LOOK_NOW != 0 || look.to_u64() >= u.looks.used.len() { return }
+    if u.looks.used[look] < u.frame { u.looks.used[look] = u.frame }
+}
+
+pub fn Ui.look(mut u: Ui, l: bitey.render.QuadLook) -> Look { Look { rest: look_kept(mut u, l) } }
+
+priv fn look_kept(mut u: Ui, l: bitey.render.QuadLook) -> u32 {
+    let key = look_key(l)
+    let stamp = if u.work.open.len() > 0 { u.frame } else { std.u64.MAX }
+    while u.looks.index.lookup(key) is .Some(i) {
+        if u.looks.list[i] == l {
+            if u.looks.used[i] < stamp { u.looks.used[i] = stamp }
+            return i
+        }
+        key = key.wrapping_add(1)
+    }
+    let i = u.looks.free.try_pop() ?? u.looks.list.len().to_u32()
+    if i.to_u64() == u.looks.list.len() {
+        u.looks.list.push(l)
+        u.looks.used.push(stamp)
+    } else {
+        u.looks.list[i] = l
+        u.looks.used[i] = stamp
+    }
+    u.looks.index.insert(key, i)
+    i
+}
+
+pub fn Ui.look_now(mut u: Ui, l: bitey.render.QuadLook) -> Look {
+    u.tree.looks.push(l)
+    Look { rest: (u.tree.looks.len() - 1).to_u32() | LOOK_NOW }
+}
+
+pub fn Ui.look_of(u: Ui, look: Look) -> bitey.render.QuadLook { look_at(u, look.rest) }
+
+priv fn look_at(u: Ui, look: u32) -> bitey.render.QuadLook {
+    if look & LOOK_NOW != 0 {
+        let i = look & 0x7FFF_FFFF
+        if i.to_u64() < u.tree.looks.len() { return u.tree.looks[i] }
+    } else if look.to_u64() < u.looks.list.len() {
+        return u.looks.list[look]
+    }
+    bitey.render.QuadLook {}
+}
+
+pub fn Ui.set_look(mut u: Ui, look: Look, l: bitey.render.QuadLook) {
+    let i = look.rest
+    if i == 0 || i.to_u64() >= u.looks.list.len() { return }
+    u.looks.list[i] = l
+    u.looks.used[i] = LOOK_OWN
+}
+
+pub fn packed_lerp(a: u32, b: u32, t: f32) -> u32 {
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b }
+    let out: u32 = 0
+    for i in 0..4u32 {
+        let x = ((a >> (i * 8)) & 255).to_f32()
+        let y = ((b >> (i * 8)) & 255).to_f32()
+        out |= std.f32.round(x + (y - x) * t).to_u32() << (i * 8)
+    }
+    out
+}
+
+pub fn packed_fade(color: u32, alpha: f32) -> u32 {
+    if alpha >= 1.0 { return color }
+    let a = ((color >> 24).to_f32() * std.f32.max(alpha, 0.0)).to_u32()
+    (color & 0x00FF_FFFF) | (a << 24)
+}
+
+priv fn ui_lighter(c: u32, t: f32) -> u32 { packed_lerp(c, c | 0x00FF_FFFF, t) }
+priv fn ui_darker(c: u32, t: f32) -> u32 { packed_lerp(c, c & 0xFF00_0000, t) }
+
+pub fn look_lerp(a: bitey.render.QuadLook, b: bitey.render.QuadLook, t: f32) -> bitey.render.QuadLook {
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b }
+    bitey.render.QuadLook {
+        fill: packed_lerp(clear_like(a.fill, b.fill), clear_like(b.fill, a.fill), t)
+        border: packed_lerp(clear_like(a.border, b.border), clear_like(b.border, a.border), t)
+        width: a.width + (b.width - a.width) * t
+        radius: a.radius + (b.radius - a.radius) * t
+        shadow: packed_lerp(clear_like(a.shadow, b.shadow), clear_like(b.shadow, a.shadow), t)
+        shadow_size: a.shadow_size + (b.shadow_size - a.shadow_size) * t
+        shadow_spread: a.shadow_spread + (b.shadow_spread - a.shadow_spread) * t
+        blur: a.blur + (b.blur - a.blur) * t
+        corners: if a.corners is .None && b.corners is .None { .None } else { .Some(corners_lerp(a.round(), b.round(), t)) }
+        down: if a.down is .None && b.down is .None { .None } else { .Some(corners_lerp(a.down ?? a.round(), b.down ?? b.round(), t)) }
+        sides: sides_lerp(a, b, t)
+        style: if t < 0.5 { a.style } else { b.style }
+        blurs: if t < 0.5 { a.blurs } else { b.blurs }
+        shadows: if t < 0.5 { a.shadows } else { b.shadows }
+        shadow_offset: bitey.Vec2 {
+            x: a.shadow_offset.x + (b.shadow_offset.x - a.shadow_offset.x) * t
+            y: a.shadow_offset.y + (b.shadow_offset.y - a.shadow_offset.y) * t
+        }
+        gradient: if t < 0.5 { a.gradient } else { b.gradient }
+        border_gradient: if t < 0.5 { a.border_gradient } else { b.border_gradient }
+    }
+}
+
+priv fn corners_lerp(x: bitey.render.Corners, y: bitey.render.Corners, t: f32) -> bitey.render.Corners {
+    bitey.render.Corners {
+        top_left: x.top_left + (y.top_left - x.top_left) * t, top_right: x.top_right + (y.top_right - x.top_right) * t
+        bottom_right: x.bottom_right + (y.bottom_right - x.bottom_right) * t, bottom_left: x.bottom_left + (
+            y.bottom_left - x.bottom_left
+        ) * t
+    }
+}
+
+priv fn sides_lerp(a: bitey.render.QuadLook, b: bitey.render.QuadLook, t: f32) -> Option<bitey.render.Sides> {
+    if a.sides is .None && b.sides is .None { return .None }
+    let x = a.edges()
+    let y = b.edges()
+    .Some(
+        bitey.render.Sides {
+            left: x.left + (y.left - x.left) * t
+            top: x.top + (y.top - x.top) * t
+            right: x.right + (y.right - x.right) * t
+            bottom: x.bottom + (y.bottom - x.bottom) * t
+        },
+    )
+}
+
+priv fn clear_like(c: u32, other: u32) -> u32 { if c >> 24 == 0 { other & 0x00FF_FFFF } else { c } }

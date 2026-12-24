@@ -1,0 +1,95 @@
+namespace bitey.audio
+
+priv const REACH: u64 = 16
+priv const TAPS: u64 = 32
+priv const PHASES: u64 = 256
+priv const PLAIN_SPEED: f64 = 1.2
+
+priv struct Bell { crossings: u64, values: Vec<f32> }
+priv struct Kernel { rows: Vec<f32>, bells: Vec<Bell> }
+
+priv fn bessel(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let n: f64 = 1.0
+    while term > sum * 0.000000000001 {
+        term *= x * x / (4.0 * n * n)
+        sum += term
+        n += 1.0
+    }
+    sum
+}
+
+priv fn bell_at(x: f64, crossings: f64, cutoff: f64) -> f64 {
+    let u = x / crossings
+    if u.abs() >= 1.0 { return 0.0 }
+    let window = bessel(5.65 * (1.0 - u * u).sqrt()) / bessel(5.65)
+    let angle = std.f64.PI * cutoff * x
+    let wave = if angle.abs() < 0.000000001 { 1.0 } else { angle.sin() / angle }
+    wave * window
+}
+
+priv fn bell_new(crossings: u64, cutoff: f64) -> Bell {
+    let values: Vec<f32> = []
+    for k in 0..crossings * PHASES + 2 { values.push(bell_at(k.to_f64() / PHASES.to_f64(), crossings.to_f64(), cutoff).to_f32()) }
+    Bell { crossings, values: move values }
+}
+
+priv fn kernel_new() -> Kernel {
+    let rows: Vec<f32> = Vec.with_capacity((PHASES + 1) * TAPS)
+    let line: Vec<f64> = Vec.filled(TAPS, 0.0)
+    for p in 0..=PHASES {
+        let part = p.to_f64() / PHASES.to_f64()
+        let sum: f64 = 0.0
+        for t in 0..TAPS {
+            line[t] = bell_at(t.to_f64() - (REACH.to_f64() - 1.0) - part, REACH.to_f64(), 0.9)
+            sum += line[t]
+        }
+        for t in 0..TAPS { rows.push((line[t] / sum).to_f32()) }
+    }
+    Kernel { rows: move rows, bells: [bell_new(16, 0.88), bell_new(8, 0.77), bell_new(4, 0.55)] }
+}
+
+priv fn kernel_bell(speed: f64) -> u64 { if speed <= 2.0 { 0 } else if speed <= 8.0 { 1 } else { 2 } }
+
+priv fn kernel_reach(k: Kernel, speed: f64) -> u64 {
+    if speed <= PLAIN_SPEED { return REACH }
+    std.num.max(REACH, (k.bells[kernel_bell(speed)].crossings.to_f64() * speed).ceil().to_u64() + 1)
+}
+
+@inline priv fn kernel_dot(rows: [f32], row: u64, mix: f32, tape: [f32], from: u64) -> f32 {
+    let blend = std.simd.f32x8.splat(mix)
+    let sum = std.simd.f32x8.splat(0.0)
+    for k in 0..4 {
+        let at = k * 8
+        let a = std.simd.f32x8.load_slice(rows, row + at)
+        let b = std.simd.f32x8.load_slice(rows, row + TAPS + at)
+        sum = sum + (a + (b - a) * blend) * std.simd.f32x8.load_slice(tape, from + at)
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+priv fn kernel_wide(b: Bell, speed: f64, left: [f32], right: [f32], stereo: bool, at: u64, part: f64) -> (f32, f32) {
+    let shrink = PHASES.to_f64() / speed
+    let reach = (b.crossings.to_f64() * speed).ceil().to_u64()
+    let first = if at + 1 > reach { at + 1 - reach } else { 0 }
+    let last = std.num.min(at + reach + 1, left.len())
+    let near = (first.to_f64() - at.to_f64() - part) * shrink
+    let most = b.values.len() - 1
+    let total: f32 = 0.0
+    let sum_left: f32 = 0.0
+    let sum_right: f32 = 0.0
+    for i in first..last {
+        let where = near.abs()
+        near += shrink
+        let cell = where.to_u64()
+        if cell >= most { continue }
+        let rest = (where - cell.to_f64()).to_f32()
+        let weight = b.values[cell] + (b.values[cell + 1] - b.values[cell]) * rest
+        total += weight
+        sum_left += left[i] * weight
+        if stereo { sum_right += right[i] * weight }
+    }
+    if total <= 0.0 { return (0.0, 0.0) }
+    (sum_left / total, sum_right / total)
+}

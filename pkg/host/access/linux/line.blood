@@ -1,0 +1,194 @@
+namespace bitey.host
+
+@derive(Copy, std.Eq) pub enum BusStep { Greeting, Naming, Open, Closed }
+
+pub struct BusLine {
+    step: BusStep = .Greeting
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    serial: u32 = 0
+    hello: u32 = 0
+    name: str = ""
+    heard: Vec<BusMessage> = []
+}
+
+priv const BUS_NAME: str = "org.freedesktop.DBus"
+priv const BUS_PATH: str = "/org/freedesktop/DBus"
+
+fn BusLine.start() -> BusLine {
+    let l = BusLine {}
+    l.output.push_byte(0)
+    l.output.push_str("AUTH EXTERNAL\r\n")
+    l
+}
+
+fn BusLine.send(mut l: BusLine, move m: BusMessage, body: BusWriter) -> u32 {
+    l.serial = if l.serial >= 0xFFFF_FFF0 { 1 } else { l.serial + 1 }
+    m.serial = l.serial
+    let packed = bus_pack(m, body)
+    l.output.push_bytes(packed)
+    l.serial
+}
+
+fn BusLine.call(mut l: BusLine, to: str, path: str, interface: str, member: str, kind: str, body: BusWriter) -> u32 {
+    l.send(
+        BusMessage {
+            what: BUS_CALL
+            to: to.clone()
+            path: path.clone()
+            interface: interface.clone()
+            member: member.clone()
+            kind: kind.clone()
+        },
+        body,
+    )
+}
+
+fn BusLine.signal(mut l: BusLine, path: str, interface: str, member: str, kind: str, body: BusWriter) {
+    let _ = l.send(
+        BusMessage {
+            what: BUS_SIGNAL
+            flags: BUS_SILENT
+            path: path.clone()
+            interface: interface.clone()
+            member: member.clone()
+            kind: kind.clone()
+        },
+        body,
+    )
+}
+
+fn BusLine.reply(mut l: BusLine, to: BusMessage, kind: str, body: BusWriter) {
+    if to.flags & BUS_SILENT != 0 { return }
+    let _ = l.send(BusMessage { what: BUS_REPLY, flags: BUS_SILENT, to: to.from.clone(), answers: to.serial, kind: kind.clone() }, body)
+}
+
+fn BusLine.refuse(mut l: BusLine, to: BusMessage, error: str, text: str) {
+    if to.flags & BUS_SILENT != 0 { return }
+    let body = BusWriter {}
+    body.text(text)
+    let _ = l.send(
+        BusMessage { what: BUS_ERROR, flags: BUS_SILENT, to: to.from.clone(), answers: to.serial, error: error.clone(), kind: "s" },
+        body,
+    )
+}
+
+fn BusLine.read(mut l: BusLine) {
+    while l.step is .Greeting {
+        let end: Option<u64> = .None
+        for i in 0..l.input.len() {
+            if l.input.byte(i) == '\n' {
+                end = .Some(i)
+                break
+            }
+        }
+        let .Some(to) = end else { return }
+        let said = std.text.from_utf8_slice(l.input.view_range(0, to)) ?? ""
+        l.input.consume(to + 1)
+        if said.starts_with("DATA") {
+            l.output.push_str("DATA\r\n")
+        } else if said.starts_with("OK") {
+            l.output.push_str("BEGIN\r\n")
+            l.step = .Naming
+            l.hello = l.call(BUS_NAME, BUS_PATH, BUS_NAME, "Hello", "", BusWriter {})
+        } else {
+            l.step = .Closed
+            return
+        }
+    }
+    while l.step is .Naming | .Open {
+        let size = bus_size(l.input.view_of()) ?? std.u64.MAX
+        if size != std.u64.MAX && size > BUS_LARGEST {
+            l.step = .Closed
+            return
+        }
+        if l.input.len() < size { return }
+        let parsed = bus_parse(l.input.view_range(0, size))
+        l.input.consume(size)
+        let .Some(m) = parsed else { continue }
+        if l.step is .Naming && m.answers == l.hello {
+            if m.what != BUS_REPLY {
+                l.step = .Closed
+                return
+            }
+            let body = m.body.clone()
+            l.name = body.text()
+            l.step = .Open
+            continue
+        }
+        l.heard.push(m.clone())
+    }
+}
+
+fn BusLine.pump(mut l: BusLine, socket: std.os.Fd) needs { std.sys.Net } {
+    if l.step is .Closed { return }
+    while true {
+        let count = std.sys.Net.recv_upto(socket, mut l.input, 65536) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => break
+            std.sys.IoError { .. } => {
+                l.step = .Closed
+                return
+            }
+        }
+        if count == 0 {
+            l.step = .Closed
+            return
+        }
+    }
+    l.read()
+    l.flush(socket)
+}
+
+fn BusLine.flush(mut l: BusLine, socket: std.os.Fd) needs { std.sys.Net } {
+    while l.sent < l.output.len() {
+        let count = std.sys.Net.send_from(socket, l.output, l.sent) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => 0
+            std.sys.IoError { .. } => {
+                l.step = .Closed
+                0
+            }
+        }
+        if count == 0 { break }
+        l.sent += count
+    }
+    if l.sent >= l.output.len() {
+        l.output.clear()
+        l.sent = 0
+    }
+    if l.output.len() - l.sent > BUS_LARGEST * 4 { l.step = .Closed }
+}
+
+priv fn bus_paths(address: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let choices: Vec<str> = address.split(";")
+    for one in choices {
+        if !one.starts_with("unix:") { continue }
+        let rest = one[5..].clone()
+        for p in rest.split(",") { if p.starts_with("path=") { out.push(bus_unescape(p[5..])) } }
+    }
+    out
+}
+
+priv fn bus_unescape(text: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '%' && i + 2 < text.len() && bus_hex(text.byte(i + 1)) is .Some(a) && bus_hex(text.byte(i + 2)) is .Some(b) {
+            bytes.push(a * 16 + b)
+            i += 3
+            continue
+        }
+        bytes.push(c)
+        i += 1
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn bus_hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}

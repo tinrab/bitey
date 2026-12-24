@@ -1,0 +1,118 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum TraceKind { Spawned, Despawned, Added, Changed, Removed }
+@derive(std.Eq, std.Json, std.Show) pub struct TraceLine {
+    pub tick: u64
+    pub system: str
+    pub entity: bitey.Entity
+    pub kind: TraceKind
+    pub path: str = ""
+    pub before: str = ""
+    pub after: str = ""
+}
+priv struct TraceBirth { system: str, tick: u64 }
+pub struct Tracer {
+    pub on: bool = true
+    pub most: u64 = 4096
+    pub lines: Vec<TraceLine> = []
+    pub follow: Vec<bitey.Entity> = []
+    priv born: Vec<TraceBirth> = []
+    priv leaves: Vec<bitey.Leaf> = []
+    priv ages: Vec<u32> = []
+    priv alive: Vec<u64> = []
+    priv started: bool = false
+    priv texts: Vec<Vec<Option<str>>> = []
+}
+pub fn Tracer.new() -> Tracer { Tracer {} }
+pub fn TraceLine.shown(l: TraceLine) -> str {
+    match l.kind {
+        .Spawned => "tick ${l.tick}: `${l.system}` spawned ${l.entity}"
+        .Despawned => "tick ${l.tick}: `${l.system}` despawned ${l.entity}"
+        .Added => "tick ${l.tick}: `${l.system}` added ${l.path} ${l.after} to ${l.entity}"
+        .Changed => "tick ${l.tick}: `${l.system}` changed ${l.path} of ${l.entity} from ${l.before} to ${l.after}"
+        .Removed => "tick ${l.tick}: `${l.system}` removed ${l.path} ${l.before} from ${l.entity}"
+    }
+}
+pub fn Tracer.watch(mut t: Tracer, e: bitey.Entity) {
+    if !t.follow.contains(e) {
+        t.follow.push(e)
+        t.texts.push([])
+    }
+}
+pub fn Tracer.forget(mut t: Tracer, e: bitey.Entity) {
+    let at = for k in 0..t.follow.len() { if t.follow[k] == e { break k } } else { return }
+    let _ = t.follow.try_remove(at)
+    let _ = t.texts.try_remove(at)
+}
+pub fn Tracer.origin(t: Tracer, e: bitey.Entity) -> Option<(str, u64)> {
+    let i = e.index.to_u64()
+    if e.generation == 0 || i >= t.ages.len() || t.ages[i] != e.generation { return .None }
+    .Some((t.born[i].system.clone(), t.born[i].tick))
+}
+pub fn Tracer.of(t: Tracer, e: bitey.Entity) -> Vec<TraceLine> { [l.clone() for l in t.lines if l.entity == e] }
+fn Tracer.add(mut t: Tracer, move line: TraceLine) {
+    if t.lines.len() >= t.most * 2 { t.lines.drop_front(t.lines.len() - t.most) }
+    t.lines.push(move line)
+}
+
+priv fn Tracer.note_births(mut t: Tracer, entities: bitey.Entities, system: str, tick: u64) {
+    let slots = entities.slots()
+    while t.ages.len() < slots {
+        t.ages.push(0)
+        t.born.push(TraceBirth { system: "", tick: 0 })
+    }
+    while t.alive.len() < slots / 64 { t.alive.push(0) }
+    for k in 0..slots / 64 {
+        let now = bitey.Mask.word(entities, k)
+        let left = now | t.alive[k]
+        while left != 0 {
+            let bit = left.trailing_zeros()
+            left &= left - 1
+            let i = k * 64 + bit
+            let e = entities.at(i)
+            let (was, is_now) = ((t.alive[k] >> bit) & 1 == 1, (now >> bit) & 1 == 1)
+            let same = t.ages[i] == e.generation
+            if was && (!is_now || !same) && t.started {
+                t.add(
+                    TraceLine {
+                        tick
+                        system: system.clone()
+                        entity: bitey.Entity { index: i.to_u32(), generation: t.ages[i] }
+                        kind: .Despawned
+                    },
+                )
+            }
+            if is_now && (!was || !same) {
+                t.born[i] = TraceBirth { system: system.clone(), tick }
+                if t.started { t.add(TraceLine { tick, system: system.clone(), entity: e, kind: .Spawned }) }
+            }
+            if is_now { t.ages[i] = e.generation }
+        }
+        t.alive[k] = now
+    }
+    t.started = true
+}
+pub fn Tracer.note<W: bitey.World + bitey.Saved>(mut t: Tracer, mut w: W, system: str, tick: u64) {
+    if !t.on { return }
+    if t.leaves.len() == 0 { t.leaves = [l.clone() for l in bitey.leaves<W>() if l.kind.per_entity() && !(l.kind is .Entities)] }
+    bitey.with_entities(mut w) { mut entities => t.note_births(entities, system, tick) }
+    for k in 0..t.follow.len() {
+        let e = t.follow[k]
+        let i = e.index.to_u64()
+        let there = i < t.ages.len() && t.ages[i] == e.generation
+        let first = t.texts[k].len() == 0
+        for n in 0..t.leaves.len() {
+            let path = t.leaves[n].path.clone()
+            let now = if there { bitey.Saved.read(w, path, i) } else { Option<str>.None }
+            if first {
+                t.texts[k].push(move now)
+                continue
+            }
+            if t.texts[k][n] == now { continue }
+            let (before, after) = (t.texts[k][n].clone() ?? "", now.clone() ?? "")
+            let kind: TraceKind = if before == "" { .Added } else if after == "" { .Removed } else { .Changed }
+            t.add(TraceLine { tick, system: system.clone(), entity: e, kind, path, before, after })
+            t.texts[k][n] = move now
+        }
+    }
+}

@@ -1,0 +1,349 @@
+namespace bitey.ui
+
+@derive(Copy) priv enum DockStep { Leaf(u32), Splitter(u32), Frame(u32), Grip(u32) }
+
+pub struct Docking {
+    pub dock: Dock = Dock {}
+    pub closable: bool = true
+    pub tab_height: f32 = 24.0
+    pub held: str = ""
+    stopped: str = ""
+    pub fixed: Vec<str> = []
+    aim: Option<DockTarget> = .None
+    let_go: bool = false
+    float_it: bool = false
+    at: bitey.Vec2 = bitey.Vec2 {}
+    closing: str = ""
+    toggled: str = ""
+    pub changed: bool = false
+    base: Id = Id {}
+    steps: Vec<DockStep> = []
+    step: u64 = 0
+}
+
+pub fn Docking.new(move dock: Dock) -> Docking { Docking { dock: move dock } }
+
+priv fn dock_plan(d: Dock, node: u32, mut out: Vec<DockStep>) {
+    let work: Vec<u32> = [node]
+    let bars: Vec<u32> = []
+    while work.try_pop() is .Some(at) {
+        if d.nodes[at].kind is .Tabs { out.push(.Leaf(at)) } else {
+            bars.push(at)
+            work.push(d.nodes[at].second)
+            work.push(d.nodes[at].first)
+        }
+    }
+    for b in bars { out.push(.Splitter(b)) }
+}
+
+priv fn dock_settle(mut s: Docking) {
+    if s.closing.len() > 0 {
+        let name = std.mem.take(mut s.closing)
+        if s.dock.close(name) { s.changed = true }
+    }
+    if s.toggled.len() > 0 {
+        let name = std.mem.take(mut s.toggled)
+        dock_toggle(mut s, name)
+    }
+    if !s.let_go { return }
+    s.let_go = false
+    let name = std.mem.take(mut s.held)
+    let aim = s.aim
+    s.aim = .None
+    if name.len() == 0 { return }
+    if aim is .Some(target) && !s.float_it {
+        if s.dock.drop_on(name, target) { s.changed = true }
+    } else {
+        let size = bitey.Vec2 { x: 320.0, y: 240.0 }
+        if s.dock.find(name) is .Some(node) {
+            let r = s.dock.nodes[node].at
+            size = bitey.Vec2 { x: std.f32.clamp(r.width(), 160.0, 480.0), y: std.f32.clamp(r.height(), 120.0, 360.0) }
+        }
+        s.dock.float(name, bitey.Rect.sized(bitey.Vec2.new(s.at.x - 40.0, s.at.y - 10.0), bitey.Vec2.new(size.x, size.y)))
+        s.changed = true
+    }
+}
+
+priv fn dock_toggle(mut s: Docking, name: str) {
+    let .Some(node) = s.dock.find(name) else { return }
+    s.changed = true
+    let r = s.dock.nodes[node].at
+    if s.dock.top_of(node) == s.dock.root {
+        s.dock.float(
+            name,
+            bitey.Rect.sized(
+                bitey.Vec2.new(r.min.x + 24.0, r.min.y + 24.0),
+                bitey.Vec2.new(std.f32.max(r.width() * 0.7, 200.0), std.f32.max(r.height() * 0.7, 140.0)),
+            ),
+        )
+        return
+    }
+    let to = s.dock.root
+    while !(s.dock.nodes[to].kind is .Tabs) { to = s.dock.nodes[to].first }
+    let _ = s.dock.drop_on(name, DockTarget { node: to })
+}
+
+pub fn Ui.dock(mut u: Ui, key: u64, mut s: Docking, b: Box = Box {}, body: (mut Ui, str) -> ()) {
+    dock_begin(mut u, key, mut s, b)
+    while dock_next(mut u, mut s) is .Some(name) {
+        body(mut u, name)
+        u.end()
+    }
+    dock_end(mut u, mut s)
+}
+
+priv fn dock_begin(mut u: Ui, key: u64, mut s: Docking, b: Box) {
+    let outer = u.open(key, .Stack, b, Flags { bits: TRACK | CLIP })
+    s.base = outer.id
+    s.changed = false
+    dock_settle(mut s)
+    let size = outer.rect.size()
+    if size.x < 1.0 {
+        size = u.size
+        u.moving = true
+    }
+    for p in u.input.presses {
+        let at = tool_local(u, s.base, p.at)
+        if s.dock.float_at(at) is .Some(node) { s.dock.raise(node) }
+    }
+    s.dock.layout(bitey.Rect.sized(bitey.Vec2.new(0.0, 0.0), bitey.Vec2.new(size.x, size.y)))
+    if s.held.len() > 0 {
+        let at = tool_local(u, s.base, u.pointer)
+        s.at = at
+        s.float_it = u.mods.shift
+        s.aim = if s.float_it { .None } else { s.dock.target_at(s.held, at) }
+        u.shape = .Move
+    }
+    s.steps.clear()
+    s.step = 0
+    dock_plan(s.dock, s.dock.root, mut s.steps)
+    for f in s.dock.floats {
+        s.steps.push(.Frame(f.node))
+        dock_plan(s.dock, f.node, mut s.steps)
+        s.steps.push(.Grip(f.node))
+    }
+}
+
+priv fn dock_next(mut u: Ui, mut s: Docking) -> Option<str> {
+    while s.step < s.steps.len() {
+        let step = s.steps[s.step]
+        s.step += 1
+        match step {
+            .Splitter(node) => dock_bar(mut u, mut s, node)
+            .Frame(node) => dock_frame(mut u, mut s, node)
+            .Grip(node) => dock_grip(mut u, mut s, node)
+            .Leaf(node) => {
+                dock_tabs(mut u, mut s, node)
+                let n: view DockNode = s.dock.nodes[node]
+                if n.tabs.len() == 0 { continue }
+                let name = n.tabs[std.num.min(n.active.to_u64(), n.tabs.len() - 1)].clone()
+                let at = bitey.Rect { min: bitey.Vec2 { x: n.at.min.x, y: n.at.min.y + s.tab_height }, max: n.at.max }
+                if at.max.y <= at.min.y { continue }
+                let fill = u.theme.skin.sheet
+                let _ = u.open_at(
+                    bitey.ui.key(name),
+                    at,
+                    .Col,
+                    Box { look: fill, left: 6.0, right: 6.0, top: 6.0, bottom: 6.0, gap: 6.0 },
+                    Flags { bits: CLIP | BLOCK },
+                )
+                return .Some(name)
+            }
+        }
+    }
+    .None
+}
+
+priv fn dock_bar(mut u: Ui, mut s: Docking, node: u32) {
+    let at = s.dock.splitter(node)
+    let row = s.dock.nodes[node].kind is .Row
+    let line = u.theme.skin.line
+    let accent = u.theme.skin.accent_line
+    let t = u.open_at(100_000 + node.to_u64(), at, .Stack, Box { look: line.with_hot(accent).with_held(accent) }, Flags.SENSE)
+    u.claim(t.id, Claims { bits: if row { CLAIM_DRAG_X } else { CLAIM_DRAG_Y } })
+    u.end()
+    if t.over || t.held { u.shape = if row { .ResizeX } else { .ResizeY } }
+    if t.held && (t.drag.x != 0.0 || t.drag.y != 0.0) {
+        s.dock.drag_splitter(node, tool_local(u, s.base, u.pointer))
+        s.changed = true
+        u.moving = true
+    }
+}
+
+priv fn dock_place(d: Dock, node: u32) -> Option<u64> {
+    for i in 0..d.floats.len() { if d.floats[i].node == node { return .Some(i) } }
+    .None
+}
+
+priv fn dock_frame(mut u: Ui, mut s: Docking, node: u32) {
+    let .Some(i) = dock_place(s.dock, node) else { return }
+    let at = s.dock.floats[i].at
+    let wide = at.width()
+    let look = u.look(
+        bitey.render.QuadLook {
+            fill: u.theme.palette.raised
+            border: u.theme.palette.line
+            width: 1.0
+            radius: u.theme.radius - 1.0
+            shadow: u.theme.palette.shadow
+            shadow_size: 18.0
+            shadow_offset: bitey.Vec2 { y: 5.0 }
+        },
+    )
+    let edge = bitey.Rect.sized(bitey.Vec2.new(at.min.x - 1.0, at.min.y - 1.0), bitey.Vec2.new(wide + 2.0, at.height() + 2.0))
+    let _ = u.open_at(200_000 + node.to_u64(), edge, .Col, Box { look }, Flags.BLOCK)
+    let title = u.open(1, .Row, Box { w: .Fill(1.0), h: .Fixed(s.dock.title) }, Flags.SENSE)
+    u.claim(title.id, Claims { bits: CLAIM_DRAG_X | CLAIM_DRAG_Y })
+    let dim = u.theme.skin.mark_faint
+    for k in 0..3u64 {
+        u.rect_at(bitey.Rect.sized(bitey.Vec2.new(wide * 0.5 - 12.0, 5.0 + k.to_f32() * 3.0), bitey.Vec2.new(24.0, 1.0)), dim)
+    }
+    u.end()
+    u.end()
+    if title.over || title.held { u.shape = .Move }
+    if (title.held || title.released) && (title.drag.x != 0.0 || title.drag.y != 0.0) {
+        s.dock.floats[i].at = bitey.Rect.sized(
+            bitey.Vec2.new(at.min.x + title.drag.x, at.min.y + title.drag.y),
+            bitey.Vec2.new(wide, at.height()),
+        )
+        s.changed = true
+        u.moving = true
+    }
+}
+
+priv fn dock_grip(mut u: Ui, mut s: Docking, node: u32) {
+    let .Some(i) = dock_place(s.dock, node) else { return }
+    let at = s.dock.floats[i].at
+    let t = u.open_at(
+        300_000 + node.to_u64(),
+        bitey.Rect.sized(bitey.Vec2.new(at.max.x - 14.0, at.max.y - 14.0), bitey.Vec2.new(14.0, 14.0)),
+        .Stack,
+        Box {},
+        Flags.SENSE,
+    )
+    u.claim(t.id, Claims { bits: CLAIM_DRAG_X | CLAIM_DRAG_Y })
+    for k in 1..4u32 {
+        u.curve_at(
+            [bitey.Vec2 { x: 13.0 - k.to_f32() * 3.5, y: 12.0 }, bitey.Vec2 { x: 12.0, y: 13.0 - k.to_f32() * 3.5 }],
+            1.0,
+            u.theme.palette.muted,
+        )
+    }
+    u.end()
+    if t.over || t.held { u.shape = .Cross }
+    if t.held && (t.drag.x != 0.0 || t.drag.y != 0.0) {
+        let p = tool_local(u, s.base, u.pointer)
+        s.dock.floats[i].at.max = bitey.Vec2 {
+            x: std.f32.max(p.x, at.min.x + s.dock.least * 2.0)
+            y: std.f32.max(p.y, at.min.y + s.dock.least + s.dock.title)
+        }
+        s.changed = true
+        u.moving = true
+    }
+}
+
+priv fn dock_tabs(mut u: Ui, mut s: Docking, node: u32) {
+    let at = s.dock.nodes[node].at
+    let head = u.theme.skin.head
+    let back = u.theme.skin.sheet
+    let accent = u.theme.skin.accent_line
+    let danger = u.look(bitey.render.QuadLook { fill: packed_fade(u.theme.palette.text, 0.1), radius: 3.0 })
+    let count = s.dock.nodes[node].tabs.len()
+    let _ = u.open_at(
+        400_000 + node.to_u64(),
+        bitey.Rect.sized(bitey.Vec2.new(at.min.x, at.min.y), bitey.Vec2.new(at.width(), std.f32.min(s.tab_height, at.height()))),
+        .Row,
+        Box { look: head, gap: 1.0 },
+        Flags { bits: CLIP | BLOCK | SCROLL_X | NO_BARS },
+    )
+    let strip = u.current()
+    u.describe(strip, .Tabs, "", "")
+    let aimed = s.held.len() > 0 && s.aim is .Some(a) && a.node == node && s.at.y < at.min.y + s.tab_height && s.at.y >= at.min.y
+    let index: u32 = 0
+    for i in 0..count {
+        let name = s.dock.nodes[node].tabs[i].clone()
+        let active = s.dock.nodes[node].active.to_u64() == i
+        let closable = s.closable && !s.fixed.contains(name)
+        let t = u.open(
+            bitey.ui.key(name),
+            .Row,
+            Box {
+                h: .Fill(1.0)
+                left: 9.0
+                right: if closable { 4.0 } else { 9.0 }
+                gap: 5.0
+                align: .Center
+                look: if active { back.steady() } else { head }
+                max_w: 200.0
+            },
+            Flags { bits: SENSE | FOCUS | CLIP },
+        )
+        u.claim(t.id, Claims.DRAG_Y)
+        if closable { u.claim_key(t.id, bitey.Key.DELETE) }
+        u.describe_as(bitey.AccessNode { id: t.id.bits, role: .Tab, name: name.clone(), state: bitey.AccessState { chosen: active } })
+        if active { u.rect_at(bitey.Rect.sized(bitey.Vec2.new(0.0, 0.0), bitey.Vec2.new(400.0, 2.0)), accent) }
+        u.text(name, if active { bitey.text.Style { size: u.theme.size - 2.0, ..u.theme.tool() } } else { u.theme.tool_quiet() })
+        if closable {
+            let close = u.open(1, .Stack, Box { w: .Fixed(14.0), h: .Fixed(14.0), look: Look.NONE.with_hot(danger) }, Flags.SENSE)
+            u.mark_at(bitey.Vec2 { x: 1.0, y: 1.0 }, .Cross, 12.0, if active { u.theme.skin.mark } else { u.theme.skin.mark_faint })
+            u.end()
+            u.describe(close.id, .Button, Mark.Cross.word(), "")
+            if close.clicked || (t.focused && u.take_key(bitey.Key.DELETE)) { s.closing = name.clone() }
+        }
+        u.end()
+        if t.pressed || t.clicked {
+            s.dock.nodes[node].active = i.to_u32()
+            u.moving = true
+            if t.pressed && t.count == 2 { s.toggled = name.clone() }
+        }
+        if !t.held && s.stopped == name { s.stopped = "" }
+        if t.held && t.dragging && s.held.len() == 0 && s.stopped != name && !s.fixed.contains(name) {
+            s.held = name.clone()
+            u.moving = true
+        }
+        if s.held == name {
+            if t.released { s.let_go = true } else if !t.held {
+                s.held = ""
+                s.aim = .None
+            }
+            if u.take_key(bitey.Key.ESCAPE) {
+                s.held = ""
+                s.stopped = name.clone()
+                s.let_go = false
+                s.aim = .None
+            }
+        }
+        if t.at.x > t.rect.width() * 0.5 { index = i.to_u32() + 1 }
+    }
+    u.end()
+    if aimed { s.aim = .Some(DockTarget { node, side: .Center, index: .Some(index), preview: at }) }
+}
+
+priv fn dock_end(mut u: Ui, mut s: Docking) {
+    if s.held.len() > 0 {
+        if s.aim is .Some(a) {
+            let glow = u.look(
+                bitey.render.QuadLook {
+                    fill: packed_fade(u.theme.palette.accent, 0.25)
+                    border: u.theme.palette.accent
+                    width: 2.0
+                    radius: u.theme.radius - 1.0
+                },
+            )
+            u.rect_at(a.preview, glow)
+        }
+        let card = u.look(
+            bitey.render.QuadLook {
+                fill: u.theme.palette.raised
+                border: u.theme.palette.accent
+                width: 1.0
+                radius: u.theme.radius - 1.0
+            },
+        )
+        let _ = ui_layer(mut u, 500_000, .Pointer, .Col, Box { look: card }.pad(8.0, 4.0), 0)
+        u.text(s.held, u.theme.tool())
+        u.end()
+        u.moving = true
+    }
+    u.end()
+}

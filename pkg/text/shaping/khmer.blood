@@ -1,0 +1,110 @@
+namespace bitey.text
+
+priv const KH_OTHER: u8 = 0
+priv const KH_BASE: u8 = 1
+priv const KH_RA: u8 = 2
+priv const KH_COENG: u8 = 3
+priv const KH_LEFT: u8 = 4
+priv const KH_JOINER: u8 = 5
+priv const KH_ABOVE: u8 = 6
+priv const KH_BELOW: u8 = 7
+priv const KH_RIGHT: u8 = 8
+priv const KH_SHIFTER: u8 = 9
+priv const KH_SIGN: u8 = 10
+priv const KH_LAST: u8 = 11
+priv const KH_HOLDER: u8 = 12
+
+priv fn khmer_kind(c: u32) -> u8 {
+    match c {
+        0x179A => return KH_RA
+        0x17D2 => return KH_COENG
+        0x17C9 | 0x17CA | 0x17CC => return KH_SHIFTER
+        0x17C7 | 0x17C8 | 0x17D3 | 0x17DD => return KH_LAST
+        0x200C | 0x200D => return KH_JOINER
+        0xA0 | 0xD7 | 0x25CC | 0x2010 | 0x2011 | 0x2012 | 0x2013 | 0x2014 | 0x25FB | 0x25FC | 0x25FD | 0x25FE => return KH_HOLDER
+        _ => {}
+    }
+    if c < 0x1780 || c > 0x17E9 { return KH_OTHER }
+    if c <= 0x17B3 { return KH_BASE }
+    if c >= 0x17C1 && c <= 0x17C3 { return KH_LEFT }
+    if c >= 0x17B7 && c <= 0x17BA || c == 0x17BE { return KH_ABOVE }
+    if c >= 0x17BB && c <= 0x17BD { return KH_BELOW }
+    if c == 0x17B6 || c >= 0x17BF && c <= 0x17C5 { return KH_RIGHT }
+    if c == 0x17C6 || c >= 0x17CB && c <= 0x17D1 { return KH_SIGN }
+    if c >= 0x17E0 { KH_HOLDER } else { KH_OTHER }
+}
+
+priv fn khmer_syllables(mut b: ShapeBuffer) {
+    for g in mut b.g { g.kind = khmer_kind(g.code) }
+    shape_syllables(mut b, khmer_syllable)
+}
+
+priv fn khmer_letter(g: Vec<ShapeGlyph>, i: u64) -> bool {
+    let k = kind_at(g, i)
+    k == KH_BASE || k == KH_RA
+}
+
+priv fn khmer_shifter(g: Vec<ShapeGlyph>, i: u64) -> u64 {
+    let p = if kind_at(g, i) == KH_JOINER { i + 1 } else { i }
+    if kind_at(g, p) == KH_SHIFTER { p + 1 } else { i }
+}
+
+priv fn khmer_signs(g: Vec<ShapeGlyph>, from: u64) -> u64 {
+    let i = from
+    loop {
+        let p = i
+        while kind_at(g, p) == KH_JOINER { p += 1 }
+        if kind_at(g, p) != KH_SIGN { return i }
+        i = p + 1
+    }
+}
+
+priv fn khmer_syllable(g: Vec<ShapeGlyph>, from: u64) -> Syllable {
+    let i = from
+    let broken = false
+    if khmer_letter(g, i) { i = khmer_shifter(g, i + 1) } else if kind_at(g, i) == KH_HOLDER { i += 1 } else { broken = true }
+    if kind_at(g, i) == KH_SHIFTER { i += 1 }
+    while kind_at(g, i) == KH_COENG {
+        if !khmer_letter(g, i + 1) { return Syllable { end: i + 1, broken } }
+        i = khmer_shifter(g, i + 2)
+    }
+    i = khmer_signs(g, i)
+    if kind_at(g, i) == KH_LEFT { i = khmer_signs(g, i + 1) }
+    if kind_at(g, i) == KH_BELOW { i = khmer_signs(g, i + 1) }
+    let p = if kind_at(g, i) == KH_JOINER { i + 1 } else { i }
+    if kind_at(g, p) == KH_ABOVE { i = khmer_signs(g, p + 1) }
+    if kind_at(g, i) == KH_RIGHT { i = khmer_signs(g, i + 1) }
+    if kind_at(g, i) == KH_COENG && khmer_letter(g, i + 1) { i += 2 }
+    while kind_at(g, i) == KH_LAST { i += 1 }
+    if i == from { (Syllable { end: from + 1 }) } else { (Syllable { end: i, broken }) }
+}
+
+priv fn khmer_order(face: FaceView, mut b: ShapeBuffer) {
+    shape_mend(face, 255, KH_HOLDER, mut b)
+    let start: u64 = 0
+    while start < b.g.len() {
+        let end = syllable_end(b, start)
+        if b.g[start].kind != KH_OTHER {
+            for i in start + 1..end { b.g[i].mask |= PART_BLWF | PART_ABVF | PART_PSTF }
+            let stacks: u32 = 0
+            for i in start + 1..end {
+                if b.g[i].kind == KH_COENG && stacks <= 2 && i + 1 < end {
+                    stacks += 1
+                    if b.g[i + 1].kind == KH_RA {
+                        b.g[i].mask |= PART_PREF
+                        b.g[i + 1].mask |= PART_PREF
+                        b.merge(start, i + 2)
+                        b.shift(i, start)
+                        b.shift(i + 1, start + 1)
+                        for j in i + 2..end { b.g[j].mask |= PART_CFAR }
+                        stacks = 3
+                    }
+                } else if b.g[i].kind == KH_LEFT {
+                    b.merge(start, i + 1)
+                    b.shift(i, start)
+                }
+            }
+        }
+        start = end
+    }
+}

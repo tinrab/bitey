@@ -1,0 +1,368 @@
+namespace bitey.text
+
+@derive(Copy) priv struct TextLine { from: u64 = 0, to: u64 = 0, level: u8 = 0, more: bool = false, dots: Option<u64> = .None }
+
+priv fn fonts_break_lines(mut fonts: Fonts, from: u64, to: u64, level: u8, limit: Option<f32>, breaks: Break, mut work: Work) {
+    let start = from
+    let gap = from
+    let pen: f32 = 0.0
+    let i = from
+    let soft: Option<u64> = .None
+    while i < to {
+        let item = work.items[i]
+        if !item.lead {
+            i += 1
+            continue
+        }
+        if item.kind == .Tab {
+            let look = work.looks[item.look]
+            let space = fonts_sign(mut fonts, look, ' ').advance
+            let stop = space * 4.0
+            item.room = if stop > 0.0 { stop - std.f32.rem_euclid(pen, stop) } else { 0.0 }
+            if item.room < space { item.room += stop }
+            work.items[i].room = item.room
+        }
+        if limit is .Some(w) {
+            if item.gap && i > start && breaks != .Letters {
+                let fits = if soft is .Some(s) { pen + fonts_hyphen(mut fonts, work.items[s], work).room <= w } else { true }
+                if fits { gap = i }
+            }
+            if item.kind != .Space && i > start && pen + item.room > w + 0.01 && (gap > start || breaks != .Words) {
+                let end = if gap > start { gap } else { i }
+                fonts_end_line(mut fonts, start, end, level, mut work)
+                start = end
+                gap = end
+                i = end
+                pen = 0.0
+                soft = .None
+                continue
+            }
+        }
+        pen += item.room
+        soft = if item.kind == .Soft { .Some(i) } else { .None }
+        i += 1
+    }
+    work.lines.push(TextLine { from: start, to, level })
+}
+
+priv fn fonts_sign(mut fonts: Fonts, look: TextLook, code: u32) -> Item {
+    let chosen = fonts_chosen(mut fonts, look)
+    let picked = fonts_pick(mut fonts, chosen, code)
+    Item { code, font: picked.font, glyph: picked.glyph, advance: fonts_advance_of(fonts, picked.font, picked.glyph, look.size) }
+}
+
+priv fn fonts_hyphen(mut fonts: Fonts, item: Item, work: Work) -> Item {
+    let look = work.looks[item.look]
+    let sign = fonts_sign(mut fonts, look, '-')
+    Item { font: sign.font, glyph: sign.glyph, advance: sign.advance, room: sign.advance, kind: .Glyph, ..item }
+}
+
+priv fn fonts_end_line(mut fonts: Fonts, from: u64, to: u64, level: u8, mut work: Work) {
+    if to > from && work.items[to - 1].kind == .Soft {
+        let shown = fonts_hyphen(mut fonts, work.items[to - 1], work)
+        work.items[to - 1] = shown
+    }
+    work.lines.push(TextLine { from, to, level })
+}
+
+priv fn text_span(items: Vec<Item>, from: u64, to: u64) -> f32 {
+    let end = to
+    while end > from && items[end - 1].kind == .Space { end -= 1 }
+    let sum: f32 = 0.0
+    for i in from..end { sum += items[i].room }
+    sum
+}
+
+priv fn fonts_shorten(mut fonts: Fonts, index: u64, limit: f32, mut work: Work) {
+    let line = work.lines[index]
+    let near = if line.to > line.from { work.items[line.to - 1] } else { Item {} }
+    let look = if work.looks.is_empty() { TextLook {} } else { work.looks[near.look] }
+    let sign = fonts_sign(mut fonts, look, 0x2026)
+    let advance = sign.advance
+    let pen: f32 = 0.0
+    let end = line.from
+    let i = line.from
+    while i < line.to {
+        let next = i + 1
+        let step = work.items[i].room
+        while next < line.to && !work.items[next].lead { next += 1 }
+        if pen + step + advance > limit + 0.01 { break }
+        pen += step
+        end = next
+        i = next
+    }
+    while end > line.from && work.items[end - 1].kind == .Space { end -= 1 }
+    let byte = if end < line.to { work.items[end].byte } else if line.to > line.from { near.byte + near.len } else { 0 }
+    work.lines[index].to = end
+    work.lines[index].dots = .Some(work.items.len())
+    work.items.push(
+        Item { code: 0x2026, byte, look: near.look, font: sign.font, glyph: sign.glyph, advance, room: advance, level: line.level },
+    )
+}
+
+priv fn fonts_place(mut fonts: Fonts, base: TextLook, block: Block, limit: Option<f32>, cut: bool, mut work: Work) -> Laid {
+    let laid = Laid { cut }
+    let widest: f32 = 0.0
+    let tilted = block.align != .Start
+    for line in work.lines {
+        let span = text_span(work.items, line.from, line.to)
+        if line.dots is .Some(d) { span += work.items[d].room }
+        widest = std.f32.max(widest, span)
+        if line.level == 1 || block.justify && work.lines.len() > 1 { tilted = true }
+    }
+    let room = std.f32.max(limit ?? widest, widest)
+    let top: f32 = 0.0
+    let plain = fonts_chosen(mut fonts, base)
+    for n in 0..work.lines.len() {
+        let line = work.lines[n]
+        let ascent: f32 = 0.0
+        let descent: f32 = 0.0
+        let gap: f32 = 0.0
+        let look = std.u32.MAX
+        let last_font = std.u32.MAX
+        let from = if line.from == line.to && line.from > 0 { line.from - 1 } else { line.from }
+        for i in from..std.num.max(line.to, from + 1) {
+            let item = if i < work.items.len() { work.items[i] } else { Item {} }
+            if item.kind == .Picture {
+                if work.looks[item.look].picture is .Some(p) {
+                    ascent = std.f32.max(ascent, p.height * (1.0 - p.drop))
+                    descent = std.f32.max(descent, p.height * p.drop)
+                }
+                continue
+            }
+            if item.look == look && item.font == last_font { continue }
+            look = item.look
+            last_font = item.font
+            let size = if work.looks.is_empty() { base.size } else { work.looks[look].size }
+            let m = fonts_metrics_of(fonts, if work.items.is_empty() { plain } else { item.font })
+            ascent = std.f32.max(ascent, m.ascent * size)
+            descent = std.f32.max(descent, m.descent * size)
+            gap = std.f32.max(gap, m.gap * size)
+        }
+        let height = fonts_snap(fonts, (ascent + descent + gap) * block.leading)
+        let baseline = fonts_snap(fonts, top + (height - ascent - descent) * 0.5 + ascent)
+        let span = text_span(work.items, line.from, line.to)
+        if line.dots is .Some(d) { span += work.items[d].room }
+        let right = line.level == 1
+        if block.justify
+            && limit is .Some(_)
+            && line.dots is .None
+            && n + 1 < work.lines.len()
+            && work.lines[n + 1].from == line.to
+            && room > span {
+            if text_spread(line.from, line.to, room - span, mut work.items) { span = room }
+        }
+        let slack = room - span
+        let x = match block.align {
+            .Start => if right && !block.sided { slack } else { 0.0 }
+            .Center => slack * 0.5
+            .End => if right && !block.sided { 0.0 } else { slack }
+        }
+        let first = laid.glyphs.len().to_u32()
+        let from_byte = text_byte(work, line.from)
+        let to_byte = if line.to > line.from { text_cluster_end(work, line.to) } else { from_byte }
+        let row = Row { first, from: from_byte, to: to_byte, x, top, width: span, height, baseline, rtl: right }
+        fonts_place_line(mut fonts, line, row, n.to_u32(), mut work, mut laid)
+        row.count = laid.glyphs.len().to_u32() - first
+        laid.rows.push(row)
+        top += height
+    }
+    laid.width = if tilted { room } else { widest }
+    laid.height = top
+    laid.lines = laid.rows.len().to_u32()
+    laid
+}
+
+priv fn text_spread(from: u64, to: u64, slack: f32, mut items: Vec<Item>) -> bool {
+    let end = to
+    while end > from && items[end - 1].kind == .Space { end -= 1 }
+    let spaces: u32 = 0
+    let wide: u32 = 0
+    for i in from..end {
+        if items[i].kind == .Space { spaces += 1 } else if i + 1 < end && items[i + 1].lead && text_wide(items[i].code) { wide += 1 }
+    }
+    if spaces + wide == 0 { return false }
+    let each = slack / (if spaces > 0 { spaces } else { wide }).to_f32()
+    for i in from..end {
+        let gap = if spaces > 0 { items[i].kind == .Space } else { i + 1 < end && items[i + 1].lead && text_wide(items[i].code) }
+        if gap { items[i].room += each }
+    }
+    true
+}
+
+priv fn text_byte(work: Work, i: u64) -> u32 {
+    if i < work.items.len() && work.items[i].len > 0 { work.items[i].byte } else { work.bytes }
+}
+
+priv fn text_cluster_end(work: Work, to: u64) -> u32 {
+    let i = to - 1
+    while i > 0 && !work.items[i].lead { i -= 1 }
+    work.items[i].byte + work.items[i].len
+}
+
+priv fn fonts_place_line(mut fonts: Fonts, line: TextLine, row: Row, number: u32, mut work: Work, mut laid: Laid) {
+    let baseline = row.baseline
+    work.heads.clear()
+    for i in line.from..line.to { if work.items[i].lead { work.heads.push(i.to_u32()) } }
+    if line.dots is .Some(d) { work.heads.push(d.to_u32()) }
+    let pen = row.x
+    if work.mixed {
+        work.levels.clear()
+        for h in work.heads { work.levels.push(work.items[h].level) }
+        let k = work.heads.len()
+        while k > 0 {
+            let kind = work.items[work.heads[k - 1]].kind
+            if kind != .Space && kind != .Tab && kind != .Hidden { break }
+            k -= 1
+            work.levels[k] = line.level
+        }
+        for q in 0..work.heads.len() { if work.items[work.heads[q]].kind == .Tab { work.levels[q] = line.level } }
+        bidi_order(work.levels, mut work.order)
+        if line.level == 1 {
+            let end = line.to
+            while end > line.from && work.items[end - 1].kind == .Space {
+                end -= 1
+                pen -= work.items[end].room
+            }
+        }
+    }
+    let under: Option<Band> = .None
+    let through: Option<Band> = .None
+    let back: Option<Band> = .None
+    let link: Option<Link> = .None
+    let last_word = line.to
+    while last_word > line.from && work.items[last_word - 1].kind == .Space { last_word -= 1 }
+    for q in 0..work.heads.len() {
+        let head = if work.mixed { work.heads[work.order[q]].to_u64() } else { work.heads[q].to_u64() }
+        let item = work.items[head]
+        let look = work.looks[item.look]
+        let rtl = item.level % 2 == 1
+        let at = laid.glyphs.len()
+        let start = pen
+        laid.glyphs.push(
+            Glyph {
+                byte: item.byte
+                len: item.len
+                pen
+                line: number
+                color: look.color
+                rtl
+                advance: item.room
+                parts: item.parts.to_u32()
+            },
+        )
+        if item.kind == .Picture {
+            if look.picture is .Some(p) {
+                let high = baseline - p.height * (1.0 - p.drop)
+                laid.pictures.push(
+                    PlacedPicture { rect: text_rect(pen, high, pen + p.width, high + p.height), picture: p, byte: item.byte },
+                )
+            }
+        } else if item.kind == .Glyph {
+            let x = if rtl { start + item.room - item.advance } else { start }
+            fonts_stamp(mut fonts, item, look.size, x + item.x, baseline - item.y, mut laid.glyphs[at])
+        }
+        let x = if rtl { start + item.room - item.advance } else { start + item.advance }
+        let part = head + 1
+        while part < line.to && !work.items[part].lead {
+            let extra = work.items[part]
+            part += 1
+            if rtl { x -= extra.advance }
+            if extra.kind == .Glyph {
+                laid.glyphs.push(Glyph { byte: extra.byte, pen: x, line: number, color: look.color, rtl })
+                let last = laid.glyphs.len() - 1
+                fonts_stamp(mut fonts, extra, look.size, x + extra.x, baseline - extra.y, mut laid.glyphs[last])
+            }
+            if !rtl { x += extra.advance }
+        }
+        pen += item.room
+        if work.marked {
+            let thick = std.f32.max(fonts_snap(fonts, look.size * 0.065), 1.0 / fonts.scale)
+            let low = baseline + std.f32.max(fonts_snap(fonts, look.size * 0.11), 1.0 / fonts.scale)
+            let middle = fonts_snap(fonts, baseline - look.size * 0.27)
+            let line_color = if look.line_color != 0 { look.line_color } else { look.color }
+            let shown = head < last_word || head >= line.to
+            under = text_mark(under, look.face.underline && shown, start, pen, low, thick, line_color, mut laid.marks)
+            through = text_mark(through, look.face.strike && shown, start, pen, middle, thick, line_color, mut laid.marks)
+            back = text_mark(back, look.background != 0, start, pen, row.top, row.height, look.background, mut laid.backs)
+            link = text_link(link, look.link, start, pen, row, mut laid.links)
+        }
+    }
+    if under is .Some(m) { laid.marks.push(m) }
+    if through is .Some(m) { laid.marks.push(m) }
+    if back is .Some(m) { laid.backs.push(m) }
+    if link is .Some(l) { laid.links.push(l) }
+}
+
+priv fn text_mark(
+    open: Option<Band>,
+    wanted: bool,
+    from: f32,
+    to: f32,
+    top: f32,
+    thick: f32,
+    color: u32,
+    mut out: Vec<Band>,
+) -> Option<Band> {
+    if open is .Some(m) {
+        if wanted && m.color == color && m.rect.min.y == top {
+            return .Some(Band { rect: text_rect(m.rect.min.x, top, to, top + thick), color })
+        }
+        out.push(m)
+    }
+    if wanted { .Some(Band { rect: text_rect(from, top, to, top + thick), color }) } else { .None }
+}
+
+priv fn text_link(open: Option<Link>, link: u64, from: f32, to: f32, row: Row, mut out: Vec<Link>) -> Option<Link> {
+    if open is .Some(l) {
+        if l.link == link { return .Some(Link { rect: text_rect(l.rect.min.x, row.top, to, row.top + row.height), link }) }
+        out.push(l)
+    }
+    if link != 0 { .Some(Link { rect: text_rect(from, row.top, to, row.top + row.height), link }) } else { .None }
+}
+
+priv fn fonts_stamp(mut fonts: Fonts, item: Item, size: f32, pen: f32, line: f32, mut glyph: Glyph) {
+    glyph.font = item.font
+    glyph.glyph = item.glyph
+    glyph.size = size
+    glyph.at = bitey.Vec2 { x: pen, y: line }
+    if fonts.apart { return }
+    let real = size * fonts.scale
+    let colors = fonts_colored(fonts, item.font)
+    if real > TEXT_SHARPEST && item.font < SHEET_FIRST && !colors {
+        let slot = fonts_field_slot(mut fonts, item.font, item.glyph, true)
+        if slot.width == 0 { return }
+        glyph.place_field(slot, true)
+        return
+    }
+    let most = if colors { TEXT_SHARPEST } else { TEXT_LARGEST }
+    let quarters = std.num.max((std.f32.min(real, most) * 4.0 + 0.5).to_u32(), 4)
+    let x = pen * fonts.scale
+    let y = std.f32.round(line * fonts.scale)
+    let shift: u32 = 0
+    if real <= 40.0 && !colors {
+        let quarter = std.f32.floor(x * 4.0 + 0.5) * 0.25
+        x = std.f32.floor(quarter)
+        shift = ((quarter - x) * 4.0).to_u32()
+    } else { x = std.f32.round(x) }
+    let slot = fonts_slot(mut fonts, item.font, item.glyph, quarters, shift)
+    if slot.width == 0 { return }
+    let k = std.f32.max(real / most, 1.0) / fonts.scale
+    glyph.x = x / fonts.scale + slot.left.to_f32() * k
+    glyph.y = y / fonts.scale + slot.top.to_f32() * k
+    glyph.width = slot.width.to_f32() * k
+    glyph.height = slot.height.to_f32() * k
+    glyph.uv = slot.uv()
+    glyph.colored = slot.colored
+}
+
+pub fn Glyph.place_field(mut glyph: Glyph, slot: Slot, large: bool) {
+    let k = glyph.size / field_size(large)
+    glyph.x = glyph.at.x + slot.left.to_f32() * k
+    glyph.y = glyph.at.y + slot.top.to_f32() * k
+    glyph.width = slot.width.to_f32() * k
+    glyph.height = slot.height.to_f32() * k
+    glyph.uv = slot.uv()
+    glyph.field = !slot.colored
+    glyph.colored = slot.colored
+}

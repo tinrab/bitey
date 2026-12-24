@@ -1,0 +1,88 @@
+namespace bitey.render
+
+pub const MOTION: bitey.gpu.Format = .Rg16Float
+
+fn view_wants(view: View, look: Look) -> Wants {
+    let wants = Wants {}
+    if view.prepass.normals || view.draws == .Normals || view.debug.view == .Normals || view.debug.view == .Roughness {
+        wants.normals = true
+    }
+    if view.path == .Deferred { wants.normals = true }
+    if view.reflections.is_some() || view.rays.is_some() {
+        wants.normals = true
+        wants.motion = true
+    }
+    if look.occlusion.strength > 0.0 || view.debug.view == .Occlusion { wants.occlusion = true }
+    if view.prepass.motion || view.debug.view == .Motion { wants.motion = true }
+    if view.smooths_in_time() { wants.motion = true }
+    if view.motion_blur is .Some(blur) { if blur.objects { wants.motion = true } }
+    wants
+}
+
+pub fn Core.look(c: Core, view: u64) -> Look {
+    let look = c.looks[c.views[view].look].clone()
+    if !c.targets[view].keeps_look { return look }
+    Look { bloom: Bloom {}, lens: Lens {}, exposure: .None, ..look }
+}
+
+priv const VIEW_GAP: u64 = 4
+
+priv fn View.pose(v: View) -> ViewPose {
+    ViewPose { world_to_clip: v.world_to_clip, jitter: v.jitter, up: v.up, back: v.back, exposure: v.exposure }
+}
+
+priv fn View.previous_pose(v: View) -> ViewPose {
+    ViewPose {
+        world_to_clip: v.previous_world_to_clip
+        jitter: v.previous_jitter
+        up: v.previous_up
+        back: v.previous_back
+        exposure: v.previous_exposure
+    }
+}
+
+priv fn View.follow(mut v: View, pose: ViewPose) {
+    v.previous_world_to_clip = pose.world_to_clip
+    v.previous_jitter = pose.jitter
+    v.previous_up = pose.up
+    v.previous_back = pose.back
+    v.previous_exposure = pose.exposure
+}
+
+pub fn Core.follow_view(c: Core, view: View, frame: u64) -> View {
+    let next = view.clone()
+    next.follow(view.pose())
+    next.fresh = true
+    for old in c.before {
+        if old.entity != view.entity || old.image != view.image || old.window != view.window { continue }
+        if frame < old.frame || frame > old.frame + VIEW_GAP || old.cut != view.cut { return next }
+        next.fresh = false
+        next.follow(if frame == old.frame { old.previous } else { old.now })
+        return next
+    }
+    next
+}
+
+pub fn Core.shift_views(mut c: Core, shift: bitey.Vec3) {
+    c.shift = shift
+    if shift == bitey.Vec3.ZERO { return }
+    for old in mut c.before {
+        old.now.world_to_clip = shifted_matrix(old.now.world_to_clip, shift)
+        old.previous.world_to_clip = shifted_matrix(old.previous.world_to_clip, shift)
+    }
+}
+
+pub fn Core.keep_views(mut c: Core, frame: u64) {
+    c.before.clear()
+    for v in c.views {
+        c.before.push(ViewBefore {
+            entity: v.entity
+            image: v.image
+            window: v.window
+            cut: v.cut
+            frame
+            now: v.pose()
+            previous: v.previous_pose()
+        })
+    }
+}

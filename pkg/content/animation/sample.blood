@@ -1,0 +1,200 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, std.Show) pub struct KeySpan { pub from: u64 = 0, pub to: u64 = 0, pub part: f32 = 0.0, pub seconds: f32 = 0.0 }
+
+@derive(Default) pub struct Pose {
+    pub locals: Vec<bitey.Transform> = []
+    pub weights: Vec<f32> = []
+    pub first_weight: Vec<u32> = []
+}
+
+pub fn key_span(times: [f32], time: f32) -> KeySpan {
+    let n = times.len()
+    if n == 0 || !(time > times[0]) { return KeySpan {} }
+    let last = n - 1
+    if time >= times[last] { return KeySpan { from: last, to: last } }
+    let guess = std.num.min(((time - times[0]) / (times[last] - times[0]) * last.to_f32()).to_u64(), last - 1)
+    let from = if times[guess] <= time && time < times[guess + 1] { guess } else { animation_key_before(times, time) }
+    let seconds = times[from + 1] - times[from]
+    KeySpan { from, to: from + 1, part: if seconds > 0.0 { (time - times[from]) / seconds } else { 0.0 }, seconds }
+}
+
+priv fn animation_key_before(times: [f32], time: f32) -> u64 {
+    let low: u64 = 0
+    let high = times.len() - 1
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if times[middle] <= time { low = middle } else { high = middle }
+    }
+    low
+}
+
+pub fn Track.width(track: Track) -> u64 {
+    match track.channel {
+        .Rotation | .Turn => 4
+        .Translation | .Scale => 3
+        .Weights | .Field => {
+            let keys = track.times.len() * if track.interpolation is .Cubic { 3 } else { 1 }
+            if keys == 0 { 0 } else { track.values.len() / keys }
+        }
+    }
+}
+
+pub fn Track.usable(track: Track) -> bool {
+    let width = track.width()
+    let parts: u64 = if track.interpolation is .Cubic { 3 } else { 1 }
+    track.times.len() > 0 && width > 0 && track.values.len() >= track.times.len() * width * parts
+}
+
+@inline pub fn Track.value(track: Track, span: KeySpan, width: u64, k: u64) -> f32 {
+    if track.interpolation is .Cubic {
+        let from = span.from * width * 3
+        let a = track.values[from + width + k]
+        if span.from == span.to { return a }
+        let to = span.to * width * 3
+        let leave = track.values[from + width * 2 + k] * span.seconds
+        let arrive = track.values[to + k] * span.seconds
+        let b = track.values[to + width + k]
+        let t = span.part
+        let t2 = t * t
+        let t3 = t2 * t
+        return (t3 * 2.0 - t2 * 3.0 + 1.0) * a + (t3 - t2 * 2.0 + t) * leave + (t2 * 3.0 - t3 * 2.0) * b + (t3 - t2) * arrive
+    }
+    let a = track.values[span.from * width + k]
+    if track.interpolation is .Step || span.from == span.to { return a }
+    let b = track.values[span.to * width + k]
+    a + (b - a) * span.part
+}
+
+@inline pub fn Track.vector(track: Track, span: KeySpan) -> bitey.Vec3 {
+    bitey.Vec3 { x: track.value(span, 3, 0), y: track.value(span, 3, 1), z: track.value(span, 3, 2) }
+}
+
+pub fn Track.rotation(track: Track, span: KeySpan) -> bitey.Quat {
+    if track.interpolation is .Linear && span.from != span.to {
+        return animation_slerp(track.quat_at(span.from), track.quat_at(span.to), span.part)
+    }
+    animation_unit(
+        bitey.Quat { x: track.value(span, 4, 0), y: track.value(span, 4, 1), z: track.value(span, 4, 2), w: track.value(span, 4, 3) },
+    )
+}
+
+@inline priv fn Track.quat_at(track: Track, key: u64) -> bitey.Quat {
+    let at = key * 4
+    bitey.Quat { x: track.values[at], y: track.values[at + 1], z: track.values[at + 2], w: track.values[at + 3] }
+}
+
+@inline priv fn animation_unit(q: bitey.Quat) -> bitey.Quat {
+    let length = q.dot(q)
+    if !(length > 1.0e-12f32) { return bitey.Quat {} }
+    let k = 1.0 / length.sqrt()
+    bitey.Quat { x: q.x * k, y: q.y * k, z: q.z * k, w: q.w * k }
+}
+
+@inline priv fn animation_mix(a: bitey.Quat, ka: f32, b: bitey.Quat, kb: f32) -> bitey.Quat {
+    bitey.Quat { x: a.x * ka + b.x * kb, y: a.y * ka + b.y * kb, z: a.z * ka + b.z * kb, w: a.w * ka + b.w * kb }
+}
+
+priv fn animation_slerp(a: bitey.Quat, b: bitey.Quat, t: f32) -> bitey.Quat {
+    let d = a.dot(b)
+    let sign: f32 = if d < 0.0 { -1.0 } else { 1.0 }
+    d = d * sign
+    if d > 0.9995 { return animation_unit(animation_mix(a, 1.0 - t, b, t * sign)) }
+    let angle = std.f32.acos(d)
+    let k = 1.0 / angle.sin()
+    animation_unit(animation_mix(a, ((1.0 - t) * angle).sin() * k, b, (t * angle).sin() * k * sign))
+}
+
+pub fn Pose.of(model: Model, morphs: [u32]) -> Pose {
+    let pose = Pose {}
+    pose.reset(model, morphs)
+    move pose
+}
+
+pub fn Pose.reset(mut pose: Pose, model: Model, morphs: [u32]) {
+    pose.locals.clear()
+    pose.weights.clear()
+    pose.first_weight.clear()
+    for i in 0..model.nodes.len() {
+        pose.locals.push(model.nodes[i].transform)
+        pose.first_weight.push(pose.weights.len().to_u32())
+        if i < morphs.len() { for k in 0..morphs[i].to_u64() { pose.weights.push(model.nodes[i].rest_weight(k)) } }
+    }
+    pose.first_weight.push(pose.weights.len().to_u32())
+}
+
+pub fn ModelNode.rest_weight(node: ModelNode, k: u64) -> f32 { if k < node.weights.len() { node.weights[k] } else { 0.0 } }
+
+pub fn Pose.weights_of(pose: Pose, node: u64) -> [f32] {
+    if node + 1 >= pose.first_weight.len() { return pose.weights.view_of()[0..0] }
+    pose.weights.view_of()[pose.first_weight[node].to_u64()..pose.first_weight[node + 1].to_u64()]
+}
+
+pub fn Clip.sample(clip: Clip, time: f32, mut pose: Pose) {
+    for track in clip.tracks {
+        let node = track.node.to_u64()
+        if node >= pose.locals.len() || !track.usable() { continue }
+        let span = key_span(track.times, time)
+        match track.channel {
+            .Translation => pose.locals[node].translation = track.vector(span)
+            .Rotation => pose.locals[node].rotation = track.rotation(span)
+            .Scale => pose.locals[node].scale = track.vector(span)
+            .Weights => {
+                let width = track.width()
+                let first = pose.first_weight[node].to_u64()
+                let room = pose.first_weight[node + 1].to_u64() - first
+                for k in 0..std.num.min(width, room) { pose.weights[first + k] = track.value(span, width, k) }
+            }
+            .Field | .Turn => {}
+        }
+    }
+}
+
+pub fn Clip.finish(mut clip: Clip) {
+    let length: f32 = 0.0
+    for track in clip.tracks { if track.times.len() > 0 { length = std.f32.max(length, track.times[track.times.len() - 1]) } }
+    clip.length = length
+    clip.events.sort_by { a, b =>
+        if a.time < b.time { Ordering.Less } else if a.time > b.time { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+pub fn Clip.additive(clip: Clip, reference: f32) -> Clip {
+    let out = clip.clone()
+    for track in mut out.tracks {
+        if !track.usable() { continue }
+        let span = key_span(track.times, reference)
+        let width = track.width()
+        let cubic = track.interpolation is .Cubic
+        let rows = track.times.len() * if cubic { 3 } else { 1 }
+        match track.channel {
+            .Rotation | .Turn => {
+                let base = track.rotation(span)
+                let back = base.inverse()
+                for row in 0..rows {
+                    let turned = back.mul(track.quat_at(row))
+                    track.values[row * 4] = turned.x
+                    track.values[row * 4 + 1] = turned.y
+                    track.values[row * 4 + 2] = turned.z
+                    track.values[row * 4 + 3] = turned.w
+                }
+            }
+            .Scale => {
+                let base = track.vector(span)
+                let k: [f32; 3] = [animation_over(base.x), animation_over(base.y), animation_over(base.z)]
+                for row in 0..rows { for c in 0..3 { track.values[row * 3 + c] *= k[c] } }
+            }
+            .Translation | .Weights | .Field => {
+                let base: Vec<f32> = []
+                for c in 0..width { base.push(track.value(span, width, c)) }
+                for row in 0..rows {
+                    if cubic && row % 3 != 1 { continue }
+                    for c in 0..width { track.values[row * width + c] -= base[c] }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn animation_over(x: f32) -> f32 { if x == 0.0 { 1.0 } else { 1.0 / x } }

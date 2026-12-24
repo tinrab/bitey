@@ -1,0 +1,209 @@
+namespace skirmish
+
+const THINK: u64 = 20
+const LANES: [f32; 3] = [0.0, 1.0, -1.0]
+const WIDTH: f32 = 13.0
+
+@derive(Copy, std.Eq) pub enum Stage { Gather, Flank, Attack, Retreat }
+@derive(Copy, std.Eq) pub enum Subject { Army(skirmish.units.Side), Front, Charge(skirmish.units.Side) }
+
+pub struct Squad {
+    pub who: Vec<bitey.Entity>
+    pub lane: f32
+    pub stage: Stage = .Gather
+    pub since: u64 = 0
+    pub strong: u64 = 0
+}
+@derive(Default) pub struct Army {
+    pub squads: Vec<Squad> = []
+    pub reserves: u32 = 0
+    pub wait: f32 = 0.0
+    pub alive: u32 = 0
+}
+@derive(Copy) pub struct Plan {
+    pub kind: skirmish.units.Kind
+    pub squad: u64
+    pub first: u64
+    pub reserves: u32
+    pub every: f32
+}
+@derive(Copy) pub struct Cut {
+    pub seconds: f32
+    pub subject: Subject
+    pub distance: (f32, f32)
+    pub yaw: (f32, f32)
+    pub pitch: (f32, f32)
+}
+
+@derive(Default) pub struct Battle {
+    pub on: bool = false
+    pub blue: Army
+    pub red: Army
+    pub front: bitey.Vec2 = bitey.Vec2 {}
+    pub winner: Option<skirmish.units.Side> = .None
+    pub won_for: f32 = 0.0
+    pub seconds: f32 = 0.0
+}
+
+const CUTS: [Cut; 6] = [
+    Cut { seconds: 4.0, subject: .Army(.Blue), distance: (15.0, 21.0), yaw: (-1.5, -1.0), pitch: (0.42, 0.55) }
+    Cut { seconds: 3.5, subject: .Army(.Red), distance: (17.0, 14.0), yaw: (2.9, 2.5), pitch: (0.5, 0.42) }
+    Cut { seconds: 9.0, subject: .Front, distance: (40.0, 25.0), yaw: (-0.9, -0.2), pitch: (0.9, 0.62) }
+    Cut { seconds: 7.0, subject: .Front, distance: (15.0, 17.0), yaw: (0.5, 1.1), pitch: (0.5, 0.55) }
+    Cut { seconds: 7.0, subject: .Front, distance: (24.0, 34.0), yaw: (-1.9, -1.2), pitch: (0.62, 0.85) }
+    Cut { seconds: 600.0, subject: .Charge(.Red), distance: (25.0, 25.0), yaw: (2.7, -30.0), pitch: (0.6, 0.6) }
+]
+
+priv fn plan_of(side: skirmish.units.Side) -> Plan {
+    match side {
+        .Blue => Plan { kind: .Trooper, squad: 30, first: 5, reserves: 9, every: 2.4 }
+        .Red => Plan { kind: .Raider, squad: 36, first: 5, reserves: 8, every: 2.2 }
+    }
+}
+priv fn home_at(w: World, side: skirmish.units.Side) -> bitey.Vec2 { w.land.ground.homes[if side is .Blue { 0u64 } else { 1u64 }] }
+priv fn forward(w: World, side: skirmish.units.Side) -> bitey.Vec2 {
+    home_at(w, side.other()).sub(home_at(w, side)).normalized()
+}
+
+priv fn muster(mut w: World, side: skirmish.units.Side, plan: Plan, middle: bitey.Vec2, lane: f32) -> Squad {
+    let ahead = forward(w, side)
+    let across: u64 = 6
+    let who: Vec<bitey.Entity> = []
+    for k in 0..plan.squad {
+        let x = (k % across).to_f32() - (across - 1).to_f32() * 0.5
+        let y = (k / across).to_f32() - (plan.squad / across - 1).to_f32() * 0.5
+        let at = skirmish.land.inside(middle.add_scaled(ahead.perp(), x * 1.15).add_scaled(ahead, y * 1.15), 2.0)
+        let e = skirmish.units.spawn_unit(mut w.units, mut w.engine, w.land.ground, plan.kind, side, at)
+        w.units.motions.edit(e.index.to_u64()) { mut motion => motion.facing = std.f32.atan2(-ahead.x, -ahead.y) }
+        who.push(e)
+    }
+    Squad { who: move who, lane, since: w.engine.time.tick, strong: plan.squad }
+}
+
+pub fn begin_battle(mut w: World, mut b: Battle, seed: u64) {
+    begin(mut w, seed)
+    w.units.waves.number = w.units.waves.last
+    b = Battle { on: true, ..Battle.default() }
+    for side in [skirmish.units.Side.Blue, skirmish.units.Side.Red] {
+        let plan = plan_of(side)
+        let ahead = forward(w, side)
+        let army = Army { reserves: plan.reserves, wait: 6.0, ..Army.default() }
+        for k in 0..plan.first {
+            let column = k.to_f32() - (plan.first - 1).to_f32() * 0.5
+            let middle = home_at(w, side).add_scaled(ahead, 7.0 - column.abs() * 1.6).add_scaled(ahead.perp(), column * 7.6)
+            army.squads.push(muster(mut w, side, plan, middle, std.num.clamp(column, -1.0, 1.0)))
+        }
+        if side is .Blue { b.blue = move army } else { b.red = move army }
+    }
+}
+
+priv fn middle_of(w: World, who: [bitey.Entity]) -> bitey.Vec2 {
+    let sum = bitey.Vec2 {}
+    for e in who { if w.engine.transforms.get(e.index.to_u64()) is .Some(t) { sum = sum.add(t.translation.xz()) } }
+    sum.scaled(1.0 / std.num.max(who.len(), 1).to_f32())
+}
+
+priv fn give(mut w: World, move who: Vec<bitey.Entity>, order: skirmish.units.Order) {
+    if who.len() > 0 { w.units.commands.send(.Give { who, order }) }
+}
+
+priv fn lead(mut w: World, mut squad: Squad, side: skirmish.units.Side) {
+    let tick = w.engine.time.tick
+    let waited = (tick - squad.since).to_f32() * w.engine.time.delta
+    let home = home_at(w, side)
+    let foe = home_at(w, side.other())
+    let at = middle_of(w, squad.who)
+    let ahead = forward(w, side)
+    let turn: f32 = if side is .Blue { 1.0 } else { -1.0 }
+    let gate = home.lerp(foe, 0.45).add_scaled(ahead.perp(), squad.lane * turn * WIDTH)
+    let next = match squad.stage {
+        .Gather => if waited > 2.0 { Stage.Flank } else { Stage.Gather }
+        .Flank => if waited > 10.0 || at.distance(gate) < 4.5 { Stage.Attack } else { Stage.Flank }
+        .Attack => if squad.who.len() * 4 < squad.strong { Stage.Retreat } else { Stage.Attack }
+        .Retreat => if at.distance(home) < 7.0 { Stage.Attack } else { Stage.Retreat }
+    }
+    if next == .Attack && squad.stage == .Retreat { squad.strong = squad.who.len() }
+    if next != squad.stage {
+        squad.stage = next
+        squad.since = tick
+        let order: skirmish.units.Order = match next {
+            .Gather => .Idle
+            .Flank => .March { to: gate }
+            .Attack => .March { to: foe }
+            .Retreat => .Move { to: home }
+        }
+        let all = squad.who.clone()
+        give(mut w, move all, order)
+    } else if next == .Attack {
+        let resting: Vec<bitey.Entity> = []
+        for e in squad.who {
+            if w.units.orders.get(e.index.to_u64()) is .Some(order) && order is .Idle { resting.push(e) }
+        }
+        if at.distance(foe) > 6.0 { give(mut w, move resting, .March { to: foe }) }
+    }
+}
+
+priv fn command_army(mut w: World, mut army: Army, side: skirmish.units.Side, falling: bool) {
+    let plan = plan_of(side)
+    army.wait -= w.engine.time.delta
+    if army.wait <= 0.0 && army.reserves > 0 && !falling {
+        army.wait = plan.every
+        army.reserves -= 1
+        let lane = LANES[(army.reserves % 3).to_u64()]
+        let ahead = forward(w, side)
+        army.squads.push(muster(mut w, side, plan, home_at(w, side).add_scaled(ahead, -5.5), lane))
+    }
+    if w.engine.time.tick % THINK != 0 { return }
+    army.alive = 0
+    for k in 0..army.squads.len() {
+        let left = [e for e in army.squads[k].who if w.engine.entities.row(e).is_some()]
+        army.alive += left.len().to_u32()
+        army.squads[k].who = move left
+        if army.squads[k].who.len() > 0 { lead(mut w, mut army.squads[k], side) }
+    }
+}
+
+pub fn run_battle(mut w: World, mut b: Battle) {
+    let delta = w.engine.time.delta
+    b.seconds += delta
+    if b.winner.is_some() { b.won_for += delta }
+    match w.units.phase {
+        .Won => b.winner = .Some(.Blue)
+        .Lost => b.winner = .Some(.Red)
+        .Playing => {}
+    }
+    w.units.phase = .Playing
+    command_army(mut w, mut b.blue, .Blue, b.winner == .Some(.Red))
+    command_army(mut w, mut b.red, .Red, b.winner == .Some(.Blue))
+    let sum = bitey.Vec2 {}
+    let count: f32 = 0.0
+    for i in w.units.weapons.rows().with(w.engine.transforms) {
+        let .Some(weapon) = w.units.weapons.get(i) else { continue }
+        if weapon.target.is_none() { continue }
+        let .Some(t) = w.engine.transforms.get(i) else { continue }
+        sum = sum.add(t.translation.xz())
+        count += 1.0
+    }
+    if count > 0.0 { b.front = b.front.lerp(sum.scaled(1.0 / count), 0.02) }
+}
+
+pub fn direct(mut w: World, b: Battle) {
+    let from: f32 = 0.0
+    for cut in CUTS {
+        if b.seconds < from + cut.seconds {
+            let t = (b.seconds - from) / cut.seconds
+            let focus = match cut.subject {
+                .Army(side) => home_at(w, side).add_scaled(forward(w, side), 6.0)
+                .Front => b.front
+                .Charge(side) => b.front.lerp(home_at(w, side), 0.6)
+            }
+            w.view.rig.focus = focus
+            w.view.rig.distance = bitey.lerp(cut.distance.0, cut.distance.1, t)
+            w.view.rig.wanted = w.view.rig.distance
+            w.view.rig.yaw = bitey.wrap_angle(bitey.lerp(cut.yaw.0, cut.yaw.1, t))
+            w.view.rig.pitch = bitey.lerp(cut.pitch.0, cut.pitch.1, t)
+            return
+        }
+        from += cut.seconds
+    }
+}

@@ -1,0 +1,68 @@
+namespace bitey.audio
+
+priv const LIMITER_DELAY: u64 = 255
+priv const LIMITER_WINDOW: u64 = 256
+priv const LIMITER_RELEASE: f32 = 0.0002083f32
+
+priv struct Limiter {
+    line: Vec<f32>
+    lows: Vec<f32>
+    stamps: Vec<u64>
+    past: Vec<f32>
+    head: u64 = 0
+    tail: u64 = 0
+    at: u64 = 0
+    calm: u64 = 256
+    sum: f64 = 256.0
+    gain: f32 = 1.0
+}
+
+priv fn limiter_new() -> Limiter {
+    Limiter {
+        line: Vec.filled(LIMITER_WINDOW * 2, 0.0)
+        lows: Vec.filled(LIMITER_WINDOW, 1.0)
+        stamps: Vec.filled(LIMITER_WINDOW, 0)
+        past: Vec.filled(LIMITER_WINDOW, 1.0)
+    }
+}
+
+priv fn limiter_run(mut l: Limiter, mut samples: [f32], ceiling: f32) {
+    for i in 0..samples.len() / 2 {
+        let left = samples[i * 2]
+        let right = samples[i * 2 + 1]
+        if !left.is_finite() { left = 0.0 }
+        if !right.is_finite() { right = 0.0 }
+        let slot = l.at % LIMITER_WINDOW
+        let oldest = (l.at + 1) % LIMITER_WINDOW
+        l.line[slot * 2] = left
+        l.line[slot * 2 + 1] = right
+        let peak = left.abs().max(right.abs())
+        let want: f32 = if peak > ceiling { ceiling / peak } else { 1.0 }
+        let scale: f32 = 1.0
+        if want < 1.0 || l.calm < LIMITER_WINDOW {
+            while l.tail > l.head && l.lows[(l.tail - 1) % LIMITER_WINDOW] >= want { l.tail -= 1 }
+            while l.tail > l.head && l.stamps[l.head % LIMITER_WINDOW] + LIMITER_WINDOW <= l.at { l.head += 1 }
+            l.lows[l.tail % LIMITER_WINDOW] = want
+            l.stamps[l.tail % LIMITER_WINDOW] = l.at
+            l.tail += 1
+            let low = l.lows[l.head % LIMITER_WINDOW]
+            if low < l.gain {
+                l.gain = low
+            } else {
+                l.gain += (low - l.gain) * LIMITER_RELEASE
+                if low == 1.0 && l.gain > 0.9995 { l.gain = 1.0 }
+            }
+            l.sum += (l.gain - l.past[slot]).to_f64()
+            l.past[slot] = l.gain
+            l.calm = if l.gain == 1.0 { l.calm + 1 } else { 0 }
+            if l.calm >= LIMITER_WINDOW {
+                l.sum = LIMITER_WINDOW.to_f64()
+                l.head = l.tail
+            }
+            scale = (l.sum / LIMITER_WINDOW.to_f64()).to_f32()
+        }
+        samples[i * 2] = sane(l.line[oldest * 2] * scale, -ceiling, ceiling, 0.0)
+        samples[i * 2 + 1] = sane(l.line[oldest * 2 + 1] * scale, -ceiling, ceiling, 0.0)
+        l.at += 1
+    }
+}

@@ -1,0 +1,188 @@
+namespace bitey.render
+
+priv const TILE_FAR: f32 = 1000000000.0
+
+priv fn tile_floor(x: f32) -> i32 { if x > -TILE_FAR && x < TILE_FAR { x.floor().to_i32() } else { 0 } }
+
+priv fn tile_odd(x: i32) -> i32 { x & 1 }
+
+pub fn TileMap.straight(m: TileMap) -> f32 {
+    match m.shape {
+        .HexPointy | .HexFlat => bitey.saturate(m.side)
+        _ => 0.0
+    }
+}
+
+pub fn TileMap.lattice(m: TileMap) -> TileLattice {
+    let w = m.tile_size.x
+    let h = m.tile_size.y
+    let share = (1.0 + m.straight()) * 0.5
+    match m.shape {
+        .Square => TileLattice { across: bitey.Vec2 { x: w }, up: bitey.Vec2 { y: h } }
+        .Isometric => TileLattice {
+            across: bitey.Vec2 { x: w * 0.5, y: h * 0.5 }, up: bitey.Vec2 { x: w * -0.5, y: h * 0.5 }
+            corner: bitey.Vec2 { x: w * -0.5 }
+        }
+        .Staggered | .HexPointy => TileLattice {
+            across: bitey.Vec2 { x: w }, up: bitey.Vec2 { y: h * share }
+            odd_row: bitey.Vec2 { x: w * 0.5 }
+        }
+        .HexFlat => TileLattice {
+            across: bitey.Vec2 { x: w * share }, up: bitey.Vec2 { y: h }
+            odd_column: bitey.Vec2 { y: h * 0.5 }
+        }
+    }
+}
+
+fn TileLattice.at(l: TileLattice, at: bitey.IVec2) -> bitey.Vec2 {
+    let out = l.corner.add_scaled(l.across, at.x.to_f32()).add_scaled(l.up, at.y.to_f32())
+    if tile_odd(at.y) == 1 { out = out.add(l.odd_row) }
+    if tile_odd(at.x) == 1 { out = out.add(l.odd_column) }
+    out
+}
+
+pub fn TileMap.rect(m: TileMap, at: bitey.IVec2) -> bitey.Rect {
+    let min = m.lattice().at(at)
+    bitey.Rect { min, max: min.add(m.tile_size) }
+}
+
+pub fn TileMap.center(m: TileMap, at: bitey.IVec2) -> bitey.Vec2 { m.lattice().at(at).add_scaled(m.tile_size, 0.5) }
+
+pub fn TileMap.picture_rect(m: TileMap, at: bitey.IVec2) -> bitey.Rect { m.picture_box().moved(m.lattice().at(at)) }
+
+pub fn TileMap.picture_box(m: TileMap) -> bitey.Rect {
+    let size = if m.picture.x > 0.0 && m.picture.y > 0.0 { m.picture } else { m.tile_size }
+    let min = bitey.Vec2 { x: (m.tile_size.x - size.x) * 0.5 + m.offset.x, y: m.offset.y }
+    bitey.Rect { min, max: min.add(size) }
+}
+
+pub fn TileMap.is_tall(m: TileMap) -> bool {
+    let box = m.picture_box()
+    let slack = m.tile_size.scaled(0.001)
+    box.min.x < -slack.x || box.min.y < -slack.y || box.max.x > m.tile_size.x + slack.x || box.max.y > m.tile_size.y + slack.y
+}
+
+pub fn TileMap.to_cells(m: TileMap, point: bitey.Vec2) -> bitey.Vec2 {
+    let u = point.x / m.tile_size.x
+    let v = point.y / m.tile_size.y
+    match m.shape {
+        .Isometric => bitey.Vec2 { x: v + u, y: v - u }
+        _ => bitey.Vec2 { x: u, y: v }
+    }
+}
+
+pub fn TileMap.from_cells(m: TileMap, cells: bitey.Vec2) -> bitey.Vec2 {
+    match m.shape {
+        .Isometric => bitey.Vec2 { x: (cells.x - cells.y) * m.tile_size.x * 0.5, y: (cells.x + cells.y) * m.tile_size.y * 0.5 }
+        _ => cells.mul(m.tile_size)
+    }
+}
+
+pub fn TileMap.tile_at(m: TileMap, point: bitey.Vec2) -> bitey.IVec2 {
+    match m.shape {
+        .Square | .Isometric => {
+            let cells = m.to_cells(point)
+            bitey.IVec2 { x: tile_floor(cells.x), y: tile_floor(cells.y) }
+        }
+        .Staggered | .HexPointy => tile_nearest(point, m.tile_size, m.straight())
+        .HexFlat => {
+            let found = tile_nearest(
+                bitey.Vec2 { x: point.y, y: point.x },
+                bitey.Vec2 { x: m.tile_size.y, y: m.tile_size.x },
+                m.straight(),
+            )
+            bitey.IVec2 { x: found.y, y: found.x }
+        }
+    }
+}
+
+priv fn tile_nearest(point: bitey.Vec2, size: bitey.Vec2, side: f32) -> bitey.IVec2 {
+    let step = size.y * (1.0 + side) * 0.5
+    let best = bitey.IVec2 {}
+    let least = std.f32.MAX
+    let row = tile_floor(point.y / step)
+    for y in row - 1..row + 1 {
+        let shift = if tile_odd(y) == 1 { size.x * 0.5 } else { 0.0f32 }
+        let x = tile_floor((point.x - shift) / size.x)
+        let u = ((point.x - shift) / size.x - x.to_f32() - 0.5).abs() * 2.0
+        let v = ((point.y - y.to_f32() * step) / size.y - 0.5).abs() * 2.0
+        let far = std.num.max(u, v + (1.0 - side) * u)
+        if far < least {
+            least = far
+            best = bitey.IVec2 { x, y }
+        }
+    }
+    best
+}
+
+pub fn TileMap.corners(m: TileMap, at: bitey.IVec2) -> Vec<bitey.Vec2> {
+    let box = m.rect(at)
+    let low = (1.0 - m.straight()) * 0.5
+    let high = 1.0 - low
+    let shares: Vec<bitey.Vec2> = match m.shape {
+        .Square => [bitey.Vec2 {}, bitey.Vec2 { x: 1.0 }, bitey.Vec2 { x: 1.0, y: 1.0 }, bitey.Vec2 { y: 1.0 }]
+        .Isometric | .Staggered => [
+            bitey.Vec2 { x: 0.5 },
+            bitey.Vec2 { x: 1.0, y: 0.5 },
+            bitey.Vec2 { x: 0.5, y: 1.0 },
+            bitey.Vec2 { y: 0.5 },
+        ]
+        .HexPointy => [
+            bitey.Vec2 { x: 0.5 }, bitey.Vec2 { x: 1.0, y: low }, bitey.Vec2 { x: 1.0, y: high }
+            bitey.Vec2 { x: 0.5, y: 1.0 }, bitey.Vec2 { y: high }, bitey.Vec2 { y: low }
+        ]
+        .HexFlat => [
+            bitey.Vec2 { x: low }, bitey.Vec2 { x: high }, bitey.Vec2 { x: 1.0, y: 0.5 }
+            bitey.Vec2 { x: high, y: 1.0 }, bitey.Vec2 { x: low, y: 1.0 }, bitey.Vec2 { y: 0.5 }
+        ]
+    }
+    shares.map { s => box.at(s) }
+}
+
+pub fn TileMap.neighbors(m: TileMap, at: bitey.IVec2) -> Vec<bitey.IVec2> {
+    let steps: Vec<(i32, i32)> = match m.shape {
+        .Square | .Isometric => [(1, 0), (0, 1), (-1, 0), (0, -1)]
+        .Staggered => {
+            let o = tile_odd(at.y)
+            [(o, 1), (o - 1, 1), (o - 1, -1), (o, -1)]
+        }
+        .HexPointy => {
+            let o = tile_odd(at.y)
+            [(1, 0), (o, 1), (o - 1, 1), (-1, 0), (o - 1, -1), (o, -1)]
+        }
+        .HexFlat => {
+            let o = tile_odd(at.x)
+            [(1, o), (0, 1), (-1, o), (-1, o - 1), (0, -1), (1, o - 1)]
+        }
+    }
+    let out: Vec<bitey.IVec2> = []
+    for s in steps { out.push(bitey.IVec2 { x: at.x + s.0, y: at.y + s.1 }) }
+    out
+}
+
+priv fn tile_axial(shape: bitey.content.TileShape, at: bitey.IVec2) -> bitey.IVec2 {
+    match shape {
+        .Square | .Isometric => at
+        .Staggered => {
+            let twice = at.x * 2 + tile_odd(at.y)
+            bitey.IVec2 { x: (twice + at.y) >> 1, y: (at.y - twice) >> 1 }
+        }
+        .HexPointy => bitey.IVec2 { x: at.x - (at.y >> 1), y: at.y }
+        .HexFlat => bitey.IVec2 { x: at.x, y: at.y - (at.x >> 1) }
+    }
+}
+
+pub fn TileMap.tile_steps(m: TileMap, a: bitey.IVec2, b: bitey.IVec2) -> i32 {
+    let way = tile_axial(m.shape, b).sub(tile_axial(m.shape, a))
+    match m.shape {
+        .HexPointy | .HexFlat => std.num.max(std.num.max(way.x.abs(), way.y.abs()), (way.x + way.y).abs())
+        _ => way.x.abs() + way.y.abs()
+    }
+}
+
+fn row_order(order: f32, y: f32) -> f32 { order - bitey.saturate(y / 131072.0 + 0.5) + 0.5 }
+
+pub fn TileMap.row_order_at(m: TileMap, at: bitey.Affine3, cell: bitey.IVec2) -> f32 {
+    let center = m.center(cell)
+    row_order(m.order, at.point(bitey.Vec3 { x: center.x, y: center.y }).y)
+}

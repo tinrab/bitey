@@ -1,0 +1,117 @@
+namespace bitey
+
+priv const COVER_ROWS: u32 = 16
+
+@derive(Copy) priv struct CoverEdge { top: f32, low: f32, x: f32, slope: f32, way: i32 }
+@derive(Copy) priv struct CoverCross { x: f32, way: i32 }
+
+@derive(Default) pub struct Cover {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub bytes: Vec<u8> = []
+}
+
+pub fn Cover.at(c: Cover, x: u32, y: u32) -> u8 {
+    if x < c.x || y < c.y || x >= c.x + c.width || y >= c.y + c.height { return 0 }
+    c.bytes[(y - c.y).to_u64() * c.width.to_u64() + (x - c.x).to_u64()]
+}
+
+priv fn cover_edge(mut sums: Vec<f32>, x: f32, amount: f32) {
+    let last = (sums.len() - 2).to_f32()
+    let at = std.f32.max(std.f32.min(x, last), 0.0)
+    let i = at.to_u64()
+    let part = at - i.to_f32()
+    sums[i] += amount * (1.0 - part)
+    sums[i + 1] += amount * part
+}
+
+priv fn cover_edges(lines: [Outline], x: f32, y: f32, height: f32) -> Vec<CoverEdge> {
+    let edges: Vec<CoverEdge> = []
+    for line in lines {
+        let n = line.points.len()
+        if n < 3 { continue }
+        for i in 0..n {
+            let a = line.points[i]
+            let b = line.points[(i + 1) % n]
+            if a.y == b.y { continue }
+            let up = a.y > b.y
+            let p = if up { b } else { a }
+            let q = if up { a } else { b }
+            if q.y <= y || p.y >= y + height { continue }
+            edges.push(CoverEdge { top: p.y - y, low: q.y - y, x: p.x - x, slope: (q.x - p.x) / (q.y - p.y), way: if up { -1 } else { 1 } })
+        }
+    }
+    edges.sort_by { a, b => if a.top < b.top { .Less } else if a.top > b.top { .Greater } else { .Equal } }
+    edges
+}
+
+pub fn cover_outlines(lines: [Outline], rule: FillRule, width: u32, height: u32) -> Cover {
+    let box = Rect.EMPTY
+    for line in lines { for p in line.points { box = box.with_point(p) } }
+    let whole = Rect { max: Vec2 { x: width.to_f32(), y: height.to_f32() } }
+    if !box.min.is_finite() || !box.max.is_finite() { return Cover {} }
+    let lo = box.min.max(whole.min).floor()
+    let hi = box.max.min(whole.max).ceil()
+    if hi.x <= lo.x || hi.y <= lo.y { return Cover {} }
+    let c = Cover { x: lo.x.to_u32(), y: lo.y.to_u32(), width: (hi.x - lo.x).to_u32(), height: (hi.y - lo.y).to_u32() }
+    let wide = c.width.to_u64()
+    c.bytes = Vec.with_capacity(wide * c.height.to_u64())
+    let edges = cover_edges(lines, lo.x, lo.y, hi.y - lo.y)
+    let active: Vec<u64> = []
+    let crossings: Vec<CoverCross> = []
+    let sums: Vec<f32> = Vec.filled(wide + 2, 0.0)
+    let next: u64 = 0
+    for row in 0..c.height {
+        for s in mut sums { s = 0.0 }
+        while next < edges.len() && edges[next].top < (row + 1).to_f32() {
+            active.push(next)
+            next += 1
+        }
+        let kept: u64 = 0
+        for k in 0..active.len() {
+            if edges[active[k]].low <= row.to_f32() { continue }
+            active[kept] = active[k]
+            kept += 1
+        }
+        active.truncate(kept)
+        for sub in 0..COVER_ROWS {
+            let y = row.to_f32() + (sub.to_f32() + 0.5) / COVER_ROWS.to_f32()
+            crossings.clear()
+            for i in active {
+                let e = edges[i]
+                if y < e.top || y >= e.low { continue }
+                let x = CoverCross { x: e.x + (y - e.top) * e.slope, way: e.way }
+                let at = crossings.len()
+                crossings.push(x)
+                while at > 0 && crossings[at - 1].x > x.x {
+                    crossings[at] = crossings[at - 1]
+                    at -= 1
+                }
+                crossings[at] = x
+            }
+            let turns: i32 = 0
+            let inside = false
+            for x in crossings {
+                turns += x.way
+                let now = if rule == .EvenOdd { turns & 1 != 0 } else { turns != 0 }
+                if now == inside { continue }
+                cover_edge(mut sums, x.x, if now { 1.0 } else { -1.0 })
+                inside = now
+            }
+        }
+        let sum: f32 = 0.0
+        for i in 0..wide {
+            sum += sums[i]
+            c.bytes.push((saturate(sum / COVER_ROWS.to_f32()) * 255.0 + 0.5).to_u8())
+        }
+    }
+    c
+}
+
+pub fn Path.cover(p: Path, rule: FillRule, width: u32, height: u32) -> Cover { cover_outlines(p.outlines(0.1), rule, width, height) }
+
+pub fn Path.cover_stroke(p: Path, style: Stroke, width: u32, height: u32) -> Cover {
+    cover_outlines(stroke_outlines(p.outlines(0.1), style, 0.1), .Winding, width, height)
+}

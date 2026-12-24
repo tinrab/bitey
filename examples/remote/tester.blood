@@ -1,0 +1,70 @@
+namespace remote.tester
+
+priv fn plate(mut line: bitey.remote.Line) -> remote.tested_app.Plate needs { std.sys.Net } fails { bitey.remote.Line.Error } {
+    let value = line.read("plate", .None)?
+    std.json.decode<remote.tested_app.Plate>(value.encode()) catch {
+        std.json.Bad { .. } => fail .Broken { reason: "the plate has another shape" }
+    }
+}
+
+priv fn expect(
+    mut line: bitey.remote.Line,
+    what: str,
+    presses: u32,
+) -> bool needs { std.sys.Net, std.sys.Stdio } fails { bitey.remote.Line.Error } {
+    let now = plate(mut line)?.presses
+    show.print("${if now == presses { "ok" } else { "wrong" }}: $what, pressed $now times")
+    now == presses
+}
+
+priv fn check(mut line: bitey.remote.Line) -> bool needs { std.sys.Net, std.sys.Stdio } fails { bitey.remote.Line.Error } {
+    line.step(1)?
+    line.pause(true)?
+    let good = expect(mut line, "nobody has touched it", 0)?
+    let _ = line.screenshot("before.png")?
+    let spot = plate(mut line)?
+    line.click(bitey.remote.Aim { text: "catch me" })?
+    good = expect(mut line, "a click on the widget that says `Catch me`", 1)? && good
+    line.click(bitey.remote.Aim { at: .Some(bitey.Vec2 { x: spot.x - 12.0, y: spot.y + spot.height / 2.0 }) })?
+    good = expect(mut line, "a click beside it", 1)? && good
+    line.input("0 tap Tab\n4 tap Space")?
+    good = expect(mut line, "Tab and Space", 2)? && good
+    let _ = line.screenshot("after.png")?
+    let problem = try {
+        line.click(bitey.remote.Aim { text: "Let me go" })?
+        "the click went somewhere"
+    } catch { e => e.message() }
+    show.print(problem)
+    line.input("0 quit")?
+    good
+}
+
+pub fn run(pictures: str) -> u8 needs { std.sys.Host, std.tasks.Tasks, bitey.gpu.Gpu } {
+    let link = bitey.tools.Remote.open(bitey.tools.RemoteOptions { port: 0, pictures: pictures.clone() }) catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        return 1
+    } }
+    let port = link.port
+    let good = false
+    scope {
+        let tester = fork { visit(port) }
+        remote.tested_app.serve(mut link, 60.0)
+        (move link).close()
+        good = std.tasks.Task.join_ok(move tester)
+    }
+    show.print(if good { "the app passed" } else { "the app failed" })
+    if good { 0 } else { 1 }
+}
+
+priv fn visit(port: u16) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    let line = bitey.remote.Line.open(port, "") catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        return false
+    } }
+    let good = try { check(mut line)? } catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        false
+    } }
+    (move line).close()
+    good
+}

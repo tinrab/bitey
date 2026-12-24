@@ -1,0 +1,97 @@
+namespace solid3d_materials.parallax_mapping
+
+const BRICKS: f32 = 4.0
+
+@derive(Copy) pub struct Relief { pub height: f32 = 0.07, pub steps: f32 = 32.0 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub deep: Vec<bitey.Handle<bitey.content.Material>> = []
+    pub turning: Vec<u64> = []
+    pub relief: Relief = Relief {}
+}
+
+fn raised(x: f32, y: f32) -> f32 {
+    let row = (y * BRICKS * 2.0).floor()
+    let along = x * BRICKS + (if row % 2.0 == 0.0 { 0.0 } else { 0.5 })
+    let u = along - along.floor()
+    let v = y * BRICKS * 2.0 - row
+    let edge = std.num.min(std.num.min(u, 1.0 - u) * 2.0, std.num.min(v, 1.0 - v))
+    let worn = 0.04 * ((x * 91.0).sin() * (y * 77.0).cos())
+    bitey.saturate(bitey.saturate((edge - 0.07) * 9.0) * (0.9 + worn))
+}
+
+fn tone(x: f32, y: f32) -> bitey.Color {
+    let row = (y * BRICKS * 2.0).floor()
+    let column = (x * BRICKS + (if row % 2.0 == 0.0 { 0.0 } else { 0.5 })).floor() % BRICKS
+    let shade = 0.8 + 0.2 * (row * 3.7 + column * 5.3).sin()
+    bitey.Color.hex(0x8D8478).lerp(bitey.Color.hex(0xA64B33).scaled(shade), raised(x, y))
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        s.surround(mut w.scene, show.Sky {})
+        let colors = solid3d_materials.kit.drawn(512, .Rgba8Srgb) { x, y => tone(x, y) }
+        let heights = solid3d_materials.kit.drawn(512, .Rgba8) { x, y =>
+            let h = raised(x, y)
+            bitey.Color.linear(h, h, h)
+        }
+        let slopes = solid3d_materials.kit.drawn(512, .Rgba8) { x, y =>
+            let step: f32 = 1.0 / 512.0
+            let across = raised(x - step, y) - raised(x + step, y)
+            let up = raised(x, y + step) - raised(x, y - step)
+            let n = bitey.Vec3 { x: across * 9.0, y: up * 9.0, z: 1.0 }.normalized()
+            bitey.Color.linear(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5)
+        }
+        let color_image = s.assets.images.add(move colors)
+        let height_image = s.assets.images.add(move heights)
+        let normal_image = s.assets.images.add(move slopes)
+        let flat = s.assets.materials.add(bitey.content.Material { color_image, normal_image, roughness: 0.75 })
+        for parallax in [bitey.content.Parallax.Occlusion, bitey.content.Parallax.Relief] {
+            w.deep.push(
+                s.assets.materials.add(bitey.content.Material { color_image, normal_image, height_image, parallax, roughness: 0.75 }),
+            )
+        }
+        let cube = s.assets.meshes.add(bitey.content.Mesh.cube(2.0))
+        let shown = [flat, w.deep[0], w.deep[1]]
+        for k in 0..3 { w.turning.push(w.spawn_mesh(cube, shown[k], bitey.Transform.new((k.to_f32() - 1.0) * 3.1, 1.4, 0.0))) }
+        let floor = s.assets.meshes.add(bitey.content.Mesh.plane(12.0, 1))
+        let ground = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x6B7A72), roughness: 0.6 })
+        let _ = w.spawn_mesh(floor, ground, bitey.Transform.IDENTITY)
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        for i in w.turning {
+            let now = w.engine.time.elapsed.to_f32()
+            w.engine.transforms.edit(i) { mut t => t.rotation = bitey.Quat.from_rotation_y(0.55 + now * 0.2) }
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let relief = w.relief
+        for deep in w.deep {
+            let _ = s.assets.materials.edit(deep) { m =>
+                m.height = relief.height
+                m.height_steps = relief.steps.to_u32()
+            }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        show.tag(mut w.scene, bitey.Vec3 { x: -3.1, y: 2.9 }, "normal map")
+        show.tag(mut w.scene, bitey.Vec3 { y: 2.9 }, "height, one last blend")
+        show.tag(mut w.scene, bitey.Vec3 { x: 3.1, y: 2.9 }, "height, searched")
+        s.panel("Height") { s =>
+            s.dial("Depth, as a part of the picture", mut w.relief.height, 0.0, 0.2)
+            s.dial("Steps", mut w.relief.steps, 1.0, 64.0)
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 3.6, z: 9.4 }, target: bitey.Vec3 { y: 1.6 } }
+            fly: true
+            ..show.solid("Bricks that stand out")
+        },
+    )
+}

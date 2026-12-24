@@ -1,0 +1,160 @@
+namespace bitey.remote
+
+@derive(std.Eq, std.Show) pub enum Line.Error { Closed, Broken { reason: str }, Refused { reason: str } }
+pub fn Line.Error.message(e: Line.Error) -> str {
+    match e {
+        .Closed => "the game has closed the connection"
+        .Broken { reason } => "can't talk to the game: $reason"
+        .Refused { reason } => "the game refused: $reason"
+    }
+}
+
+pub struct News { pub watch: u64, pub value: Result<std.json.Value, str> }
+pub linear struct Line {
+    priv socket: std.os.Fd
+    priv heard: Lines
+    priv said: std.bytes.Bytes
+    priv sent: u64
+    priv greets: bool
+    pub news: Vec<News>
+}
+priv const LONGEST_ANSWER: u64 = 268_435_456
+priv const READ_AT_ONCE: u64 = 65_536
+priv const READS_A_POLL: u64 = 64
+
+pub fn Line.open(port: u16, token: str) -> Line needs { std.sys.Net } fails { Line.Error } {
+    let line = line_to(port, std.os.Timespec { sec: 2, nsec: 0 })?
+    if token.len() == 0 { return line }
+    let greeted = try { line.ask(.Hello { token: token.clone() })? }
+    if greeted is .Err(e) {
+        (move line).close()
+        fail e
+    }
+    line
+}
+pub fn Line.open_polled(port: u16, token: str) -> Line needs { std.sys.Net } fails { Line.Error } {
+    let line = line_to(port, std.os.Timespec { sec: 0, nsec: 200_000_000 })?
+    std.sys.Net.set_nonblocking(line.socket, true) catch { std.sys.IoError { kind, .. } => {
+        (move line).close()
+        fail .Broken { reason: kind.message() }
+    } }
+    if token.len() > 0 {
+        line.queue(.Hello { token: token.clone() })
+        line.greets = true
+    }
+    line
+}
+priv fn line_to(port: u16, patience: std.os.Timespec) -> Line needs { std.sys.Net } fails { Line.Error } {
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(patience)) catch {
+        std.sys.IoError { kind, .. } => fail .Broken { reason: kind.message() }
+    }
+    Line { socket: move socket, heard: Lines.new(), said: std.bytes.Bytes.new(), sent: 0, greets: false, news: [] }
+}
+pub fn Line.close(move l: Line) needs { std.sys.Net } {
+    let Line { socket, heard: _, said: _, sent: _, greets: _, news: _ } = move l
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn Line.tell(l: Line, request: str) needs { std.sys.Net } fails { Line.Error } {
+    std.sys.Net.send(l.socket, "$request\n") catch { std.sys.IoError { kind, .. } => fail .Broken { reason: kind.message() } }
+}
+pub fn Line.queue(mut l: Line, request: Request) { l.said.push_str("${request.text()}\n") }
+
+priv fn Line.heard_answer(mut l: Line) -> Option<std.json.Value> fails { Line.Error } {
+    let .Some((from, to)) = l.heard.next() else {
+        if l.heard.unfinished() > LONGEST_ANSWER { fail .Broken { reason: "the answer is too long" } }
+        return .None
+    }
+    let value = std.json.Value.parse_bytes(l.heard.bytes.view_range(from, to)) catch {
+        bad => fail .Broken { reason: "the answer isn't JSON at byte ${bad.at}" }
+    }
+    .Some(move value)
+}
+priv fn Line.next(mut l: Line) -> std.json.Value needs { std.sys.Net } fails { Line.Error } {
+    loop {
+        let found = l.heard_answer()?
+        match move found {
+            .Some(value) => return value
+            .None => {}
+        }
+        let count = std.sys.Net.recv_upto(l.socket, mut l.heard.bytes, READ_AT_ONCE) catch {
+            std.sys.IoError { kind, .. } => fail .Broken { reason: kind.message() }
+        }
+        if count == 0 { fail .Closed }
+    }
+}
+priv fn line_result(value: std.json.Value) -> Result<std.json.Value, str> {
+    if value.get_view("error") is .Some(reason) { return .Err(reason.as_str() ?? "") }
+    let .Some(result) = value.get_view("result") else { return .Err("the answer has no result") }
+    .Ok(result.to_owned())
+}
+priv fn line_news(value: std.json.Value) -> Option<u64> {
+    let .Some(number) = value.get_view("watch") else { return .None }
+    number.as_u64()
+}
+
+pub fn Line.ask(mut l: Line, request: Request) -> std.json.Value needs { std.sys.Net } fails { Line.Error } { l.ask_text(request.text())? }
+pub fn Line.ask_text(mut l: Line, request: str) -> std.json.Value needs { std.sys.Net } fails { Line.Error } {
+    l.tell(request)?
+    loop {
+        let value = l.next()?
+        if line_news(value) is .Some(watch) {
+            l.news.push(News { watch, value: line_result(value) })
+            continue
+        }
+        match line_result(value) {
+            .Ok(result) => return result
+            .Err(reason) => fail .Refused { reason: reason.clone() }
+        }
+    }
+}
+pub fn Line.wait_news(mut l: Line) -> News needs { std.sys.Net } fails { Line.Error } {
+    if l.news.len() > 0 {
+        let first = std.mem.replace(mut l.news[0], News { watch: 0, value: .Err("") })
+        l.news.drop_front(1)
+        return first
+    }
+    loop {
+        let value = l.next()?
+        if line_news(value) is .Some(watch) { return News { watch, value: line_result(value) } }
+    }
+}
+
+pub fn Line.poll(mut l: Line) -> Option<std.json.Value> needs { std.sys.Net } fails { Line.Error } {
+    while l.sent < l.said.len() {
+        let count = std.sys.Net.send_from(l.socket, l.said, l.sent) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => 0
+            std.sys.IoError { kind, .. } => fail .Broken { reason: kind.message() }
+        }
+        if count == 0 { break }
+        l.sent += count
+    }
+    if l.sent >= l.said.len() {
+        l.said.clear()
+        l.sent = 0
+    }
+    let reads: u64 = 0
+    loop {
+        let found = l.heard_answer()?
+        if found is .Some(value) {
+            if line_news(value) is .Some(watch) {
+                l.news.push(News { watch, value: line_result(value) })
+                continue
+            }
+            let greeted = l.greets
+            l.greets = false
+            match line_result(value) {
+                .Ok(result) => if !greeted { return .Some(result) }
+                .Err(reason) => fail .Refused { reason: reason.clone() }
+            }
+            continue
+        }
+        if reads == READS_A_POLL { return .None }
+        reads += 1
+        let count = std.sys.Net.recv_upto(l.socket, mut l.heard.bytes, READ_AT_ONCE) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => return .None
+            std.sys.IoError { kind, .. } => fail .Broken { reason: kind.message() }
+        }
+        if count == 0 { fail .Closed }
+    }
+}

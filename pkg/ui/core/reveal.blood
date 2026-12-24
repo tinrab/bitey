@@ -1,0 +1,97 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub enum Reveal { Nearest, Start, Center, End }
+
+pub fn Ui.reveal_at(mut u: Ui, id: Id, how: Reveal) {
+    u.focusing.reveal = id
+    u.focusing.reveal_how = how
+}
+
+pub fn Ui.reveal_inside(mut u: Ui, id: Id, how: Reveal) {
+    u.reveal_at(id, how)
+    u.focusing.reveal_one = true
+}
+
+priv fn reveal_by(how: Reveal, from: f32, to: f32, low: f32, high: f32) -> f32 {
+    match how {
+        .Start => from - low
+        .Center => (from + to - low - high) * 0.5
+        .End => to - high
+        .Nearest => {
+            if to - from > high - low { return if from > low { from - low } else if to < high { to - high } else { 0.0 } }
+            if from < low { from - low } else if to > high { to - high } else { 0.0 }
+        }
+    }
+}
+
+priv fn ui_reveal(mut u: Ui) {
+    let id = u.focusing.reveal
+    if id == Id.NONE { return }
+    let how = u.focusing.reveal_how
+    let one = u.focusing.reveal_one
+    let jumps = u.focusing.reveal_jumps
+    u.focusing.reveal_jumps = false
+    u.focusing.reveal = Id.NONE
+    u.focusing.reveal_one = false
+    u.focusing.reveal_how = .Nearest
+    let target: Option<u64> = .None
+    for i in 0..u.tree.nodes.len() {
+        if u.tree.nodes[i].id == id { target = .Some(i) }
+    }
+    let .Some(found) = target else { return }
+    let i = found
+    while i > 0 && (u.tree.nodes[i].flags & NODE_PLACED == 0 || u.tree.nodes[i].end.to_u64() <= found) { i -= 1 }
+    let r = node_rect(u.tree.nodes[i])
+    if u.tree.nodes[i].flags & OVER != 0 { return }
+    let hidden = i != found
+    let k = i
+    while k > 0 {
+        k -= 1
+        let n = u.tree.nodes[k].clone()
+        if n.end.to_u64() <= found { continue }
+        if n.flags & (SCROLL | SCROLL_X) != 0 {
+            r = rect_across(n, r)
+            let s = ui_slot(mut u, n.id)
+            let t = u.table[s].clone()
+            let low = bitey.Vec2 { x: n.x + n.left, y: n.y + n.top }
+            let goal = t.goal
+            if n.flags & SCROLL != 0 {
+                goal.y = std.f32.clamp(
+                    t.scroll.y + reveal_by(how, r.min.y, r.max.y, low.y, low.y + t.view.y),
+                    0.0,
+                    std.f32.max(t.content.y - t.view.y, 0.0),
+                )
+            }
+            if n.flags & SCROLL_X != 0 {
+                goal.x = std.f32.clamp(
+                    t.scroll.x + reveal_by(how, r.min.x, r.max.x, low.x, low.x + t.view.x),
+                    0.0,
+                    std.f32.max(t.content.x - t.view.x, 0.0),
+                )
+            }
+            if goal != t.goal {
+                u.table[s].goal = goal
+                if jumps { u.table[s].scroll = goal }
+                u.moving = true
+            }
+            let by = bitey.Vec2 { x: goal.x - t.scroll.x, y: goal.y - t.scroll.y }
+            r = bitey.Rect {
+                min: bitey.Vec2 { x: r.min.x - by.x, y: r.min.y - by.y }
+                max: bitey.Vec2 { x: r.max.x - by.x, y: r.max.y - by.y }
+            }
+            let view = bitey.Rect { min: low, max: bitey.Vec2 { x: low.x + t.view.x, y: low.y + t.view.y } }
+            let seen = rect_both(r, view)
+            if seen.max.x > seen.min.x && seen.max.y > seen.min.y { r = seen }
+            r = rect_across(n, r)
+            if hidden && (t.goal != t.scroll || goal != t.goal) {
+                u.focusing.reveal = id
+                u.focusing.reveal_how = how
+                u.focusing.reveal_one = one
+            }
+            if one { return }
+        }
+        if n.flags & OVER != 0 { return }
+    }
+}
+
+pub fn Ui.reveal(mut u: Ui, id: Id) { u.focusing.reveal = id }

@@ -1,0 +1,72 @@
+namespace bitey.host
+
+pub fn folders(game: str) -> bitey.Folders needs { sdl.Api, bitey.host.c.C, std.sys.Env } fails { bitey.FileError } {
+    let out = if bitey.host.system() == .Android {
+        if !bitey.is_file_name(game) { fail .BadName { name: game.clone() } }
+        let .Some(root) = own_folder(game) else { fail .NoHome }
+        bitey.Folders.inside(std.path.join(root, game))
+    } else {
+        bitey.Folders.of(game)?
+    }
+    if sdl.Api.get_user_folder(sdl.Folder.FOLDER_PICTURES) is .Some(path) {
+        let pictures = path.to_str() ?? ""
+        if pictures.len() > 0 { out.pictures = std.path.join(pictures, game) }
+    }
+    out
+}
+
+priv fn own_folder(game: str) -> Option<str> needs { sdl.Api, bitey.host.c.C } {
+    let at: u64 = provide { std.mem.Arena } { sdl.Api.get_pref_path(c"", c_string(game)) }
+    if at == 0 { return .None }
+    let root = bitey.host.c.c_text(at)
+    sdl.Api.free(at)
+    .Some(root)
+}
+
+priv fn packed_file(path: str) -> Option<Vec<u8>> needs { sdl.Api, bitey.host.c.C } {
+    let size: Vec<u64> = [0]
+    let at: u64 = provide { std.mem.Arena } { sdl.Api.load_file(c_string(path), mut size) }
+    if at == 0 { return .None }
+    let out = bitey.host.c.read(at, size[0])
+    sdl.Api.free(at)
+    .Some(out)
+}
+
+priv fn unpack_assets(package: str) -> Option<str> needs { sdl.Api, bitey.host.c.C, std.sys.Fs, std.sys.Stdio } {
+    let .Some(listed) = packed_file("assets.txt") else { return .None }
+    let list = std.text.from_utf8(listed) ?? return .None
+    let .Some(own) = own_folder(package) else { return .None }
+    let root = std.path.join(own, "assets")
+    let mark = std.path.join(root, ".list")
+    try {
+        if (std.sys.Fs.read_text(mark) ?? "") == list { return .Some(root) }
+        let lines = list.lines()
+        for i in 1..lines.len() {
+            let name = lines[i]
+            if name.len() == 0 { continue }
+            let .Some(bytes) = packed_file("assets/$name") else { continue }
+            let path = std.path.join(root, name)
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? root)?
+            std.sys.Fs.write(path, bytes)?
+        }
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(mark, list)?
+    } catch { std.sys.IoError { kind, path } => {
+        std.sys.Stdio.eprintln("can't unpack the assets to $path: ${kind.message()}")
+        return .None
+    } }
+    .Some(root)
+}
+
+pub fn assets(package: str) -> str needs { sdl.Api, bitey.host.c.C, std.sys.Fs, std.sys.Stdio } {
+    if bitey.host.system() == .Android { return unpack_assets(package) ?? "assets" }
+    if sdl.Api.get_base_path() is .Some(base) {
+        let root = base.to_str() ?? ""
+        for up in ["", "..", "../.."] {
+            let at = std.path.normalize(std.path.join(std.path.join(root, up), "assets"))
+            if std.sys.Fs.exists(at) ?? false { return at }
+        }
+    }
+    let example = "examples/$package/assets"
+    if std.sys.Fs.exists(example) ?? false { example } else { "assets" }
+}

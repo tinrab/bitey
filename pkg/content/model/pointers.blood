@@ -1,0 +1,202 @@
+namespace bitey.content
+
+priv struct GltfAim { priv node: u32 = 0, priv channel: Channel = .Field, priv path: str = "", priv factors: Vec<f32> = [] }
+
+priv fn gltf_step(steps: [str], k: u64) -> u64 fails { Model.Error } {
+    if k >= steps.len() { fail .Malformed { text: "the pointer ends early" } }
+    let word = steps[k].clone()
+    try { std.num.parse_u64(word)? } catch { _ => fail .Malformed { text: "'$word' in a pointer is no index" } }
+}
+
+priv fn gltf_rest_of(steps: [str], from: u64) -> str {
+    let out = ""
+    for k in from..steps.len() {
+        if k > from { out.push("/") }
+        out.push(steps[k])
+    }
+    out
+}
+
+priv fn gltf_field_aim(node: u32, path: str, factor: f32, width: u64) -> GltfAim {
+    let own = ""
+    own.push(path)
+    GltfAim { node, path: move own, factors: Vec.filled(width, factor) }
+}
+
+priv fn gltf_material_path(rest: str) -> (str, u64) {
+    match rest {
+        "pbrMetallicRoughness/baseColorFactor" => ("color", 4)
+        "pbrMetallicRoughness/metallicFactor" => ("metallic", 1)
+        "pbrMetallicRoughness/roughnessFactor" => ("roughness", 1)
+        "pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/offset" => ("uv.at", 2)
+        "normalTexture/scale" => ("normal_scale", 1)
+        "occlusionTexture/strength" => ("occlusion", 1)
+        "alphaCutoff" => ("cutoff", 1)
+        "extensions/KHR_materials_transmission/transmissionFactor" => ("transmission", 1)
+        "extensions/KHR_materials_volume/thicknessFactor" => ("thickness", 1)
+        "extensions/KHR_materials_volume/attenuationDistance" => ("glass_depth", 1)
+        "extensions/KHR_materials_volume/attenuationColor" => ("glass_tint", 3)
+        "extensions/KHR_materials_ior/ior" => ("ior", 1)
+        "extensions/KHR_materials_dispersion/dispersion" => ("dispersion", 1)
+        "extensions/KHR_materials_clearcoat/clearcoatFactor" => ("clearcoat", 1)
+        "extensions/KHR_materials_clearcoat/clearcoatRoughnessFactor" => ("clearcoat_roughness", 1)
+        "extensions/KHR_materials_clearcoat/clearcoatNormalTexture/scale" => ("clearcoat_normal_scale", 1)
+        "extensions/KHR_materials_anisotropy/anisotropyStrength" => ("anisotropy", 1)
+        "extensions/KHR_materials_anisotropy/anisotropyRotation" => ("anisotropy_turn", 1)
+        "extensions/KHR_materials_specular/specularColorFactor" => ("specular_tint", 3)
+        "extensions/KHR_materials_diffuse_transmission/diffuseTransmissionFactor" => ("through", 1)
+        "extensions/KHR_materials_diffuse_transmission/diffuseTransmissionColorFactor" => ("through_tint", 3)
+        _ => ("", 0)
+    }
+}
+
+priv fn gltf_material_holder(doc: std.json.DocNode, material: u64, tree: GltfTree, file: GltfFile) -> Option<u32> fails { Model.Error } {
+    let .Some(nodes) = gltf_list(doc, "nodes")? else { return .None }
+    let it = nodes.elems()
+    let index: u64 = 0
+    while it.next(nodes) is .Some(item) {
+        let here = index
+        index += 1
+        let .Some(place) = tree.places[here] else { continue }
+        if place.to_u64() >= tree.shown { continue }
+        let item_all = gltf_extensions(item)
+        if json_get(item_all, "EXT_mesh_gpu_instancing") is .Some(_) { continue }
+        let used = gltf_index(item, "mesh")?
+        let .Some(m) = used else { continue }
+        if m >= file.meshes.len() || file.meshes[m].parts.len() == 0 { continue }
+        let worn = file.meshes[m].parts[0].material
+        if worn.generation != 0 && worn.index.to_u64() == material { return .Some(place) }
+    }
+    .None
+}
+
+priv fn gltf_material_aims(doc: std.json.DocNode, steps: [str], tree: GltfTree, file: GltfFile) -> Vec<GltfAim> fails { Model.Error } {
+    let material = gltf_step(steps, 2)?
+    let rest = gltf_rest_of(steps, 3)
+    let found = gltf_material_holder(doc, material, tree, file)?
+    let .Some(node) = found else { fail .Unsupported { text: "no node wears material $material on its first part" } }
+    if rest == "emissiveFactor" || rest == "extensions/KHR_materials_emissive_strength/emissiveStrength" {
+        let materials = gltf_list(doc, "materials")?
+        let .Some(list) = materials else { fail .Malformed { text: "there are no materials" } }
+        let .Some(item) = list.at(material) else { fail .Malformed { text: "there is no material $material" } }
+        if rest != "emissiveFactor" {
+            return [GltfAim { node, path: "materials.emissive", factors: gltf_numbers(item, "emissiveFactor", [0.0, 0.0, 0.0])? }]
+        }
+        let item_all = gltf_extensions(item)
+        let strength: f32 = 1.0
+        if json_get(item_all, "KHR_materials_emissive_strength") is .Some(e) { strength = gltf_number(e, "emissiveStrength", 1.0)? }
+        return [gltf_field_aim(node, "materials.emissive", strength, 3)]
+    }
+    let (name, width) = gltf_material_path(rest)
+    if width == 0 { fail .Unsupported { text: "'$rest' of a material can't be animated" } }
+    [gltf_field_aim(node, "materials.$name", 1.0, width)]
+}
+
+priv fn gltf_holders(doc: std.json.DocNode, at: u64, light: bool, tree: GltfTree) -> Vec<u32> fails { Model.Error } {
+    let out: Vec<u32> = []
+    let .Some(nodes) = gltf_list(doc, "nodes")? else { return out }
+    let it = nodes.elems()
+    let index: u64 = 0
+    while it.next(nodes) is .Some(item) {
+        let here = index
+        index += 1
+        let .Some(place) = tree.places[here] else { continue }
+        if place.to_u64() >= tree.shown { continue }
+        let item_all = gltf_extensions(item)
+        let held: Option<u64> = .None
+        if light {
+            if json_get(item_all, "KHR_lights_punctual") is .Some(holder) { held = gltf_index(holder, "light")? }
+        } else { held = gltf_index(item, "camera")? }
+        if held is .Some(found) && found == at { out.push(place) }
+    }
+    out
+}
+
+priv fn gltf_light_aims(
+    doc: std.json.DocNode,
+    steps: [str],
+    tree: GltfTree,
+    file: GltfFile,
+    options: ModelOptions,
+) -> Vec<GltfAim> fails { Model.Error } {
+    let out: Vec<GltfAim> = []
+    let at = gltf_step(steps, 4)?
+    if !options.lights { return out }
+    if at >= file.lights.len() { fail .Malformed { text: "a pointer names light $at of ${file.lights.len()}" } }
+    let rest = gltf_rest_of(steps, 5)
+    let far = !(file.lights[at].kind is .Directional)
+    let (name, factor, width): (str, f32, u64) = match rest {
+        "color" => ("color", 1.0, 3)
+        "intensity" => ("intensity", if far { 12.566371 * options.scale * options.scale } else { 1.0 }, 1)
+        "range" => ("range", options.scale, 1)
+        "spot/innerConeAngle" => ("inner", 1.0, 1)
+        "spot/outerConeAngle" => ("outer", 1.0, 1)
+        _ => fail .Unsupported { text: "'$rest' of a light can't be animated" }
+    }
+    for node in gltf_holders(doc, at, true, tree)? { out.push(gltf_field_aim(node, "lights.$name", factor, width)) }
+    out
+}
+
+priv fn gltf_camera_aims(doc: std.json.DocNode, steps: [str], tree: GltfTree, options: ModelOptions) -> Vec<GltfAim> fails { Model.Error } {
+    let out: Vec<GltfAim> = []
+    let at = gltf_step(steps, 2)?
+    if !options.cameras { return out }
+    let rest = gltf_rest_of(steps, 3)
+    let (name, factor): (str, f32) = match rest {
+        "perspective/yfov" => ("fov_y", 1.0)
+        "perspective/znear" | "orthographic/znear" => ("near", options.scale)
+        "orthographic/ymag" => ("height", 2.0 * options.scale)
+        "orthographic/zfar" => ("far", options.scale)
+        _ => fail .Unsupported { text: "'$rest' of a camera can't be animated" }
+    }
+    for node in gltf_holders(doc, at, false, tree)? { out.push(gltf_field_aim(node, "cameras.projection.$name", factor, 1)) }
+    out
+}
+
+priv fn gltf_node_aims(steps: [str], tree: GltfTree) -> Vec<GltfAim> fails { Model.Error } {
+    let out: Vec<GltfAim> = []
+    let node = gltf_step(steps, 2)?
+    if node >= tree.places.len() { fail .Malformed { text: "a pointer names node $node of ${tree.places.len()}" } }
+    let rest = gltf_rest_of(steps, 3)
+    if rest == "extensions/KHR_node_visibility/visible" {
+        if tree.places[node] is .Some(place) { out.push(gltf_field_aim(place, "visibility.shown", 1.0, 1)) }
+        return out
+    }
+    let channel: Channel = match rest {
+        "translation" => .Translation
+        "rotation" => .Rotation
+        "scale" => .Scale
+        "weights" => .Weights
+        _ => fail .Unsupported { text: "'$rest' of a node can't be animated" }
+    }
+    if tree.places[node] is .Some(place) { out.push(GltfAim { node: place, channel }) }
+    out
+}
+
+priv fn gltf_aims(
+    doc: std.json.DocNode,
+    pointer: str,
+    tree: GltfTree,
+    file: GltfFile,
+    options: ModelOptions,
+) -> Vec<GltfAim> fails { Model.Error } {
+    let steps: Vec<str> = pointer.split("/")
+    if steps.len() < 4 || steps[0].len() > 0 { fail .Malformed { text: "'$pointer' is no pointer" } }
+    if steps[1] == "nodes" { return gltf_node_aims(steps, tree)? }
+    if steps[1] == "materials" { return if options.materials { gltf_material_aims(doc, steps, tree, file)? } else { [] } }
+    if steps[1] == "cameras" { return gltf_camera_aims(doc, steps, tree, options)? }
+    if steps[1] == "extensions" && steps[2] == "KHR_lights_punctual" && steps[3] == "lights" {
+        return gltf_light_aims(doc, steps, tree, file, options)?
+    }
+    fail .Unsupported { text: "'$pointer' can't be animated" }
+}
+
+priv fn gltf_own_aim(own: std.json.DocNode, tree: GltfTree) -> Vec<GltfAim> fails { Model.Error } {
+    let aim = GltfAim { node: OWN_NODE, channel: if gltf_flag(own, "turn") { .Turn } else { .Field }, path: gltf_text(own, "path") }
+    if gltf_index(own, "node")? is .Some(node) {
+        if node >= tree.places.len() { fail .Malformed { text: "it names node $node of ${tree.places.len()}" } }
+        let .Some(place) = tree.places[node] else { return [] }
+        aim.node = place
+    }
+    [move aim]
+}

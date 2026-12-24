@@ -1,0 +1,394 @@
+namespace bitey.audio
+
+priv const FRAMES_PER_NANOSECOND: f64 = 0.000048
+
+priv struct Lane {
+    parent: u32 = 0
+    paused: bool = false
+    halted: bool = false
+    level: f32 = 0.0
+    volume: Glide = Glide {}
+    low: Filter = Filter {}
+    high: Filter
+    room: Vec<Room> = []
+    repeat: Vec<Repeat> = []
+    duck: Option<Ducking> = .None
+}
+
+priv struct Core {
+    rules: Rules = Rules {}
+    slots: Vec<Slot> = []
+    lanes: Vec<Lane>
+    sums: Vec<f32>
+    scratch: Vec<f32>
+    ready: Vec<f32>
+    outgoing: Vec<f32> = []
+    taken: u64
+    mixed: u64 = 0
+    ears: Listener = Listener {}
+    limiter: Limiter
+    kernel: Kernel
+    blank: Sound = Sound {}
+    ended: Vec<Voice> = []
+    offset: f64 = 0.0
+    timed: bool = false
+    extra: f32 = 0.0
+    pushed: bool = false
+}
+
+priv fn lane_new(parent: u32) -> Lane { Lane { parent, high: highpass_open() } }
+
+priv fn core_new() -> Core {
+    Core {
+        lanes: [lane_new(0), lane_new(0)]
+        sums: Vec.filled(BLOCK * 4, 0.0)
+        scratch: Vec.filled(BLOCK * 2, 0.0)
+        ready: Vec.filled(BLOCK * 2, 0.0)
+        taken: BLOCK * 2
+        limiter: limiter_new()
+        kernel: kernel_new()
+    }
+}
+
+priv fn core_has(c: Core, v: Voice) -> bool {
+    let i = v.index.to_u64()
+    i < c.slots.len() && c.slots[i].life != .Idle && c.slots[i].generation == v.generation
+}
+
+priv fn core_room(mut c: Core, priority: u8) -> bool {
+    let live: u64 = 0
+    let worst: Option<u64> = .None
+    let worst_priority: u8 = 0
+    let worst_loudness: f32 = 0.0
+    for i in 0..c.slots.len() {
+        if !slot_starts(c.slots[i]) { continue }
+        live += 1
+        if c.slots[i].kept { continue }
+        let loudness = slot_loudness(c.slots[i], c.ears)
+        let rank = c.slots[i].priority
+        if worst.is_none() || rank < worst_priority || (rank == worst_priority && loudness < worst_loudness) {
+            worst = .Some(i)
+            worst_priority = rank
+            worst_loudness = loudness
+        }
+    }
+    if live < c.rules.most { return true }
+    let .Some(i) = worst else { return false }
+    if worst_priority > priority { return false }
+    slot_stop(mut c.slots[i], 0, false)
+    true
+}
+
+priv fn core_play(mut c: Core, v: Voice, p: Play, curved: bool, kept: bool) {
+    while c.slots.len() <= v.index.to_u64() { c.slots.push(Slot {}) }
+    if !kept && !core_room(mut c, p.priority) {
+        c.ended.push(v)
+        return
+    }
+    let i = v.index.to_u64()
+    let near = sane(p.near, 0.001, 1000000.0, 1.0)
+    let far = sane(p.far, near * 1.001, 10000000.0, near * 50.0)
+    let left = std.mem.take(mut c.slots[i].tape.left)
+    let right = std.mem.take(mut c.slots[i].tape.right)
+    let flow = std.mem.take(mut c.slots[i].flow.samples)
+    flow.clear()
+    let slot = Slot {
+        generation: v.generation
+        life: .Fresh
+        curved
+        kept
+        priority: p.priority
+        sound: p.sound
+        bus: if p.bus.index.to_u64() < c.lanes.len() { p.bus.index } else { 0 }
+        when: p.when ?? 0
+        start: p.start
+        speed: sane_speed(p.speed)
+        span: Span { looped: p.looped, end: p.end, loop_from: p.loop_from, loop_to: p.loop_to }
+        spot: Spot { pan: sane(p.pan, -1.0, 1.0, 0.0), at: p.at, near, far, doppler: sane(p.doppler, 0.0, 100.0, 0.0) }
+        volume: glide_at(sane_volume(p.volume))
+        filter: lowpass_at(p.lowpass)
+        tape: Tape { left: move left, right: move right }
+        flow: Flow { samples: move flow }
+    }
+    let fade = frames_of(p.fade_in)
+    if fade > 0 { slot.fade = Glide { from: 0.0, to: 1.0, length: fade } }
+    if p.made is .Some(made) {
+        slot.kind = .Made
+        slot.note = Note { voice: v, kind: made.kind, channels: std.num.clamp(made.channels, 1, 2), values: made.values }
+    }
+    c.slots[i] = move slot
+}
+
+priv fn lane_inside(c: Core, bus: u32, above: u32) -> bool {
+    let at = bus
+    while at > above { at = c.lanes[at].parent }
+    at == above
+}
+
+priv fn core_order(mut c: Core, o: Order) {
+    match o {
+        .Play { voice, play, curved, kept } => core_play(mut c, voice, play, curved, kept)
+        .Open { voice, play, channels, rate } => {
+            core_play(mut c, voice, play, false, false)
+            if core_has(c, voice) {
+                c.slots[voice.index].kind = .Fed
+                c.slots[voice.index].fed = Fed { channels: std.num.clamp(channels, 1, 8), rate: std.num.clamp(rate, SLOWEST, FASTEST) }
+            }
+        }
+        .Voice { voice, change } => { if core_has(c, voice) { slot_change(mut c.slots[voice.index], change) } }
+        .Bus { bus, change } => { if bus.index.to_u64() < c.lanes.len() { lane_change(mut c.lanes[bus.index], change) } }
+        .StopBus { bus, frames } => {
+            for i in 0..c.slots.len() {
+                let bus_of = c.slots[i].bus
+                if c.slots[i].life != .Idle && lane_inside(c, bus_of, bus.index) { slot_stop(mut c.slots[i], frames, false) }
+            }
+        }
+        .AddBus { parent } => {
+            let above = if parent.index.to_u64() < c.lanes.len() { parent.index } else { 0 }
+            c.lanes.push(lane_new(above))
+            for _ in 0..BLOCK * 2 { c.sums.push(0.0) }
+        }
+        .Listen { ears } => c.ears = ears
+        .Shift { by } => {
+            c.ears.at = c.ears.at.add(by)
+            for i in 0..c.slots.len() { if c.slots[i].spot.at is .Some(at) { c.slots[i].spot.at = .Some(at.add(by)) } }
+        }
+        .Rules { rules } => c.rules = rules
+    }
+}
+
+priv fn slot_change(mut s: Slot, change: VoiceChange) {
+    match change {
+        .Stop { frames, curved } => slot_stop(mut s, frames, curved)
+        .Volume { to, frames } => {
+            let now = s.volume
+            s.volume = glide_toward(now, sane_volume(to), frames)
+        }
+        .Speed(speed) => s.speed = sane_speed(speed)
+        .Pan(pan) => s.spot.pan = sane(pan, -1.0, 1.0, 0.0)
+        .Position(at) => s.spot.at = .Some(at)
+        .Lowpass(hertz) => s.filter.target = lowpass_hertz(hertz)
+        .Paused(paused) => s.paused = paused
+        .Looped(looped) => s.span.looped = looped
+        .Seek(seconds) => { if s.kind == .File { s.seek = .Some(std.num.max(seconds, 0.0)) } }
+        .Values(values) => s.note.values = values
+    }
+}
+
+priv fn lane_change(mut l: Lane, change: BusChange) {
+    match change {
+        .Volume { to, frames } => {
+            let now = l.volume
+            l.volume = glide_toward(now, sane_volume(to), std.num.max(frames, BLOCK))
+        }
+        .Lowpass(hertz) => l.low.target = lowpass_hertz(hertz)
+        .Highpass(hertz) => l.high.target = highpass_hertz(hertz)
+        .Paused(paused) => l.paused = paused
+        .Reverb(reverb) => lane_reverb(mut l, reverb)
+        .Echo(echo) => lane_echo(mut l, echo)
+        .Duck(duck) => lane_duck(mut l, duck)
+    }
+}
+
+priv fn lane_sweep(mut l: Lane) {
+    l.repeat.retain { r => !r.leaves || glide_moving(r.wet) }
+    l.room.retain { r => !r.leaves || glide_moving(r.wet) }
+}
+
+priv fn lane_reverb(mut l: Lane, reverb: Option<Reverb>) {
+    let last = l.room.len()
+    if reverb is .Some(r) && last > 0 && !l.room[last - 1].leaves && room_change(mut l.room[last - 1], r) { return }
+    for k in 0..last { room_leave(mut l.room[k]) }
+    if reverb is .Some(r) { l.room.push(room_new(r)) }
+}
+
+priv fn lane_echo(mut l: Lane, echo: Option<Echo>) {
+    let last = l.repeat.len()
+    if echo is .Some(e) && last > 0 && !l.repeat[last - 1].leaves && repeat_change(mut l.repeat[last - 1], e) { return }
+    for k in 0..last { repeat_leave(mut l.repeat[k]) }
+    if echo is .Some(e) { l.repeat.push(repeat_new(e)) }
+}
+
+priv fn lane_duck(mut l: Lane, duck: Option<Duck>) {
+    let .Some(set) = duck else {
+        if l.duck is .Some(old) {
+            l.duck = .Some(
+                Ducking { set: Duck { to: 1.0, release: std.num.min(old.set.release, 0.3), ..old.set }, gain: old.gain, leaves: true },
+            )
+        }
+        return
+    }
+    let gain = if l.duck is .Some(old) { old.gain } else { 1.0 }
+    l.duck = .Some(Ducking { set, gain })
+}
+
+priv fn core_feed(mut c: Core, move food: Vec<Food>) {
+    for f in move food {
+        if !core_has(c, f.voice) { continue }
+        let i = f.voice.index.to_u64()
+        for x in f.samples { c.slots[i].flow.samples.push(if x.is_finite() { x } else { 0.0 }) }
+        if f.last { c.slots[i].fed.last = true }
+    }
+}
+
+priv fn core_renew(mut c: Core, sound: bitey.Handle<Sound>) {
+    for i in 0..c.slots.len() {
+        if c.slots[i].life != .Idle && c.slots[i].kind == .File && c.slots[i].sound == sound {
+            c.slots[i].tape.aimed = false
+            c.slots[i].flow.opened = false
+            c.slots[i].flow.length = 0
+        }
+    }
+}
+
+priv fn core_block<M: Maker>(mut c: Core, find: bitey.Handle<Sound> -> Option<view Sound>) {
+    for x in mut c.sums { x = 0.0 }
+    for i in 0..c.lanes.len() {
+        let above = i > 0 && c.lanes[c.lanes[i].parent].halted
+        c.lanes[i].halted = c.lanes[i].paused || above
+    }
+    let patience = frames_of(c.rules.patience)
+    let hearing = Hearing { ears: c.ears, sound_speed: c.rules.sound_speed }
+    for i in 0..c.slots.len() {
+        if c.slots[i].life == .Idle { continue }
+        if c.slots[i].life != .Finished { core_slot<M>(mut c, i, hearing, patience, find) }
+        if c.slots[i].life == .Finished {
+            c.slots[i].life = .Idle
+            c.ended.push(Voice { index: i.to_u32(), generation: c.slots[i].generation })
+        }
+    }
+    let count = c.lanes.len()
+    for back in 0..count { core_lane(mut c, count - 1 - back) }
+    let ceiling = sane(c.rules.ceiling, 0.01, 1.0, 1.0)
+    limiter_run(mut c.limiter, mut c.ready, ceiling)
+    c.taken = 0
+    c.mixed += BLOCK
+}
+
+priv fn core_slot<M: Maker>(mut c: Core, i: u64, hearing: Hearing, patience: u64, find: bitey.Handle<Sound> -> Option<view Sound>) {
+    let fresh = c.slots[i].life == .Fresh
+    let stopping = c.slots[i].life == .Stopping
+    let halted = c.slots[i].paused || c.lanes[c.slots[i].bus].halted
+    if halted && (c.slots[i].frozen || fresh) {
+        if stopping { c.slots[i].life = .Finished }
+        return
+    }
+    let skip: u64 = 0
+    if fresh && c.slots[i].when > c.mixed {
+        skip = c.slots[i].when - c.mixed
+        if skip >= BLOCK { return }
+    }
+    let base = c.slots[i].bus.to_u64() * BLOCK * 2
+    if c.slots[i].kind != .File {
+        slot_mix<M>(mut c.slots[i], c.blank, c.kernel, hearing, halted, mut c.scratch, mut c.sums[base + skip * 2..base + BLOCK * 2])
+        return
+    }
+    if find(c.slots[i].sound) is .Some(sound) {
+        slot_mix<M>(mut c.slots[i], sound, c.kernel, hearing, halted, mut c.scratch, mut c.sums[base + skip * 2..base + BLOCK * 2])
+        return
+    }
+    c.slots[i].waited += BLOCK
+    let late = !fresh || (!c.slots[i].span.looped && !c.slots[i].kept && c.slots[i].waited > patience)
+    if late || stopping { c.slots[i].life = .Finished }
+}
+
+priv fn core_lane(mut c: Core, i: u64) {
+    let base = i * BLOCK * 2
+    let from = glide_value(c.lanes[i].volume)
+    c.lanes[i].volume = glide_later(c.lanes[i].volume, BLOCK)
+    let to = glide_value(c.lanes[i].volume)
+    if c.lanes[i].duck is .Some(old) {
+        let duck = old
+        let by = duck.set.by.index.to_u64()
+        let level = if by < c.lanes.len() { c.lanes[by].level } else { 0.0 }
+        from *= duck.gain
+        ducking_turn(mut duck, level)
+        to *= duck.gain
+        c.lanes[i].duck = if duck.leaves && duck.gain > 0.9999 { .None } else { .Some(duck) }
+    }
+    filter_run(mut c.lanes[i].low, mut c.sums[base..base + BLOCK * 2], 2)
+    filter_run(mut c.lanes[i].high, mut c.sums[base..base + BLOCK * 2], 2)
+    for k in 0..c.lanes[i].repeat.len() { repeat_run(mut c.lanes[i].repeat[k], mut c.sums[base..base + BLOCK * 2]) }
+    for k in 0..c.lanes[i].room.len() { room_run(mut c.lanes[i].room[k], mut c.sums[base..base + BLOCK * 2]) }
+    lane_sweep(mut c.lanes[i])
+    let step = (to - from) / BLOCK.to_f32()
+    let up = c.lanes[i].parent.to_u64() * BLOCK * 2
+    let level: f32 = 0.0
+    for f in 0..BLOCK {
+        let gain = from + step * f.to_f32()
+        let left = c.sums[base + f * 2] * gain
+        let right = c.sums[base + f * 2 + 1] * gain
+        level = level.max(left.abs()).max(right.abs())
+        if i == 0 {
+            c.ready[f * 2] = left
+            c.ready[f * 2 + 1] = right
+        } else {
+            c.sums[up + f * 2] += left
+            c.sums[up + f * 2 + 1] += right
+        }
+    }
+    c.lanes[i].level = level
+}
+
+priv fn core_mix<M: Maker>(mut c: Core, mut out: [f32], find: bitey.Handle<Sound> -> Option<view Sound>) {
+    let whole = out.len() - out.len() % 2
+    let at: u64 = 0
+    while at < whole {
+        if c.taken >= c.ready.len() { core_block<M>(mut c, find) }
+        let run = std.num.min(whole - at, c.ready.len() - c.taken)
+        for i in 0..run { out[at + i] = c.ready[c.taken + i] }
+        c.taken += run
+        at += run
+    }
+    if whole < out.len() { out[whole] = 0.0 }
+}
+
+priv fn core_fill<M: Maker>(mut c: Core, find: bitey.Handle<Sound> -> Option<view Sound>) needs { Speaker, std.sys.Clock } {
+    let queued = Speaker.queued()
+    if c.pushed && queued == 0 { c.extra = std.num.min(c.extra + 0.01, 0.2) } else { c.extra *= 0.9995 }
+    let want = frames_of(sane(c.rules.ahead, 0.01, 1.0, 0.05) + c.extra)
+    if queued < want {
+        let samples = (want - queued + BLOCK - 1) / BLOCK * BLOCK * 2
+        let out = std.mem.take(mut c.outgoing)
+        if out.len() != samples { out = Vec.filled(samples, 0.0) }
+        core_mix<M>(mut c, mut out, find)
+        Speaker.push(out)
+        c.outgoing = move out
+        c.pushed = true
+    }
+    let now = std.sys.Clock.now()
+    let ear = core_out(c) - (Speaker.queued() + Speaker.behind()).to_f64()
+    let offset = ear - now.to_f64() * FRAMES_PER_NANOSECOND
+    if !c.timed || (offset - c.offset).abs() > 2400.0 { c.offset = offset } else { c.offset += (offset - c.offset) * 0.02 }
+    c.timed = true
+}
+
+priv fn core_out(c: Core) -> f64 { c.mixed.to_f64() - ((c.ready.len() - std.num.min(c.taken, c.ready.len())) / 2 + LIMITER_DELAY).to_f64() }
+
+priv fn core_report(mut c: Core, now: u64, mut r: Report) {
+    r.mixed = c.mixed
+    r.clock = now
+    r.heard = if c.timed { std.num.min(now.to_f64() * FRAMES_PER_NANOSECOND + c.offset, core_out(c)) } else { core_out(c) }
+    r.ended.append_move(std.mem.take(mut c.ended))
+    r.places.clear()
+    for i in 0..c.slots.len() {
+        if c.slots[i].life == .Idle { continue }
+        let rate = std.num.max(c.slots[i].rate, 1.0)
+        let begun = c.slots[i].life == .Playing || c.slots[i].life == .Stopping
+        let going = begun && !c.slots[i].frozen
+        let turned = c.slots[i].span.turned
+        let first = if turned { c.slots[i].span.wrap_from } else { c.slots[i].start * rate }
+        r.places.push(Place {
+            voice: Voice { index: i.to_u32(), generation: c.slots[i].generation }
+            at: if begun { c.slots[i].place / rate } else { c.slots[i].start }
+            pace: if going { c.slots[i].pace / rate } else { 0.0 }
+            low: first / rate
+            span: if turned { (c.slots[i].span.wrap_end - c.slots[i].span.wrap_from) / rate } else { 0.0 }
+            waiting: if c.slots[i].kind == .Fed {
+                (flow_left(c.slots[i], std.num.max(c.slots[i].fed.channels, 1).to_u64()).to_f64() / rate).to_f32()
+            } else {
+                0.0
+            }
+        })
+    }
+}

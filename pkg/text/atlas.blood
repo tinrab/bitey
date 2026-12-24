@@ -1,0 +1,269 @@
+namespace bitey.text
+
+pub const GLYPH_ATLAS: u32 = 2048
+
+pub struct GlyphWrite { pub x: u32, pub y: u32, pub width: u32, pub height: u32, pub bytes: Vec<u8>, pub mark: u64 = 0 }
+
+@derive(Copy) pub struct Slot {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub colored: bool = false
+}
+
+priv const KEY_PATH: u64 = 0xFFFE
+priv const KEY_PICTURE: u64 = 0xFFFF
+priv const KEY_FIELD_SMALL: u64 = 0xFF
+priv const KEY_FIELD_LARGE: u64 = 0x1FF
+priv const KEY_DRESSED: u64 = 8
+
+@derive(Copy, std.Eq, std.Hash) priv struct GlyphKey { bits: u64 }
+
+@inline
+priv fn key_glyph(font: u32, glyph: u32, low: u64) -> GlyphKey {
+    GlyphKey { bits: font.to_u64() * 0x1_0000_0000_0000 + glyph.to_u64() * 0x1_0000_0000 + low }
+}
+
+@inline
+priv fn key_plain(font: u32, glyph: u32, quarters: u32, shift: u32) -> GlyphKey {
+    key_glyph(font, glyph, quarters.to_u64() * 256 + shift.to_u64())
+}
+
+@inline
+priv fn key_field(font: u32, glyph: u32, large: bool) -> GlyphKey {
+    key_glyph(font, glyph, if large { KEY_FIELD_LARGE } else { KEY_FIELD_SMALL })
+}
+
+priv fn key_dressed(font: u32, glyph: u32, quarters: u32, shift: u32, e: EffectSteps) -> GlyphKey {
+    let marks: u64 = (if e.crisp { 4u64 } else { 0u64 }) + (if e.fitted { 16u64 } else { 0u64 })
+    key_glyph(
+        font,
+        glyph,
+        (e.soft.to_u64() << 25) + (e.grow.to_u64() << 18) + (quarters.to_u64() << 8) + KEY_DRESSED + marks + shift.to_u64(),
+    )
+}
+
+priv fn key_picture(code: u32, quarters: u32) -> GlyphKey {
+    GlyphKey { bits: (KEY_PICTURE << 48) + code.to_u64() * 0x1_0000_0000 + quarters.to_u64() * 256 }
+}
+
+priv fn key_path(hash: u64) -> GlyphKey { GlyphKey { bits: (KEY_PATH << 48) | (hash & 0xFFFF_FFFF_FFFF) } }
+
+pub const TEXT_SHARPEST: f32 = 160.0
+
+pub fn Slot.uv(s: Slot) -> bitey.Rect {
+    let texel = 1.0 / GLYPH_ATLAS.to_f32()
+    text_rect(s.x.to_f32() * texel, s.y.to_f32() * texel, (s.x + s.width).to_f32() * texel, (s.y + s.height).to_f32() * texel)
+}
+
+priv fn fonts_slot(mut fonts: Fonts, font: u32, glyph: u32, quarters: u32, shift: u32) -> Slot {
+    let key = key_plain(font, glyph, quarters, shift)
+    if fonts.slots.lookup(key) is .Some(s) { return s }
+    fonts_open_drawing(mut fonts, font, glyph)
+    let made = fonts_raster(fonts, font, glyph, quarters.to_f32() * 0.25, shift.to_f32() * 0.25)
+    fonts_keep_slot(mut fonts, key, made)
+}
+
+pub fn Fonts.picture(mut fonts: Fonts, code: u32, size: f32, draw: |u32, f32| -> Bitmap) -> Slot {
+    let quarters = (std.f32.clamp(size, 1.0, 512.0) * 4.0).round().to_u32()
+    let key = key_picture(code, quarters)
+    if fonts.slots.lookup(key) is .Some(s) { return s }
+    let made = draw(code, quarters.to_f32() * 0.25)
+    fonts_keep_slot(mut fonts, key, made)
+}
+
+pub fn Fonts.slot_count(fonts: Fonts) -> u64 { fonts.slots.len() }
+
+pub fn Fonts.is_full(fonts: Fonts) -> bool { fonts.full }
+
+priv fn fonts_keep_slot(mut fonts: Fonts, key: GlyphKey, made: Bitmap) -> Slot {
+    if made.width == 0 || made.height == 0 {
+        fonts.slots.insert(key, Slot {})
+        return Slot {}
+    }
+    let wide = made.width.to_u64()
+    let planes: u64 = if made.colored { 4 } else { 1 }
+    let width = (planes * (wide + 2)).to_u32()
+    let height = made.height + 2
+    let .Some(at) = fonts.shelf.add(width, height) else {
+        fonts.full = true
+        return Slot {}
+    }
+    let stride = width.to_u64()
+    let bytes = Vec.zeroed_u8(stride * height.to_u64())
+    for y in 0..made.height.to_u64() {
+        if !made.colored {
+            bytes.copy_from_slice((y + 1) * stride + 1, made.bytes, y * wide, wide)
+            continue
+        }
+        for x in 0..wide { for p in 0..4u64 { bytes[(y + 1) * stride + 1 + p * (wide + 2) + x] = made.bytes[(y * wide + x) * 4 + p] } }
+    }
+    let write = GlyphWrite { x: at.x, y: at.y, width, height, bytes: move bytes }
+    fonts.sent.push(write.clone())
+    fonts.writes.push(move write)
+    let slot = Slot {
+        x: at.x + 1
+        y: at.y + 1
+        width: made.width
+        height: made.height
+        left: made.left
+        top: made.top
+        colored: made.colored
+    }
+    fonts.slots.insert(key, slot)
+    slot
+}
+
+pub struct PathCut { pub path: bitey.Path, pub rule: bitey.FillRule }
+
+@derive(Copy) pub struct PathPlace {
+    pub rule: bitey.FillRule = .Winding
+    pub place: bitey.Affine2 = bitey.Affine2 {}
+    pub scale: f32 = 1.0
+    pub size: bitey.UVec2 = bitey.UVec2 {}
+}
+
+priv fn path_point(h: u64, p: bitey.Vec2) -> u64 { bitey.hash_mix(bitey.hash_mix(h, p.x.to_bits().to_u64()), p.y.to_bits().to_u64()) }
+
+priv fn path_hash(start: u64, p: bitey.Path) -> u64 {
+    let h = start
+    for s in p.steps {
+        match s {
+            .Move { to } => h = path_point(bitey.hash_mix(h, 1), to)
+            .Line { to } => h = path_point(bitey.hash_mix(h, 2), to)
+            .Quad { via, to } => h = path_point(path_point(bitey.hash_mix(h, 3), via), to)
+            .Cubic { a, b, to } => h = path_point(path_point(path_point(bitey.hash_mix(h, 4), a), b), to)
+            .Close => h = bitey.hash_mix(h, 5)
+        }
+    }
+    h
+}
+
+priv fn path_key(path: bitey.Path, line: bitey.Stroke, cuts: [PathCut], p: PathPlace) -> GlyphKey {
+    let h = path_hash(std.hash.FNV_BASIS, path)
+    h = path_point(path_point(path_point(h, p.place.x), p.place.y), p.place.at)
+    h = bitey.hash_mix(bitey.hash_mix(bitey.hash_mix(h, p.scale.to_bits().to_u64()), p.size.x.to_u64()), p.size.y.to_u64())
+    if p.rule is .EvenOdd { h = bitey.hash_mix(h, 7) }
+    if line.width > 0.0 {
+        let join: u64 = match line.join { .Miter => 1, .Round => 2, .Bevel => 3 }
+        let cap: u64 = match line.cap { .Butt => 1, .Round => 2, .Square => 3 }
+        h = path_point(bitey.hash_mix(h, join * 8 + cap), bitey.Vec2 { x: line.width, y: line.miter_limit })
+        for d in line.dashes { h = bitey.hash_mix(h, d.to_bits().to_u64()) }
+        h = bitey.hash_mix(h, line.phase.to_bits().to_u64())
+    }
+    for c in cuts {
+        h = path_hash(bitey.hash_mix(h, 11), c.path)
+        if c.rule is .EvenOdd { h = bitey.hash_mix(h, 7) }
+    }
+    key_path(h)
+}
+
+pub fn Fonts.path_slot(mut fonts: Fonts, path: bitey.Path, line: bitey.Stroke, cuts: [PathCut], p: PathPlace) -> Slot {
+    let key = path_key(path, line, cuts, p)
+    if fonts.slots.lookup(key) is .Some(s) { return s }
+    let cover = if line.width > 0.0 {
+        path.stroked(line).transformed(p.place).cover(.Winding, p.size.x, p.size.y)
+    } else {
+        path.transformed(p.place).cover(p.rule, p.size.x, p.size.y)
+    }
+    let grow = bitey.Affine2 { x: bitey.Vec2 { x: p.scale }, y: bitey.Vec2 { y: p.scale } }
+    for c in cuts {
+        let by = c.path.transformed(grow).cover(c.rule, p.size.x, p.size.y)
+        let i: u64 = 0
+        for y in 0..cover.height {
+            for x in 0..cover.width {
+                let m = by.at(cover.x + x, cover.y + y).to_u32()
+                cover.bytes[i] = ((cover.bytes[i].to_u32() * m + 127) / 255).to_u8()
+                i += 1
+            }
+        }
+    }
+    fonts_keep_slot(
+        mut fonts,
+        key,
+        Bitmap { left: cover.x.to_i32(), top: cover.y.to_i32(), width: cover.width, height: cover.height, bytes: cover.bytes.clone() },
+    )
+}
+
+priv fn letter_height(face: FaceView, code: u32) -> f32 {
+    let glyph = face.glyph(code)
+    if glyph == 0 { return 0.0 }
+    let .Some(b) = face.bounds(glyph) else { return 0.0 }
+    std.f32.max(b.max.y, 0.0) / face.font.em
+}
+
+@derive(Copy) priv struct LetterGrid { small: f32, large: f32, small_to: f32, large_to: f32, slack: f32 }
+
+priv fn letter_grid(face: FaceView, size: f32, step: f32) -> Option<LetterGrid> {
+    let small = letter_height(face, 'x') * size
+    let large = letter_height(face, 'H') * size
+    if small <= 0.0 || large <= small { return .None }
+    let small_to = std.f32.max(std.f32.round(small / step), 1.0) * step
+    let large_to = std.f32.max(std.f32.round(large / step) * step, small_to + step)
+    .Some(LetterGrid { small, large, small_to, large_to, slack: std.f32.min(size * 0.025, step * 0.5) })
+}
+
+priv fn LetterGrid.y(g: LetterGrid, down: f32) -> f32 {
+    let v = -down
+    let to = if v < -g.slack {
+        v
+    } else if v <= 0.0 {
+        0.0
+    } else if v < g.small {
+        v / g.small * g.small_to
+    } else if v <= g.small + g.slack {
+        g.small_to
+    } else if v < g.large {
+        g.small_to + (v - g.small - g.slack) / std.f32.max(g.large - g.small - g.slack, 0.001) * (g.large_to - g.small_to)
+    } else if v <= g.large + g.slack {
+        g.large_to
+    } else {
+        g.large_to + v - g.large - g.slack
+    }
+    -to
+}
+
+priv fn fonts_raster(fonts: Fonts, font: u32, glyph: u32, size: f32, shift: f32) -> Bitmap {
+    fonts_raster_with(fonts, font, glyph, size, shift, 0.0)
+}
+
+priv fn fonts_raster_with(fonts: Fonts, font: u32, glyph: u32, size: f32, shift: f32, step: f32) -> Bitmap {
+    if font >= SHEET_FIRST { return sheet_raster(fonts.sheets[font - SHEET_FIRST], glyph, size) }
+    let made: Option<Bitmap> = if font >= FONT_FIRST {
+        let i = (font - FONT_FIRST).to_u64()
+        let face = fonts.view_of(i)
+        let k = size / face.font.em
+        let edges: Vec<Edge> = []
+        if face.font.paint != .Plain {
+            let colors = if face.font.paint == .Drawings {
+                fonts_drawing_raster(fonts, i, glyph, size)
+            } else {
+                color_glyph(face, glyph, size)
+            }
+            if colors is .Some(_) { return colors ?? Bitmap {} }
+        }
+        if face.outline(
+            glyph,
+            bitey.Affine2 { x: bitey.Vec2 { x: k }, y: bitey.Vec2 { y: -k }, at: bitey.Vec2 { x: shift } },
+            mut edges,
+        ) {
+            if step > 0.0 && letter_grid(face, size, step) is .Some(grid) {
+                for e in mut edges {
+                    e.a.y = grid.y(e.a.y)
+                    e.b.y = grid.y(e.b.y)
+                }
+            }
+            text_fill(edges)
+        } else { .None }
+    } else if font == FONT_MONO {
+        fonts.mono.raster(glyph, size, shift, false)
+    } else {
+        fonts.drawn.raster(glyph, size, shift, font == FONT_DRAWN_BOLD)
+    }
+    if made is .Some(bitmap) { return bitmap.clone() }
+    if fonts.drawn.glyphs.is_empty() { return Bitmap {} }
+    fonts.drawn.raster(0, size, shift, false) ?? Bitmap {}
+}

@@ -1,0 +1,64 @@
+namespace asset
+
+pub struct Maze { pub width: u64, pub height: u64, pub walls: Vec<bool>, pub start: (u64, u64) }
+
+impl bitey.content.Format for Maze {
+    fn decode(mut from: bitey.content.Reader) -> Maze fails { bitey.content.FormatError } {
+        let maze = Maze { width: 0, height: 0, walls: [], start: (0, 0) }
+        let x: u64 = 0
+        for b in from.bytes() {
+            if b == '\n' {
+                if maze.height == 0 { maze.width = x }
+                if x != maze.width { fail bitey.content.FormatError { text: "row ${maze.height + 1} is $x wide, not ${maze.width}" } }
+                maze.height += 1
+                x = 0
+                continue
+            }
+            if b == '@' { maze.start = (x, maze.height) }
+            maze.walls.push(b == '#')
+            x += 1
+        }
+        for k in 0..maze.walls.len() {
+            let (column, row) = (k % maze.width, k / maze.width)
+            let edge = column == 0 || row == 0 || column + 1 == maze.width || row + 1 == maze.height
+            if edge && !maze.walls[k] { fail bitey.content.FormatError { text: "there is a hole in its outer wall" } }
+        }
+        if maze.start == (0, 0) { fail bitey.content.FormatError { text: "nobody starts in it" } }
+        maze
+    }
+}
+
+@derive(bitey.content.Shelf, Default) pub struct Mazes { pub all: bitey.content.Assets<Maze> = bitey.content.Assets {} }
+
+fn reachable(maze: Maze) -> u64 {
+    let seen = maze.walls.clone()
+    let open: Vec<u64> = [maze.start.1 * maze.width + maze.start.0]
+    let count: u64 = 0
+    while open.len() > 0 {
+        let at = open.pop() ?? 0
+        if seen[at] { continue }
+        seen[at] = true
+        count += 1
+        for next in [at + 1, at - 1, at + maze.width, at - maze.width] { if !seen[next] { open.push(next) } }
+    }
+    count
+}
+
+pub fn custom_asset_loader() needs { std.sys.Host } fails { std.sys.IoError } {
+    std.r#test.with_temp_dir("mazes") { folder =>
+        std.sys.write_text("$folder/cellar.maze", "#########\n#@..#...#\n###.#.#.#\n#.....#.#\n#########\n")?
+        std.sys.write_text("$folder/torn.maze", "####\n#@.#\n###\n")?
+        std.sys.write_text("$folder/open.maze", "####\n#@..\n####\n")?
+        let assets = bitey.content.World.new(folder)
+        let mazes = Mazes {}
+        for name in ["cellar.maze", "torn.maze", "open.maze"] { let _ = assets.load_custom(mut mazes.all, name) }
+        assets.load_now_with(mut mazes)
+        for slot in 0..mazes.all.len() {
+            let h = mazes.all.handle_at(slot)
+            match mazes.all.get(h) {
+                .Some(maze) => say("${mazes.all.path(h)}: ${maze.width} by ${maze.height}, ${reachable(maze)} tiles in reach")?
+                .None => say("${mazes.all.path(h)}: ${mazes.all.error(h)}")?
+            }
+        }
+    }?
+}

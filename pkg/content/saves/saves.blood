@@ -1,0 +1,289 @@
+namespace bitey.content
+
+priv const SAVE_FORMAT: str = "bitey.save"
+priv const SAVE_LAYOUT: u64 = 1
+priv const SAVE_ENDING: str = ".save"
+priv const SAVE_LIMIT: u64 = 4294967296
+priv const SAVE_HEAD: u64 = 65536
+
+@derive(std.Eq, std.Json, Default) pub struct SaveHeader {
+    pub format: str = "bitey.save"
+    pub layout: u64 = 1
+    pub game: str = ""
+    pub version: u64 = 1
+    pub title: str = ""
+    pub saved_at: i64 = 0
+    pub tick: u64 = 0
+    pub played: f64 = 0.0
+    pub notes: Vec<SaveNote> = []
+    pub packed: bool = false
+    pub size: u64 = 0
+    pub check: u64 = 0
+}
+@derive(std.Eq, std.Json, Default) pub struct SaveNote { pub name: str = "", pub text: str = "" }
+priv struct SavePart { name: str, text: str }
+pub struct SaveFile { pub header: SaveHeader = SaveHeader {}, priv parts: Vec<SavePart> = [], priv faults: Vec<SaveNote> = [] }
+@derive(Copy) pub struct SaveStep { pub from: u64, pub run: fn(mut SaveFile) -> bool }
+pub struct SaveEntry { pub name: str, pub header: SaveHeader }
+pub struct Saves {
+    pub folder: str
+    pub game: str
+    pub version: u64 = 1
+    pub steps: Vec<SaveStep> = []
+    pub packed: bool = true
+}
+
+@derive(std.Eq) pub enum SaveFile.Error {
+    File(bitey.FileError)
+    NotASave { path: str }
+    OtherGame { path: str, game: str }
+    TooNew { path: str, version: u64, known: u64 }
+    NoStep { path: str, version: u64 }
+    Damaged { path: str, reason: str }
+    Unsavable { part: str, reason: str }
+}
+pub fn SaveFile.Error.message(e: SaveFile.Error) -> str {
+    match e {
+        .File(inner) => inner.message()
+        .NotASave { path } => "$path isn't a saved game"
+        .OtherGame { path, game } => "$path belongs to another game, `$game`"
+        .TooNew { path, version, known } => "$path was saved by a newer version of the game ($version, and this one reads up to $known)"
+        .NoStep { path, version } => "$path has version $version, which this game can't upgrade"
+        .Damaged { path, reason } => "$path is damaged: $reason"
+        .Unsavable { part, reason } => "`$part` can't be saved, because it couldn't be loaded again: $reason"
+    }
+}
+impl std.Show for SaveFile.Error { fn show(x: Self, mut s: str) { s.push(x.message()) } }
+
+pub fn SaveFile.new(game: str, version: u64, title: str) -> SaveFile {
+    SaveFile { header: SaveHeader { game: game.clone(), version, title: title.clone() } }
+}
+pub fn SaveFile.put(mut f: SaveFile, name: str, move text: str) -> bool {
+    let at: u64 = 0
+    if (try std.json.skip_value(text, mut at)) is .Err(_) || std.json.skip_ws(text, at) != text.len() {
+        f.refuse(name, "it isn't JSON")
+        return false
+    }
+    f.faults.retain { n => n.name != name }
+    for i in 0..f.parts.len() {
+        if f.parts[i].name == name {
+            f.parts[i].text = move text
+            return true
+        }
+    }
+    f.parts.push(SavePart { name: name.clone(), text: move text })
+    true
+}
+pub fn SaveFile.refuse(mut f: SaveFile, name: str, reason: str) {
+    f.faults.retain { n => n.name != name }
+    f.faults.push(SaveNote { name: name.clone(), text: reason.clone() })
+}
+pub fn SaveFile.put_value<T: std.Json + bitey.Saved>(mut f: SaveFile, name: str, value: T) -> bool {
+    let lost = bitey.lost_numbers(value)
+    if lost.len() > 0 {
+        f.refuse(name, bitey.SaveError.Numbers { paths: move lost }.message())
+        return false
+    }
+    let text = std.json.encode<T>(value)
+    if (try std.json.decode<T>(text)) is .Err(bad) {
+        f.refuse(name, save_reason(bad))
+        return false
+    }
+    f.put(name, move text)
+}
+priv fn save_reason(bad: std.json.Bad) -> str {
+    let inside = if bad.field is .Some(field) { " in `$field`" } else { "" }
+    "expected ${bad.expected}$inside"
+}
+pub fn SaveFile.part(f: SaveFile, name: str) -> Option<view str> {
+    for i in 0..f.parts.len() { if f.parts[i].name == name { return .Some(f.parts[i].text) } }
+    .None
+}
+pub fn SaveFile.value<T: std.Json>(f: SaveFile, name: str) -> Option<T> {
+    let .Some(text) = f.part(name) else { return .None }
+    (try std.json.decode<T>(text)).ok()
+}
+pub fn SaveFile.names(f: SaveFile) -> Vec<str> { [p.name.clone() for p in f.parts] }
+pub fn SaveFile.remove(mut f: SaveFile, name: str) {
+    f.parts.retain { p => p.name != name }
+    f.faults.retain { n => n.name != name }
+}
+pub fn SaveFile.note(mut f: SaveFile, name: str, text: str) {
+    for i in 0..f.header.notes.len() {
+        if f.header.notes[i].name == name {
+            f.header.notes[i].text = text.clone()
+            return
+        }
+    }
+    f.header.notes.push(SaveNote { name: name.clone(), text: text.clone() })
+}
+
+@derive(Copy, std.Eq, std.Show) pub struct SaveOptions { pub packed: bool = true }
+
+pub fn SaveFile.encode(f: SaveFile, options: SaveOptions = SaveOptions {}) -> Vec<u8> {
+    let packed = options.packed
+    let body = std.bytes.Bytes.new()
+    body.push_str("{")
+    for i in 0..f.parts.len() {
+        if i > 0 { body.push_str(",\n") }
+        std.json.push_str(mut body, f.parts[i].name)
+        body.push_str(":")
+        body.push_str(f.parts[i].text)
+    }
+    body.push_str("}\n")
+    let plain = std.bytes.Bytes.into_vec(move body)
+    let stored = if packed { std.compress.zstd.compress(plain) } else { move plain }
+    let head = f.header.clone()
+    head.format = SAVE_FORMAT.clone()
+    head.layout = SAVE_LAYOUT
+    head.packed = packed
+    head.size = stored.len()
+    head.check = std.hash.fnv1a(stored)
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.json.encode<SaveHeader>(head))
+    out.push_str("\n")
+    out.push_bytes(stored)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn save_header(bytes: [u8], path: str) -> (SaveHeader, u64) fails { SaveFile.Error } {
+    let end = for i in 0..std.num.min(bytes.len(), SAVE_HEAD) { if bytes[i] == '\n' { break i } } else { 0u64 }
+    if end == 0 { fail SaveFile.Error.NotASave { path: path.clone() } }
+    let read = try std.json.decode_bytes<SaveHeader>(bytes[0..end])
+    if read is .Err(_) { fail SaveFile.Error.NotASave { path: path.clone() } }
+    let head = (move read).unwrap_or(SaveHeader { format: "" })
+    if head.format != SAVE_FORMAT { fail SaveFile.Error.NotASave { path: path.clone() } }
+    if head.layout > SAVE_LAYOUT { fail SaveFile.Error.TooNew { path: path.clone(), version: head.layout, known: SAVE_LAYOUT } }
+    (move head, end + 1)
+}
+
+pub fn decode_save(bytes: [u8], path: str) -> SaveFile fails { SaveFile.Error } {
+    let (header, start) = save_header(bytes, path)?
+    let stored = bytes[start..bytes.len()]
+    if stored.len() != header.size {
+        fail SaveFile.Error.Damaged { path: path.clone(), reason: "it holds ${stored.len()} bytes instead of ${header.size}" }
+    }
+    if std.hash.fnv1a(stored) != header.check { fail SaveFile.Error.Damaged { path: path.clone(), reason: "its checksum differs" } }
+    let f = SaveFile { header: move header }
+    if f.header.packed {
+        let opened = try std.compress.zstd.decompress(stored, SAVE_LIMIT)
+        if opened is .Err(_) { fail SaveFile.Error.Damaged { path: path.clone(), reason: "it can't be unpacked" } }
+        let plain = (move opened).unwrap_or([])
+        save_parts(mut f, plain, path)?
+    } else { save_parts(mut f, stored, path)? }
+    f
+}
+priv fn save_parts(mut f: SaveFile, plain: [u8], path: str) fails { SaveFile.Error } {
+    try {
+        let c = std.json.Cursor.new(plain)
+        while c.next_field()? is .Some(field) {
+            let text = std.text.from_utf8_slice(field.value.raw()?)?
+            f.parts.push(SavePart { name: field.key_str()?, text: move text })
+        }
+    } catch {
+        std.json.Bad { .. } => fail SaveFile.Error.Damaged { path: path.clone(), reason: "it isn't JSON" }
+        std.Malformed { .. } => fail SaveFile.Error.Damaged { path: path.clone(), reason: "it isn't UTF-8 text" }
+    }
+}
+
+pub fn SaveFile.upgrade(mut f: SaveFile, game: str, version: u64, steps: Vec<SaveStep>, path: str) fails { SaveFile.Error } {
+    if f.header.game != game { fail SaveFile.Error.OtherGame { path: path.clone(), game: f.header.game.clone() } }
+    if f.header.version > version { fail SaveFile.Error.TooNew { path: path.clone(), version: f.header.version, known: version } }
+    while f.header.version < version {
+        let from = f.header.version
+        let done = false
+        for i in 0..steps.len() {
+            if done || steps[i].from != from { continue }
+            let run = steps[i].run
+            if !run(mut f) { fail SaveFile.Error.NoStep { path: path.clone(), version: from } }
+            done = true
+        }
+        if !done { fail SaveFile.Error.NoStep { path: path.clone(), version: from } }
+        f.header.version = from + 1
+    }
+}
+
+pub fn Saves.path(s: Saves, name: str) -> str fails { SaveFile.Error } {
+    if !bitey.is_file_name(name) { fail SaveFile.Error.File(bitey.FileError.BadName { name: name.clone() }) }
+    std.path.join(s.folder, name.concat(SAVE_ENDING))
+}
+pub fn Saves.write(s: Saves, name: str, f: SaveFile) needs { std.sys.Fs, std.sys.Clock } fails { SaveFile.Error } {
+    let path = s.path(name)?
+    if f.faults.len() > 0 { fail SaveFile.Error.Unsavable { part: f.faults[0].name.clone(), reason: f.faults[0].text.clone() } }
+    let stamped = f.clone()
+    if stamped.header.saved_at == 0 { stamped.header.saved_at = std.time.wall_ns() / 1000000000 }
+    let bytes = stamped.encode(packed: s.packed)
+    if (try save_header(bytes, path)) is .Err(_) {
+        fail SaveFile.Error.Unsavable { part: "header", reason: "its title or notes are too long, or `played` isn't a finite number" }
+    }
+    try {
+        std.sys.Fs.make_dir_all(s.folder)?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SaveFile.Error.File(bitey.FileError.Write { path: path.clone(), reason: kind.message() })
+    }
+}
+pub fn Saves.read(s: Saves, name: str) -> SaveFile needs { std.sys.Fs } fails { SaveFile.Error } {
+    let path = s.path(name)?
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SaveFile.Error.File(bitey.FileError.Read { path: path.clone(), reason: kind.message() })
+    }
+    let f = decode_save(bytes, path)?
+    f.upgrade(s.game, s.version, s.steps, path)?
+    f
+}
+pub fn Saves.remove(s: Saves, name: str) needs { std.sys.Fs } fails { SaveFile.Error } {
+    let path = s.path(name)?
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SaveFile.Error.File(bitey.FileError.Write { path: path.clone(), reason: kind.message() })
+    }
+}
+
+priv fn save_head(path: str) -> Option<SaveHeader> needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened {
+        .Err(_) => { return .None }
+        .Ok(fd) => {
+            let got = try std.sys.Fs.read_at(fd, 0, SAVE_HEAD, mut head)
+            if got is .Err(_) { head.clear() }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    let read = try save_header(head, path)
+    let .Ok(found) = read else { return .None }
+    .Some(found.0.clone())
+}
+pub fn Saves.list(s: Saves) -> Vec<SaveEntry> needs { std.sys.Fs } {
+    let out: Vec<SaveEntry> = []
+    let listed = try std.sys.Fs.list(s.folder)
+    for e in (move listed).unwrap_or([]) {
+        if !e.name.ends_with(SAVE_ENDING) { continue }
+        let .Some(header) = save_head(std.path.join(s.folder, e.name)) else { continue }
+        if header.game == s.game {
+            out.push(SaveEntry { name: e.name[0..e.name.len() - SAVE_ENDING.len()].clone(), header: header.clone() })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.header.saved_at == b.header.saved_at { a.name.cmp(b.name) } else { b.header.saved_at.cmp(a.header.saved_at) }
+    }
+    out
+}
+pub fn Saves.write_rolling(s: Saves, name: str, keep: u64, f: SaveFile) needs { std.sys.Fs, std.sys.Clock } fails { SaveFile.Error } {
+    s.write("$name-0", f)?
+    let k = std.num.max(keep, 1)
+    while k > 0 {
+        k -= 1
+        let (from, to) = (s.path("$name-$k")?, s.path("$name-${k + 1}")?)
+        try {
+            if k > 0 && !std.sys.Fs.exists(from)? { continue }
+            std.sys.Fs.rename(from, to)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail SaveFile.Error.File(bitey.FileError.Write { path: to.clone(), reason: kind.message() })
+        }
+    }
+}

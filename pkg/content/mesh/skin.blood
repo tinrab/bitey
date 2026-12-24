@@ -1,0 +1,95 @@
+namespace bitey.content
+
+@derive(Copy, Default) pub struct SkinShare { pub joint: u32 = 0, pub weight: f32 = 0.0 }
+
+pub const MOST_JOINT: u32 = 65535
+pub const MOST_INFLUENCES: u64 = 32
+
+pub fn Mesh.skin_stride(m: Mesh) -> u64 { if m.influences == 0 { SKIN_WORDS } else { m.influences.to_u64() } }
+
+pub fn Mesh.push_skin(mut m: Mesh, shares: [SkinShare]) {
+    let room: u64 = if m.influences == 0 { 4 } else { m.influences.to_u64() }
+    let best: Vec<SkinShare> = []
+    for share in shares { if share.weight > 0.0 && std.f32.is_finite(share.weight) { best.push(share) } }
+    best.sort_by { a, b =>
+        if a.weight > b.weight { Ordering.Less } else if a.weight < b.weight { Ordering.Greater } else { a.joint.cmp(b.joint) }
+    }
+    best.truncate(room)
+    let sum: f32 = 0.0
+    for share in best { sum += share.weight }
+    let top: u32 = if m.influences == 0 { 255 } else { 65535 }
+    let left = top
+    let parts: Vec<u32> = []
+    for share in best {
+        let part = std.num.min(std.f32.floor(share.weight / sum * top.to_f32()).to_u32(), left)
+        parts.push(part)
+        left -= part
+    }
+    if parts.len() > 0 { parts[0] += left }
+    if m.influences > 0 {
+        for k in 0..room { m.skin.push(if k < best.len() { std.num.min(best[k].joint, MOST_JOINT) | (parts[k] << 16) } else { 0 }) }
+        return
+    }
+    let (joints, weights): (u32, u32) = (0, 0)
+    for k in 0..best.len() {
+        let shift = k.to_u32() * 8
+        joints |= std.num.min(best[k].joint, 255) << shift
+        weights |= parts[k] << shift
+    }
+    m.skin.push(joints)
+    m.skin.push(weights)
+}
+
+fn Mesh.skin_word(m: Mesh, vertex: u64, k: u64) -> u32 {
+    if m.influences > 0 { return if k < m.influences.to_u64() { m.skin[vertex * m.influences.to_u64() + k] } else { 0 } }
+    if k > 3 { return 0 }
+    let shift = k.to_u32() * 8
+    let joint = (m.skin[vertex * SKIN_WORDS] >> shift) & 0xFF
+    let weight = (m.skin[vertex * SKIN_WORDS + 1] >> shift) & 0xFF
+    joint | ((weight * 257) << 16)
+}
+
+pub fn Mesh.skin_share(m: Mesh, vertex: u64, k: u64) -> SkinShare {
+    let word = m.skin_word(vertex, k)
+    SkinShare { joint: word & 0xFFFF, weight: (word >> 16).to_f32() / 65535.0 }
+}
+
+fn Mesh.widen_skin(mut m: Mesh, influences: u32) {
+    if m.influences >= influences { return }
+    if m.skin.len() == 0 {
+        m.influences = influences
+        return
+    }
+    let count = m.skin.len() / m.skin_stride()
+    let out: Vec<u32> = Vec.with_capacity(count * influences.to_u64())
+    for i in 0..count { for k in 0..influences.to_u64() { out.push(m.skin_word(i, k)) } }
+    m.skin = move out
+    m.influences = influences
+}
+
+pub struct Reach { pub boxes: Vec<bitey.Aabb> = [], pub morphs: Vec<f32> = [] }
+
+pub fn Mesh.reach(m: Mesh) -> Reach {
+    let out = Reach {}
+    let count = m.vertex_count()
+    let stride = m.skin_stride()
+    if m.skin.len() >= count * stride {
+        let influences: u64 = if m.influences == 0 { 4 } else { m.influences.to_u64() }
+        for i in 0..count {
+            let at = m.position(i)
+            for k in 0..influences {
+                let word = m.skin_word(i, k)
+                if word >> 16 == 0 { continue }
+                let joint = (word & 0xFFFF).to_u64()
+                while out.boxes.len() <= joint { out.boxes.push(bitey.Aabb.EMPTY) }
+                out.boxes[joint] = out.boxes[joint].with_point(at)
+            }
+        }
+    }
+    for morph in m.morphs {
+        let far: f32 = 0.0
+        for p in morph.positions { far = std.f32.max(far, p.length_squared()) }
+        out.morphs.push(std.f32.sqrt(far))
+    }
+    out
+}

@@ -1,0 +1,51 @@
+namespace async_tasks.external_source_external_thread
+
+const WANTED: u64 = 20
+
+@derive(bitey.World, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub readings: bitey.Events<f32>
+    pub gauge: Gauge
+}
+@derive(Copy, Default) pub struct Gauge { pub count: u64 = 0, pub sum: f32 = 0.0, pub most: f32 = 0.0 }
+
+@derive(bitey.System)
+pub fn read(mut gauge: Gauge, readings: bitey.Events<f32>) {
+    for value in readings.now {
+        if gauge.count == WANTED { return }
+        gauge.count += 1
+        gauge.sum += value
+        gauge.most = std.num.max(gauge.most, value)
+    }
+}
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: read) fn read(p: read.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+priv fn sensor(out: std.sync.Channel<f32>) needs { std.sys.Clock } {
+    let random = bitey.Random.seeded(11)
+    while out.send(random.range(0.0, 100.0)) is .Ok(_) { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+pub fn run() needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let w = World.default()
+    let line: std.sync.Channel<f32> = std.sync.Channel.new(4)
+    scope {
+        let source = fork { sensor(line) }
+        while w.gauge.count < WANTED {
+            bitey.step_frame(mut w.engine, bitey.TICK, [])
+            while line.try_recv() is .Ok(value) { w.readings.send(value) }
+            while bitey.begin_tick(mut w.engine) { Tick.step(mut w) }
+            std.sys.Clock.sleep(std.time.millis(4))
+        }
+        std.sync.Channel.close(line)
+        std.tasks.Task.join_ok(move source)
+    }
+    std.sync.Channel.release(move line)
+    show.print(
+        "${w.gauge.count} readings, ${w.gauge.sum / w.gauge.count.to_f32()} on average, ${w.gauge.most} at most, and the sensor has stopped",
+    )
+}

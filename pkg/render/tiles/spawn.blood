@@ -1,0 +1,152 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq) pub struct MapPart {
+    pub layer: u32 = 0
+    pub set: u32 = 0
+    pub thing: u32 = 0
+    pub entity: bitey.Entity = bitey.Entity {}
+}
+
+pub fn sheet_of(set: bitey.content.TileSet) -> bitey.content.Sheet {
+    let width = std.num.max(
+        set.width,
+        set.margin * 2 + set.columns * (set.tile_width + set.gap) - std.num.min(set.gap, set.columns * (set.tile_width + set.gap)),
+    )
+    let lines = (set.count + set.columns - 1) / set.columns
+    let height = std.num.max(set.height, set.margin * 2 + lines * (set.tile_height + set.gap))
+    bitey.content.Sheet {
+        image: bitey.UVec2 { x: width, y: height }
+        tile: bitey.UVec2 { x: set.tile_width, y: set.tile_height }
+        margin: set.margin
+        gap: set.gap
+    }
+}
+
+pub fn tile_map_of(file: bitey.content.TileFile, layer: u32, part: u32) -> TileMap {
+    let l = file.layers[layer]
+    let cells = l.tiles[part]
+    let map = TileMap {
+        tile_size: l.tile_size
+        shape: file.shape
+        side: file.side
+        color: l.color
+        by_row: l.fields.flag("by_row") ?? false
+        crisp: true
+        order: l.fields.number("order") ?? layer.to_f32()
+    }
+    if cells.set.to_u64() < file.sets.len() {
+        let set = file.sets[cells.set]
+        map.image = set.image
+        map.sheet = sheet_of(set)
+        map.traits = set.traits.clone()
+        map.motions = set.motions.clone()
+        if !set.fits_cell {
+            map.picture = bitey.Vec2 { x: set.tile_width.to_f32(), y: set.tile_height.to_f32() }
+            map.offset = set.offset.add(bitey.Vec2 { x: (map.picture.x - l.tile_size.x) * 0.5 })
+        }
+    }
+    map.offset = map.offset.add(cells.offset)
+    for c in cells.cells { map.set_word(c.at, c.word) }
+    map
+}
+
+pub fn spawn_tiles(
+    mut engine: bitey.engine.World,
+    mut scene: World,
+    assets: bitey.content.World,
+    tiles: bitey.Handle<bitey.content.TileFile>,
+    transform: bitey.Transform,
+) -> (u64, Vec<MapPart>) {
+    let root = spawn_node(mut engine, transform)
+    let parts: Vec<MapPart> = []
+    let .Some(file) = assets.tiles.get(tiles) else { return (root, parts) }
+    for k in 0..file.layers.len() {
+        let offset = file.layers[k].offset
+        let shown = file.layers[k].visible
+        for p in 0..file.layers[k].tiles.len() {
+            let i = map_child(mut engine, mut scene, root, bitey.Transform.new(offset.x, offset.y, 0.0), shown)
+            scene.tile_maps.insert(i, tile_map_of(file, k.to_u32(), p.to_u32()))
+            parts.push(MapPart { layer: k.to_u32(), set: file.layers[k].tiles[p].set, entity: engine.entities.at(i) })
+        }
+        for t in 0..file.layers[k].things.len() {
+            if file.layers[k].things[t].word == 0 { continue }
+            let i = map_thing(mut engine, mut scene, root, file, k, t)
+            parts.push(
+                MapPart {
+                    layer: k.to_u32()
+                    set: file.layers[k].things[t].set
+                    thing: file.layers[k].things[t].id
+                    entity: engine.entities.at(i)
+                },
+            )
+        }
+        if file.layers[k].image.is_some() {
+            let size = file.layers[k].image_size
+            if size.x <= 0.0 || size.y <= 0.0 {
+                if assets.images.get(file.layers[k].image) is .Some(picture) {
+                    size = bitey.Vec2 { x: picture.width.to_f32(), y: picture.height.to_f32() }
+                }
+            }
+            let i = map_child(mut engine, mut scene, root, bitey.Transform.new(offset.x, offset.y, 0.0), shown)
+            scene.sprites.insert(
+                i,
+                Sprite {
+                    image: file.layers[k].image
+                    size
+                    anchor: bitey.Vec2 { y: 1.0 }
+                    color: file.layers[k].color
+                    order: file.layers[k].fields.number("order") ?? k.to_f32()
+                    by_row: file.layers[k].fields.flag("by_row") ?? false
+                    crisp: true
+                },
+            )
+            parts.push(MapPart { layer: k.to_u32(), entity: engine.entities.at(i) })
+        }
+    }
+    (root, parts)
+}
+
+priv fn map_child(mut engine: bitey.engine.World, mut scene: World, root: u64, at: bitey.Transform, shown: bool) -> u64 {
+    let i = spawn_node(mut engine, at)
+    engine.children.attach(i, root)
+    if !shown { scene.visibility.insert(i, Visibility { shown: .Never }) }
+    i
+}
+
+priv fn map_thing(mut engine: bitey.engine.World, mut scene: World, root: u64, file: bitey.content.TileFile, k: u64, t: u64) -> u64 {
+    let layer = file.layers[k]
+    let thing = layer.things[t]
+    let at = bitey.Transform.new(layer.offset.x + thing.at.x, layer.offset.y + thing.at.y, 0.0)
+    at.rotation = bitey.Quat.from_rotation_z(thing.angle)
+    let i = map_child(mut engine, mut scene, root, at, layer.visible && thing.visible)
+    if thing.name.len() > 0 { engine.names.insert(i, bitey.Name { text: thing.name.clone() }) }
+    if thing.set.to_u64() >= file.sets.len() { return i }
+    let set = file.sets[thing.set]
+    let uv = sheet_of(set).uv((thing.word & bitey.content.TILE_INDEX) - 1)
+    if thing.word & bitey.content.TILE_FLIP_X != 0 {
+        uv = bitey.Rect { min: bitey.Vec2 { x: uv.max.x, y: uv.min.y }, max: bitey.Vec2 { x: uv.min.x, y: uv.max.y } }
+    }
+    if thing.word & bitey.content.TILE_FLIP_Y != 0 {
+        uv = bitey.Rect { min: bitey.Vec2 { x: uv.min.x, y: uv.max.y }, max: bitey.Vec2 { x: uv.max.x, y: uv.min.y } }
+    }
+    let size = if thing.size.x > 0.0 && thing.size.y > 0.0 {
+        thing.size
+    } else {
+        bitey.Vec2 { x: set.tile_width.to_f32(), y: set.tile_height.to_f32() }
+    }
+    let middle: f32 = if file.shape is .Isometric { 0.5 } else { 0.0 }
+    scene.sprites.insert(
+        i,
+        Sprite {
+            image: set.image
+            uv
+            size
+            anchor: bitey.Vec2 { x: middle }
+            color: layer.color
+            order: layer.fields.number("order") ?? k.to_f32()
+            by_row: layer.fields.flag("by_row") ?? false
+            crisp: true
+        },
+    )
+    i
+}

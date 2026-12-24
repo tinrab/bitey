@@ -1,0 +1,145 @@
+namespace bitey.text
+
+pub fn Glyph.is_sheet(g: Glyph) -> bool { g.font >= SHEET_FIRST && g.font < FONT_FAMILY }
+
+pub struct SheetFont {
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub sheet: bitey.content.Sheet = bitey.content.Sheet {}
+    pub letters: str = ""
+    pub widths: Vec<u32> = []
+    pub fit: bool = false
+    pub baseline: u32 = 0
+    pub gap: u32 = 0
+    pub crisp: bool = true
+}
+
+priv struct SheetFace {
+    font: SheetFont
+    codes: Map<u32, u32> = Map.new()
+    lefts: Vec<u32> = []
+    widths: Vec<u32> = []
+    cover: Vec<u8> = []
+    width: u32 = 0
+    height: u32 = 0
+}
+
+pub fn Fonts.add_sheet(mut fonts: Fonts, move font: SheetFont, picture: bitey.content.Image) -> Font fails { Error } {
+    if fonts.sheets.len().to_u32() >= FONT_FAMILY - SHEET_FIRST { fail .Unsupported { text: "there are too many sheets of letters" } }
+    let face = SheetFace { font: move font, width: picture.width, height: picture.height }
+    face.cover.reserve(picture.width.to_u64() * picture.height.to_u64())
+    for y in 0..picture.height {
+        for x in 0..picture.width {
+            let c = picture.pixel(x, y)
+            let v = if picture.format is .R8 { c.r } else { c.a }
+            face.cover.push((bitey.saturate(v) * 255.0 + 0.5).to_u8())
+        }
+    }
+    let cells = face.font.sheet.len()
+    if face.font.letters.is_empty() {
+        for i in 0..std.num.min(cells, 95) { face.codes.insert(32 + i, i) }
+    } else {
+        let at: u64 = 0
+        let i: u32 = 0
+        while at < face.font.letters.len() && i < cells {
+            let c = std.text.decode_char(face.font.letters, at)
+            at += c.len
+            if c.c == '\n' { continue }
+            let code: u32 = c.c
+            face.codes.insert(code, i)
+            i += 1
+        }
+    }
+    for cell in 0..cells {
+        let given = face.font.widths.get_cloned(cell.to_u64())
+        let (left, width) = if given is .Some(w) {
+            (0u32, w)
+        } else if face.font.fit {
+            sheet_ink(face, cell)
+        } else {
+            (0u32, face.font.sheet.tile.x)
+        }
+        face.lefts.push(left)
+        face.widths.push(width)
+    }
+    fonts.sheets.push(move face)
+    fonts.forget()
+    .Sheet(fonts.sheets.len().to_u32() - 1)
+}
+
+priv fn sheet_corner(f: SheetFace, cell: u32) -> (u32, u32) {
+    let s = f.font.sheet
+    let columns = s.columns()
+    (s.margin + (cell % columns) * (s.tile.x + s.gap), s.margin + (cell / columns) * (s.tile.y + s.gap))
+}
+
+priv fn sheet_at(f: SheetFace, x: u32, y: u32) -> u8 {
+    if x < f.width && y < f.height { f.cover[y.to_u64() * f.width.to_u64() + x.to_u64()] } else { 0 }
+}
+
+priv fn sheet_ink(f: SheetFace, cell: u32) -> (u32, u32) {
+    let (x0, y0) = sheet_corner(f, cell)
+    let s = f.font.sheet
+    let first = s.tile.x
+    let end: u32 = 0
+    for y in 0..s.tile.y {
+        for x in 0..s.tile.x {
+            if sheet_at(f, x0 + x, y0 + y) == 0 { continue }
+            first = std.num.min(first, x)
+            end = std.num.max(end, x + 1)
+        }
+    }
+    if end <= first { (0, (s.tile.x + 1) / 2) } else { (first, end - first) }
+}
+
+priv fn sheet_glyph(f: SheetFace, code: u32) -> u32 {
+    if f.codes.lookup(code) is .Some(cell) { return cell + 1 }
+    if code == ' ' || code == 0xA0 { return f.widths.len().to_u32() + 1 }
+    let other = if code >= 'a' && code <= 'z' { code - 32 } else if code >= 'A' && code <= 'Z' { code + 32 } else { return 0 }
+    if f.codes.lookup(other) is .Some(cell) { cell + 1 } else { 0 }
+}
+
+priv fn sheet_tall(f: SheetFace) -> f32 { std.num.max(f.font.sheet.tile.y, 1).to_f32() }
+
+priv fn sheet_baseline(f: SheetFace) -> f32 { if f.font.baseline > 0 { f.font.baseline.to_f32() } else { sheet_tall(f) } }
+
+priv fn sheet_advance(f: SheetFace, glyph: u32) -> f32 {
+    if glyph == 0 || glyph.to_u64() > f.widths.len() { return (f.font.sheet.tile.x / 2 + f.font.gap).to_f32() }
+    (f.widths[glyph - 1] + f.font.gap).to_f32()
+}
+
+priv fn sheet_metrics(f: SheetFace) -> Metrics {
+    Metrics { ascent: sheet_baseline(f) / sheet_tall(f), descent: 1.0 - sheet_baseline(f) / sheet_tall(f) }
+}
+
+priv fn sheet_raster(f: SheetFace, glyph: u32, size: f32) -> Bitmap {
+    if glyph == 0 || glyph.to_u64() > f.widths.len() { return Bitmap {} }
+    let s = f.font.sheet
+    let k = size / sheet_tall(f)
+    let width = std.num.max(std.f32.round(s.tile.x.to_f32() * k), 1.0).to_u32()
+    let height = std.num.max(std.f32.round(size), 1.0).to_u32()
+    let (x0, y0) = sheet_corner(f, glyph - 1)
+    let bytes: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64())
+    for y in 0..height {
+        for x in 0..width { bytes.push(sheet_at(f, x0 + x * s.tile.x / width, y0 + y * s.tile.y / height)) }
+    }
+    Bitmap {
+        left: -(std.f32.round(f.lefts[glyph - 1].to_f32() * k).to_i32())
+        top: -(std.f32.round(sheet_baseline(f) * k).to_i32())
+        width
+        height
+        bytes: move bytes
+    }
+}
+
+priv fn sheet_letter(f: SheetFace, g: Glyph) -> Option<Letter> {
+    if g.glyph == 0 || g.glyph.to_u64() > f.widths.len() { return .None }
+    let k = g.size / sheet_tall(f)
+    let s = f.font.sheet
+    .Some(Letter {
+        at: bitey.Vec2 { x: g.at.x - f.lefts[g.glyph - 1].to_f32() * k, y: g.at.y - sheet_baseline(f) * k }
+        size: bitey.Vec2 { x: s.tile.x.to_f32() * k, y: s.tile.y.to_f32() * k }
+        uv: s.uv(g.glyph - 1)
+        crisp: f.font.crisp
+        image: f.font.image
+    })
+}

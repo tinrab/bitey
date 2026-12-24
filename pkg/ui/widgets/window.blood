@@ -1,0 +1,288 @@
+namespace bitey.ui
+
+@derive(Copy) pub struct WindowOptions {
+    pub w: f32 = 480.0
+    pub h: Option<f32> = .None
+    pub least: bitey.Vec2 = bitey.Vec2 { x: 200.0, y: 120.0 }
+    pub at: Option<bitey.Vec2> = .None
+    pub movable: bool = true
+    pub resizable: bool = false
+    pub cross: bool = false
+}
+
+@derive(Copy) priv enum FrameKind { Popup, Dialog, Window }
+
+@derive(Copy) pub struct Spot {
+    pub at: Option<bitey.Vec2> = .None
+    pub size: bitey.Vec2 = bitey.Vec2 {}
+    grab: bitey.Vec2 = bitey.Vec2 {}
+}
+
+@derive(Copy) priv struct Floating {
+    id: Id = Id {}
+    seen: u64 = 0
+    spot: Spot = Spot {}
+    order: f32 = 0.0
+    body: bool = false
+    shut: bool = false
+    resizable: bool = false
+    least: bitey.Vec2 = bitey.Vec2 {}
+}
+
+const FRAME_TITLE: u64 = 0x5449_544C
+const FRAME_BODY: u64 = 0x424F_4459
+const FRAME_FOOT: u64 = 0x464F_4F54
+const WINDOWS_FROM: f32 = -1000000.0
+
+priv fn frame_open(mut u: Ui, key: u64, title: str, m: WindowOptions, mut spot: Spot, flags: u32) -> bool {
+    let theme = u.theme
+    let id = u.id(key)
+    let most = bitey.Vec2 { x: std.f32.max(u.size.x - 24.0, 80.0), y: std.f32.max(u.size.y - 24.0, 60.0) }
+    let wide = if spot.size.x > 0.0 { spot.size.x } else { m.w }
+    let tall = if spot.size.y > 0.0 { spot.size.y } else { m.h ?? 0.0 }
+    let placed = if spot.at is .Some(_) { spot.at } else { m.at }
+    let anchor: Anchor = if placed is .Some(at) { .At(at) } else { .Center }
+    let _ = ui_layer(
+        mut u,
+        key,
+        anchor,
+        .Col,
+        Box {
+            look: theme.skin.popup
+            w: .Fixed(std.f32.min(wide, most.x))
+            h: if tall > 0.0 { .Fixed(std.f32.min(tall, most.y)) } else { .Fit }
+            max_h: most.y
+        },
+        BLOCK | TRACK | flags,
+    )
+    let side = theme.pad * 1.6
+    let shut = false
+    let titled = title.len() > 0 || m.cross
+    if titled {
+        let bar = u.open(
+            FRAME_TITLE,
+            .Row,
+            Box {
+                w: FILL
+                gap: theme.gap
+                align: .Center
+                left: side
+                right: if m.cross { theme.pad * 0.8 } else { side }
+                top: theme.pad * 1.2
+                bottom: theme.pad * 0.4
+            },
+            Flags { bits: if m.movable { SENSE } else { 0 } },
+        )
+        if m.movable { frame_move(u, id, bar, mut spot) }
+        u.text(title, theme.heading().cut(), FILL)
+        if m.cross && u.mark_button(1, .Cross) { shut = true }
+        u.end()
+    }
+    let _ = ui_open(
+        mut u,
+        FRAME_BODY,
+        .Col,
+        Box {
+            w: FILL
+            h: if tall > 0.0 { FILL } else { .Fit }
+            gap: theme.pad
+            top: if titled { theme.pad * 0.6 } else { theme.pad * 1.4 }
+            bottom: theme.pad * 1.4
+            left: side
+            right: side
+        },
+        CLIP | SCROLL | BLOCK,
+    )
+    shut
+}
+
+priv fn frame_move(u: Ui, id: Id, bar: Touch, mut spot: Spot) {
+    let r = u.rect_of(id)
+    if bar.pressed { spot.grab = bitey.Vec2 { x: u.pointer.x - r.min.x, y: u.pointer.y - r.min.y } }
+    if !bar.held || !bar.dragging { return }
+    let room = bitey.Vec2 { x: std.f32.max(u.size.x - r.width(), 0.0), y: std.f32.max(u.size.y - r.height(), 0.0) }
+    spot.at = .Some(
+        bitey.Vec2 { x: std.f32.clamp(u.pointer.x - spot.grab.x, 0.0, room.x), y: std.f32.clamp(u.pointer.y - spot.grab.y, 0.0, room.y) },
+    )
+}
+
+priv fn frame_grip(mut u: Ui, key: u64, id: Id, x: i32, y: i32, least: bitey.Vec2, mut spot: Spot) {
+    let wide: f32 = 8.0
+    let mirrored = u.straight()
+    let corner = x != 0 && y != 0
+    let place = bitey.Vec2 { x: (x + 1).to_f32() * 0.5, y: (y + 1).to_f32() * 0.5 }
+    let b = if corner {
+        Box { w: .Fixed(wide * 2.0), h: .Fixed(wide * 2.0) }
+    } else if x != 0 {
+        Box { w: .Fixed(wide), h: FILL }
+    } else {
+        Box { w: FILL, h: .Fixed(wide) }
+    }
+    let t = u.open(key, .Stack, b, Flags { bits: FLOAT | NODE_PIN | SENSE })
+    let i = u.tree.nodes.len() - 1
+    u.tree.nodes[i].run = u.tree.anchors.len().to_u32()
+    u.tree.anchors.push(.At(place))
+    if corner && y > 0 && (x > 0) != mirrored {
+        let faint = u.theme.skin.mark_faint
+        for k in 0..3u32 {
+            let along = k.to_f32() * 3.5
+            let at = if x > 0 { 10.0 - along } else { 4.5 + along }
+            u.rect_at(bitey.Rect { min: bitey.Vec2 { x: at, y: 10.0 }, max: bitey.Vec2 { x: at + 1.5, y: 11.5 } }, faint)
+            let side: f32 = if x > 0 { 10.0 } else { 4.5 }
+            if k < 2 {
+                u.rect_at(
+                    bitey.Rect { min: bitey.Vec2 { x: side, y: 6.5 - along }, max: bitey.Vec2 { x: side + 1.5, y: 8.0 - along } },
+                    faint,
+                )
+            }
+        }
+    }
+    u.end()
+    u.mirrored = mirrored
+    if t.hot || t.held {
+        u.shape = if corner { if x == y { .ResizeFalling } else { .ResizeRising } } else if x != 0 { .ResizeX } else { .ResizeY }
+    }
+    let r = u.rect_of(id)
+    if t.pressed {
+        spot.grab = bitey.Vec2 {
+            x: (if x < 0 { r.min.x } else { r.max.x }) - u.pointer.x
+            y: (if y < 0 { r.min.y } else { r.max.y }) - u.pointer.y
+        }
+    }
+    if !t.held || !t.dragging { return }
+    let to = bitey.Vec2 { x: u.pointer.x + spot.grab.x, y: u.pointer.y + spot.grab.y }
+    let edge: f32 = 4.0
+    if x > 0 { r.max.x = std.f32.max(std.f32.min(to.x, u.size.x - edge), r.min.x + least.x) }
+    if x < 0 { r.min.x = std.f32.min(std.f32.max(to.x, edge), r.max.x - least.x) }
+    if y > 0 { r.max.y = std.f32.max(std.f32.min(to.y, u.size.y - edge), r.min.y + least.y) }
+    if y < 0 { r.min.y = std.f32.min(std.f32.max(to.y, edge), r.max.y - least.y) }
+    spot.at = .Some(r.min)
+    spot.size = r.size()
+}
+
+priv fn frame_grips(mut u: Ui, id: Id, least: bitey.Vec2, mut spot: Spot) {
+    let ways: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
+    for k in 0..8u64 {
+        let (x, y) = ways[k]
+        frame_grip(mut u, 0x4752_0001 + k, id, x, y, least, mut spot)
+    }
+}
+
+priv fn frame_foot(mut u: Ui) {
+    let theme = u.theme
+    let _ = ui_open(
+        mut u,
+        FRAME_FOOT,
+        .Row,
+        Box {
+            w: FILL
+            gap: theme.gap
+            align: .Center
+            left: theme.pad * 1.6
+            right: theme.pad * 1.6
+            top: theme.pad * 0.4
+            bottom: theme.pad * 1.4
+        },
+        0,
+    )
+}
+
+pub fn Ui.close(mut u: Ui) {
+    let depth = u.keep.frames.len()
+    if depth == 0 { return }
+    match u.keep.frames[depth - 1] {
+        .Popup => popup_shut(mut u)
+        .Dialog => {
+            let level = u.keep.dialog_depth - 1
+            u.keep.dialogs[level].shut = true
+        }
+        .Window => {
+            let i = u.keep.window_open[u.keep.window_open.len() - 1]
+            u.keep.windows[i].shut = true
+        }
+    }
+}
+
+pub fn Ui.footer(mut u: Ui, body: (mut Ui) -> ()) {
+    let depth = u.keep.frames.len()
+    if depth == 0 { return }
+    let kind = u.keep.frames[depth - 1]
+    if kind is .Dialog {
+        let level = u.keep.dialog_depth - 1
+        if !u.keep.dialogs[level].body { return }
+        u.keep.dialogs[level].body = false
+    } else if kind is .Window {
+        let i = u.keep.window_open[u.keep.window_open.len() - 1]
+        if !u.keep.windows[i].body { return }
+        u.keep.windows[i].body = false
+    } else { return }
+    u.end()
+    frame_foot(mut u)
+    body(mut u)
+}
+
+pub fn Ui.window(mut u: Ui, key: u64, title: str, mut open: bool, o: WindowOptions = WindowOptions {}, body: (mut Ui) -> ()) {
+    if !window_begin(mut u, key, title, o, mut open) { return }
+    body(mut u)
+    if window_end(mut u) { open = false }
+}
+
+priv fn window_begin(mut u: Ui, key: u64, title: str, m: WindowOptions, mut open: bool) -> bool {
+    let id = u.id(key)
+    if !open { return false }
+    let at: Option<u64> = .None
+    for i in 0..u.keep.windows.len() { if u.keep.windows[i].id == id { at = .Some(i) } }
+    if at is .None {
+        u.keep.raised += 1.0
+        u.keep.windows.push(Floating { id, order: WINDOWS_FROM + u.keep.raised })
+        at = .Some(u.keep.windows.len() - 1)
+    }
+    let i = at ?? 0
+    let f = u.keep.windows[i]
+    if u.input.inside.contains(id) || (f.seen + 1 < u.frame && f.seen != 0) {
+        u.keep.raised += 1.0
+        f.order = WINDOWS_FROM + u.keep.raised
+    }
+    f.seen = u.frame
+    f.body = true
+    f.shut = false
+    f.resizable = m.resizable
+    f.least = m.least
+    let spot = f.spot
+    let node = u.tree.nodes.len()
+    let shut = frame_open(mut u, key, title, m, mut spot, 0)
+    u.tree.nodes[node].order = f.order
+    u.describe(id, .Dialog, title, "")
+    f.spot = spot
+    u.keep.windows[i] = f
+    u.keep.window_open.push(i.to_u32())
+    u.keep.frames.push(.Window)
+    if shut {
+        open = false
+        u.moving = true
+    }
+    true
+}
+
+pub fn Ui.raise(mut u: Ui, id: Id) {
+    for i in 0..u.keep.windows.len() {
+        if u.keep.windows[i].id != id { continue }
+        u.keep.raised += 1.0
+        u.keep.windows[i].order = WINDOWS_FROM + u.keep.raised
+        u.moving = true
+    }
+}
+
+priv fn window_end(mut u: Ui) -> bool {
+    let .Some(i) = u.keep.window_open.try_pop() else { return false }
+    let _ = u.keep.frames.try_pop()
+    u.end()
+    let f = u.keep.windows[i]
+    if f.resizable {
+        let spot = f.spot
+        frame_grips(mut u, f.id, f.least, mut spot)
+        u.keep.windows[i].spot = spot
+    }
+    u.end()
+    f.shut
+}

@@ -1,0 +1,249 @@
+namespace bitey
+
+pub fn Derived.part_own<T: std.Clone>(part: T) -> T { part.clone() }
+
+@deriver(bitey.derive_parts, outputs: ["enum {T}.Kind", "fn {T}.insert", "fn {T}.remove", "fn {T}.spawn_in", "fn {T}.spawn", "fn {T}.apply"],
+    uses: [
+        bitey.Column, bitey.Sparse, bitey.Tree, bitey.ChildOf, bitey.Entities, bitey.Commands, bitey.Applied,
+        std.Option, std.Vec,
+    ])
+pub trait Parts {}
+
+@budget(max_steps: 50000000)
+pub fn derive_parts(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { parts_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv struct PartPlaces { option: std.meta.Def, all: Vec<Seat>, columns: std.meta.Def, sparses: std.meta.Def }
+
+priv fn part_seat(
+    s: std.meta.Schema,
+    b: std.meta.Builder,
+    p: PartPlaces,
+    ty: std.meta.Ty,
+    who: str,
+) -> Option<Seat> fails { std.meta.Refused } {
+    if seat_holding(s, b, p.all, p.columns, ty, who)? is .Some(seat) { return .Some(seat.clone()) }
+    seat_holding(s, b, p.all, p.sparses, ty, who)?
+}
+priv fn part_put(mut b: std.meta.Builder, p: PartPlaces, seat: Seat, ty: std.meta.Ty, value: std.meta.Expr) -> std.meta.Expr {
+    let (i, place) = (std.meta.param(mut b, 1), seat_at(mut b, seat))
+    let own = quote { bitey.Derived.part_own::<$(ty)>($value) }
+    if seat.of == p.columns.id {
+        quote { bitey.Column.insert::<$(ty)>(mut $place, $i, $own) }
+    } else {
+        quote { bitey.Sparse.insert::<$(ty)>(mut $place, $i, $own) }
+    }
+}
+priv fn some_match(mut b: std.meta.Builder, option: std.meta.Def, from: std.meta.Expr, bound: str, body: std.meta.Expr) -> std.meta.Expr {
+    let bind = std.meta.bind_pat(mut b, bound)
+    let some = std.meta.push_pat(
+        mut b,
+        std.meta.PatNode.Variant { ty: option, variant: "Some", fields: [std.meta.PatField { name: "value", pat: bind }] },
+    )
+    let none = std.meta.wild_pat(mut b)
+    let nothing = std.meta.unit(mut b)
+    let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, some, body), std.meta.arm(mut b, none, nothing)]
+    std.meta.match_expr(mut b, from, arms)
+}
+priv fn part_into(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    p: PartPlaces,
+    ty: std.meta.Ty,
+    value: std.meta.Expr,
+    who: str,
+    depth: u64,
+    mut puts: Vec<std.meta.Expr>,
+    mut drops: Vec<std.meta.Expr>,
+) fails { std.meta.Refused } {
+    let i = std.meta.param(mut b, 1)
+    if part_seat(s, b, p, ty, who)? is .Some(seat) {
+        let (place, store) = (seat_at(mut b, seat), seat.ty)
+        puts.push(part_put(mut b, p, seat, ty, value))
+        drops.push(quote { bitey.Derived.drop_row::<$(ty), $(store)>(mut $place, $i) })
+        return
+    }
+    let std.meta.TyNode.Named { def, args } = node_of(b, ty) else {
+        fail std.meta.Refused { field: who.clone(), reason: "the world has no column of `${type_shown(s, b, ty)}`" }
+    }
+    if def.id == p.option.id && args.len() == 1 {
+        let item = args[0]
+        if part_seat(s, b, p, item, who)? is .Some(seat) {
+            let (place, store) = (seat_at(mut b, seat), seat.ty)
+            let bound = "given_${puts.len()}"
+            let given = std.meta.local(mut b, bound)
+            let put = part_put(mut b, p, seat, item, given)
+            puts.push(some_match(mut b, p.option, value, bound, put))
+            drops.push(quote { bitey.Derived.drop_row::<$(item), $(store)>(mut $place, $i) })
+            return
+        }
+    }
+    let fields = struct_fields(s, mut b, ty)
+    if depth > 6 || fields.len() == 0 {
+        fail std.meta.Refused { field: who.clone(), reason: "the world has no column of `${type_shown(s, b, ty)}`" }
+    }
+    for f in fields {
+        let inner = std.meta.field_expr(mut b, value, f.name)
+        part_into(s, mut b, p, f.ty, inner, "$who.${f.name}", depth + 1, mut puts, mut drops)?
+    }
+}
+
+priv fn parts_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (ops, first) = world_op(s, "a list of parts")?
+    let given = first.sig.params.clone()
+    if ops.len() > 0 || given.len() != 2 {
+        fail std.meta.Refused { field: "world", reason: "write one operation, `fn world(mut w: World, part: SomeEnum)`" }
+    }
+    let std.meta.TyNode.Named { def: part, .. } = std.meta.ty_node(s, given[1].ty) else {
+        fail std.meta.Refused { field: "world", reason: "the second parameter must be an enum whose variants hold a component or a bundle" }
+    }
+    let std.meta.DefShape.Enum { variants, .. } = std.meta.def_info(s, part).shape else {
+        fail std.meta.Refused { field: "world", reason: "the second parameter must be an enum whose variants hold a component or a bundle" }
+    }
+    let b = std.meta.builder(s)
+    let all = seats_of(s, mut b, given[0], 0)
+    let (columns, sparses) = (std.meta.declared_use(s, "bitey.Column")?, std.meta.declared_use(s, "bitey.Sparse")?)
+    let places = PartPlaces { option: std.meta.declared_use(s, "std.Option")?, all: all.clone(), columns, sparses }
+    let .Some(entities) = seat_plain(s, b, all, std.meta.declared_use(s, "bitey.Entities")?, "world")? else {
+        fail std.meta.Refused { field: "world", reason: "the world needs a field of the type `bitey.Entities`" }
+    }
+    let (u64_t, unit) = (std.meta.u64_ty(mut b), std.meta.push_ty(mut b, std.meta.TyNode.Unit))
+    let part_t = given[1].ty
+    let kinds = std.meta.emitted_def(0)
+    let kind_t = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0 })
+    let names: Vec<std.meta.Variant> = []
+    let (puts, drops, named): (Vec<std.meta.MatchArm>, Vec<std.meta.MatchArm>, Vec<std.meta.MatchArm>) = ([], [], [])
+    for v in variants {
+        let (ins, outs): (Vec<std.meta.Expr>, Vec<std.meta.Expr>) = ([], [])
+        for f in v.fields {
+            let value = std.meta.local(mut b, "v_".concat(f.name))
+            part_into(s, mut b, places, f.ty, value, v.name, 0, mut ins, mut outs)?
+        }
+        let pat = std.meta.variant_bind_pat(mut b, part, v.name, "v_", v.fields)
+        let into = std.meta.block_stmts(mut b, ins)
+        puts.push(std.meta.arm(mut b, pat, into))
+        names.push(std.meta.Variant { name: v.name.clone(), fields: [], attrs: [] })
+        let kind = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: kinds, variant: v.name.clone(), fields: [] })
+        let outof = std.meta.block_stmts(mut b, outs)
+        drops.push(std.meta.arm(mut b, kind, outof))
+        let blank = std.meta.variant_bind_pat(mut b, part, v.name, "v_", [])
+        let same = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: kinds, type_args: [], variant: v.name.clone(), fields: [] })
+        named.push(std.meta.arm(mut b, blank, same))
+    }
+    let value = std.meta.param(mut b, 2)
+    let insert = std.meta.match_expr(mut b, value, puts)
+    let remove = std.meta.match_expr(mut b, value, drops)
+
+    let w = std.meta.param(mut b, 0)
+    let home = seat_at(mut b, entities)
+    let (group, given_part) = (std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let born = quote { bitey.Entities.spawn_in(mut $home, $group) }
+    let row = std.meta.local(mut b, "row")
+    let fill = std.meta.fn_call(
+        mut b,
+        std.meta.emitted_def(1),
+        [std.meta.inout_arg(w), std.meta.read_arg(row), std.meta.read_arg(given_part)],
+    )
+    let filled = std.meta.block_tail(mut b, [fill], row)
+    let spawn_in = std.meta.let_expr(mut b, "row", u64_t, born, filled)
+    let mixed = std.meta.u64_lit(mut b, 0)
+    let plain_part = std.meta.param(mut b, 1)
+    let spawn = std.meta.fn_call(
+        mut b,
+        std.meta.emitted_def(3),
+        [std.meta.inout_arg(w), std.meta.read_arg(mixed), std.meta.read_arg(plain_part)],
+    )
+
+    let applied_t = plan_named(mut b, std.meta.declared_use(s, "bitey.Applied")?, [])
+    let commands_t = plan_named(mut b, std.meta.declared_use(s, "bitey.Commands")?, [part_t])
+    let commands = std.meta.param(mut b, 1)
+    let (out, k) = (std.meta.local(mut b, "out"), std.meta.local(mut b, "k"))
+    let part_of = quote { bitey.Derived.command_part::<$(part_t)>($commands, $k) }
+    let parts = std.meta.local(mut b, "parts")
+    let zero = std.meta.u64_lit(mut b, 0)
+    let one = std.meta.push_expr(mut b, std.meta.ExprNode.Index { base: parts, index: zero })
+    let put = std.meta.fn_call(mut b, std.meta.emitted_def(1), [std.meta.inout_arg(w), std.meta.read_arg(row), std.meta.read_arg(one)])
+    let its_kind = std.meta.local(mut b, "kind")
+    let drop_kind = std.meta.fn_call(
+        mut b,
+        std.meta.emitted_def(2),
+        [std.meta.inout_arg(w), std.meta.read_arg(row), std.meta.read_arg(its_kind)],
+    )
+    let which = std.meta.match_expr(mut b, one, named)
+    let drop = std.meta.let_expr(mut b, "kind", kind_t, which, drop_kind)
+    let adds = quote { bitey.Derived.command_adds::<$(part_t)>($commands, $k) }
+    let either = std.meta.if_expr(mut b, adds, put, drop)
+    let vec_t = plan_named(mut b, std.meta.declared_use(s, "std.Vec")?, [part_t])
+    let with_parts = std.meta.let_expr(mut b, "parts", vec_t, part_of, either)
+    let nothing = std.meta.unit(mut b)
+    let there = quote { bitey.Derived.is_row($row) }
+    let act = std.meta.if_expr(mut b, there, with_parts, nothing)
+    let found = quote { bitey.Derived.command_row::<$(part_t)>($commands, $k, mut $out, mut $home) }
+    let turn: Vec<std.meta.Expr> = [std.meta.let_expr(mut b, "row", u64_t, found, act)]
+    let child = std.meta.declared_use(s, "bitey.ChildOf")?
+    let tree = std.meta.declared_use(s, "bitey.Tree")?
+    let kids: Vec<Seat> = []
+    for x in all {
+        if x.of == tree.id {
+            if x.item is .Some(t) { if node_of(b, t) is std.meta.TyNode.Named { def, .. } && def.id == child.id { kids.push(x.clone()) } }
+        }
+    }
+    if kids.len() == 1 {
+        let family = seat_at(mut b, kids[0])
+        let kind = kids[0].item ?? u64_t
+        turn.push(quote { bitey.Derived.command_link::<$(part_t), $(kind)>($commands, $k, mut $out, $home, mut $family) })
+    }
+    let body = std.meta.block_stmts(mut b, turn)
+    let count = quote { bitey.Commands.len::<$(part_t)>($commands) }
+    let looped = plan_loop(mut b, "k", count, body, .None)
+    let ended = std.meta.block_tail(mut b, [looped], out)
+    let start = quote { bitey.Derived.applied() }
+    let apply = std.meta.let_expr(mut b, "out", applied_t, start, ended)
+
+    let t = std.meta.def_info(s, s.target).name.clone()
+    let world = plan_arg(given[0].name.clone(), given[0].ty, .Inout)
+    std.meta.items(b, [
+        std.meta.Item.Type { name: t.concat(".Kind"), linear: false, variants: names },
+        std.meta.Item.Fn {
+            name: t.concat(".insert")
+            params: [world.clone(), plan_arg("i", u64_t, .Read), plan_arg("part", part_t, .Read)]
+            return_type: unit
+            needs: []
+            overflow: .Default
+            body: insert
+        },
+        std.meta.Item.Fn {
+            name: t.concat(".remove")
+            params: [world.clone(), plan_arg("i", u64_t, .Read), plan_arg("kind", kind_t, .Read)]
+            return_type: unit
+            needs: []
+            overflow: .Default
+            body: remove
+        },
+        std.meta.Item.Fn {
+            name: t.concat(".spawn_in")
+            params: [world.clone(), plan_arg("group", u64_t, .Read), plan_arg("part", part_t, .Read)]
+            return_type: u64_t
+            needs: []
+            overflow: .Default
+            body: spawn_in
+        },
+        std.meta.Item.Fn {
+            name: t.concat(".spawn")
+            params: [world.clone(), plan_arg("part", part_t, .Read)]
+            return_type: u64_t
+            needs: []
+            overflow: .Default
+            body: spawn
+        },
+        std.meta.Item.Fn {
+            name: t.concat(".apply")
+            params: [world, plan_arg("commands", commands_t, .Read)]
+            return_type: applied_t
+            needs: []
+            overflow: .Default
+            body: apply
+        },
+    ])
+}

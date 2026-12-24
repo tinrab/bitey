@@ -1,0 +1,74 @@
+namespace bitey.ui
+
+priv fn ui_on_base(u: Ui, n: Node, m: Node) -> bool {
+    if m.own == 0 { return n.baseline }
+    let o = u.tree.owns[m.own - 1]
+    o.baseline || (n.baseline && o.y is .None)
+}
+
+priv fn ui_base(u: Ui, i: u64) -> f32 {
+    let n = u.tree.nodes[i].clone()
+    if n.flags & NODE_TEXT != 0 {
+        let rich = u.tree.texts[n.run].rich
+        if rich is .Some(r) { return if u.tree.rich[r].laid.rows.len() > 0 { u.tree.rich[r].laid.rows[0].baseline } else { n.h } }
+        let laid: view bitey.text.Laid = u.fonts.kept(u.tree.texts[n.run].kept)
+        return if laid.rows.len() > 0 { laid.rows[0].baseline } else { n.h }
+    }
+    let c = i + 1
+    let end = n.end.to_u64()
+    while c < end && u.tree.nodes[c].flags & FLOAT != 0 { c = u.tree.nodes[c].end.to_u64() }
+    if c >= end { return n.h }
+    let inner = std.f32.max(n.h - n.top - n.bottom, 0.0)
+    if n.flow is .Row && n.more & MORE_BASE != 0 {
+        let (above, _) = ui_base_row(u, n, c, end)
+        if above > 0.0 { return n.top + above }
+    }
+    let m = u.tree.nodes[c].clone()
+    let o = own_of(u, m)
+    let free = if m.hl is .Fill(_) { 0.0 } else if n.flow is .Col { inner - n.main } else { inner - m.h - o.margin.top - o.margin.bottom }
+    let by = match n.flow {
+        .Col => n.justify
+        .Row | .Wrap | .WrapDown => o.y ?? n.align
+        _ => o.y ?? n.justify
+    }
+    n.top + o.margin.top + align_by(by, std.f32.max(free, 0.0)) + ui_base(u, c)
+}
+
+priv fn ui_base_row(u: Ui, n: Node, from: u64, end: u64) -> (f32, f32) {
+    let above: f32 = 0.0
+    let below: f32 = 0.0
+    let c = from
+    while c < end {
+        let m = u.tree.nodes[c].clone()
+        if m.flags & FLOAT == 0 && !(m.hl is .Fill(_)) && ui_on_base(u, n, m) {
+            let s = own_of(u, m).margin
+            let base = ui_base(u, c) + s.top
+            above = std.f32.max(above, base)
+            below = std.f32.max(below, m.h + s.top + s.bottom - base)
+        }
+        c = m.end.to_u64()
+    }
+    (above, above + below)
+}
+
+priv fn ui_seat_on_base(u: Ui, i: u64, mut n: Node) {
+    if n.more & MORE_BASE == 0 { return }
+    let (_, tall) = ui_base_row(u, n, i + 1, n.end.to_u64())
+    match n.flow {
+        .Row => n.cross = std.f32.max(n.cross, tall)
+        .Wrap => n.main = std.f32.max(n.main, tall)
+        _ => {}
+    }
+}
+
+priv fn ui_table_bases(u: Ui, t: u32, n: Node, kids: [u64]) -> Vec<f32> {
+    if n.more & MORE_BASE == 0 { return [] }
+    let out: Vec<f32> = Vec.filled(u.tree.tables[t].lines.to_u64(), 0.0)
+    for c in kids {
+        let m = u.tree.nodes[c].clone()
+        if m.hl is .Fill(_) || !ui_on_base(u, n, m) { continue }
+        let row = u.tree.cells[m.cell - 1].row.to_u64()
+        if row < out.len() { out[row] = std.f32.max(out[row], ui_base(u, c) + own_of(u, m).margin.top) }
+    }
+    out
+}

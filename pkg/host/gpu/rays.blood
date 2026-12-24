@@ -1,0 +1,204 @@
+namespace bitey.host
+
+priv fn gpu_build(desc: bitey.gpu.RayMeshDesc) -> webgpu.BiteyBuild {
+    let bits = 0u64
+    if desc.updates { bits = bits | webgpu.BiteyBuild.Updates.bits }
+    if desc.compact { bits = bits | webgpu.BiteyBuild.Compact.bits }
+    if desc.quick { bits = bits | webgpu.BiteyBuild.Quick.bits }
+    if desc.hit_vertices { bits = bits | webgpu.BiteyBuild.Vertices.bits }
+    webgpu.BiteyBuild { bits }
+}
+
+fn Rig.raw_ray_mesh(mut r: Rig, desc: bitey.gpu.RayMeshDesc) -> Option<webgpu.BiteyRayMesh> needs { webgpu.Live } {
+    let s = bitey.host.c.Scratch.new(512 + desc.parts.len() * 16)
+    defer bitey.host.c.Scratch.drop(move s)
+    let parts: Vec<webgpu.BiteyRayPart> = Vec.with_capacity(desc.parts.len())
+    for p in desc.parts {
+        parts.push(webgpu.BiteyRayPart { vertex_count: p.vertices, index_count: p.indices, opaque: if p.opaque { 1 } else { 0 } })
+    }
+    let label = gpu_label(desc.label, mut s)
+    let whole = webgpu.BiteyRayMeshDescriptor {
+        label
+        flags: gpu_build(desc)
+        part_count: parts.len()
+        parts: webgpu.BiteyRayPart.put_all(parts, mut s)
+    }
+    let before = r.errors.head().count
+    let .Some(raw) = webgpu.Extension.device_create_ray_mesh(r.device, whole) else { return .None }
+    if r.errors.head().count != before {
+        webgpu.Extension.ray_mesh_release(raw)
+        return .None
+    }
+    .Some(raw)
+}
+
+fn Rig.create_ray_mesh(mut r: Rig, desc: bitey.gpu.RayMeshDesc) -> bitey.gpu.RayMeshId needs { webgpu.Live } {
+    if !r.open { return bitey.gpu.RayMeshId {} }
+    if !r.limits.rays || (desc.hit_vertices && !r.limits.ray_vertices) {
+        r.note("ray mesh ${desc.label}: this device can't trace the rays it asks for")
+        return bitey.gpu.RayMeshId {}
+    }
+    let .Some(raw) = r.raw_ray_mesh(desc) else {
+        r.note("ray mesh ${desc.label} could not be created")
+        return bitey.gpu.RayMeshId {}
+    }
+    r.ray_meshes.add(GpuRayMesh { raw, desc: desc.clone() })
+}
+
+fn Rig.create_scene(mut r: Rig, desc: bitey.gpu.SceneDesc) -> bitey.gpu.SceneId needs { webgpu.Live } {
+    if !r.open { return bitey.gpu.SceneId {} }
+    if !r.limits.rays || (desc.hit_vertices && !r.limits.ray_vertices) {
+        r.note("scene ${desc.label}: this device can't trace the rays it asks for")
+        return bitey.gpu.SceneId {}
+    }
+    let s = bitey.host.c.Scratch.new(512)
+    defer bitey.host.c.Scratch.drop(move s)
+    let label = gpu_label(desc.label, mut s)
+    let flags = webgpu.BiteyBuild {
+        bits: (if desc.quick { webgpu.BiteyBuild.Quick.bits } else { 0 }) | (
+            if desc.hit_vertices { webgpu.BiteyBuild.Vertices.bits } else { 0 }
+        )
+    }
+    let before = r.errors.head().count
+    let made = webgpu.Extension.device_create_scene(
+        r.device,
+        webgpu.BiteySceneDescriptor { label, flags, max_instances: std.num.max(desc.instances, 1) },
+    )
+    let .Some(raw) = made else { return bitey.gpu.SceneId {} }
+    if r.errors.head().count != before {
+        webgpu.Extension.scene_release(raw)
+        return bitey.gpu.SceneId {}
+    }
+    r.scenes.add(raw)
+}
+
+fn Rig.release_ray_mesh(mut r: Rig, id: bitey.gpu.RayMeshId) needs { webgpu.Live } {
+    if !r.ray_meshes.has(id) { return }
+    webgpu.Extension.ray_mesh_release(r.ray_meshes.rows[id.index].raw)
+    r.ray_meshes.remove(id)
+}
+
+fn Rig.release_scene(mut r: Rig, id: bitey.gpu.SceneId) needs { webgpu.Live } {
+    if !r.scenes.has(id) { return }
+    webgpu.Extension.scene_release(r.scenes.rows[id.index])
+    r.scenes.remove(id)
+}
+
+fn Rig.fresh_ray_mesh(mut r: Rig, id: bitey.gpu.RayMeshId, update: bool) -> bool needs { webgpu.Live } {
+    let index = id.index
+    let row = r.ray_meshes.rows[index].desc.clone()
+    let kept = !r.ray_meshes.rows[index].built || (row.updates && update) || (!row.updates && !row.compact)
+    if kept { return true }
+    let .Some(raw) = r.raw_ray_mesh(row) else {
+        r.note("ray mesh ${row.label} could not be built again")
+        return false
+    }
+    webgpu.Extension.ray_mesh_release(r.ray_meshes.rows[index].raw)
+    r.ray_meshes.rows[index].raw = raw
+    r.ray_meshes.rows[index].built = false
+    let waiting = std.mem.take(mut r.shrinking)
+    for other in waiting { if other != id { r.shrinking.push(other) } }
+    true
+}
+
+fn Rig.build_ray_mesh(
+    mut r: Rig,
+    p: Replay,
+    id: bitey.gpu.RayMeshId,
+    parts: Vec<bitey.gpu.RayGeometry>,
+    update: bool,
+) needs { webgpu.Live } {
+    if !r.ray_meshes.has(id) {
+        r.note("a build uses a stale ray mesh")
+        return
+    }
+    let want = r.ray_meshes.rows[id.index].desc.parts.len()
+    if parts.len() != want {
+        r.note("a build gives ${parts.len()} parts to a ray mesh of $want")
+        return
+    }
+    let geometries: Vec<webgpu.BiteyRayGeometry> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let .Some(vertices) = r.raw_buffer(part.vertices, "a build of a ray mesh") else { return }
+        let indices = webgpu.Buffer.null()
+        if r.ray_meshes.rows[id.index].desc.parts[i].indices > 0 {
+            let .Some(found) = r.raw_buffer(part.indices, "a build of a ray mesh") else { return }
+            indices = found
+        }
+        geometries.push(
+            webgpu.BiteyRayGeometry {
+                vertices
+                vertex_stride: part.stride
+                indices
+                first_vertex: part.first_vertex
+                first_index: part.first_index
+            },
+        )
+    }
+    if !r.fresh_ray_mesh(id, update) { return }
+    webgpu.Extension.command_encoder_build_ray_mesh(
+        p.encoder,
+        r.ray_meshes.rows[id.index].raw,
+        std.ffi.CSize.from_u64(geometries.len()),
+        geometries,
+    )
+    r.ray_meshes.rows[id.index].built = true
+    if r.ray_meshes.rows[id.index].desc.compact && !r.ray_meshes.rows[id.index].desc.updates { r.built.push(id) }
+}
+
+fn Rig.build_scene(mut r: Rig, p: Replay, id: bitey.gpu.SceneId, instances: Vec<bitey.gpu.RayInstance>) needs { webgpu.Live } {
+    if !r.scenes.has(id) {
+        r.note("a build uses a stale scene")
+        return
+    }
+    let rows: Vec<webgpu.BiteyRayInstance> = Vec.with_capacity(instances.len())
+    let skipped = 0u64
+    for i in instances {
+        if !r.ray_meshes.has(i.mesh) || !r.ray_meshes.rows[i.mesh.index].built {
+            skipped += 1
+            continue
+        }
+        let a = i.place
+        rows.push(webgpu.BiteyRayInstance {
+            mesh: r.ray_meshes.rows[i.mesh.index].raw
+            transform: [a.x.x, a.y.x, a.z.x, a.at.x, a.x.y, a.y.y, a.z.y, a.at.y, a.x.z, a.y.z, a.z.z, a.at.z]
+            custom: i.custom & 0xFF_FFFF
+            mask: i.mask & 0xFF
+        })
+    }
+    if skipped > 0 { r.note("a scene leaves out $skipped instances whose ray meshes are stale or not built") }
+    webgpu.Extension.command_encoder_build_scene(p.encoder, r.scenes.rows[id.index], std.ffi.CSize.from_u64(rows.len()), rows)
+}
+
+fn Rig.build(mut r: Rig, p: Replay, c: bitey.gpu.Command) needs { webgpu.Live } {
+    if !p.render.is_none() || !p.compute.is_none() {
+        r.note("a build of ray tracing structures inside a pass")
+        return
+    }
+    if !r.limits.rays {
+        r.note("a build of ray tracing structures, which this device can't do")
+        return
+    }
+    match c {
+        .BuildRayMesh { id, parts, update } => r.build_ray_mesh(p, id, parts, update)
+        .BuildScene { id, instances } => r.build_scene(p, id, instances)
+        _ => {}
+    }
+}
+
+fn Rig.shrink(mut r: Rig) needs { webgpu.Live } {
+    let waiting = std.mem.take(mut r.shrinking)
+    for id in waiting {
+        if !r.ray_meshes.has(id) { continue }
+        let before = r.errors.head().count
+        let done = webgpu.Extension.ray_mesh_compact(r.ray_meshes.rows[id.index].raw, r.queue) != 0
+        if !done && r.errors.head().count == before { r.shrinking.push(id) }
+    }
+    let fresh = std.mem.take(mut r.built)
+    for id in fresh {
+        if !r.ray_meshes.has(id) || r.shrinking.contains(id) { continue }
+        webgpu.Extension.ray_mesh_prepare_compact(r.ray_meshes.rows[id.index].raw)
+        r.shrinking.push(id)
+    }
+}

@@ -1,0 +1,110 @@
+namespace skirmish.view
+
+const SIDE: u32 = 256
+
+priv fn painted(ink: (f32, f32, u64) -> bitey.Color) -> bitey.content.Image {
+    let image = bitey.content.Image.new(SIDE, SIDE, .Rgba8Srgb)
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            image.set_pixel(x, y, ink((x.to_f32() + 0.5) / SIDE.to_f32(), (y.to_f32() + 0.5) / SIDE.to_f32(), (y * SIDE + x).to_u64()))
+        }
+    }
+    image.build_mips()
+    image
+}
+priv fn billow(u: f32, v: f32, cells: i32, octaves: u32, seed: u32) -> f32 {
+    bitey.saturate(noise.periodic_fbm2(u * cells.to_f32(), v * cells.to_f32(), cells, cells, octaves, 0.5, seed) * 0.85 + 0.5)
+}
+priv fn gray(v: f32, a: f32) -> bitey.Color { bitey.Color { r: v, g: v, b: v, a: bitey.saturate(a) } }
+
+pub fn grass_image() -> bitey.content.Image {
+    let random = bitey.Random.seeded(5)
+    let field: Vec<f32> = Vec.filled((SIDE * SIDE).to_u64(), 0.12)
+    let side = SIDE.to_i32()
+    for _ in 0..2600 {
+        let x = random.range(0.0, SIDE.to_f32())
+        let y = random.range(0.0, SIDE.to_f32())
+        let way = bitey.Vec2.from_angle(random.range(-0.9, 0.9) - 1.5708)
+        let long = random.range(9.0, 21.0)
+        let light = random.range(0.45, 1.0)
+        for step in 0..(long * 1.5).to_u64() {
+            let t = step.to_f32() / (long * 1.5)
+            let at = bitey.Vec2 { x, y }.add_scaled(way, t * long).add_scaled(way.perp(), t * t * 3.0)
+            let half = 1.7 * (1.0 - t) + 0.5
+            for dx in -2i32..3 {
+                let far = dx.to_f32().abs()
+                if far > half { continue }
+                let px = (((at.x + dx.to_f32()).floor().to_i32() % side) + side) % side
+                let py = ((at.y.floor().to_i32() % side) + side) % side
+                let i = (py * side + px).to_u64()
+                let v = light * (0.35 + 0.65 * t) * (1.0 - 0.25 * far / half)
+                field[i] = bitey.lerp(field[i], v, 0.85)
+            }
+        }
+    }
+    painted { u, v, i =>
+        let h = field[i]
+        let broad = billow(u, v, 4, 3, 21)
+        let c = bitey.lerp(0.3, 0.72, h) * bitey.lerp(0.85, 1.12, broad)
+        bitey.Color { r: c * bitey.lerp(0.92, 1.08, h), g: c, b: c * bitey.lerp(1.1, 0.75, h), a: bitey.saturate(h) }
+    }
+}
+
+pub fn rock_image() -> bitey.content.Image {
+    painted { u, v, _ =>
+        let bend = billow(u, v, 5, 4, 31) - 0.5
+        let big = noise.periodic_worley2(u * 5.0 + bend * 1.2, v * 5.0 + bend * 0.8, 5, 5, 0.9, 41)
+        let small = noise.periodic_worley2(u * 13.0 + bend, v * 13.0 - bend, 13, 13, 0.9, 43)
+        let crack = bitey.smoothstep(0.0, 0.14, big.f2 - big.f1)
+        let chip = bitey.smoothstep(0.0, 0.16, small.f2 - small.f1)
+        let tone = noise.cell_hash01(big.cell_id, 1) * 0.35 + billow(u, v, 9, 4, 33) * 0.65
+        let h = bitey.saturate(crack * (0.45 + 0.35 * tone) + chip * 0.2)
+        bitey.Color.hex(0x4B4842).lerp(bitey.Color.hex(0xA8A092), h * bitey.lerp(0.7, 1.1, tone)).with_alpha(h)
+    }
+}
+
+pub fn sand_image() -> bitey.content.Image {
+    let random = bitey.Random.seeded(9)
+    let grit: Vec<f32> = [random.f32() for _ in 0..(SIDE * SIDE).to_u64()]
+    painted { u, v, i =>
+        let bend = billow(u, v, 3, 3, 51)
+        let ripple = 0.5 + 0.5 * ((v * 11.0 + bend * 2.4) * std.f32.TAU).sin()
+        let h = ripple * 0.55 + billow(u, v, 8, 3, 53) * 0.3 + grit[i] * 0.15
+        let speck: f32 = if grit[i] > 0.985 { 0.72 } else { 1.0 }
+        bitey.Color.hex(0xBFA56E).lerp(bitey.Color.hex(0xE9D6A4), h).scaled(speck).with_alpha(h)
+    }
+}
+
+pub fn soil_image() -> bitey.content.Image {
+    painted { u, v, _ =>
+        let bend = billow(u, v, 6, 4, 61) - 0.5
+        let clod = noise.periodic_worley2(u * 9.0 + bend, v * 9.0 - bend, 9, 9, 1.0, 63)
+        let crumb = noise.periodic_worley2(u * 24.0, v * 24.0, 24, 24, 1.0, 65)
+        let h = bitey.saturate((1.0 - clod.f1) * 0.6 + (1.0 - crumb.f1) * 0.25 + bend * 0.6)
+        let stone = if noise.cell_hash01(crumb.cell_id, 2) > 0.94 { bitey.smoothstep(0.42, 0.3, crumb.f1) } else { 0.0 }
+        bitey.Color.hex(0x3E2A1B).lerp(bitey.Color.hex(0x8A6040), h).lerp(bitey.Color.hex(0xA79C8A), stone).with_alpha(
+            bitey.saturate(h + stone * 0.3),
+        )
+    }
+}
+
+pub fn cloud_image() -> bitey.content.Image {
+    let image = painted { u, v, _ =>
+        bitey.Color {
+            r: billow(u, v, 4, 5, 71)
+            g: billow(u, v, 6, 5, 73)
+            b: billow(u, v, 5, 5, 75)
+            a: 1.0 - bitey.saturate(noise.periodic_worley2(u * 9.0, v * 9.0, 9, 9, 1.0, 77).f1)
+        }
+    }
+    image.set_linear()
+    image
+}
+
+pub fn dust_image(seed: u32, ragged: f32) -> bitey.content.Image {
+    painted { u, v, _ =>
+        let p = bitey.Vec2 { x: u * 2.0 - 1.0, y: v * 2.0 - 1.0 }
+        let edge = 0.62 + (billow(u, v, 6, 4, seed) - 0.5) * ragged
+        gray(0.02, bitey.smoothstep(edge + 0.3, edge - 0.35, p.length()) * 0.85)
+    }
+}

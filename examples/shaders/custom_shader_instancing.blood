@@ -1,0 +1,97 @@
+namespace shaders.custom_shader_instancing
+
+const STARS: u32 = 30_000
+
+const GALAXY: str = """
+#import bitey::core
+
+struct Star {
+    color: vec4f,
+    away: f32,
+    turn: f32,
+    height: f32,
+    size: f32,
+}
+
+@group(1) @binding(0) var<storage, read> stars: array<Star>;
+
+struct Out {
+    @builtin(position) position: vec4f,
+    @location(0) normal: vec3f,
+    @location(1) @interpolate(flat) color: vec3f,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32, @builtin(instance_index) drawn: u32) -> Out {
+    let star = stars[drawn];
+    let vertex = read_vertex(index);
+    let turn = star.turn + view.time * 0.6 / (0.4 + star.away * 0.4);
+    let center = vec3f(cos(turn) * star.away, star.height, sin(turn) * star.away);
+    var out: Out;
+    out.position = view.world_to_clip * vec4f(center + vertex.position * star.size, 1.0);
+    out.normal = vertex.normal;
+    out.color = star.color.rgb;
+    return out;
+}
+
+@fragment
+fn fs(in: Out) -> @location(0) vec4f {
+    let light = 0.45 + 0.55 * saturate(dot(normalize(in.normal), vec3f(0.4, 0.8, 0.45)));
+    return vec4f(in.color * light, 1.0);
+}
+"""
+
+@derive(Copy, bitey.gpu.Row) pub struct Star { pub color: bitey.Color, pub away: f32, pub turn: f32, pub height: f32, pub size: f32 }
+
+fn stars() -> Vec<Star> {
+    let random = bitey.Random.seeded(21)
+    let all: Vec<Star> = []
+    for k in 0..STARS {
+        let away = 0.3 + random.f32().sqrt() * 5.0
+        let arm = (k % 3).to_f32() * std.f32.TAU / 3.0
+        let warm = (1.0 - away / 5.5).max(0.0)
+        all.push(Star {
+            color: bitey.Color.hex(0x5E7CFF).lerp(bitey.Color.hex(0xFFC58A), warm).scaled(random.range(0.5, 1.6))
+            away
+            turn: arm + away * 1.1 + random.normal(0.0, 0.22)
+            height: random.normal(0.0, 0.05 + 0.3 * warm * warm)
+            size: random.range(0.012, 0.035)
+        })
+    }
+    all
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+}
+
+impl show.Example for World {
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let ball = s.assets.meshes.add(bitey.content.Mesh.ico_sphere(1.0, 0))
+        let rows = r.add_buffer("stars", 0, bitey.gpu.rows_of(stars()))
+        let _ = r.add_pass(bitey.render.GamePass {
+            shader: GALAXY
+            binds: [.Read { buffer: rows }]
+            depth: .Some(bitey.gpu.DepthDesc {})
+            data: bitey.render.PassData { numbers: [ball.index] }
+            record: draw
+            ..bitey.render.GamePass.new("galaxy", .Opaque, .Draw)
+        })
+    }
+    fn ui(mut w: World, mut s: show.Stage) { s.note("$STARS stars in one draw, from a buffer that isn't in the world") }
+}
+
+fn draw(data: bitey.render.PassData, core: bitey.render.Core, turn: bitey.render.Turn, mut out: Vec<bitey.gpu.Command>) {
+    core.draw_mesh(data.numbers[0], STARS, 0, mut out)
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 4.5, z: 7.0 }, target: bitey.Vec3 { y: -0.4 } }
+            clear: bitey.Color.hex(0x05060C)
+            ..show.solid("Instances of the game's own")
+        },
+    )
+}

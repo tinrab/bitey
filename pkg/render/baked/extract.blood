@@ -1,0 +1,109 @@
+namespace bitey.render
+
+fn MapRows.flag(mut m: MapRows, entity: u32, baked: Option<Baked>) -> u32 {
+    let old = m.of.lookup(entity)
+    let .Some(b) = baked else {
+        if old is .Some(row) { m.drop_row(entity, row) }
+        return 0
+    }
+    if b.image.is_none() {
+        if old is .Some(row) { m.drop_row(entity, row) }
+        return 0
+    }
+    let next = MapRow { image: b.image, rect: b.rect, strength: b.strength, smooth: b.smooth, used: true }
+    if old is .Some(row) {
+        m.rows[row.to_u64()] = next
+        m.version += 1
+        return (row + 1) << BAKED_MAP
+    }
+    let row: u32 = 0
+    if m.free.len() > 0 {
+        row = m.free.pop() catch { std.NotFound { .. } => 0 }
+    } else {
+        if m.rows.len() >= MOST_MAPS.to_u64() - 1 { return 0 }
+        row = m.rows.len().to_u32()
+        m.rows.push(MapRow {})
+    }
+    m.rows[row.to_u64()] = next
+    m.of.insert(entity, row)
+    m.version += 1
+    (row + 1) << BAKED_MAP
+}
+
+priv fn MapRows.drop_row(mut m: MapRows, entity: u32, row: u32) {
+    m.rows[row.to_u64()] = MapRow {}
+    m.free.push(row)
+    let _ = m.of.remove(entity)
+    m.version += 1
+}
+
+fn MapRows.forget(mut m: MapRows, entity: u32) {
+    if m.of.len() == 0 { return }
+    if m.of.lookup(entity) is .Some(row) { m.drop_row(entity, row) }
+}
+
+priv fn baked_layers(frame: Frame, scene: World, i: u64) -> u32 {
+    frame.layers.word(scene, i, if scene.visibility.get(i) is .Some(v) { v.layers } else { std.u32.MAX })
+}
+
+priv fn baked_turned(at: bitey.Affine3) -> bitey.Affine3 {
+    bitey.Affine3 {
+        x: at.x.normalized_or(bitey.Vec3.X)
+        y: at.y.normalized_or(bitey.Vec3.Y)
+        z: at.z.normalized_or(bitey.Vec3.Z)
+        at: at.at
+    }
+}
+
+priv fn baked_scale(at: bitey.Affine3) -> bitey.Vec3 { bitey.Vec3 { x: at.x.length(), y: at.y.length(), z: at.z.length() } }
+
+fn extract_baked(mut frame: Frame, engine: bitey.engine.World, scene: World) {
+    frame.probes.clear()
+    frame.volumes.clear()
+    for i in scene.probes.rows().with(engine.globals) {
+        let .Some(p) = scene.probes.get(i) else { continue }
+        let layers = baked_layers(frame, scene, i)
+        if layers == 0 || frame.hidden.has(i) || p.image.is_none() { continue }
+        let now = shown_at(engine, i, engine.time.overstep)
+        let scale = baked_scale(now)
+        frame.probes.push(ProbeRow {
+            entity: i.to_u32()
+            layers
+            image: p.image
+            at: baked_turned(now)
+            half: p.size.mul(scale).scaled(0.5)
+            walls: (p.walls ?? p.size).mul(scale).scaled(0.5)
+            eye: p.eye.mul(scale)
+            fade: p.fade
+            strength: p.strength
+            turn: p.turn
+            correct: p.correct
+            diffuse: p.diffuse
+        })
+    }
+    for i in scene.volumes.rows().with(engine.globals) {
+        let .Some(v) = scene.volumes.get(i) else { continue }
+        let layers = baked_layers(frame, scene, i)
+        if layers == 0 || frame.hidden.has(i) || v.image.is_none() { continue }
+        let now = shown_at(engine, i, engine.time.overstep)
+        frame.volumes.push(
+            LightVolumeRow {
+                entity: i.to_u32()
+                layers
+                image: v.image
+                at: baked_turned(now)
+                half: v.size.mul(baked_scale(now)).scaled(0.5)
+                fade: v.fade
+                strength: v.strength
+            },
+        )
+    }
+    frame.probes.sort_by { a, b => baked_order(a.half, a.entity, b.half, b.entity) }
+    frame.volumes.sort_by { a, b => baked_order(a.half, a.entity, b.half, b.entity) }
+}
+
+priv fn baked_order(a: bitey.Vec3, first: u32, b: bitey.Vec3, second: u32) -> Ordering {
+    let x = a.x * a.y * a.z
+    let y = b.x * b.y * b.z
+    if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { first.cmp(second) }
+}

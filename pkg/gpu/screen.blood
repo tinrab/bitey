@@ -1,0 +1,62 @@
+namespace bitey.gpu
+
+priv const PQ_PAPER_WHITE: f32 = 203.0 / 80.0
+priv const PQ_TOP: f32 = 10000.0 / 80.0
+priv const SCREEN_ORDER: [bitey.ScreenColor; 4] = [.Linear, .Pq, .ExtendedP3, .ExtendedSrgb]
+
+pub const SCREEN_ENCODER: str = """
+struct Screen { level: f32, space: u32, spare: vec2u }
+@group(0) @binding(0) var<uniform> screen: Screen;
+@group(0) @binding(1) var picture: texture_2d<f32>;
+const TO_BT2020 = mat3x3f(
+  vec3f(0.6274038959, 0.0690972894, 0.0163914389),
+  vec3f(0.3292830384, 0.9195403951, 0.0880133079),
+  vec3f(0.0433130657, 0.0113623156, 0.8955952532));
+const TO_P3 = mat3x3f(
+  vec3f(0.8224619687, 0.0331941989, 0.0170826307),
+  vec3f(0.1775380313, 0.9668058011, 0.0723974407),
+  vec3f(0.0, 0.0, 0.9105199286));
+fn pq(light: vec3f) -> vec3f {
+  let y = pow(clamp(light, vec3f(0.0), vec3f(1.0)), vec3f(0.1593017578125));
+  return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), vec3f(78.84375));
+}
+fn extended(light: vec3f) -> vec3f {
+  let size = abs(light);
+  let bent = 1.055 * pow(size, vec3f(1.0 / 2.4)) - 0.055;
+  return sign(light) * select(bent, 12.92 * size, size <= vec3f(0.0031308));
+}
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.5, 1.0);
+}
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  let color = textureLoad(picture, vec2i(at.xy), 0);
+  let light = color.rgb * screen.level;
+  switch screen.space {
+    case 1u: { return vec4f(pq(TO_BT2020 * light), color.a); }
+    case 2u: { return vec4f(extended(light), color.a); }
+    case 3u: { return vec4f(extended(TO_P3 * light), color.a); }
+    default: { return vec4f(light, color.a); }
+  }
+}
+"""
+
+pub fn screen_slots() -> Vec<Slot> { [Slot.Uniform, .Texture { shape: .D2, depth: false, filterable: false }] }
+
+pub fn screen_words(color: bitey.ScreenColor, white: f32) -> [u32; 4] {
+    match color {
+        .Pq => [(white / PQ_TOP).to_bits(), 1, 0, 0]
+        .ExtendedSrgb => [white.to_bits(), 2, 0, 0]
+        .ExtendedP3 => [white.to_bits(), 3, 0, 0]
+        _ => [white.to_bits(), 0, 0, 0]
+    }
+}
+
+pub fn screen_white(color: bitey.ScreenColor, asked: f32, shown: f32) -> f32 {
+    if asked > 0.0 { asked } else if color == .Pq && shown <= 1.0 { PQ_PAPER_WHITE } else { shown }
+}
+
+pub fn choose_screen(wish: bitey.ScreenColor, offers: bitey.ScreenColors) -> bitey.ScreenColor {
+    if wish == .Standard || offers.has(wish) { return wish }
+    for color in SCREEN_ORDER { if offers.has(color) { return color } }
+    .Standard
+}

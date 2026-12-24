@@ -1,0 +1,301 @@
+namespace bitey.remote
+
+@derive(std.Eq) pub enum Who { Exact(bitey.Entity), Row(u32), Named { path: str } }
+@derive(Copy, std.Eq) pub enum KeyTurn { Tap, Down, Up }
+@derive(Default, std.Json) pub struct Part { pub path: str = "", pub value: str = "" }
+pub enum Request {
+    Hello { token: str }
+    Help
+    State
+    List { who: Option<Who> }
+    Entities { seek: Seek }
+    Read { who: Option<Who>, path: str }
+    Write { who: Option<Who>, path: str, value: str, whole: bool }
+    Spawn { group: u64, parts: Vec<Part> }
+    Despawn { who: Who }
+    Screenshot { file: str }
+    Input { script: str }
+    Key { key: bitey.Key, turn: KeyTurn, held: u64 }
+    Text { text: str }
+    Pause { on: bool }
+    Step { ticks: u64 }
+    Speed { scale: f32 }
+    Schema { path: str }
+    Inspect { ask: str }
+    Watch { asks: Vec<Request>, every: u64 }
+    Unwatch { watch: Option<u64> }
+    Log { from: u64, most: u64, level: bitey.Level }
+    Numbers
+    Systems
+    Send { path: str, value: str }
+    Widgets { text: str }
+    Click { aim: Aim, button: bitey.Button, wait: u64, held: u64 }
+    Observe { path: str }
+    Calls
+    Call { name: str, args: str }
+}
+pub struct Aim {
+    pub text: str = ""
+    pub widget: Option<u64> = .None
+    pub nth: u64 = 0
+    pub at: Option<bitey.Vec2> = .None
+}
+pub struct Seek {
+    pub with: Vec<str> = []
+    pub without: Vec<str> = []
+    pub parts: Vec<str> = []
+    pub under: Option<Who> = .None
+    pub name: str = ""
+    pub from: u64 = 0
+    pub most: u64 = 100
+}
+pub struct Heard { pub id: str, pub request: Result<Request, str> }
+
+pub const MOST_STEPS: u64 = 1_000_000
+pub const MOST_INPUT_FRAMES: u64 = 100_000
+pub const MOST_ENTITIES: u64 = 10_000
+pub const MOST_SCRIPT: u64 = 1_048_576
+pub const NOT_A_PICTURE: str = "`file` is the plain name of a picture, such as `start.png` or `start.jpg`"
+priv const MOST_PATH: u64 = 512
+priv const MOST_PARTS: u64 = 256
+priv const MOST_GROUP: u64 = 1023
+
+priv struct Unfit { reason: str }
+
+pub fn Request.parse(line: [u8]) -> Heard {
+    let value = std.json.Value.parse_bytes(line) catch {
+        bad => return Heard { id: "null", request: .Err("the line isn't JSON: expected ${bad.expected} at byte ${bad.at}") }
+    }
+    if !value.is_object() { return Heard { id: "null", request: .Err("a request is a JSON object") } }
+    let id: str = "null"
+    if value.get_view("id") is .Some(given) {
+        if !(given.is_number() || given.is_str() || given.is_null()) { return Heard { id, request: .Err("`id` is a number or a string") } }
+        id = given.encode()
+    }
+    let request: Result<Request, str> = try { .Ok(request_of(value)?) } catch { Unfit { reason } => .Err(reason.clone()) }
+    Heard { id, request: move request }
+}
+
+priv fn request_of(v: std.json.Value) -> Request fails { Unfit } {
+    let what = request_text(v, "do", 64)?
+    match what {
+        "hello" => .Hello { token: request_text(v, "token", 1024)? }
+        "help" => .Help
+        "state" => .State
+        "list" => .List { who: request_who(v)? }
+        "entities" => {
+            let seek = Seek { from: request_count(v, "from", 0, 0xFFFF_FFFF)?, most: request_count(v, "most", 100, MOST_ENTITIES)? }
+            seek.with = request_paths(v, "with")?
+            seek.without = request_paths(v, "without")?
+            seek.parts = request_paths(v, "read")?
+            seek.name = request_text_or(v, "name", MOST_PATH, "")?
+            if v.get_view("under") is .Some(_) { seek.under = request_one(v, "under")? }
+            .Entities { seek: move seek }
+        }
+        "read" => .Read { who: request_who(v)?, path: request_text(v, "path", MOST_PATH)? }
+        "write" => {
+            let .Some(value) = v.get_view("value") else { fail Unfit { reason: "`write` needs a `value`" } }
+            .Write {
+                who: request_who(v)?
+                path: request_text(v, "path", MOST_PATH)?
+                value: value.encode()
+                whole: request_flag(v, "whole", false)?
+            }
+        }
+        "spawn" => .Spawn { group: request_count(v, "group", 0, MOST_GROUP)?, parts: request_parts(v)? }
+        "despawn" => {
+            let .Some(who) = request_who(v)? else { fail Unfit { reason: "`despawn` needs an `entity`" } }
+            .Despawn { who }
+        }
+        "screenshot" => {
+            if !(v.get_view("file") is .Some(_)) { return .Screenshot { file: "" } }
+            let file = request_text(v, "file", 120)?
+            if !bitey.is_file_name(file) { fail Unfit { reason: NOT_A_PICTURE } }
+            .Screenshot { file }
+        }
+        "input" => .Input { script: request_text(v, "script", MOST_SCRIPT)? }
+        "key" => {
+            let name = request_text(v, "key", 64)?
+            let .Some(key) = bitey.Key.from_name(name) else { fail Unfit { reason: "`$name` isn't a key" } }
+            let how = request_text_or(v, "how", 16, "tap")?
+            let turn: KeyTurn = match how {
+                "tap" => .Tap
+                "down" => .Down
+                "up" => .Up
+                _ => fail Unfit { reason: "`how` is `tap`, `down`, or `up`" }
+            }
+            .Key { key, turn, held: request_count(v, "hold", 1, MOST_INPUT_FRAMES)? }
+        }
+        "type" => .Text { text: request_text(v, "text", MOST_SCRIPT)? }
+        "observe" => .Observe { path: request_text(v, "path", MOST_PATH)? }
+        "pause" => .Pause { on: request_flag(v, "on", true)? }
+        "step" => .Step { ticks: request_count(v, "ticks", 1, MOST_STEPS)? }
+        "speed" => {
+            let scale = if v.get_view("scale") is .Some(given) { given.as_f64() ?? -1.0 } else { -1.0 }
+            if !(scale >= 0.0 && scale <= 1000.0) { fail Unfit { reason: "`scale` is a number from 0 to 1000" } }
+            .Speed { scale: scale.to_f32() }
+        }
+        "inspect" => {
+            let .Some(inner) = v.get_view("ask") else { fail Unfit { reason: "`inspect` needs an `ask`" } }
+            .Inspect { ask: inner.encode() }
+        }
+        "schema" => .Schema { path: request_text_or(v, "path", MOST_PATH, "")? }
+        "watch" => {
+            let .Some(inner) = v.get_view("ask") else { fail Unfit { reason: "`watch` needs an `ask`, the request to repeat" } }
+            if !inner.is_object() { fail Unfit { reason: "`ask` is a request" } }
+            let asked = request_of(inner)?
+            if !(asked is .State | .List { .. } | .Entities { .. } | .Read { .. } | .Log { .. } | .Numbers | .Widgets { .. }) {
+                fail Unfit { reason: "`watch` repeats `state`, `list`, `entities`, `read`, `log`, `numbers`, or `widgets`" }
+            }
+            .Watch { asks: [move asked], every: std.num.max(request_count(v, "every", 1, 1_000_000)?, 1) }
+        }
+        "unwatch" => {
+            let watch = request_count(v, "watch", 0, std.u64.MAX - 1)?
+            .Unwatch { watch: if watch == 0 { .None } else { .Some(watch) } }
+        }
+        "log" => {
+            let name = request_text_or(v, "level", 16, "trace")?
+            let .Some(level) = bitey.Level.from_name(name) else {
+                fail Unfit { reason: "`level` is `trace`, `debug`, `info`, `warn`, or `error`" }
+            }
+            if level == .Off { fail Unfit { reason: "`level` is `trace`, `debug`, `info`, `warn`, or `error`" } }
+            .Log { from: request_count(v, "from", 0, std.u64.MAX - 1)?, most: request_count(v, "most", 100, 10_000)?, level }
+        }
+        "numbers" => .Numbers
+        "systems" => .Systems
+        "calls" => .Calls
+        "call" => .Call {
+            name: request_text(v, "name", MOST_PATH)?
+            args: if v.get_view("args") is .Some(given) { given.encode() } else { "" }
+        }
+        "send" => {
+            let .Some(value) = v.get_view("value") else { fail Unfit { reason: "`send` needs a `value`, the event" } }
+            .Send { path: request_text(v, "path", MOST_PATH)?, value: value.encode() }
+        }
+        "widgets" => .Widgets { text: request_text_or(v, "text", 1024, "")? }
+        "click" => {
+            let aim = Aim {
+                text: request_text_or(v, "text", 1024, "")?
+                nth: request_count(v, "nth", 0, 10_000)?
+                at: request_point(v, "at")?
+            }
+            let widget = request_count(v, "widget", 0, std.u64.MAX - 1)?
+            if widget != 0 { aim.widget = .Some(widget) }
+            if aim.text.len() == 0 && aim.widget.is_none() && aim.at.is_none() {
+                fail Unfit { reason: "`click` needs the `text` of a widget, its number as `widget`, or a point as `at`" }
+            }
+            let name = request_text_or(v, "button", 32, "MouseLeft")?
+            let .Some(button) = button_named(name) else { fail Unfit { reason: "`$name` isn't a button of a mouse" } }
+            .Click {
+                aim: move aim
+                button
+                wait: request_count(v, "wait", 60, MOST_INPUT_FRAMES)?
+                held: std.num.max(request_count(v, "hold", 1, MOST_INPUT_FRAMES)?, 1)
+            }
+        }
+        _ => fail Unfit { reason: "`$what` isn't a request; `help` lists them" }
+    }
+}
+
+priv fn request_text(v: std.json.Value, key: str, most: u64) -> str fails { Unfit } {
+    let .Some(found) = v.get_view(key) else { fail Unfit { reason: "the request has no `$key`" } }
+    let .Some(text) = found.as_str() else { fail Unfit { reason: "`$key` is text" } }
+    if text.len() > most { fail Unfit { reason: "`$key` is longer than $most bytes" } }
+    text
+}
+priv fn request_text_or(v: std.json.Value, key: str, most: u64, otherwise: str) -> str fails { Unfit } {
+    if v.get_view(key) is .None { return otherwise.clone() }
+    request_text(v, key, most)?
+}
+priv fn request_flag(v: std.json.Value, key: str, otherwise: bool) -> bool fails { Unfit } {
+    let .Some(found) = v.get_view(key) else { return otherwise }
+    let .Some(flag) = found.as_bool() else { fail Unfit { reason: "`$key` is true or false" } }
+    flag
+}
+priv fn request_count(v: std.json.Value, key: str, otherwise: u64, most: u64) -> u64 fails { Unfit } {
+    let .Some(found) = v.get_view(key) else { return otherwise }
+    let count = found.as_u64() ?? std.u64.MAX
+    if count > most { fail Unfit { reason: "`$key` is a whole number from 0 to $most" } }
+    count
+}
+priv fn request_paths(v: std.json.Value, key: str) -> Vec<str> fails { Unfit } {
+    let .Some(found) = v.get_view(key) else { return [] }
+    if found.as_str() is .Some(one) { return [one] }
+    let .List { items } = found else { fail Unfit { reason: "`$key` is a path or a list of paths" } }
+    if items.len() > MOST_PARTS { fail Unfit { reason: "`$key` holds at most $MOST_PARTS paths" } }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(path) = items[i].as_str() else { fail Unfit { reason: "`$key` is a path or a list of paths" } }
+        out.push(path)
+    }
+    out
+}
+priv fn request_point(v: std.json.Value, key: str) -> Option<bitey.Vec2> fails { Unfit } {
+    let .Some(found) = v.get_view(key) else { return .None }
+    let reason = "`$key` is a point such as [120, 80]"
+    let .List { items } = found else { fail Unfit { reason } }
+    if items.len() != 2 { fail Unfit { reason } }
+    let (x, y) = (items[0].as_f64() ?? std.f64.NAN, items[1].as_f64() ?? std.f64.NAN)
+    if !(x.abs() <= 1.0e6 && y.abs() <= 1.0e6) { fail Unfit { reason } }
+    .Some(bitey.Vec2 { x: x.to_f32(), y: y.to_f32() })
+}
+priv fn request_who(v: std.json.Value) -> Option<Who> fails { Unfit } { request_one(v, "entity")? }
+priv fn request_one(v: std.json.Value, key: str) -> Option<Who> fails { Unfit } {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { return .None }
+    if found.as_str() is .Some(text) {
+        if !text.starts_with("#") && text.len() > 0 && text.len() <= MOST_PATH { return .Some(.Named { path: text }) }
+        let .Some(e) = bitey.Entity.parse(text) else {
+            fail Unfit { reason: "`$key` is an index, text such as \"#12:1\", or names such as \"player/arm\"" }
+        }
+        return .Some(.Exact(e))
+    }
+    let index = found.as_u64() ?? std.u64.MAX
+    if index > 0xFFFF_FFFF { fail Unfit { reason: "`$key` is an index, text such as \"#12:1\", or names such as \"player/arm\"" } }
+    .Some(.Row(index.to_u32()))
+}
+priv fn request_parts(v: std.json.Value) -> Vec<Part> fails { Unfit } {
+    let out: Vec<Part> = []
+    let .Some(found) = v.get_view("components") else { return out }
+    let .Object { keys, values } = found else { fail Unfit { reason: "`components` is an object from paths to values" } }
+    if keys.len() > MOST_PARTS { fail Unfit { reason: "`components` holds at most $MOST_PARTS values" } }
+    for i in 0..keys.len() { out.push(Part { path: keys[i].clone(), value: values[i].encode() }) }
+    out
+}
+
+pub fn button_named(name: str) -> Option<bitey.Button> {
+    if bitey.Button.from_name(name) is .Some(one) { .Some(one) } else { bitey.Button.from_name("Mouse$name") }
+}
+pub const HELP: str = """
+    {"requests":{
+    "hello":{"token":"text"},
+    "help":{},
+    "state":{},
+    "list":{"entity":"optional"},
+    "entities":{"with":"optional path or paths","without":"optional path or paths","read":"paths whose values to add","under":"optional entity","name":"optional name","from":0,"most":100},
+    "read":{"path":"path, also inside a value, such as spins.speed or bag[2]","entity":"none for a resource"},
+    "write":{"path":"path","entity":"none for a resource","value":"JSON with the fields to change","whole":false},
+    "spawn":{"group":0,"components":{"path":"JSON"}},
+    "despawn":{"entity":"entity"},
+    "screenshot":{"file":"optional name.png"},
+    "input":{"script":"0 key W down\\n+30 key W up"},
+    "key":{"key":"Space","how":"tap, down, or up","hold":1},
+    "type":{"text":"text"},
+    "pause":{"on":true},
+    "step":{"ticks":1},
+    "speed":{"scale":1},
+    "schema":{"path":"optional path"},
+    "inspect":{"ask":"what an inspector of another program wants to know and do"},
+    "watch":{"ask":{"do":"read","path":"path"},"every":1},
+    "unwatch":{"watch":0},
+    "observe":{"path":"path of events"},
+    "log":{"from":0,"most":100,"level":"trace"},
+    "numbers":{},
+    "systems":{},
+    "calls":{},
+    "call":{"name":"name from calls","args":"an object or a list"},
+    "send":{"path":"path of events","value":"JSON of the event"},
+    "widgets":{"text":"optional part of the text"},
+    "click":{"text":"text of the widget","widget":"or its number","at":"or a point such as [120, 80]","nth":0,"button":"MouseLeft","hold":1,"wait":60}},
+    "entity":"an index, text such as #12:1 with the index and the generation, or names from the top down such as player/arm, where a number picks a child"}
+    """

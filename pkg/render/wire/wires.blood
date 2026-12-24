@@ -1,0 +1,169 @@
+namespace bitey.render
+
+@derive(Copy) pub struct WireRun {
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub vertices: u32 = 0
+    pub first: u32 = 0
+    pub count: u32 = 0
+    pub kind: u32 = 0
+    pub order: f32 = 0.0
+}
+@derive(Copy) priv struct WirePick { order: f32, rank: u64, mesh: u32, entity: u32, kind: u32, cull: bitey.gpu.Cull, style: Wireframe }
+
+pub struct Wires {
+    pub rows: bitey.gpu.Pool = bitey.gpu.Pool.new("wire rows", bitey.gpu.BufferUsage.STORAGE)
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub bound: Vec<bitey.gpu.BufferId> = []
+    pub views: Vec<Vec<WireRun>> = []
+}
+
+fn Wires.new(mut core: Core) -> Wires { Wires {} }
+
+fn pulled_slots() -> Vec<bitey.gpu.Slot> {
+    [bitey.gpu.Slot.Read { stages: bitey.gpu.Stages.VERTEX }, bitey.gpu.Slot.Read { stages: bitey.gpu.Stages.VERTEX }]
+}
+
+pub fn Core.pulled_group(c: Core, label: str, rows: bitey.gpu.Pool) -> bitey.gpu.GroupId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc { label: label.clone(), slots: pulled_slots(), bindings: [rows.binding(), c.geometry.indices.binding()] },
+    )
+}
+
+fn MaterialPasses.pulled(
+    f: MaterialPasses,
+    mut core: Core,
+    kind: u32,
+    flag: str,
+    more: [Vec<bitey.gpu.Slot>],
+    move desc: bitey.gpu.RenderDesc,
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let flags = f.kinds[kind].flags()
+    flags.push("DEPTH")
+    flags.push(flag.clone())
+    desc.groups = [core.slots()]
+    for slots in more { desc.groups.push(slots.clone()) }
+    core.pipeline(kind_module(kind), flags, move desc)
+}
+
+fn cull_of(key: BatchKey, instance: Instance, view: View) -> bitey.gpu.Cull {
+    BatchKey { mirrored: (instance.flags & InstanceFlags.MIRRORED != 0) != view.mirrored, ..key }.cull()
+}
+
+priv fn wire_words(pick: WirePick, mut out: Vec<u32>) {
+    let color = pick.style.color
+    bitey.gpu.push_four(mut out, color.r, color.g, color.b, color.a)
+    out.push(std.num.max(pick.style.width, 0.0).to_bits())
+    out.push(pick.entity)
+    out.push(if pick.style.quads { 1 } else { 0 })
+    out.push(0)
+}
+
+priv fn Wires.picks(core: Core, frame: Frame, view: View) -> Vec<WirePick> {
+    let out: Vec<WirePick> = []
+    for wire in frame.wires {
+        let i = wire.entity.to_u64()
+        if !frame.sees_instance(view, i) { continue }
+        let mesh = core.instance_row(frame.instances[i])
+        if mesh == NO_MESH || !core.geometry.mesh_infos[mesh].ready { continue }
+        let key = core.material_infos[core.material_row(frame.instances[i])].key
+        let cull: bitey.gpu.Cull = if wire.style.back { .None } else { cull_of(key, frame.instances[i], view) }
+        let side: u64 = match cull { .None => 0, .Front => 1, .Back => 2 }
+        let top: u64 = if wire.style.on_top { 1 } else { 0 }
+        let hollow: u64 = if wire.style.fill { 0 } else { 1 }
+        let rank = (top << 62) | (hollow << 61) | (side << 59) | (key.kind.to_u64() << 32) | mesh.to_u64()
+        let order = if wire.style.on_top { std.f32.MAX } else { frame.instances[i].order }
+        out.push(WirePick { order, rank, mesh, entity: wire.entity, kind: key.kind, cull, style: wire.style })
+    }
+    out.sort_by { a, b =>
+        if a.order != b.order {
+            flat_float_key(a.order).cmp(flat_float_key(b.order))
+        } else if a.rank == b.rank {
+            a.entity.cmp(b.entity)
+        } else {
+            a.rank.cmp(b.rank)
+        }
+    }
+    out
+}
+
+priv fn wire_pipeline(materials: MaterialPasses, mut core: Core, pick: WirePick) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let compare: bitey.gpu.Compare = if pick.style.on_top { .Always } else { .GreaterEqual }
+    materials.pulled(mut core, pick.kind, "EDGES", [materials.slots(pick.kind), Environment.slots(core), pulled_slots()], move bitey.gpu.RenderDesc {
+        label: "wireframe"
+        vertex: "wire_vertex"
+        fragment: .Some("wire_fragment")
+        colors: [bitey.gpu.ColorDesc { format: HDR, blend: .Premultiplied }]
+        depth: .Some(bitey.gpu.DepthDesc { format: DEPTH, write: false, compare })
+        cull: pick.cull
+    })
+}
+
+fn Wires.prepare(mut f: Wires, mut core: Core, frame: Frame, materials: MaterialPasses) needs { bitey.gpu.Gpu } {
+    f.views.clear()
+    if frame.wires.is_empty() { return }
+    let words: Vec<u32> = []
+    for v in 0..core.cameras {
+        let picks = Wires.picks(core, frame, core.views[v])
+        let runs: Vec<WireRun> = []
+        let k: u64 = 0
+        while k < picks.len() {
+            let first = picks[k]
+            let start = (words.len() / 8).to_u32()
+            let n: u32 = 0
+            while k < picks.len() && picks[k].rank == first.rank && picks[k].order == first.order {
+                wire_words(picks[k], mut words)
+                n += 1
+                k += 1
+            }
+            runs.push(
+                WireRun {
+                    pipeline: wire_pipeline(materials, mut core, first)
+                    vertices: core.geometry.mesh_infos[first.mesh].indices
+                    first: start
+                    count: n
+                    kind: first.kind
+                    order: first.order
+                },
+            )
+        }
+        let from: u64 = 0
+        while from < runs.len() {
+            let to = from + 1
+            while to < runs.len() && runs[to].order == runs[from].order { to += 1 }
+            core.push_run(
+                v,
+                Run { order: runs[from].order, depth: std.f32.MAX, kind: .Wires, first: from.to_u32(), count: (to - from).to_u32() },
+            )
+            from = to
+        }
+        f.views.push(move runs)
+    }
+    if words.is_empty() { return }
+    let _ = f.rows.replace(words)
+    let bound: Vec<bitey.gpu.BufferId> = [f.rows.id, core.geometry.indices.id]
+    if f.bound != bound {
+        f.group.release()
+        f.group = core.pulled_group("wireframe", f.rows)
+        f.bound = bound
+    }
+}
+
+priv fn record_wires(runs: [WireRun], materials: MaterialPasses, mut out: Vec<bitey.gpu.Command>) {
+    let now = bitey.gpu.PipelineId {}
+    let kind: Option<u32> = .None
+    for run in runs {
+        if run.pipeline.is_none() { continue }
+        if run.pipeline != now { out.push(.SetPipeline { id: run.pipeline }) }
+        now = run.pipeline
+        if kind != .Some(run.kind) { out.push(.SetGroup { index: 1, id: materials.group_of(run.kind) }) }
+        kind = .Some(run.kind)
+        out.push(.Draw { vertices: run.vertices, instances: run.count, first_vertex: 0, first_instance: run.first })
+    }
+}
+
+fn Wires.record_run(f: Wires, core: Core, materials: MaterialPasses, run: Run, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 2, id: core.surroundings(view) })
+    out.push(.SetGroup { index: 3, id: f.group })
+    record_wires(f.views[view].view_of()[run.first.to_u64()..(run.first + run.count).to_u64()], materials, mut out)
+}

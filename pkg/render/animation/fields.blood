@@ -1,0 +1,245 @@
+namespace bitey.render
+
+const FIELD_BLOCKS: u64 = 5
+
+pub struct FieldChange {
+    pub row: u64 = 0
+    pub path: str = ""
+    pub first: u64 = 0
+    pub width: u64 = 0
+    pub turn: bool = false
+    pub layer: u64 = 0
+    pub share: f32 = 0.0
+    pub cover: f32 = 0.0
+    pub known: bool = false
+    pub bound: bool = false
+    pub seen: bool = false
+}
+@derive(Default) pub struct FieldMix { pub changes: Vec<FieldChange> = [], pub values: Vec<f32> = [], pub cursor: u64 = 0 }
+
+pub fn FieldMix.begin(mut mix: FieldMix) {
+    mix.cursor = 0
+    for c in mut mix.changes {
+        c.seen = false
+        c.layer = 0
+        c.share = 0.0
+        c.cover = 0.0
+        for k in c.first + c.width..c.first + c.width * FIELD_BLOCKS { mix.values[k] = 0.0 }
+        if c.turn { mix.values[c.first + c.width * 3 + 3] = 1.0 }
+    }
+}
+
+priv fn FieldMix.entry(mut mix: FieldMix, row: u64, path: str, width: u64, turn: bool) -> u64 {
+    let n = mix.changes.len()
+    for step in 0..n {
+        let k = (mix.cursor + step) % n
+        if mix.changes[k].row == row && mix.changes[k].width == width && mix.changes[k].turn == turn && mix.changes[k].path == path {
+            mix.cursor = k + 1
+            mix.changes[k].seen = true
+            return k
+        }
+    }
+    let first = mix.values.len()
+    for _ in 0..width * FIELD_BLOCKS { mix.values.push(0.0) }
+    if turn { mix.values[first + width * 3 + 3] = 1.0 }
+    mix.changes.push(FieldChange { row, path: path.clone(), first, width, turn, seen: true })
+    mix.cursor = n + 1
+    n
+}
+
+priv fn FieldMix.close(mut mix: FieldMix, k: u64) {
+    let (first, width, share) = (mix.changes[k].first, mix.changes[k].width, mix.changes[k].share)
+    if !(share > 0.0) { return }
+    for j in 0..width {
+        let under = mix.values[first + width + j] * (1.0 - share) + mix.values[first + width * 2 + j]
+        mix.values[first + width + j] = under
+        mix.values[first + width * 2 + j] = 0.0
+    }
+    mix.changes[k].cover = mix.changes[k].cover * (1.0 - share) + share
+    mix.changes[k].share = 0.0
+}
+
+priv fn field_turn(v: [f32]) -> bitey.Quat { bitey.Quat { x: v[0], y: v[1], z: v[2], w: v[3] } }
+
+pub fn FieldMix.gather(mut mix: FieldMix, row: u64, layer: u64, track: bitey.content.Track, time: f32, weight: f32, additive: bool) {
+    let turn = track.channel is .Turn
+    let width = track.width()
+    if weight == 0.0 || !track.usable() { return }
+    let k = mix.entry(row, track.path, width, turn)
+    let first = mix.changes[k].first
+    let span = bitey.content.key_span(track.times, time)
+    if turn {
+        let q = track.rotation(span)
+        if additive {
+            let at = first + width * 3
+            let extra = field_turn(mix.values.view_of()[at..at + 4]).mul(bitey.Quat {}.nlerp(q, weight)).normalized()
+            for (j, v) in [(0u64, extra.x), (1u64, extra.y), (2u64, extra.z), (3u64, extra.w)] { mix.values[at + j] = v }
+            return
+        }
+        if mix.changes[k].layer != layer { mix.close(k) }
+        mix.changes[k].layer = layer
+        let at = first + width * 2
+        let sum = field_turn(mix.values.view_of()[at..at + 4])
+        let near = if mix.changes[k].share > 0.0 { sum } else { field_turn(mix.values.view_of()[first + width..first + width + 4]) }
+        let w = if near.dot(q) < 0.0 { -weight } else { weight }
+        for (j, v) in [(0u64, q.x), (1u64, q.y), (2u64, q.z), (3u64, q.w)] { mix.values[at + j] += v * w }
+        mix.changes[k].share += weight
+        return
+    }
+    if additive {
+        for j in 0..width { mix.values[first + width * 3 + j] += track.value(span, width, j) * weight }
+        return
+    }
+    if mix.changes[k].layer != layer { mix.close(k) }
+    mix.changes[k].layer = layer
+    for j in 0..width { mix.values[first + width * 2 + j] += track.value(span, width, j) * weight }
+    mix.changes[k].share += weight
+}
+
+pub fn FieldMix.finish(mut mix: FieldMix) {
+    let lost = false
+    for k in 0..mix.changes.len() {
+        if mix.changes[k].seen { mix.close(k) } else { lost = true }
+    }
+    if !lost { return }
+    let (old, values) = (std.mem.take(mut mix.changes), std.mem.take(mut mix.values))
+    for c in old {
+        if !c.seen { continue }
+        let kept = c.clone()
+        kept.first = mix.values.len()
+        for j in 0..c.width * FIELD_BLOCKS { mix.values.push(values[c.first + j]) }
+        mix.changes.push(move kept)
+    }
+}
+
+priv fn FieldMix.settle(mut mix: FieldMix, k: u64) {
+    let (first, width, cover) = (mix.changes[k].first, mix.changes[k].width, mix.changes[k].cover)
+    let out = first + width * 4
+    if mix.changes[k].turn {
+        let rest = field_turn(mix.values.view_of()[first..first + 4])
+        let under = field_turn(mix.values.view_of()[first + 4..first + 8])
+        let extra = field_turn(mix.values.view_of()[first + 12..first + 16])
+        let keep = if rest.dot(under) < 0.0 { cover - 1.0 } else { 1.0 - cover }
+        let q = bitey.Quat {
+            x: rest.x * keep + under.x
+            y: rest.y * keep + under.y
+            z: rest.z * keep + under.z
+            w: rest.w * keep + under.w
+        }.normalized().mul(extra)
+        mix.values[out] = q.x
+        mix.values[out + 1] = q.y
+        mix.values[out + 2] = q.z
+        mix.values[out + 3] = q.w
+        return
+    }
+    for j in 0..width {
+        mix.values[out + j] = mix.values[first + j] * (1.0 - cover) + mix.values[first + width + j] + mix.values[first + width * 3 + j]
+    }
+}
+
+priv fn FieldMix.fit<T: bitey.Fields>(mut mix: FieldMix, k: u64, name: str, now: T) -> Option<bitey.FieldSpot> {
+    let .Some(spot) = bitey.Fields.find<T>(bitey.leaf_rest(mix.changes[k].path, name)) else { return .None }
+    let (first, width) = (mix.changes[k].first, mix.changes[k].width)
+    spot.width = std.num.min(spot.width, width)
+    mix.changes[k].bound = true
+    if !mix.changes[k].known {
+        mix.changes[k].known = true
+        for j in 0..spot.width { mix.values[first + j] = bitey.Fields.read(now, spot.first + j) }
+    }
+    mix.settle(k)
+    let differs = false
+    for j in 0..spot.width { if bitey.Fields.read(now, spot.first + j) != mix.values[first + width * 4 + j] { differs = true } }
+    if differs { .Some(spot) } else { .None }
+}
+
+fn apply_fields<T: bitey.Fields + Default + std.Storable>(mut column: bitey.Column<T>, name: str, mut mix: FieldMix) {
+    for k in 0..mix.changes.len() {
+        if !bitey.leaf_under(mix.changes[k].path, name) { continue }
+        let row = mix.changes[k].row
+        let .Some(now) = column.get(row) else { continue }
+        let .Some(spot) = mix.fit<T>(k, name, now) else { continue }
+        let out = mix.changes[k].first + mix.changes[k].width * 4
+        let c_on = column.on(row)
+        for t in mut c_on { for j in 0..spot.width { bitey.Fields.write(mut t, spot.first + j, mix.values[out + j]) } }
+    }
+}
+fn apply_resource<T: bitey.Fields>(mut value: T, name: str, mut mix: FieldMix) {
+    for k in 0..mix.changes.len() {
+        if !bitey.leaf_under(mix.changes[k].path, name) { continue }
+        let .Some(spot) = mix.fit<T>(k, name, value) else { continue }
+        let out = mix.changes[k].first + mix.changes[k].width * 4
+        for j in 0..spot.width { bitey.Fields.write(mut value, spot.first + j, mix.values[out + j]) }
+    }
+}
+pub fn animate_column<T: bitey.Fields + Default + std.Storable>(mut scene: World, name: str, mut column: bitey.Column<T>) {
+    apply_fields(mut column, name, mut scene.fields)
+}
+pub fn animate_resource<T: bitey.Fields>(mut scene: World, name: str, mut value: T) { apply_resource(mut value, name, mut scene.fields) }
+
+pub fn animate_materials(mut scene: World, mut assets: bitey.content.World) {
+    let mix = std.mem.take(mut scene.fields)
+    for k in 0..mix.changes.len() {
+        if !bitey.leaf_under(mix.changes[k].path, "materials") { continue }
+        let .Some(instance) = scene.meshes.get(mix.changes[k].row) else { continue }
+        let h = instance.material
+        let .Some(now) = assets.materials.get(h) else { continue }
+        let .Some(spot) = mix.fit<bitey.content.Material>(k, "materials", now) else { continue }
+        let out = mix.changes[k].first + mix.changes[k].width * 4
+        let numbers: Vec<f32> = mix.values.view_of()[out..out + spot.width].to_vec()
+        let _ = assets.materials.edit(h) { mut m => for j in 0..numbers.len() { bitey.Fields.write(mut m, spot.first + j, numbers[j]) } }
+    }
+    scene.fields = move mix
+}
+
+pub fn FieldMix.unbound(mix: FieldMix) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in mix.changes { if !c.bound && !out.contains(c.path) { out.push(c.path.clone()) } }
+    out
+}
+
+impl bitey.Fields for Shown {
+    fn width() -> u64 { 1 }
+    fn find(path: str) -> Option<bitey.FieldSpot> { .None }
+    fn read(t: Self, at: u64) -> f32 {
+        match t {
+            .Never => 0.0
+            .Inherit => 1.0
+            .Always => 2.0
+        }
+    }
+    fn write(mut t: Self, at: u64, value: f32) { t = if value < 0.5 { .Never } else if value < 1.5 { .Inherit } else { .Always } }
+}
+impl bitey.Fields for Projection {
+    fn width() -> u64 { 4 }
+    fn find(path: str) -> Option<bitey.FieldSpot> {
+        match path {
+            "fov_y" => bitey.field_spot(0, 1)
+            "height" => bitey.field_spot(1, 1)
+            "near" => bitey.field_spot(2, 1)
+            "far" => bitey.field_spot(3, 1)
+            _ => .None
+        }
+    }
+    fn read(t: Self, at: u64) -> f32 {
+        match t {
+            .Perspective { fov_y, near } => if at == 0 { fov_y } else if at == 2 { near } else { 0.0 }
+            .Orthographic { height, near, far } => if at == 1 { height } else if at == 2 { near } else if at == 3 { far } else { 0.0 }
+            .Custom { near, .. } => if at == 2 { near } else { 0.0 }
+        }
+    }
+    fn write(mut t: Self, at: u64, value: f32) {
+        let old = t
+        t = match old {
+            .Perspective { fov_y, near } => Projection.Perspective {
+                fov_y: if at == 0 { value } else { fov_y }
+                near: if at == 2 { value } else { near }
+            }
+            .Orthographic { height, near, far } => Projection.Orthographic {
+                height: if at == 1 { value } else { height }
+                near: if at == 2 { value } else { near }
+                far: if at == 3 { value } else { far }
+            }
+            .Custom { clip, near } => Projection.Custom { clip, near: if at == 2 { value } else { near } }
+        }
+    }
+}

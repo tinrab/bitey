@@ -1,0 +1,165 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Paint { None, Color { color: bitey.Color }, Blend { index: u32 }, Tiles { index: u32 } }
+
+@derive(std.Eq, std.Json, std.Show) pub struct Element {
+    pub id: str = ""
+    pub class: str = ""
+    pub tag: str = ""
+    pub up: Option<u32> = .None
+    pub place: bitey.Affine2 = bitey.Affine2 {}
+    pub path: bitey.Path = bitey.Path {}
+    pub fill: Paint = .None
+    pub rule: bitey.FillRule = .Winding
+    pub stroke: Paint = .None
+    pub style: bitey.Stroke = bitey.Stroke {}
+    pub opacity: f32 = 1.0
+    pub visible: bool = true
+    pub clip: Option<u32> = .None
+    pub mask: Option<u32> = .None
+    pub filter: Option<u32> = .None
+    pub mixing: Mixing = .Normal
+    pub isolated: bool = false
+    pub stroke_first: bool = false
+}
+
+@derive(std.Eq, std.Json, std.Show) pub struct Clip2 {
+    pub path: bitey.Path = bitey.Path {}
+    pub rule: bitey.FillRule = .Winding
+    pub up: Option<u32> = .None
+}
+
+@derive(std.Eq, std.Json, std.Show) pub struct TilePaint {
+    pub area: bitey.Rect = bitey.Rect {}
+    pub place: bitey.Affine2 = bitey.Affine2 {}
+    pub fade: f32 = 1.0
+    pub drawing: Drawing
+}
+@derive(std.Eq, std.Json, std.Show) pub struct DrawnMask {
+    pub area: bitey.Rect = bitey.Rect {}
+    pub place: bitey.Affine2 = bitey.Affine2 {}
+    pub bright: bool = true
+    pub up: Option<u32> = .None
+    pub drawing: Drawing
+}
+
+@derive(std.Eq, Default, std.Json, std.Show) pub struct Drawing {
+    pub size: bitey.Vec2 = bitey.Vec2 { x: 100.0, y: 100.0 }
+    pub view: bitey.Rect = bitey.Rect { max: bitey.Vec2 { x: 100.0, y: 100.0 } }
+    pub elements: Vec<Element> = []
+    pub blends: Vec<ColorBlend> = []
+    pub clips: Vec<Clip2> = []
+    pub tiles: Vec<TilePaint> = []
+    pub masks: Vec<DrawnMask> = []
+    pub filters: Vec<DrawnFilter> = []
+    pub problems: Vec<str> = []
+}
+
+pub fn Drawing.find(d: Drawing, id: str) -> Option<u32> {
+    for i in 0..d.elements.len() { if d.elements[i].id == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+pub fn Drawing.find_class(d: Drawing, class: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..d.elements.len() {
+        for one in d.elements[i].class.split(" ") {
+            if one == class {
+                out.push(i.to_u32())
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn Drawing.is_under(d: Drawing, i: u32, top: u32) -> bool {
+    let at: Option<u32> = .Some(i)
+    while at is .Some(k) {
+        if k == top { return true }
+        at = d.elements[k].up
+    }
+    false
+}
+
+pub fn Drawing.place_of(d: Drawing, i: u32) -> bitey.Affine2 {
+    let out = d.elements[i].place
+    let at = d.elements[i].up
+    while at is .Some(k) {
+        out = d.elements[k].place.mul(out)
+        at = d.elements[k].up
+    }
+    out
+}
+
+pub fn Drawing.is_shown(d: Drawing, i: u32) -> bool {
+    let at: Option<u32> = .Some(i)
+    while at is .Some(k) {
+        if !d.elements[k].visible { return false }
+        at = d.elements[k].up
+    }
+    true
+}
+
+pub fn Drawing.opacity_of(d: Drawing, i: u32) -> f32 {
+    let out: f32 = 1.0
+    let at: Option<u32> = .Some(i)
+    while at is .Some(k) {
+        out *= d.elements[k].opacity
+        at = d.elements[k].up
+    }
+    out
+}
+
+pub fn Drawing.path_of(d: Drawing, i: u32) -> bitey.Path { d.elements[i].path.transformed(d.place_of(i)) }
+
+pub fn Drawing.bounds_of(d: Drawing, i: u32) -> bitey.Rect {
+    let first = true
+    let out = bitey.Rect {}
+    for k in i.to_u64()..d.elements.len() {
+        if d.elements[k].path.is_empty() || !d.is_under(k.to_u32(), i) { continue }
+        let r = d.path_of(k.to_u32()).bounds()
+        out = if first { r } else { bitey.Rect { min: out.min.min(r.min), max: out.max.max(r.max) } }
+        first = false
+    }
+    out
+}
+
+pub fn Drawing.box_of(d: Drawing, i: u32) -> bitey.Rect {
+    let first = true
+    let out = bitey.Rect {}
+    let back = d.place_of(i).inverse()
+    for k in i.to_u64()..d.elements.len() {
+        if d.elements[k].path.is_empty() || !d.is_under(k.to_u32(), i) { continue }
+        let place = if k == i.to_u64() { bitey.Affine2 {} } else { back.mul(d.place_of(k.to_u32())) }
+        let r = d.elements[k].path.transformed(place).bounds()
+        out = if first { r } else { bitey.Rect { min: out.min.min(r.min), max: out.max.max(r.max) } }
+        first = false
+    }
+    out
+}
+
+pub fn Drawing.at_point(d: Drawing, p: bitey.Vec2) -> Option<u32> {
+    let i = d.elements.len()
+    while i > 0 {
+        i -= 1
+        let e = d.elements[i]
+        if e.path.is_empty() || !d.is_shown(i.to_u32()) { continue }
+        let place = d.place_of(i.to_u32())
+        if place.area() == 0.0 { continue }
+        let local = place.inverse().point(p)
+        if e.fill != .None && e.path.contains(local, e.rule) { return .Some(i.to_u32()) }
+        if e.stroke != .None && e.path.distance(local) <= e.style.width * 0.5 { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn Drawing.to_scene(d: Drawing, p: bitey.Vec2) -> bitey.Vec2 {
+    let c = d.view.center()
+    bitey.Vec2 { x: p.x - c.x, y: c.y - p.y }
+}
+
+pub fn Drawing.from_scene(d: Drawing, p: bitey.Vec2) -> bitey.Vec2 {
+    let c = d.view.center()
+    bitey.Vec2 { x: p.x + c.x, y: c.y - p.y }
+}

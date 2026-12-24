@@ -1,0 +1,101 @@
+namespace bitey.host
+
+priv const PEN_DOWN: u32 = 1
+priv const PEN_ERASER: u32 = 0x4000_0000
+priv const PEN_GAP: u64 = 200_000
+
+@derive(Copy) priv struct HeldPen { pen: bitey.Pen, window: bitey.WindowId = bitey.WindowId {}, stamp: u64 = 0, waiting: bool = false }
+pub struct Pens { all: Vec<HeldPen> = [] }
+
+@derive(Copy) priv struct PenNews {
+    id: u32
+    stamp: u64
+    state: u32
+    at: Option<bitey.Vec2> = .None
+    axis: Option<sdl.PenAxisEvent> = .None
+    alone: bool = false
+    gone: bool = false
+}
+
+priv fn is_pen(kind: u32) -> bool { kind >= sdl.EventType.EVENT_PEN_PROXIMITY_IN.bits && kind <= sdl.EventType.EVENT_PEN_AXIS.bits }
+
+priv fn pen_news(ev: sdl.Event, units: f32) -> PenNews needs { sdl.Memory } {
+    let kind = ev.type_()
+    if kind == sdl.EventType.EVENT_PEN_AXIS.bits {
+        let e = ev.paxis()
+        return PenNews {
+            id: e.which.bits
+            stamp: e.timestamp
+            state: e.pen_state.bits
+            at: .Some(logical(e.x, e.y, units))
+            axis: .Some(e)
+        }
+    }
+    if kind == sdl.EventType.EVENT_PEN_MOTION.bits {
+        let e = ev.pmotion()
+        return PenNews { id: e.which.bits, stamp: e.timestamp, state: e.pen_state.bits, at: .Some(logical(e.x, e.y, units)) }
+    }
+    if kind == sdl.EventType.EVENT_PEN_DOWN.bits || kind == sdl.EventType.EVENT_PEN_UP.bits {
+        let e = ev.ptouch()
+        return PenNews { id: e.which.bits, stamp: e.timestamp, state: e.pen_state.bits, at: .Some(logical(e.x, e.y, units)), alone: true }
+    }
+    if kind == sdl.EventType.EVENT_PEN_BUTTON_DOWN.bits || kind == sdl.EventType.EVENT_PEN_BUTTON_UP.bits {
+        let e = ev.pbutton()
+        return PenNews { id: e.which.bits, stamp: e.timestamp, state: e.pen_state.bits, at: .Some(logical(e.x, e.y, units)), alone: true }
+    }
+    let e = ev.pproximity()
+    PenNews {
+        id: e.which.bits
+        stamp: e.timestamp
+        state: e.pen_state.bits
+        alone: true
+        gone: kind == sdl.EventType.EVENT_PEN_PROXIMITY_OUT.bits
+    }
+}
+
+priv fn pen_axis(mut p: bitey.Pen, a: sdl.PenAxisEvent) {
+    if !a.value.is_finite() { return }
+    let turn = bitey.radians(a.value)
+    match a.axis.bits {
+        0 => p.pressure = a.value
+        1 => p.tilt.x = turn
+        2 => p.tilt.y = turn
+        3 => p.height = a.value
+        4 => p.turn = turn
+        5 => p.slider = a.value
+        6 => p.squeeze = a.value
+        _ => {}
+    }
+}
+
+fn Pens.hear(mut s: Pens, news: PenNews, window: bitey.WindowId, mut out: Vec<bitey.Event>) {
+    let k = s.all.len()
+    for i in 0..s.all.len() { if s.all[i].pen.id == news.id { k = i } }
+    if k == s.all.len() { s.all.push(HeldPen { pen: bitey.Pen { id: news.id } }) }
+    let late = news.stamp > s.all[k].stamp + PEN_GAP || news.stamp < s.all[k].stamp
+    if s.all[k].waiting && (late || news.alone || s.all[k].window != window) { s.tell(k, mut out) }
+    let was = s.all[k].pen.down
+    s.all[k].window = window
+    s.all[k].stamp = news.stamp
+    s.all[k].waiting = true
+    s.all[k].pen.down = news.state & PEN_DOWN != 0
+    s.all[k].pen.eraser = news.state & PEN_ERASER != 0
+    s.all[k].pen.near = !news.gone
+    s.all[k].pen.buttons = (news.state >> 1) & 31
+    if news.at is .Some(at) { s.all[k].pen.at = at }
+    if news.axis is .Some(a) { pen_axis(mut s.all[k].pen, a) }
+    if was && !s.all[k].pen.down { s.all[k].pen.pressure = 0.0 }
+    if news.gone {
+        s.all[k].pen.down = false
+        s.all[k].pen.pressure = 0.0
+    }
+    if news.alone { s.tell(k, mut out) }
+}
+
+fn Pens.tell(mut s: Pens, k: u64, mut out: Vec<bitey.Event>) {
+    s.all[k].waiting = false
+    let event: bitey.Event = .Pen { pen: s.all[k].pen }
+    if s.all[k].window.is_main() { out.push(move event) } else { out.push(.Within { window: s.all[k].window, events: [move event] }) }
+}
+
+fn Pens.flush(mut s: Pens, mut out: Vec<bitey.Event>) { for k in 0..s.all.len() { if s.all[k].waiting { s.tell(k, mut out) } } }

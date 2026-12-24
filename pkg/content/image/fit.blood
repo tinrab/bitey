@@ -1,0 +1,134 @@
+namespace bitey.content
+
+@derive(Copy) priv struct FitLine { low: [f32; 4] = [0.0; 4], high: [f32; 4] = [0.0; 4] }
+
+priv fn fit_line(texels: [u8], members: u32, parts: u32) -> FitLine {
+    let mean: [f32; 4] = [0.0; 4]
+    let count: f32 = 0.0
+    for i in 0..16u32 {
+        if members >> i & 1 == 0 { continue }
+        for c in 0..parts { mean[c] += texels[i * 4 + c].to_f32() }
+        count += 1.0
+    }
+    if count == 0.0 { return FitLine {} }
+    for c in 0..parts { mean[c] /= count }
+    let spread: [f32; 16] = [0.0; 16]
+    for i in 0..16u32 {
+        if members >> i & 1 == 0 { continue }
+        for a in 0..parts {
+            let first = texels[i * 4 + a].to_f32() - mean[a]
+            for b in a..parts { spread[a * 4 + b] += first * (texels[i * 4 + b].to_f32() - mean[b]) }
+        }
+    }
+    for a in 0..parts {
+        for b in 0..a { spread[a * 4 + b] = spread[b * 4 + a] }
+    }
+    let axis: [f32; 4] = [0.0; 4]
+    let widest: u32 = 0
+    for c in 1..parts { if spread[c * 5] > spread[widest * 5] { widest = c } }
+    for c in 0..parts { axis[c] = spread[widest * 4 + c] }
+    for _ in 0..4 {
+        let next: [f32; 4] = [0.0; 4]
+        let most: f32 = 0.0
+        for a in 0..parts {
+            for b in 0..parts { next[a] += spread[a * 4 + b] * axis[b] }
+            most = std.num.max<f32>(most, next[a].abs())
+        }
+        if most < 0.0001 { break }
+        for c in 0..parts { axis[c] = next[c] / most }
+    }
+    let size: f32 = 0.0
+    for c in 0..parts { size += axis[c] * axis[c] }
+    if size < 0.0001 { return FitLine { low: mean, high: mean } }
+    let (least, most) = (1.0e9f32, -1.0e9f32)
+    for i in 0..16u32 {
+        if members >> i & 1 == 0 { continue }
+        let along: f32 = 0.0
+        for c in 0..parts { along += (texels[i * 4 + c].to_f32() - mean[c]) * axis[c] }
+        least = std.num.min<f32>(least, along)
+        most = std.num.max<f32>(most, along)
+    }
+    let out = FitLine {}
+    for c in 0..parts {
+        out.low[c] = std.num.clamp<f32>(mean[c] + axis[c] * least / size, 0.0, 255.0)
+        out.high[c] = std.num.clamp<f32>(mean[c] + axis[c] * most / size, 0.0, 255.0)
+    }
+    out
+}
+
+priv fn fit_range(texels: [u8], members: u32, from: u32, parts: u32) -> FitLine {
+    let line = fit_line(texels, members, parts)
+    if from != 3 { return line }
+    let (least, most) = (255.0f32, 0.0f32)
+    for i in 0..16u32 {
+        least = std.num.min<f32>(least, texels[i * 4 + 3].to_f32())
+        most = std.num.max<f32>(most, texels[i * 4 + 3].to_f32())
+    }
+    line.low[3] = least
+    line.high[3] = most
+    line
+}
+
+priv fn fit_again(texels: [u8], members: u32, parts: u32, shares: [f32; 16], before: FitLine) -> FitLine {
+    let (aa, ab, bb) = (0.0f32, 0.0f32, 0.0f32)
+    let a: [f32; 4] = [0.0; 4]
+    let b: [f32; 4] = [0.0; 4]
+    for i in 0..16u32 {
+        if members >> i & 1 == 0 { continue }
+        let t = shares[i]
+        let s = 1.0 - t
+        aa += s * s
+        ab += s * t
+        bb += t * t
+        for c in 0..parts {
+            let value = texels[i * 4 + c].to_f32()
+            a[c] += s * value
+            b[c] += t * value
+        }
+    }
+    let whole = aa * bb - ab * ab
+    if whole.abs() < 0.0001 { return before }
+    let out = FitLine {}
+    for c in 0..parts {
+        out.low[c] = std.num.clamp<f32>((a[c] * bb - b[c] * ab) / whole, 0.0, 255.0)
+        out.high[c] = std.num.clamp<f32>((b[c] * aa - a[c] * ab) / whole, 0.0, 255.0)
+    }
+    out
+}
+
+priv fn fit_pick(
+    texels: [u8],
+    i: u32,
+    from: u32,
+    parts: u32,
+    low: [i32; 4],
+    high: [i32; 4],
+    weights: [i32; 32],
+    count: u32,
+    mut error: i32,
+) -> u32 {
+    let along: i32 = 0
+    let size: i32 = 0
+    for c in from..parts {
+        let step = high[c] - low[c]
+        along += (texels[i * 4 + c].to_i32() - low[c]) * step
+        size += step * step
+    }
+    let best: u32 = 0
+    if size > 0 && along > 0 { best = std.num.min<u32>((along.to_f32() * (count - 1).to_f32() / size.to_f32() + 0.5).to_u32(), count - 1) }
+    let least = std.i32.MAX
+    let found = best
+    for k in (if best > 0 { best - 1 } else { 0 })..std.num.min<u32>(best + 2, count) {
+        let sum: i32 = 0
+        for c in from..parts {
+            let d = ((low[c] * (64 - weights[k]) + high[c] * weights[k] + 32) >> 6) - texels[i * 4 + c].to_i32()
+            sum += d * d
+        }
+        if sum < least {
+            least = sum
+            found = k
+        }
+    }
+    error += least
+    found
+}

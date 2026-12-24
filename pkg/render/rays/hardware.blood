@@ -1,0 +1,122 @@
+namespace bitey.render
+
+priv const RAY_REBUILD_TURNS: u64 = 64
+
+@derive(Copy, Default) pub struct RayBuilt {
+    pub id: bitey.gpu.RayMeshId = bitey.gpu.RayMeshId {}
+    pub stamp: u64 = 0
+    pub mesh: u32 = 0
+    pub frame: u64 = 0
+    pub turns: u64 = 0
+}
+@derive(Default) pub struct RayHardware {
+    pub on: bool = false
+    pub still: Vec<RayBuilt> = []
+    pub own: Map<u32, RayBuilt> = Map.new()
+    pub scene: bitey.gpu.SceneId = bitey.gpu.SceneId {}
+    pub room: u32 = 0
+    pub commands: Vec<bitey.gpu.Command> = []
+    pub instances: Vec<bitey.gpu.RayInstance> = []
+}
+
+priv fn ray_mesh_desc(label: str, info: MeshInfo, updates: bool) -> bitey.gpu.RayMeshDesc {
+    bitey.gpu.RayMeshDesc {
+        label: label.clone()
+        parts: [bitey.gpu.RayPart { vertices: info.vertices, indices: info.indices }]
+        updates
+        quick: updates
+    }
+}
+
+priv fn ray_geometry(core: Core, info: MeshInfo) -> Vec<bitey.gpu.RayGeometry> {
+    [
+        bitey.gpu.RayGeometry {
+            vertices: core.geometry.vertices.id
+            first_vertex: info.first_vertex
+            stride: 32
+            indices: core.geometry.indices.id
+            first_index: info.first_index
+        },
+    ]
+}
+
+priv fn RayHardware.still_mesh(mut h: RayHardware, core: Core, mesh: u32, stamp: u64) -> bitey.gpu.RayMeshId needs { bitey.gpu.Gpu } {
+    while h.still.len() <= mesh.to_u64() { h.still.push(RayBuilt {}) }
+    let known = h.still[mesh]
+    if known.id.is_some() && known.stamp == stamp { return known.id }
+    known.id.release()
+    let info = core.geometry.mesh_infos[core.mesh_row(mesh)]
+    let id = bitey.gpu.Gpu.create_ray_mesh(ray_mesh_desc("still rays", info, false))
+    h.still[mesh] = RayBuilt { id, stamp, mesh }
+    if id.is_some() { h.commands.push(.BuildRayMesh { id, parts: ray_geometry(core, info), update: false }) }
+    id
+}
+
+priv fn RayHardware.own_mesh(
+    mut h: RayHardware,
+    core: Core,
+    entity: u32,
+    mesh: u32,
+    row: u32,
+    stamp: u64,
+    frame: u64,
+) -> bitey.gpu.RayMeshId needs { bitey.gpu.Gpu } {
+    let info = core.geometry.mesh_infos[row]
+    let known = h.own.lookup(entity) ?? RayBuilt {}
+    if known.id.is_some() && known.stamp == stamp && known.mesh == mesh {
+        let update = (known.turns + entity.to_u64()) % RAY_REBUILD_TURNS != 0
+        h.commands.push(.BuildRayMesh { id: known.id, parts: ray_geometry(core, info), update })
+        h.own.insert(entity, RayBuilt { frame, turns: known.turns + 1, ..known })
+        return known.id
+    }
+    known.id.release()
+    let id = bitey.gpu.Gpu.create_ray_mesh(ray_mesh_desc("moving rays", info, true))
+    h.own.insert(entity, RayBuilt { id, stamp, mesh, frame, turns: 1 })
+    if id.is_some() { h.commands.push(.BuildRayMesh { id, parts: ray_geometry(core, info), update: false }) }
+    id
+}
+
+fn RayHardware.prepare(mut h: RayHardware, core: Core, frame: Frame, meshes: Vec<RayMesh>, places: Vec<RayPlace>) needs { bitey.gpu.Gpu } {
+    h.commands.clear()
+    h.instances.clear()
+    let now = frame.time.frame
+    for place in places {
+        let one = frame.instances[place.entity]
+        let row = core.instance_row(one)
+        let stamp = (meshes[place.mesh].generation.to_u64() << 32) | meshes[place.mesh].version.to_u64()
+        let id = if row == core.mesh_row(place.mesh) {
+            h.still_mesh(core, place.mesh, stamp)
+        } else {
+            h.own_mesh(core, place.entity, place.mesh, row, stamp, now)
+        }
+        if id.is_none() { continue }
+        h.instances.push(
+            bitey.gpu.RayInstance {
+                mesh: id
+                place: one.pose(frame.views)
+                custom: (place.entity << 1) | (if place.solid { RAY_SOLID } else { 0 })
+                mask: (if place.casts { 1 } else { 2 }) << (if place.asks() { 2 } else { 0 })
+            },
+        )
+    }
+    h.sweep(meshes, now)
+    let count = h.instances.len().to_u32()
+    if h.scene.is_none() || count > h.room {
+        h.scene.release()
+        h.room = count + count / 2 + 64
+        h.scene = bitey.gpu.Gpu.create_scene(bitey.gpu.SceneDesc { label: "rays", instances: h.room, quick: true })
+    }
+    h.commands.push(.BuildScene { id: h.scene, instances: h.instances.clone() })
+}
+
+priv fn RayHardware.sweep(mut h: RayHardware, meshes: Vec<RayMesh>, now: u64) needs { bitey.gpu.Gpu } {
+    for k in 0..std.num.min(h.still.len(), meshes.len()) {
+        if h.still[k].id.is_none() || meshes[k].ready { continue }
+        h.still[k].id.release()
+        h.still[k] = RayBuilt {}
+    }
+    if h.own.len() == 0 { return }
+    let gone: Vec<u32> = []
+    for entity in h.own.keys_view() { if h.own.lookup(entity) is .Some(built) { if built.frame != now { gone.push(entity) } } }
+    for entity in gone { if h.own.remove(entity) is .Some(built) { built.id.release() } }
+}

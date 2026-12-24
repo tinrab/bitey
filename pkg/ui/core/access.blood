@@ -1,0 +1,358 @@
+namespace bitey.ui
+
+@derive(Copy) priv struct ReadLevel { end: u32, node: u32, quiet: bool, depth: u32 }
+@derive(Copy) priv struct ReadLabel { node: u32, end: u32 }
+
+priv struct Wish { id: Id = Id {}, number: Option<f64> = .None, text: Option<str> = .None, range: Option<(u32, u32)> = .None }
+
+pub fn Ui.describe(mut u: Ui, id: Id, role: bitey.Role, name: str, value: str) {
+    if !u.reading { return }
+    let node = bitey.AccessNode { id: id.bits, role }
+    node.name.push(name)
+    node.value.push(value)
+    u.describe_as(move node)
+}
+
+pub fn Ui.describe_as(mut u: Ui, move node: bitey.AccessNode) {
+    if !u.reading { return }
+    if u.is_off() { node.state.off = true }
+    let i = u.tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        if u.tree.nodes[i].id.bits != node.id { continue }
+        let told = u.tree.nodes[i].told
+        if told != 0 {
+            u.tree.told[told - 1] = move node
+        } else {
+            u.tree.told.push(move node)
+            u.tree.nodes[i].told = u.tree.told.len().to_u32()
+        }
+        return
+    }
+}
+
+pub fn Ui.name_last(mut u: Ui, text: str) {
+    if u.tree.told.len() == 0 { return }
+    let own = text.clone()
+    let i = u.tree.told.len() - 1
+    u.tree.told[i].name = move own
+}
+
+pub fn Ui.described(u: Ui) -> u64 { u.tree.told.len() }
+
+pub fn Ui.name_since(mut u: Ui, from: u64, text: str) {
+    for i in from..u.tree.told.len() {
+        if u.tree.told[i].name.len() == 0 && u.tree.told[i].role.is_control() { u.tree.told[i].name.push(text) }
+    }
+}
+
+pub fn Ui.explain_last(mut u: Ui, text: str) {
+    if u.tree.told.len() == 0 { return }
+    let own = text.clone()
+    let i = u.tree.told.len() - 1
+    u.tree.told[i].about = move own
+}
+
+pub fn Ui.announce(mut u: Ui, text: str) { u.saying.push(bitey.Said { text: text.clone() }) }
+
+pub fn Ui.alert(mut u: Ui, text: str) { u.saying.push(bitey.Said { text: text.clone(), urgent: true }) }
+
+pub fn Ui.access_of(u: Ui, id: Id) -> Option<u64> { bitey.access_find(u.access, id.bits) }
+
+pub fn Ui.access_focus(u: Ui) -> Id { Id { bits: bitey.access_focus(u.access) } }
+
+pub fn Ui.wished_number(mut u: Ui, id: Id) -> Option<f64> {
+    for i in 0..u.wishes.len() {
+        if u.wishes[i].id != id { continue }
+        let number = u.wishes[i].number
+        if number is .None { continue }
+        u.wishes[i].number = .None
+        return number
+    }
+    .None
+}
+
+pub fn Ui.wished_text(mut u: Ui, id: Id) -> Option<str> {
+    for i in 0..u.wishes.len() {
+        if u.wishes[i].id != id || u.wishes[i].text is .None { continue }
+        return std.mem.take(mut u.wishes[i].text)
+    }
+    .None
+}
+
+pub fn Ui.wished_range(mut u: Ui, id: Id) -> Option<(u32, u32)> {
+    for i in 0..u.wishes.len() {
+        if u.wishes[i].id != id { continue }
+        let range = u.wishes[i].range
+        if range is .None { continue }
+        u.wishes[i].range = .None
+        return range
+    }
+    .None
+}
+
+priv fn ui_store(mut u: Ui, text: str) -> (u64, u64) {
+    let from = u.text.len()
+    u.text.push(text)
+    (from, text.len())
+}
+
+priv fn ui_read_text(u: Ui, i: u64) -> str {
+    let run = u.tree.nodes[i].run
+    let from = u.tree.texts[run].from
+    let to = from + u.tree.texts[run].len
+    u.text[from..to].clone()
+}
+
+priv fn ui_read_inside(u: Ui, i: u64) -> str {
+    let out = ""
+    let end = u.tree.nodes[i].end.to_u64()
+    let c = i + 1
+    while c < end {
+        if u.tree.nodes[c].flags & SENSE != 0 {
+            c = u.tree.nodes[c].end.to_u64()
+            continue
+        }
+        if u.tree.nodes[c].flags & NODE_TEXT != 0 {
+            let text = ui_read_text(u, c)
+            if text.len() > 0 {
+                if out.len() > 0 { out.push(" ") }
+                out.push(text)
+            }
+        }
+        c += 1
+    }
+    out
+}
+
+priv fn ui_read_rect(u: Ui, i: u64) -> bitey.Rect {
+    let n = u.tree.nodes[i].clone()
+    let r = ui_bounds(u, ui_place_of(u, n.clip), node_rect(n))
+    ui_zoomed_rect(u, r)
+}
+
+priv fn ui_read_unseen(u: Ui, i: u64) -> bool {
+    let n = u.tree.nodes[i].clone()
+    if n.flags & NODE_PLACED == 0 || n.clip.to_u64() >= u.work.clips.len() { return true }
+    let seen = rect_both(node_rect(n), u.work.clips[n.clip])
+    seen.min.x >= seen.max.x || seen.min.y >= seen.max.y
+}
+
+priv fn ui_read(mut u: Ui) {
+    u.access.clear()
+    u.said = std.mem.take(mut u.saying)
+    if !u.reading || u.tree.nodes.len() == 0 { return }
+    u.access.push(bitey.AccessNode { id: 1, role: .Window, at: bitey.Rect { max: ui_zoomed(u, u.size) } })
+    let levels: Vec<ReadLevel> = [ReadLevel { end: u.tree.nodes[0].end, node: 0, quiet: false, depth: 0 }]
+    let label: Option<ReadLabel> = .None
+    let count: u64 = 0
+    let last = u.tree.nodes.len()
+    let i: u64 = 1
+    while i < last {
+        while levels.len() > 1 && levels[levels.len() - 1].end.to_u64() <= i {
+            let top = levels[levels.len() - 1]
+            levels.truncate(levels.len() - 1)
+            if top.node != levels[levels.len() - 1].node { u.access[top.node].end = u.access.len().to_u32() }
+        }
+        let up = levels[levels.len() - 1]
+        let flags = u.tree.nodes[i].flags
+        let end = u.tree.nodes[i].end
+        let told = u.tree.nodes[i].told
+        let id = u.tree.nodes[i].id
+        if flags & NODE_BAR != 0 {
+            i += 1
+            continue
+        }
+        let made: Option<bitey.AccessNode> = .None
+        if told != 0 {
+            made = .Some(std.mem.replace(mut u.tree.told[told - 1], bitey.AccessNode {}))
+        } else if flags & NODE_TEXT != 0 && !up.quiet {
+            let text = ui_read_text(u, i)
+            if text.len() > 0 {
+                count += 1
+                made = .Some(
+                    bitey.AccessNode { id: part_of(Id { bits: u.access[up.node].id }, .Read(count)).bits, role: .Text, name: move text },
+                )
+            }
+        } else if flags & SENSE != 0 && flags & (FOCUS | GRAB) != 0 {
+            made = .Some(bitey.AccessNode { id: id.bits, role: .Button })
+        } else if flags & OVER != 0 && flags & BLOCK != 0 {
+            made = .Some(bitey.AccessNode { id: id.bits, role: if flags & TRAP != 0 { bitey.Role.Dialog } else { bitey.Role.Popup } })
+        }
+        let mine = up.node
+        let quiet = up.quiet
+        if made is .Some(_) {
+            let node = (move made).unwrap_or(bitey.AccessNode {})
+            let role = node.role
+            node.parent = up.node
+            node.at = ui_read_rect(u, i)
+            node.state.unseen = ui_read_unseen(u, i)
+            if node.state.unseen && flags & NODE_PLACED == 0 { node.at = u.access[up.node].at }
+            if flags & (FOCUS | GRAB | TYPING) != 0 { node.state.focusable = true }
+            if flags & TRAP != 0 { node.state.modal = true }
+            node.state.focused = id != Id.NONE && id == u.focus
+            if node.name.len() == 0 && role.reads_inside() { node.name = ui_read_inside(u, i) }
+            if node.name.len() == 0 && label is .Some(l) && l.end.to_u64() > i && (role.is_control() || role is .Progress) {
+                let name = u.access[l.node].name.clone()
+                node.name = move name
+                label = .None
+            }
+            if node.name.len() == 0 && role.is_control() { node.name = node.about.clone() }
+            if node.level == 0 && role is .TreeItem { node.level = 1 }
+            mine = u.access.len().to_u32()
+            node.end = mine + 1
+            if role is .Text { label = .Some(ReadLabel { node: mine, end: up.end }) } else if role.is_control() { label = .None }
+            u.access.push(move node)
+            quiet = role.hides_inside()
+        }
+        if end.to_u64() > i + 1 { levels.push(ReadLevel { end, node: mine, quiet, depth: up.depth + 1 }) }
+        i += 1
+    }
+    while levels.len() > 0 {
+        let top = levels[levels.len() - 1]
+        levels.truncate(levels.len() - 1)
+        u.access[top.node].end = u.access.len().to_u32()
+    }
+    ui_count(mut u)
+}
+
+@derive(Copy) priv struct ReadGroup { parent: u32, seen: u32 }
+
+priv fn ui_count(mut u: Ui) {
+    let groups: Vec<ReadGroup> = []
+    for i in 0..u.access.len() {
+        if !u.access[i].role.is_counted() || u.access[i].place != 0 { continue }
+        let parent = u.access[i].parent
+        let g: u64 = 0
+        while g < groups.len() && groups[g].parent != parent { g += 1 }
+        if g == groups.len() { groups.push(ReadGroup { parent, seen: 0 }) }
+        groups[g].seen += 1
+        u.access[i].place = groups[g].seen
+    }
+    for i in 0..u.access.len() {
+        if !u.access[i].role.is_counted() || u.access[i].count != 0 { continue }
+        for g in groups { if g.parent == u.access[i].parent { u.access[i].count = g.seen } }
+    }
+}
+
+priv fn ui_stop_flags(u: Ui, id: Id) -> u32 {
+    for s in u.tree.stops { if s.id == id { return s.flags } }
+    0
+}
+
+priv fn ui_senses(u: Ui, id: Id) -> bool {
+    for h in u.work.hits { if h.id == id && h.flags & SENSE != 0 { return true } }
+    ui_stop_flags(u, id) & SENSE != 0
+}
+
+priv fn ui_sensing(u: Ui, from: u64) -> Id {
+    let i = from
+    loop {
+        if u.access[i].state.off { return Id.NONE }
+        let id = Id { bits: u.access[i].id }
+        if ui_senses(u, id) { return id }
+        let up = u.access[i].parent
+        if up == bitey.NO_PARENT { return Id.NONE }
+        i = up.to_u64()
+    }
+}
+
+pub fn Ui.perform(mut u: Ui, id: Id, act: bitey.AccessAct) -> bool {
+    let .Some(i) = u.access_of(id) else { return false }
+    if u.access[i].state.off { return false }
+    let to = ui_sensing(u, i)
+    let at = ui_units(u, u.access[i].at.center())
+    let role = u.access[i].role
+    u.moving = true
+    match act {
+        .Press => {
+            if to == Id.NONE { return false }
+            let flags = ui_stop_flags(u, to)
+            if flags & (GRAB | TYPING) != 0 { u.set_focus(to) }
+            if role is .Slider | .Number | .Splitter | .Field | .Area { return true }
+            let press = Press { id: to, button: bitey.Button.LEFT, at }
+            u.input.presses.push(press)
+            u.input.releases.push(press)
+            u.input.clicks.push(press)
+        }
+        .Menu => {
+            if to == Id.NONE { return false }
+            let press = Press { id: to, button: bitey.Button.RIGHT, at }
+            u.pointer = at
+            u.input.presses.push(press)
+            u.input.clicks.push(press)
+        }
+        .Focus => {
+            if to == Id.NONE { return false }
+            u.set_focus(to)
+            u.ring = true
+            if to != id && role is .ListItem | .TreeItem | .Row { u.input.presses.push(Press { id: to, button: bitey.Button.LEFT, at }) }
+        }
+        .Reveal => u.focusing.reveal = id
+        .Set { number } => u.wishes.push(Wish { id, number: .Some(number) })
+        .Write { text } => u.wishes.push(Wish { id, text: .Some(text.clone()) })
+        .Select { from, to: until } => {
+            if to != Id.NONE { u.set_focus(to) }
+            u.wishes.push(Wish { id, range: .Some((from, until)) })
+        }
+    }
+    true
+}
+
+pub fn Ui.explain(mut u: Ui, id: Id, text: str) {
+    let i = u.tree.told.len()
+    while i > 0 {
+        i -= 1
+        if u.tree.told[i].id != id.bits { continue }
+        if u.tree.told[i].about.len() == 0 { u.tree.told[i].about.push(text) }
+        return
+    }
+    if !u.reading { return }
+    let k = u.tree.nodes.len()
+    while k > 0 {
+        k -= 1
+        if u.tree.nodes[k].id != id { continue }
+        if u.tree.nodes[k].flags & SENSE == 0 || u.tree.nodes[k].flags & (FOCUS | GRAB) == 0 { return }
+        let node = bitey.AccessNode { id: id.bits, role: .Button }
+        node.about.push(text)
+        u.describe_as(move node)
+        return
+    }
+}
+
+priv fn describe_on(mut u: Ui, id: Id, role: bitey.Role, name: str, on: bool) {
+    if !u.reading { return }
+    let node = bitey.AccessNode { id: id.bits, role, state: bitey.AccessState { checked: .Some(on) } }
+    node.name.push(name)
+    u.describe_as(move node)
+}
+
+priv fn describe_range(mut u: Ui, id: Id, role: bitey.Role, value: f64, range: Range, upright: bool) {
+    if !u.reading { return }
+    let free = range.is_free()
+    let limits = bitey.AccessRange {
+        from: if free { -1.0e9 } else { range.from }
+        to: if free { 1.0e9 } else { range.to }
+        now: value
+        step: range.nudge()
+    }
+    u.describe_as(
+        bitey.AccessNode {
+            id: id.bits
+            role
+            value: number_shown(value, range.digits, range.unit, u.keep.units)
+            state: bitey.AccessState { upright }
+            range: .Some(limits)
+        },
+    )
+}
+
+priv fn describe_text(mut u: Ui, text: str, role: bitey.Role) {
+    if !u.reading || u.tree.nodes.len() == 0 { return }
+    let id = u.current().part(bitey.ui.key(text))
+    let node = bitey.AccessNode { id: id.bits, role }
+    node.name.push(text)
+    u.tree.told.push(move node)
+    let i = u.tree.nodes.len() - 1
+    u.tree.nodes[i].told = u.tree.told.len().to_u32()
+}

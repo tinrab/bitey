@@ -1,0 +1,71 @@
+namespace ecs.callbacks
+
+@derive(Copy, std.Eq, std.Json) pub enum Act { MoveGate, RingBell { times: u32 }, Fill { litres: u32 }, Snap }
+@derive(Copy) pub struct Pulled { pub lever: bitey.Entity, pub force: u32 }
+@derive(Copy, Default) pub struct Castle { pub open: bool = false, pub rings: u32 = 0, pub moat: u32 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub names: bitey.Sparse<bitey.Name>
+    pub acts: bitey.Sparse<bitey.On<Act>>
+    pub pulled: bitey.Events<Pulled>
+    pub castle: Castle
+}
+
+pub fn move_gate(mut castle: Castle) { castle.open = !castle.open }
+pub fn ring_bell(mut castle: Castle, times: u32) { castle.rings += times }
+pub fn fill(mut castle: Castle, pulled: Pulled, litres: u32) { castle.moat += litres * pulled.force }
+pub fn snap(mut w: World, at: bitey.At) { if at.row is .Some(i) { w.acts.remove(i) } }
+
+@derive(bitey.Acts)
+pub service Acts {
+    fn world(mut w: World, act: Act, event: Pulled)
+    @bitey.act(call: move_gate) fn move_gate(mut castle: Castle)
+    @bitey.act(call: ring_bell) fn ring_bell(mut castle: Castle, times: u32)
+    @bitey.act(call: fill) fn fill(mut castle: Castle, event: Pulled, litres: u32)
+    @bitey.act(call: snap) fn snap(mut w: World, at: bitey.At)
+}
+
+@derive(bitey.System)
+pub fn answer(mut w: World) {
+    for p in w.pulled.now.clone() { if w.entities.row(p.lever) is .Some(i) { let _ = Acts.tell(mut w, i, p) } }
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: answer) fn answer(p: answer.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn add_lever(mut w: World, name: str, move acts: Vec<Act>) -> bitey.Entity {
+    let i = w.entities.spawn()
+    w.names.insert(i, bitey.Name { text: name.clone() })
+    w.acts.insert(i, bitey.On.new(move acts))
+    w.entities.at(i)
+}
+
+pub fn pull(mut w: World, lever: bitey.Entity, force: u32) needs { std.sys.Stdio } {
+    w.pulled.send(Pulled { lever, force })
+    Tick.step(mut w)
+    let name = if w.names.get(lever.index.to_u64()) is .Some(n) { n.text.clone() } else { "nothing" }
+    show.print("$name: gate ${if w.castle.open { "open" } else { "shut" }}, ${w.castle.rings} rings, ${w.castle.moat} litres in the moat")
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    let gate = add_lever(mut w, "the gate lever", [.MoveGate, .RingBell { times: 1 }])
+    let pump = add_lever(mut w, "the pump handle", [.Fill { litres: 250 }])
+    let rope = add_lever(mut w, "the old rope", [.RingBell { times: 3 }, .Snap])
+    pull(mut w, gate, 1)
+    pull(mut w, pump, 1)
+    pull(mut w, pump, 2)
+    pull(mut w, rope, 1)
+    pull(mut w, rope, 1)
+
+    if w.entities.row(pump) is .Some(i) {
+        w.acts.edit(i) { mut on => on.add(Act.RingBell { times: 2 }) }
+        if w.acts.get(i) is .Some(on) { show.print("the smith ties a bell to the pump: ${std.json.encode<bitey.On<Act>>(on)}") }
+    }
+    pull(mut w, pump, 1)
+}

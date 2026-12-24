@@ -1,0 +1,95 @@
+namespace ecs.family
+
+@derive(Copy, std.Eq, Default, std.Json) pub enum Team {
+    @std.Default(default) None
+    Red
+    Blue
+}
+@derive(Copy, Default, std.Json) pub struct Banner {}
+@derive(Copy, std.Eq, Default, std.Json) pub struct Heeds { pub whom: bitey.Entity = bitey.Entity {} }
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub names: bitey.Sparse<bitey.Name>
+    pub children: bitey.Tree<bitey.ChildOf>
+    pub teams: bitey.Column<Team>
+    pub handed: bitey.Column<bitey.Handed<Team>>
+    pub heeds: bitey.Column<Heeds>
+    pub limits: bitey.Sparse<bitey.HandLimit>
+    @bitey.Saved(skip: true) pub marks: bitey.HandMarks = bitey.HandMarks.new()
+    pub banners: bitey.Column<Banner>
+    @bitey.Saved(skip: true) pub logs: bitey.Logs
+}
+
+fn World.name(w: World, i: u64) -> str { if w.names.get(i) is .Some(n) { n.text.clone() } else { "" } }
+fn add(mut w: World, name: str, under: Option<u64>) -> u64 {
+    let i = w.entities.spawn()
+    w.names.insert(i, bitey.Name { text: name.clone() })
+    if under is .Some(up) { w.children.attach(i, up) }
+    i
+}
+fn World.line(w: World, i: u64) -> str {
+    let team = ""
+    if w.handed.get(i) is .Some(h) { team = match h.value { .None => "", .Red => " (red)", .Blue => " (blue)" } }
+    let kids = w.children.children(i)
+    let inner = if kids.len() == 0 { "" } else { " [${std.text.join([w.line(k) for k in kids], ", ")}]" }
+    "${w.name(i)}$team$inner"
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    let army = add(mut w, "army", .None)
+    let guard = add(mut w, "guard", .Some(army))
+    let scouts = add(mut w, "scouts", .Some(army))
+    let ada = add(mut w, "Ada", .Some(guard))
+    let ben = add(mut w, "Ben", .Some(guard))
+    let cleo = add(mut w, "Cleo", .Some(guard))
+    w.teams.insert(army, .Red)
+    let told = bitey.hand_down(w.teams, w.children, mut w.handed, mut w.marks)
+    show.print("a team on the army reaches $told: ${w.line(army)}")
+
+    w.teams.insert(scouts, .Blue)
+    let _ = w.children.attach_at(ben, scouts, 0)
+    bitey.reap(mut w)
+    let changed = bitey.hand_down(w.teams, w.children, mut w.handed, mut w.marks)
+    show.print("Ben joins the blue scouts, $changed change: ${w.line(army)}")
+
+    let _ = w.children.move_to(cleo, 0)
+    let _ = w.children.move_before(scouts, guard)
+    show.print("Cleo stands first, and the scouts go ahead: ${w.line(army)}")
+
+    w.heeds.insert(ada, Heeds { whom: w.entities.at(cleo) })
+    if bitey.copy_tree(mut w, guard) is .Some(made) {
+        let _ = bitey.relink(mut w, made)
+        let twin = made.of(guard)
+        w.names.insert(twin, bitey.Name { text: "second guard" })
+        show.print("${made.pairs.len()} copied: ${w.line(army)}")
+        for i in [ada, made.of(ada)] {
+            if w.heeds.get(i) is .Some(h) {
+                show.print(
+                    "  the ${w.name(i)} of the ${w.name(w.children.parent(i) ?? i)} heeds the Cleo of the ${w.name(w.children.parent(h.whom.index.to_u64()) ?? i)}",
+                )
+            }
+        }
+    }
+    let names: Vec<str> = [w.name(i) for i in 0..w.entities.slots()]
+    w.children.sort(army) { a, b => names[a].cmp(names[b]) }
+    show.print("sorted by name: ${w.line(army)}")
+
+    let heir = add(mut w, "Dora", .Some(scouts))
+    let given = bitey.move_onto(mut w, ada, heir, bitey.Copying { only: ["ecs.family.Heeds"] })
+    if given is .Some(made) && made.unknown().len() == 0 {
+        show.print("Dora heeds in the place of Ada: ${w.heeds.has(heir)}, Ada still heeds: ${w.heeds.has(ada)}")
+    }
+    show.print("depth first: ${std.text.join([w.name(i) for i in w.children.descendants(army)], ", ")}")
+    show.print("above Dora: ${std.text.join([w.name(i) for i in w.children.ancestors(heir)], ", ")}")
+
+    w.limits.insert(ada, .Over)
+    w.limits.insert(scouts, .Stop)
+    let hidden = bitey.hand_down_within(w.teams, w.children, w.limits, mut w.handed, mut w.marks)
+    show.print("Ada hides the team and the scouts keep it to themselves, $hidden change: ${w.line(army)}")
+
+    w.banners.insert(ada, Banner {})
+    let missing = w.children.warn_orphans(w.banners, w.entities, "a banner", mut w.logs)
+    show.print("parents without the banner their child has: $missing")
+}

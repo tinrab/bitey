@@ -1,0 +1,148 @@
+namespace bitey.render
+
+const TREE_NODE_WORDS: u64 = 8
+const TREE_LEAF: u32 = 4
+priv const TREE_BINS: u64 = 16
+priv const TREE_DEPTH: u32 = 30
+
+pub struct TreeNodes { pub words: Vec<u32> = [], pub order: Vec<u32> = [], pub bounds: bitey.Aabb = bitey.Aabb.EMPTY }
+@derive(Copy) priv struct TreeTask { node: u32, first: u32, count: u32, depth: u32 }
+@derive(Copy) priv struct TreeCut { axis: u32 = 0, bin: u32 = 0, cost: f32 = 1.0e30, there: bool = false }
+
+priv fn tree_axis(v: bitey.Vec3, axis: u32) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+priv fn tree_levels(count: u32) -> u32 {
+    let levels: u32 = 0
+    let left = count / TREE_LEAF
+    while left > 0 {
+        levels += 1
+        left = left / 2
+    }
+    levels + 1
+}
+
+priv fn tree_bin(center: bitey.Vec3, low: bitey.Vec3, size: bitey.Vec3, axis: u32) -> u64 {
+    let wide = tree_axis(size, axis)
+    if !(wide > 0.0) { return 0 }
+    let part = (tree_axis(center, axis) - tree_axis(low, axis)) / wide * TREE_BINS.to_f32()
+    if !(part > 0.0) { return 0 }
+    std.num.min(part.to_u64(), TREE_BINS - 1)
+}
+
+priv fn tree_cut(boxes: [bitey.Aabb], order: [u32], span: bitey.Aabb) -> TreeCut {
+    let best = TreeCut {}
+    let low = span.min
+    let size = span.max.sub(span.min)
+    for axis in 0u32..3 {
+        if !(tree_axis(size, axis) > 0.0) { continue }
+        let counts: [u32; 16] = [0; 16]
+        let bins: [bitey.Aabb; 16] = [bitey.Aabb.EMPTY; 16]
+        for k in order {
+            let b = tree_bin(boxes[k].min.add(boxes[k].max).scaled(0.5), low, size, axis)
+            counts[b] += 1
+            bins[b] = bins[b].union(boxes[k])
+        }
+        let areas: [f32; 16] = [0.0; 16]
+        let right = bitey.Aabb.EMPTY
+        let many: u32 = 0
+        for back in 1..TREE_BINS {
+            let b = TREE_BINS - back
+            right = right.union(bins[b])
+            many += counts[b]
+            areas[b] = right.surface() * many.to_f32()
+        }
+        let left = bitey.Aabb.EMPTY
+        let few: u32 = 0
+        for b in 0..TREE_BINS - 1 {
+            left = left.union(bins[b])
+            few += counts[b]
+            if few == 0 || few.to_u64() == order.len() { continue }
+            let cost = left.surface() * few.to_f32() + areas[b + 1]
+            if cost < best.cost { best = TreeCut { axis, bin: b.to_u32(), cost, there: true } }
+        }
+    }
+    best
+}
+
+priv fn tree_put(mut words: Vec<u32>, node: u32, b: bitey.Aabb, first: u32, count: u32) {
+    let at = node.to_u64() * TREE_NODE_WORDS
+    words[at] = b.min.x.to_bits()
+    words[at + 1] = b.min.y.to_bits()
+    words[at + 2] = b.min.z.to_bits()
+    words[at + 3] = first
+    words[at + 4] = b.max.x.to_bits()
+    words[at + 5] = b.max.y.to_bits()
+    words[at + 6] = b.max.z.to_bits()
+    words[at + 7] = count
+}
+
+fn tree_build(boxes: [bitey.Aabb], leaf: u32) -> TreeNodes {
+    let out = TreeNodes {}
+    if boxes.len() == 0 {
+        for _ in 0..TREE_NODE_WORDS { out.words.push(0) }
+        return out
+    }
+    for k in 0..boxes.len() { out.order.push(k.to_u32()) }
+    for _ in 0..TREE_NODE_WORDS { out.words.push(0) }
+    let tasks: Vec<TreeTask> = [TreeTask { node: 0, first: 0, count: boxes.len().to_u32(), depth: 0 }]
+    let used: u32 = 1
+    let spare: Vec<u32> = []
+    while tasks.len() > 0 {
+        let t = tasks.pop() catch { std.NotFound { .. } => break }
+        let from_at = t.first.to_u64()
+        let to_at = from_at + t.count.to_u64()
+        let bounds = bitey.Aabb.EMPTY
+        let span = bitey.Aabb.EMPTY
+        for k in from_at..to_at {
+            let b = boxes[out.order[k]]
+            bounds = bounds.union(b)
+            span = span.with_point(b.min.add(b.max).scaled(0.5))
+        }
+        if t.node == 0 { out.bounds = bounds }
+        if t.count <= leaf {
+            tree_put(mut out.words, t.node, bounds, t.first, t.count)
+            continue
+        }
+        let cut = TreeCut {}
+        if t.depth + tree_levels(t.count) < TREE_DEPTH { cut = tree_cut(boxes, out.order.view_of()[from_at..to_at], span) }
+        let middle = from_at + t.count.to_u64() / 2
+        if cut.there {
+            let size = span.max.sub(span.min)
+            spare.clear()
+            let at = from_at
+            for k in from_at..to_at {
+                let item = out.order[k]
+                let b = tree_bin(boxes[item].min.add(boxes[item].max).scaled(0.5), span.min, size, cut.axis)
+                if b <= cut.bin.to_u64() {
+                    out.order[at] = item
+                    at += 1
+                } else {
+                    spare.push(item)
+                }
+            }
+            middle = at
+            for item in spare {
+                out.order[at] = item
+                at += 1
+            }
+        } else {
+            let size = span.max.sub(span.min)
+            let axis: u32 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+            let part: Vec<u32> = out.order.view_of()[from_at..to_at].to_vec()
+            part.sort_by { a, b =>
+                let x = tree_axis(boxes[a].min, axis) + tree_axis(boxes[a].max, axis)
+                let y = tree_axis(boxes[b].min, axis) + tree_axis(boxes[b].max, axis)
+                if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { a.cmp(b) }
+            }
+            for k in 0..part.len() { out.order[from_at + k] = part[k] }
+        }
+        let left = used
+        used += 2
+        for _ in 0..TREE_NODE_WORDS * 2 { out.words.push(0) }
+        tree_put(mut out.words, t.node, bounds, left, 0)
+        let few = (middle - from_at).to_u32()
+        tasks.push(TreeTask { node: left + 1, first: t.first + few, count: t.count - few, depth: t.depth + 1 })
+        tasks.push(TreeTask { node: left, first: t.first, count: few, depth: t.depth + 1 })
+    }
+    out
+}

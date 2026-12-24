@@ -1,0 +1,104 @@
+namespace animation.custom_skinned_mesh
+
+const JOINTS: u32 = 5
+const RINGS: u32 = 40
+const SIDES: u32 = 14
+const STEP: f32 = 0.6
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+}
+
+fn arm() -> bitey.content.Mesh {
+    let mesh = bitey.content.Mesh {}
+    for r in 0..RINGS + 1 {
+        let part = r.to_f32() / RINGS.to_f32()
+        let along = part * (JOINTS - 1).to_f32()
+        let joint = std.num.min(std.f32.floor(along).to_u32(), JOINTS - 2)
+        let second = std.f32.floor(bitey.saturate(along - joint.to_f32()) * 255.0 + 0.5).to_u32()
+        let radius = 0.26 * (1.0 - part * 0.85) + if r % 8 < 2 { 0.02 } else { 0.0 }
+        let color = if r % 8 < 2 {
+            bitey.Color.hex(0xF9C74F)
+        } else {
+            bitey.Color.hex(0x9B5DE5).mix(bitey.Color.hex(0xF15BB5), part, .Oklab)
+        }
+        for k in 0..SIDES {
+            let (sin, cos) = std.f32.sin_cos(k.to_f32() / SIDES.to_f32() * std.f32.TAU)
+            let out = bitey.Vec3 { x: cos, z: -sin }
+            let _ = mesh.push(
+                bitey.content.Vertex { position: out.scaled(radius).add(bitey.Vec3 { y: along * STEP }), normal: out, color },
+            )
+            mesh.skin.push(joint | ((joint + 1) << 8))
+            mesh.skin.push((255 - second) | (second << 8))
+        }
+    }
+    for r in 0..RINGS { for k in 0..SIDES {
+        let (a, b) = (r * SIDES + k, r * SIDES + (k + 1) % SIDES)
+        mesh.triangle(a, b, b + SIDES)
+        mesh.triangle(a, b + SIDES, a + SIDES)
+    } }
+    mesh.finish()
+    mesh
+}
+
+fn arm_model(mut assets: bitey.content.World) -> bitey.Handle<bitey.content.Model> {
+    let mesh = assets.meshes.add(arm())
+    let material = assets.materials.add(bitey.content.Material { roughness: 0.35 })
+    let model = bitey.content.Model {
+        nodes: [bitey.content.ModelNode { name: "skin", parts: [bitey.content.ModelPart { mesh, material }], skin: .Some(0) }]
+    }
+    let skin = bitey.content.Skin {}
+    for j in 0..JOINTS {
+        let above: Option<u32> = if j == 0 { .None } else { .Some(j) }
+        model.nodes.push(
+            bitey.content.ModelNode {
+                name: "joint $j"
+                parent: above
+                transform: bitey.Transform.new(0.0, if j == 0 { 0.0 } else { STEP }, 0.0)
+            },
+        )
+        skin.joints.push(j + 1)
+        skin.inverse.push(bitey.Affine3.from_translation(bitey.Vec3 { y: -j.to_f32() * STEP }))
+    }
+    model.skins.push(move skin)
+    assets.models.add(move model)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let floor = s.assets.meshes.add(bitey.content.Mesh.cylinder(3.6, 0.2, 64))
+        let sand = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x2B4C5E), roughness: 0.6 })
+        let _ = w.spawn_mesh(floor, sand, bitey.Transform.new(0.0, -0.1, 0.0))
+        let model = arm_model(mut s.assets)
+        for k in 0..9 {
+            let angle = k.to_f32() * 2.4
+            let away = 0.86 * std.f32.sqrt(k.to_f32())
+            let _ = bitey.render.spawn_model(
+                mut w.engine,
+                mut w.scene,
+                s.assets,
+                model,
+                bitey.Transform.new(away * angle.cos(), 0.0, away * angle.sin()).with_rotation(bitey.Quat.from_rotation_y(angle)),
+            )
+        }
+    }
+    fn posed(mut w: World, mut s: show.Stage) {
+        let time = w.engine.time.elapsed.to_f32()
+        for i in w.scene.rigs.rows() {
+            let .Some(rig) = w.scene.rigs.get(i) else { continue }
+            for j in 1..rig.nodes.len() {
+                let .Some(row) = w.engine.entities.row(rig.nodes[j]) else { continue }
+                let wave = time * 1.8 - j.to_f32() * 0.7 + i.to_f32() * 0.4
+                let turn = bitey.Quat.from_euler_yxz(0.0, 0.16 * (wave * 0.7).cos(), 0.3 * wave.sin())
+                w.engine.transforms.edit(row) { mut t => t.rotation = turn }
+            }
+        }
+        bitey.render.write_poses(w.engine, mut w.scene, s.assets)
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let view = show.View.Solid { eye: bitey.Vec3 { x: 0.0, y: 3.4, z: 8.2 }, target: bitey.Vec3 { y: 1.0 } }
+    show.run<World>(show.Options { view, clear: bitey.Color.hex(0x12303F), ..show.solid("A skin made in code") })
+}

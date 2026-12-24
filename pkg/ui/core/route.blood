@@ -1,0 +1,551 @@
+namespace bitey.ui
+
+const DRAG_FAR: f32 = 4.0
+const DOUBLE_TIME: f64 = 0.4
+const STICK_FAR: f32 = 0.6
+
+pub fn Ui.route(mut u: Ui, move events: Vec<bitey.Event>) -> Vec<bitey.Event> {
+    if u.input.waiting.len() == 0 { return ui_route(mut u, move events) }
+    if u.input.waiting_frame == u.frame {
+        u.keys.clear()
+        u.input.letters.clear()
+    }
+    let all = std.mem.take(mut u.input.waiting)
+    all.append_move(move events)
+    ui_route(mut u, move all)
+}
+
+priv fn ui_route(mut u: Ui, move events: Vec<bitey.Event>) -> Vec<bitey.Event> {
+    ui_aim(mut u)
+    let passed: Vec<bitey.Event> = []
+    let wait = false
+    for e in move events {
+        if !wait && u.focus != Id.NONE && u.keys.len() > 0 && ui_moves_focus(u, e) {
+            wait = true
+            u.input.waiting_frame = u.frame
+        }
+        if wait {
+            u.input.waiting.push(move e)
+            continue
+        }
+        let ours = match e {
+            .PointerMoved { at, .. } => if u.input.finger.id == MOUSE_FINGER
+                && !(u.input.finger.mode is .Up) { ui_touch(mut u, MOUSE_FINGER, .Moved, at) } else {
+                ui_pointer(mut u, at)
+            }
+            .Touch { id, phase, at, .. } => ui_touch(mut u, id, phase, at)
+            .PointerInside { inside } => {
+                u.pointer_on = inside || u.input.ui_buttons != 0 || !(u.input.finger.mode is .Up)
+                ui_aim(mut u)
+                false
+            }
+            .PointerButton { button, down, at, .. } => {
+                let _ = ui_pointer(mut u, at)
+                let first = button == bitey.Button.LEFT
+                let fingered = first && !(u.input.finger.mode is .Up) && u.input.finger.id != MOUSE_FINGER
+                if fingered && down && (u.input.ui_buttons | u.input.game_buttons) & LEFT_BIT != 0 {
+                    u.input.ui_buttons & LEFT_BIT != 0
+                } else if first && u.drag_scrolls && !fingered {
+                    ui_touch(mut u, MOUSE_FINGER, if down { .Down } else { .Up }, at)
+                } else if button.code >= 32 {
+                    false
+                } else if down {
+                    ui_press(mut u, button)
+                } else {
+                    ui_release(mut u, button)
+                }
+            }
+            .Wheel { by, .. } => ui_wheel(mut u, by)
+            .Key { key, down, repeated, means, .. } => ui_key(mut u, key, if means.code == 0 { key } else { means }, down, repeated)
+            .Text(text) => {
+                let mine = u.focusing.flags & TYPING != 0
+                if text.len() > 0 && ui_left_text(mut u, text) { continue }
+                if mine && text.len() > 0 {
+                    let from = u.input.letters.len().to_u32()
+                    u.input.letters.push(text)
+                    u.keys.push(KeyPress { from, to: u.input.letters.len().to_u32() })
+                }
+                mine || u.trap_open()
+            }
+            .Composing { text, start, length } => {
+                let mine = u.focusing.flags & TYPING != 0
+                if u.input.left is .Some(_) { continue }
+                if mine {
+                    u.composing = text.clone()
+                    u.composing_start = start
+                    u.composing_length = length
+                }
+                mine
+            }
+            .PadButton { pad, button, down, .. } => ui_pad(mut u, pad, button, down)
+            .PadAxis { pad, axis, value, .. } => {
+                let (mine, rest) = ui_stick(mut u, pad, axis, value)
+                if rest { passed.push(.PadAxis { pad, axis, value: 0.0 }) }
+                mine
+            }
+            .StickButton { button, down, .. } => {
+                let mine = down && u.keep.listening != Id.NONE && button.code < 144
+                if mine { u.keep.heard = .Some(bitey.Chord.stick(button)) }
+                mine
+            }
+            .PadAdded { info, .. } => {
+                u.keep.pad_kind = info.kind
+                false
+            }
+            .LayoutChanged => {
+                u.keep.names.fresh = false
+                false
+            }
+            .PadRemoved { pad, .. } => {
+                ui_pad_gone(mut u, pad)
+                false
+            }
+            .Focused(gained) => {
+                if !gained { ui_let_go(mut u) }
+                false
+            }
+            .Asked { id, act } => u.perform(Id { bits: id }, act)
+            _ => false
+        }
+        if !ours { passed.push(move e) }
+    }
+    passed
+}
+
+priv fn ui_moves_focus(u: Ui, e: bitey.Event) -> bool {
+    match e {
+        .PointerButton { down, .. } => down
+        .Touch { phase, .. } => phase is .Down
+        .PadButton { down, .. } => down && ui_steers(u)
+        .Key { key: place, down, means, .. } => {
+            let key = if means.code == 0 { place } else { means }
+            if !down || (u.focusing.flags & TYPING == 0 && ui_claimed(u, key, u.mods)) { return false }
+            if key == bitey.Key.TAB { return u.focusing.flags & TAKES_TAB == 0 && ui_owns_key(u, key) }
+            u.focusing.flags & TYPING == 0 && ui_is_arrow(key) && ui_steers(u)
+        }
+        _ => false
+    }
+}
+
+pub fn Ui.wants_pointer(u: Ui) -> bool { u.input.ui_buttons != 0 || (u.input.game_buttons == 0 && u.input.over) }
+
+pub fn Ui.wants_keyboard(u: Ui) -> bool { u.focusing.flags & TYPING != 0 || u.trap_open() }
+
+pub fn Ui.wants_text(u: Ui) -> bool { u.focusing.flags & TYPING != 0 }
+
+pub fn Ui.trap_open(u: Ui) -> bool {
+    if u.focusing.trap is .Some(_) { return true }
+    for l in u.work.layers {
+        if l.flags & (SHIELD | TRAP) != 0 { return true }
+    }
+    false
+}
+
+@derive(Copy) priv struct Lent { theirs: bitey.CursorShape = .Arrow, ours: bitey.CursorShape = .Arrow }
+
+pub fn Ui.dress(mut u: Ui, mut window: bitey.Window) {
+    if u.lent_shape is .Some(l) { if window.shape == l.ours { window.shape = l.theirs } }
+    u.lent_shape = .None
+    if u.wants_pointer() {
+        u.lent_shape = .Some(Lent { theirs: window.shape, ours: u.shape })
+        window.shape = u.shape
+    }
+    if u.lent_typing is .Some(theirs) { if window.typing { window.typing = theirs } }
+    u.lent_typing = .None
+    if u.wants_text() && u.input.left is .None {
+        u.lent_typing = .Some(window.typing)
+        window.typing = true
+    }
+    if u.caret is .Some(caret) {
+        let r = if ui_find(u, u.focus) is .Some(s) { ui_bounds(u, u.table[s].place, caret) } else { caret }
+        window.caret = ui_zoomed_rect(u, r)
+    }
+}
+
+priv fn ui_let_go(mut u: Ui) {
+    u.input.down_on = [Id.NONE; 32]
+    u.input.ui_buttons = 0
+    u.input.game_buttons = 0
+    u.input.ui_keys = [0; 8]
+    u.input.game_keys = [0; 8]
+    u.input.ui_pads.clear()
+    u.input.game_pads.clear()
+    u.input.sticks.clear()
+    u.input.pad_way = .None
+    u.input.finger = Finger {}
+    u.mods = bitey.Mods.NONE
+    u.input.mod_keys = 0
+    u.carried = .None
+}
+
+priv fn ui_top(u: Ui) -> Option<Hit> {
+    if !u.pointer_on { return .None }
+    let p = u.pointer
+    let i = u.work.hits.len()
+    while i > 0 {
+        i -= 1
+        if u.work.hits[i].flags & (SENSE | BLOCK) != 0 && ui_under(u, u.work.hits[i], p) { return .Some(u.work.hits[i]) }
+    }
+    .None
+}
+
+priv fn ui_aim(mut u: Ui) {
+    u.input.over = false
+    u.input.under = Id.NONE
+    u.input.under_off = Id.NONE
+    if ui_top(u) is .Some(h) {
+        u.input.over = true
+        if h.flags & SENSE != 0 { u.input.under = h.id } else if h.flags & OFF != 0 { u.input.under_off = h.id }
+    }
+    let held = u.input.down_on[1]
+    u.input.hot = if u.input.game_buttons != 0 {
+        Id.NONE
+    } else if held != Id.NONE && held != u.input.under {
+        Id.NONE
+    } else {
+        u.input.under
+    }
+}
+
+priv fn ui_pointer(mut u: Ui, at: bitey.Vec2) -> bool {
+    let p = ui_units(u, at)
+    if u.input.ui_buttons != 0 {
+        u.input.moved.x += p.x - u.pointer.x
+        u.input.moved.y += p.y - u.pointer.y
+        let far = std.f32.max(std.f32.abs(p.x - u.input.press_at.x), std.f32.abs(p.y - u.input.press_at.y))
+        if far > DRAG_FAR { u.input.press_far = true }
+    }
+    u.pointer = p
+    u.pointer_on = true
+    ui_aim(mut u)
+    false
+}
+
+priv fn ui_press(mut u: Ui, button: bitey.Button) -> bool {
+    let bit = 1u32 << button.code.to_u32()
+    let top = ui_top(u)
+    ui_note_outside(mut u, top)
+    let .Some(h) = top else {
+        u.input.game_buttons |= bit
+        if button == bitey.Button.LEFT { u.blur() }
+        ui_aim(mut u)
+        return false
+    }
+    u.input.ui_buttons |= bit
+    u.input.press_at = u.pointer
+    u.input.press_far = false
+    let id = if h.flags & SENSE != 0 { h.id } else { Id.NONE }
+    u.input.down_on[button.code.to_u64()] = id
+    let again = u.input.last_press.id == id
+        && u.input.last_press.button == button
+        && u.now - u.input.last_time < DOUBLE_TIME
+        && ui_near(u.input.last_press.at, u.pointer)
+    let press = Press { id, button, count: if again { u.input.last_press.count + 1 } else { 1 }, at: u.pointer, mods: u.mods }
+    u.input.last_press = press
+    u.input.last_time = u.now
+    if id != Id.NONE { u.input.presses.push(press) }
+    if button == bitey.Button.LEFT {
+        if h.flags & (GRAB | TYPING) != 0 {
+            ui_leave(mut u)
+            if u.focus != h.id { u.focusing.by = .Pointer }
+            u.focus = h.id
+            u.focusing.flags = h.flags
+            u.ring = false
+        } else if h.flags & KEEP_FOCUS == 0 {
+            u.blur()
+        }
+    }
+    ui_aim(mut u)
+    true
+}
+
+priv fn ui_near(a: bitey.Vec2, b: bitey.Vec2) -> bool { std.f32.abs(a.x - b.x) <= DRAG_FAR && std.f32.abs(a.y - b.y) <= DRAG_FAR }
+
+priv fn ui_release(mut u: Ui, button: bitey.Button) -> bool {
+    let bit = 1u32 << button.code.to_u32()
+    let slot = button.code.to_u64()
+    let mine = u.input.ui_buttons & bit != 0 && u.input.game_buttons & bit == 0
+    let id = u.input.down_on[slot]
+    u.input.down_on[slot] = Id.NONE
+    u.input.ui_buttons = u.input.ui_buttons & (bit ^ 0xFFFF_FFFF)
+    u.input.game_buttons = u.input.game_buttons & (bit ^ 0xFFFF_FFFF)
+    if mine && id != Id.NONE {
+        let press = Press {
+            id
+            button
+            count: if u.input.last_press.id == id { u.input.last_press.count } else { 1 }
+            at: u.pointer
+            mods: u.mods
+        }
+        u.input.releases.push(press)
+        if u.carried is .None && !u.input.carry_stopped && u.input.under == id { u.input.clicks.push(press) }
+    }
+    if button == bitey.Button.LEFT && u.carried is .Some(what) {
+        u.dropped = .Some(what)
+        u.carried = .None
+    }
+    if button == bitey.Button.LEFT { u.input.carry_stopped = false }
+    ui_aim(mut u)
+    mine
+}
+
+priv fn ui_note_outside(mut u: Ui, top: Option<Hit>) {
+    if u.work.layers.len() == 0 { return }
+    let inside: Vec<Id> = []
+    if top is .Some(h) {
+        let layer = h.layer
+        if h.flags & SHIELD != 0 && layer > 0 { layer = u.work.layers[layer - 1].parent }
+        while layer > 0 {
+            inside.push(u.work.layers[layer - 1].id)
+            layer = u.work.layers[layer - 1].parent
+        }
+    }
+    for i in 0..u.work.layers.len() {
+        let id = u.work.layers[i].id
+        if !inside.contains(id) { u.input.outside.push(id) }
+    }
+    u.input.inside = move inside
+}
+
+priv fn ui_wheel(mut u: Ui, by: bitey.Vec2) -> bool {
+    let .Some(top) = ui_top(u) else { return false }
+    let step = u.wheel_step
+    let turn = bitey.Vec2 { x: by.x * step, y: -by.y * step }
+    if u.mods.shift && turn.x == 0.0 { turn = bitey.Vec2 { x: turn.y } }
+    let i = u.work.hits.len()
+    while i > 0 {
+        i -= 1
+        let h = u.work.hits[i]
+        if h.layer != top.layer || h.node > top.node || h.end <= top.node { continue }
+        if h.flags & WHEEL != 0 {
+            u.input.turned.push(Turned { id: h.id, by })
+            break
+        }
+        if h.flags & (SCROLL | SCROLL_X) == 0 { continue }
+        if ui_find(u, h.id) is .Some(s) {
+            let t = u.table[s].clone()
+            let shift = bitey.Vec2 {}
+            if h.flags & SCROLL != 0 { shift.y = ui_room(t.goal.y, turn.y, t.content.y - t.view.y) }
+            if h.flags & SCROLL_X != 0 {
+                let side = if h.flags & SCROLL == 0 && turn.x == 0.0 { turn.y } else { turn.x }
+                if t.mirrored && turn.x != 0.0 { side = -side }
+                shift.x = ui_room(t.goal.x, side, t.content.x - t.view.x)
+            }
+            if shift.x != 0.0 || shift.y != 0.0 {
+                u.input.turned.push(Turned { id: h.id, by: shift })
+                break
+            }
+        }
+    }
+    true
+}
+
+priv fn ui_room(at: f32, by: f32, most: f32) -> f32 {
+    if by > 0.0 { std.f32.min(by, std.f32.max(most - at, 0.0)) } else { std.f32.max(by, std.f32.min(-at, 0.0)) }
+}
+
+priv fn ui_key(mut u: Ui, place: bitey.Key, key: bitey.Key, down: bool, repeated: bool) -> bool {
+    if place.is_modifier() {
+        let held = 1u16 << (place.code & 7)
+        u.input.mod_keys = if down { u.input.mod_keys | held } else { u.input.mod_keys & (held ^ 0xFFFF) }
+        u.mods = bitey.Mods.from_bits((u.input.mod_keys | u.input.mod_keys >> 4) & 15)
+        return false
+    }
+    let word = (place.code >> 6).to_u64() & 7
+    let bit = 1u64 << (place.code & 63).to_u64()
+    if !down {
+        let mine = u.input.ui_keys[word] & bit != 0 && u.input.game_keys[word] & bit == 0
+        u.input.ui_keys[word] = u.input.ui_keys[word] & (bit ^ std.u64.MAX)
+        u.input.game_keys[word] = u.input.game_keys[word] & (bit ^ std.u64.MAX)
+        return mine
+    }
+    if repeated && u.input.ui_keys[word] & bit == 0 { return false }
+    if !repeated && !ui_owns_key(u, key) {
+        u.input.game_keys[word] = u.input.game_keys[word] | bit
+        return false
+    }
+    u.input.ui_keys[word] = u.input.ui_keys[word] | bit
+    let mods = u.mods
+    let typing = u.focusing.flags & TYPING != 0
+    ui_left_now(mut u)
+    if key == bitey.Key.ESCAPE && u.carried is .Some(_) {
+        u.carried = .None
+        u.input.carry_stopped = true
+        return true
+    }
+    if typing || !ui_claimed(u, key, mods) {
+        if key == bitey.Key.TAB && u.focusing.flags & TAKES_TAB == 0 && (mods == bitey.Mods.NONE || mods == bitey.Mods.SHIFT) {
+            ui_focus_step(mut u, !mods.shift)
+            return true
+        }
+        let over = u.nav
+            && mods == bitey.Mods.NONE
+            && u.composing.len() == 0
+            && u.focusing.flags & TAKES_TAB == 0
+            && (key == bitey.Key.DOWN || key == bitey.Key.UP)
+        if ui_is_arrow(key) && if typing { over } else { ui_steers(u) } {
+            if key == bitey.Key.RIGHT { return ui_go(mut u, 1.0, 0.0) }
+            if key == bitey.Key.LEFT { return ui_go(mut u, -1.0, 0.0) }
+            if key == bitey.Key.DOWN { return ui_go(mut u, 0.0, 1.0) }
+            return ui_go(mut u, 0.0, -1.0)
+        }
+        if !typing && u.focus != Id.NONE && !repeated && ui_is_enter(key) {
+            ui_activate(mut u)
+            return true
+        }
+    }
+    let composing = u.composing.len() > 0
+    u.keys.push(KeyPress { key, place, mods, repeated, composing })
+    true
+}
+
+priv fn ui_is_enter(key: bitey.Key) -> bool { key == bitey.Key.ENTER || key == bitey.Key.SPACE || key == bitey.Key.NUMPAD_ENTER }
+priv fn ui_is_arrow(key: bitey.Key) -> bool { key.code >= bitey.Key.RIGHT.code && key.code <= bitey.Key.UP.code }
+priv fn ui_is_jump(key: bitey.Key) -> bool {
+    key == bitey.Key.HOME || key == bitey.Key.END || key == bitey.Key.PAGE_UP || key == bitey.Key.PAGE_DOWN
+}
+
+priv fn ui_claimed(u: Ui, key: bitey.Key, mods: bitey.Mods) -> bool {
+    if u.focus == Id.NONE { return false }
+    let plain = !mods.command() && !mods.alt
+    let kind = if !plain {
+        0
+    } else if key == bitey.Key.RIGHT || key == bitey.Key.LEFT {
+        CLAIM_SIDES
+    } else if ui_is_arrow(key) {
+        CLAIM_LINES
+    } else if ui_is_jump(key) {
+        CLAIM_JUMPS
+    } else if key == bitey.Key.ENTER || key == bitey.Key.NUMPAD_ENTER {
+        CLAIM_ENTER
+    } else {
+        0
+    }
+    for c in u.input.claims {
+        if c.id == u.focus && (c.keys & kind != 0 || (c.key == key.code && c.key != 0 && c.mods == mods)) { return true }
+    }
+    false
+}
+
+priv fn ui_owns_key(u: Ui, key: bitey.Key) -> bool {
+    if u.focusing.flags & TYPING != 0 || u.trap_open() || ui_claimed(u, key, u.mods) { return true }
+    let leaves = key == bitey.Key.ESCAPE
+    if leaves && (u.input.down_on[1] != Id.NONE || u.carried is .Some(_)) { return true }
+    let steers = leaves || ui_is_enter(key) || ui_is_arrow(key) || key == bitey.Key.TAB
+    if u.nav { return steers && !leaves }
+    if u.focus == Id.NONE { return false }
+    if u.ring { return steers }
+    u.focusing.flags & GRAB != 0 && (leaves || key == bitey.Key.TAB)
+}
+
+priv fn ui_activate(mut u: Ui) {
+    let id = u.focus
+    let press = Press { id, button: bitey.Button.LEFT, at: u.pointer, mods: u.mods }
+    u.input.clicks.push(press)
+}
+
+priv fn ui_go(mut u: Ui, x: f32, y: f32) -> bool {
+    u.focus_toward(bitey.Vec2 { x, y })
+    true
+}
+
+priv fn ui_steers(u: Ui) -> bool { u.nav || u.trap_open() || (u.ring && u.focus != Id.NONE) }
+
+priv fn ui_push_key(mut u: Ui, key: bitey.Key, repeated: bool) { u.keys.push(KeyPress { key, place: key, repeated, pad: true }) }
+
+priv fn ui_pad(mut u: Ui, pad: bitey.PadId, button: bitey.PadButton, down: bool) -> bool {
+    let held = PadHeld { pad, code: button.code }
+    if !down {
+        if u.keep.hearing is .Some(c) { u.keep.heard = .Some(c) }
+        u.keep.hearing = .None
+        let mine = u.input.ui_pads.contains(held) && !u.input.game_pads.contains(held)
+        ui_way_ends(mut u, pad, button.code, false)
+        u.input.ui_pads.retain { p => p != held }
+        u.input.game_pads.retain { p => p != held }
+        return mine
+    }
+    if u.keep.listening != Id.NONE {
+        let first = Option<bitey.PadButton>.None
+        for p in u.input.ui_pads { if p.pad == pad && p.code != button.code { first = .Some(bitey.PadButton { code: p.code }) } }
+        u.keep.hearing = .Some(if first is .Some(f) { bitey.Chord.both(f, button) } else { bitey.Chord.pad(button) })
+        u.input.ui_pads.push(held)
+        return true
+    }
+    if !ui_steers(u) {
+        u.input.game_pads.push(held)
+        return false
+    }
+    let code = button.code
+    if button == bitey.PadButton.SOUTH {
+        if ui_claimed(u, bitey.Key.ENTER, bitey.Mods.NONE) {
+            ui_push_key(mut u, bitey.Key.ENTER, false)
+        } else if u.focus != Id.NONE {
+            ui_activate(mut u)
+        }
+    } else if button == bitey.PadButton.EAST && ui_owns_key(u, bitey.Key.ESCAPE) {
+        ui_push_key(mut u, bitey.Key.ESCAPE, false)
+    } else if button == u.menu_button && ui_claimed(u, bitey.Key.MENU, bitey.Mods.NONE) {
+        ui_push_key(mut u, bitey.Key.MENU, false)
+    } else if button == bitey.PadButton.LEFT_SHOULDER {
+        u.focus_previous()
+    } else if button == bitey.PadButton.RIGHT_SHOULDER {
+        u.focus_next()
+    } else if button == bitey.PadButton.UP {
+        ui_way_starts(mut u, pad, code, false, bitey.Key.UP, 0.0, -1.0)
+    } else if button == bitey.PadButton.DOWN {
+        ui_way_starts(mut u, pad, code, false, bitey.Key.DOWN, 0.0, 1.0)
+    } else if button == bitey.PadButton.LEFT {
+        ui_way_starts(mut u, pad, code, false, bitey.Key.LEFT, -1.0, 0.0)
+    } else if button == bitey.PadButton.RIGHT {
+        ui_way_starts(mut u, pad, code, false, bitey.Key.RIGHT, 1.0, 0.0)
+    } else {
+        u.input.game_pads.push(held)
+        return false
+    }
+    u.input.ui_pads.push(held)
+    true
+}
+
+priv fn ui_pad_way(mut u: Ui, key: bitey.Key, x: f32, y: f32, repeated: bool) {
+    if u.focusing.flags & TYPING != 0 || ui_claimed(u, key, bitey.Mods.NONE) {
+        ui_push_key(mut u, key, repeated)
+    } else {
+        let _ = ui_go(mut u, x, y)
+    }
+}
+
+priv fn ui_pad_gone(mut u: Ui, pad: bitey.PadId) {
+    u.input.ui_pads.retain { p => p.pad != pad }
+    u.input.game_pads.retain { p => p.pad != pad }
+    u.input.sticks.retain { s => s.pad != pad }
+    if u.input.pad_way is .Some(w) { if w.pad == pad { u.input.pad_way = .None } }
+}
+
+priv fn ui_stick(mut u: Ui, pad: bitey.PadId, axis: bitey.PadAxis, value: f32) -> (bool, bool) {
+    if axis.code > 3 { return (false, false) }
+    let at: u64 = 0
+    while at < u.input.sticks.len() && (u.input.sticks[at].pad != pad || u.input.sticks[at].code != axis.code) { at += 1 }
+    if at == u.input.sticks.len() { u.input.sticks.push(StickHeld { pad, code: axis.code }) }
+    let before = u.input.sticks[at].now
+    let known = u.input.sticks[at].game
+    u.input.sticks[at].now = value
+    if !ui_steers(u) || (axis.code > 1 && ui_stick_area(u, axis.code == 2) is .None) {
+        u.input.sticks[at].game = value
+        return (false, false)
+    }
+    u.input.sticks[at].game = 0.0
+    if axis.code > 1 {
+        u.moving = true
+        return (true, known != 0.0)
+    }
+    if std.f32.abs(value) <= STICK_FAR { ui_way_ends(mut u, pad, axis.code, true) }
+    if std.f32.abs(value) > STICK_FAR && std.f32.abs(before) <= STICK_FAR {
+        let to: f32 = if value > 0.0 { 1.0 } else { -1.0 }
+        if axis.code == 0 {
+            ui_way_starts(mut u, pad, axis.code, true, if to > 0.0 { bitey.Key.RIGHT } else { bitey.Key.LEFT }, to, 0.0)
+        } else {
+            ui_way_starts(mut u, pad, axis.code, true, if to > 0.0 { bitey.Key.DOWN } else { bitey.Key.UP }, 0.0, to)
+        }
+    }
+    (true, known != 0.0)
+}

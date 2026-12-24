@@ -1,0 +1,283 @@
+namespace bitey.host
+
+fn Rig.module(mut r: Rig, code: GpuCode, label: str) -> Option<webgpu.ShaderModule> needs { webgpu.Live } {
+    if r.modules.lookup(code) is .Some(found) { return .Some(found) }
+    let s = bitey.host.c.Scratch.new(1024 + code.source.len() + code.words.len() * 4)
+    defer bitey.host.c.Scratch.drop(move s)
+    let before = r.errors.head().count
+    let name = gpu_label(label, mut s)
+    let made = if code.words.is_empty() {
+        webgpu.wgsl_module(r.device, code.source, name, code.unchecked, mut s)
+    } else {
+        webgpu.spirv_module(r.device, code.words, name, code.unchecked, mut s)
+    }
+    let .Some(raw) = r.sound(made, before) else { return .None }
+    r.modules.insert(code.clone(), raw)
+    .Some(raw)
+}
+
+fn Rig.code(r: Rig, source: str, words: Vec<u32>, unchecked: bool) -> GpuCode {
+    if words.is_empty() { return GpuCode { source: source.clone(), unchecked } }
+    GpuCode { words: words.clone(), unchecked: unchecked && r.limits.spirv }
+}
+
+fn Rig.sound(mut r: Rig, made: Option<webgpu.ShaderModule>, before: u32) -> Option<webgpu.ShaderModule> needs { webgpu.Live } {
+    let .Some(raw) = made else { return .None }
+    if r.errors.head().count != before {
+        webgpu.Api.shader_module_release(raw)
+        return .None
+    }
+    .Some(raw)
+}
+
+fn Rig.pipeline_layout(mut r: Rig, groups: Vec<Vec<bitey.gpu.Slot>>) -> Option<webgpu.PipelineLayout> needs { webgpu.Live } {
+    let all: Vec<webgpu.BindGroupLayout> = Vec.with_capacity(groups.len())
+    for slots in groups {
+        let .Some(layout) = r.layout(slots) else { return .None }
+        all.push(layout)
+    }
+    let s = bitey.host.c.Scratch.new(256 + all.len() * 16)
+    defer bitey.host.c.Scratch.drop(move s)
+    webgpu.Api.device_create_pipeline_layout(
+        r.device,
+        webgpu.PipelineLayoutDescriptor {
+            bind_group_layout_count: all.len()
+            bind_group_layouts: webgpu.BindGroupLayout.put_all(all, mut s)
+        },
+    )
+}
+
+fn Rig.refusal(r: Rig, before: u32, label: str) -> bitey.gpu.Error needs { webgpu.Live } {
+    if r.lost() { return .Lost }
+    let text = r.errors.take_since(before) ?? "the driver gave no reason"
+    .Refused { text: "$label: $text" }
+}
+
+fn Rig.lacks(r: Rig, groups: Vec<Vec<bitey.gpu.Slot>>, label: str) -> Option<bitey.gpu.Error> {
+    for slots in groups { if r.missing(slots) is .Some(what) { return .Some(.Refused { text: "$label: this device can't bind $what" }) } }
+    .None
+}
+
+priv fn gpu_fragment(
+    module: webgpu.ShaderModule,
+    entry: Option<str>,
+    colors: Vec<bitey.gpu.ColorDesc>,
+    mut s: bitey.host.c.Scratch,
+) -> webgpu.FragmentState.At needs { webgpu.Live } {
+    let entry_point = match entry { .Some(name) => gpu_label(name, mut s), .None => return webgpu.FragmentState.At.null() }
+    let targets: Vec<webgpu.ColorTargetState> = Vec.with_capacity(colors.len())
+    for c in colors {
+        let blend = match gpu_blend(c.blend) { .Some(b) => b.put(mut s), .None => webgpu.BlendState.At.null() }
+        targets.push(webgpu.ColorTargetState { format: gpu_format(c.format), blend })
+    }
+    let at = webgpu.ColorTargetState.put_all(targets, mut s)
+    webgpu.FragmentState { module, entry_point, target_count: targets.len(), targets: at }.put(mut s)
+}
+
+priv fn gpu_depth(depth: Option<bitey.gpu.DepthDesc>, mut s: bitey.host.c.Scratch) -> webgpu.DepthStencilState.At needs { webgpu.Live } {
+    let .Some(d) = depth else { return webgpu.DepthStencilState.At.null() }
+    let marks = d.stencil ?? bitey.gpu.Stencil {}
+    let face = if d.stencil.is_some() {
+        webgpu.StencilFaceState {
+            compare: gpu_compare(marks.compare)
+            fail_op: gpu_stencil_step(marks.fails)
+            depth_fail_op: gpu_stencil_step(marks.hides)
+            pass_op: gpu_stencil_step(marks.passes)
+        }
+    } else {
+        webgpu.StencilFaceState {}
+    }
+    webgpu.DepthStencilState {
+        format: gpu_format(d.format)
+        stencil_front: face
+        stencil_back: face
+        stencil_read_mask: marks.reads
+        stencil_write_mask: marks.writes
+        depth_write_enabled: if d.write { webgpu.OptionalBool.True } else { webgpu.OptionalBool.False }
+        depth_compare: gpu_compare(d.compare)
+        depth_bias: d.bias
+        depth_bias_slope_scale: d.slope
+    }.put(mut s)
+}
+
+priv fn gpu_multisample(samples: u32, coverage: bool) -> webgpu.MultisampleState {
+    webgpu.MultisampleState { count: std.num.max(samples, 1), alpha_to_coverage_enabled: if coverage && samples > 1 { 1 } else { 0 } }
+}
+
+priv fn gpu_primitive(topology: bitey.gpu.Topology, cull: bitey.gpu.Cull) -> webgpu.PrimitiveState {
+    webgpu.PrimitiveState {
+        topology: match topology {
+            .Triangles => webgpu.PrimitiveTopology.TriangleList
+            .TriangleStrip => webgpu.PrimitiveTopology.TriangleStrip
+            .Lines => webgpu.PrimitiveTopology.LineList
+        }
+        strip_index_format: if topology == .TriangleStrip { webgpu.IndexFormat.Uint32 } else { webgpu.IndexFormat.Undefined }
+        front_face: webgpu.FrontFace.CCW
+        cull_mode: match cull {
+            .None => webgpu.CullMode.None
+            .Front => webgpu.CullMode.Front
+            .Back => webgpu.CullMode.Back
+        }
+    }
+}
+
+fn Rig.keep_render(
+    mut r: Rig,
+    made: Option<webgpu.RenderPipeline>,
+    before: u32,
+    label: str,
+    groups: u64,
+) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> needs { webgpu.Live } {
+    if r.errors.head().count != before {
+        if made is .Some(raw) { webgpu.Api.render_pipeline_release(raw) }
+        return .Err(r.refusal(before, label))
+    }
+    let .Some(raw) = made else { return .Err(r.refusal(before, label)) }
+    .Ok(r.pipelines.add(.Render { raw, groups: groups.to_u32() }))
+}
+
+fn Rig.keep_shaders(mut r: Rig, before: u32, label: str) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> needs { webgpu.Live } {
+    if r.errors.head().count != before { return .Err(r.refusal(before, label)) }
+    .Ok(r.pipelines.add(.Shaders))
+}
+
+fn Rig.create_render(mut r: Rig, desc: bitey.gpu.RenderDesc) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> needs { webgpu.Live } {
+    if !r.open { return .Err(.Lost) }
+    if r.lacks(desc.groups, desc.label) is .Some(why) { return .Err(why) }
+    let before = r.errors.head().count
+    let first = r.module(r.code(desc.source, desc.binary, desc.unchecked), desc.label)
+    let .Some(module) = first else { return .Err(r.refusal(before, desc.label)) }
+    let split = !desc.fragment_binary.is_empty()
+    let second = if split { r.module(r.code("", desc.fragment_binary, desc.unchecked), desc.label) } else { first }
+    let .Some(fragment_module) = second else { return .Err(r.refusal(before, desc.label)) }
+    let .Some(layout) = r.pipeline_layout(desc.groups) else { return .Err(r.refusal(before, desc.label)) }
+    defer webgpu.Api.pipeline_layout_release(layout)
+    if r.options.only_shaders { return r.keep_shaders(before, desc.label) }
+    let s = bitey.host.c.Scratch.new(4096 + desc.colors.len() * 256 + desc.vertex.len())
+    defer bitey.host.c.Scratch.drop(move s)
+    let fragment = gpu_fragment(fragment_module, desc.fragment, desc.colors, mut s)
+    let depth_stencil = gpu_depth(desc.depth, mut s)
+    let label = gpu_label(desc.label, mut s)
+    let entry_point = gpu_label(desc.vertex, mut s)
+    let whole = webgpu.RenderPipelineDescriptor {
+        label
+        layout
+        vertex: webgpu.VertexState { module, entry_point }
+        primitive: gpu_primitive(desc.topology, desc.cull)
+        depth_stencil
+        multisample: gpu_multisample(desc.samples, desc.coverage)
+        fragment
+    }
+    if r.builds_beside(desc.build) {
+        return r.keep_work(
+            webgpu.Extension.device_begin_render_pipeline(r.device, whole, gpu_later(desc.build)),
+            before,
+            desc.label,
+            desc.groups.len(),
+            false,
+        )
+    }
+    let made = webgpu.Api.device_create_render_pipeline(r.device, whole)
+    r.keep_render(made, before, desc.label, desc.groups.len())
+}
+
+fn Rig.create_mesh(mut r: Rig, desc: bitey.gpu.MeshDesc) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> needs { webgpu.Live } {
+    if !r.open { return .Err(.Lost) }
+    if !r.limits.mesh_shaders { return .Err(.Refused { text: "${desc.label}: this device has no mesh shaders" }) }
+    if r.lacks(desc.groups, desc.label) is .Some(why) { return .Err(why) }
+    let before = r.errors.head().count
+    let .Some(module) = r.module(GpuCode { source: desc.source.clone() }, desc.label) else { return .Err(r.refusal(before, desc.label)) }
+    let .Some(layout) = r.pipeline_layout(desc.groups) else { return .Err(r.refusal(before, desc.label)) }
+    defer webgpu.Api.pipeline_layout_release(layout)
+    if r.options.only_shaders { return r.keep_shaders(before, desc.label) }
+    let s = bitey.host.c.Scratch.new(4096 + desc.colors.len() * 256)
+    defer bitey.host.c.Scratch.drop(move s)
+    let fragment = gpu_fragment(module, desc.fragment, desc.colors, mut s)
+    let depth_stencil = gpu_depth(desc.depth, mut s)
+    let label = gpu_label(desc.label, mut s)
+    let entry_point = gpu_label(desc.mesh, mut s)
+    let task = match desc.task { .Some(name) => gpu_label(name, mut s), .None => webgpu.StringView { data: 0, length: 0 } }
+    let whole = webgpu.RenderPipelineDescriptor {
+        label
+        layout
+        vertex: webgpu.VertexState { module, entry_point }
+        primitive: gpu_primitive(.Triangles, desc.cull)
+        depth_stencil
+        multisample: gpu_multisample(desc.samples, desc.coverage)
+        fragment
+    }
+    let made = webgpu.Extension.device_create_mesh_pipeline(r.device, whole, move task)
+    r.keep_render(made, before, desc.label, desc.groups.len())
+}
+
+fn Rig.create_compute(mut r: Rig, desc: bitey.gpu.ComputeDesc) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> needs { webgpu.Live } {
+    if !r.open { return .Err(.Lost) }
+    if r.lacks(desc.groups, desc.label) is .Some(why) { return .Err(why) }
+    let before = r.errors.head().count
+    let first = r.module(r.code(desc.source, desc.binary, desc.unchecked), desc.label)
+    let .Some(module) = first else { return .Err(r.refusal(before, desc.label)) }
+    let .Some(layout) = r.pipeline_layout(desc.groups) else { return .Err(r.refusal(before, desc.label)) }
+    defer webgpu.Api.pipeline_layout_release(layout)
+    if r.options.only_shaders { return r.keep_shaders(before, desc.label) }
+    let s = bitey.host.c.Scratch.new(1024)
+    defer bitey.host.c.Scratch.drop(move s)
+    let label = gpu_label(desc.label, mut s)
+    let entry_point = gpu_label(desc.entry, mut s)
+    let whole = webgpu.ComputePipelineDescriptor { label, layout, compute: webgpu.ComputeState { module, entry_point } }
+    if r.builds_beside(desc.build) {
+        return r.keep_work(
+            webgpu.Extension.device_begin_compute_pipeline(r.device, whole, gpu_later(desc.build)),
+            before,
+            desc.label,
+            desc.groups.len(),
+            true,
+        )
+    }
+    let made = webgpu.Api.device_create_compute_pipeline(r.device, whole)
+    if r.errors.head().count != before || made.is_none() {
+        if made is .Some(raw) { webgpu.Api.compute_pipeline_release(raw) }
+        return .Err(r.refusal(before, desc.label))
+    }
+    let .Some(raw) = made else { return .Err(.Lost) }
+    .Ok(r.pipelines.add(.Compute { raw, groups: desc.groups.len().to_u32() }))
+}
+
+priv fn gpu_later(build: bitey.gpu.Build) -> u32 { if build == .Later { 1 } else { 0 } }
+
+priv fn Rig.builds_beside(r: Rig, build: bitey.gpu.Build) -> bool { r.limits.builds_beside && build != .Now }
+
+priv fn Rig.keep_work(
+    mut r: Rig,
+    begun: Option<webgpu.BiteyWork>,
+    before: u32,
+    label: str,
+    groups: u64,
+    compute: bool,
+) -> Result<bitey.gpu.PipelineId, bitey.gpu.Error> needs { webgpu.Live } {
+    let .Some(work) = begun else { return .Err(r.refusal(before, label)) }
+    .Ok(r.pipelines.add(.Making { work, groups: groups.to_u32(), compute }))
+}
+
+fn Rig.settle(mut r: Rig, index: u32) needs { webgpu.Live } {
+    let .Making { work, groups, compute } = r.pipelines.rows[index] else { return }
+    let before = r.errors.head().count
+    let settled: GpuPipeline = .Refused
+    if compute {
+        if webgpu.Extension.work_take_compute_pipeline(work) is .Some(raw) {
+            if r.errors.head().count == before { settled = .Compute { raw, groups } } else { webgpu.Api.compute_pipeline_release(raw) }
+        }
+    } else if webgpu.Extension.work_take_render_pipeline(work) is .Some(raw) {
+        if r.errors.head().count == before { settled = .Render { raw, groups } } else { webgpu.Api.render_pipeline_release(raw) }
+    }
+    webgpu.Extension.work_release(work)
+    r.pipelines.rows[index] = settled
+}
+
+fn Rig.pipeline_state(mut r: Rig, id: bitey.gpu.PipelineId, waits: bool) -> bitey.gpu.PipelineState needs { webgpu.Live } {
+    if !r.pipelines.has(id) { return .Gone }
+    if r.pipelines.rows[id.index] is .Making { work, .. } {
+        if !waits && webgpu.Extension.work_is_done(work) == 0 { return .Making }
+        r.settle(id.index)
+    }
+    if r.pipelines.rows[id.index] is .Refused { .Refused } else { .Ready }
+}

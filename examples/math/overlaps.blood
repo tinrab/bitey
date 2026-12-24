@@ -1,0 +1,107 @@
+namespace math.overlaps
+
+@derive(Copy, std.Eq) pub enum Probe { Circle, Box, Ray }
+@derive(Copy) pub enum Shape { Circle(bitey.Circle), Box(bitey.Obb2), Capsule(bitey.Capsule2) }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub probe: Probe = .Circle
+}
+
+fn shape(kind: u32, at: bitey.Vec2, angle: f32) -> Shape {
+    match kind % 3 {
+        0 => .Box(bitey.Obb2 { center: at, half: bitey.Vec2 { x: 95.0, y: if kind == 0 { 40.0 } else { 80.0 } }, angle })
+        1 => .Circle(bitey.Circle { center: at, radius: if kind == 1 { 80.0 } else { 55.0 } })
+        _ => .Capsule(
+            bitey.Capsule2 {
+                a: at.add_scaled(bitey.Vec2.from_angle(angle), 70.0)
+                b: at.add_scaled(bitey.Vec2.from_angle(angle), -70.0)
+                radius: if kind == 2 { 45.0 } else { 25.0 }
+            },
+        )
+    }
+}
+
+fn outline(mut l: bitey.render.Lines, s: Shape, color: bitey.Color) {
+    match s {
+        .Circle(c) => l.circle2(c.center, c.radius, color)
+        .Box(b) => l.ring2(b.points(), color)
+        .Capsule(c) => l.capsule2(c.a, c.b, c.radius, color)
+    }
+}
+
+fn push_of<A: bitey.Convex2>(a: A, s: Shape) -> Option<bitey.Push2> {
+    match s {
+        .Circle(c) => bitey.Convex2.push(a, c)
+        .Box(b) => bitey.Convex2.push(a, b)
+        .Capsule(c) => bitey.Convex2.push(a, c)
+    }
+}
+
+fn gap_of<A: bitey.Convex2>(a: A, s: Shape) -> f32 {
+    match s {
+        .Circle(c) => bitey.Convex2.gap(a, c)
+        .Box(b) => bitey.Convex2.gap(a, b)
+        .Capsule(c) => bitey.Convex2.gap(a, c)
+    }
+}
+
+fn ray_of(ray: bitey.Ray2, s: Shape) -> Option<bitey.Hit2> {
+    match s {
+        .Circle(c) => ray.hit(c)
+        .Box(b) => ray.hit(b)
+        .Capsule(c) => ray.hit(c)
+    }
+}
+
+fn answer(mut l: bitey.render.Lines, s: Shape, push: Option<bitey.Push2>, gap: f32) {
+    let near = gap < 60.0
+    outline(mut l, s, bitey.Color.hex(if push.is_some() { 0xFF6B5E } else if near { 0xFFC14D } else { 0x5A6B82 }))
+    if push is .Some(p) { l.arrow2(p.at, p.at.add_scaled(p.normal, p.depth), bitey.Color.hex(0x6FD3FF)) }
+}
+
+impl show.Example for World {
+    fn frame(mut w: World, mut s: show.Stage) {
+        let input = w.engine.input
+        if input.pressed(bitey.Key.DIGIT_1) { w.probe = .Circle }
+        if input.pressed(bitey.Key.DIGIT_2) { w.probe = .Box }
+        if input.pressed(bitey.Key.DIGIT_3) { w.probe = .Ray }
+        let time = w.engine.time.elapsed.to_f32()
+        let probe = bitey.Vec2 { x: (time * 0.6).sin() * 400.0, y: (time * 0.9 + 0.6).sin() * 170.0 }
+        let white = bitey.Color.hex(0xFFFFFF)
+        let lines = bitey.render.Lines {}
+        lines.pen.width = 3.0
+        let ball = bitey.Circle { center: probe, radius: 60.0 }
+        let box = bitey.Obb2 { center: probe, half: bitey.Vec2 { x: 90.0, y: 45.0 }, angle: time * 0.3 }
+        let ray = bitey.Ray2.new(bitey.Vec2 {}, bitey.Vec2.from_angle(time * 0.4))
+        let first: Option<bitey.Hit2> = .None
+        for i in 0u32..6 {
+            let middle = bitey.Vec2 { x: (i % 3).to_f32() * 380.0 - 380.0, y: if i < 3 { 170.0 } else { -150.0 } }
+            let one = shape(i, middle, time * 0.5 + i.to_f32())
+            match w.probe {
+                .Circle => answer(mut lines, one, push_of(ball, one), gap_of(ball, one))
+                .Box => answer(mut lines, one, push_of(box, one), gap_of(box, one))
+                .Ray => {
+                    let hit = ray_of(ray, one)
+                    outline(mut lines, one, bitey.Color.hex(if hit.is_some() { 0xFF6B5E } else { 0x5A6B82 }))
+                    if hit is .Some(h) { if first is .Some(old) { if h.t < old.t { first = .Some(h) } } else { first = .Some(h) } }
+                }
+            }
+        }
+        match w.probe {
+            .Circle => lines.circle2(ball.center, ball.radius, white)
+            .Box => lines.ring2(box.points(), white)
+            .Ray => {
+                lines.arrow2(ray.origin, if first is .Some(h) { h.at } else { ray.at(700.0) }, white)
+                if first is .Some(h) { lines.arrow2(h.at, h.at.add_scaled(h.normal, 60.0), bitey.Color.hex(0x6FD3FF)) }
+            }
+        }
+        w.scene.lines = move lines
+        s.note("Yellow is near, red overlaps, and the blue arrow is the way out")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { help: "1 tests a circle, 2 a turned box, 3 a ray", ..show.flat("Overlaps") })
+}

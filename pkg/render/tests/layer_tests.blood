@@ -1,0 +1,154 @@
+namespace bitey.render
+
+struct Plain { word: u32, own: Option<Vec<u32>> }
+
+fn plain_on(p: Plain, layer: u32) -> bool {
+    if p.own is .Some(list) { return list.contains(layer) }
+    if p.word == std.u32.MAX { return true }
+    layer < 32 && (p.word >> layer) & 1 != 0
+}
+
+fn plain_meets(a: Plain, b: Plain) -> bool {
+    for l in 0u32..60 { if plain_on(a, l) && plain_on(b, l) { return true } }
+    false
+}
+
+fn some_word(mut r: bitey.Random) -> u32 {
+    match r.below(8) {
+        0 => std.u32.MAX
+        1 => 0
+        _ => (1u32 << r.below(4).to_u32()) | (1u32 << r.below(32).to_u32())
+    }
+}
+
+fn some_list(mut r: bitey.Random, wide: bool) -> Option<Vec<u32>> {
+    if !wide || r.chance(0.4) { return .None }
+    .Some([(if r.chance(0.5) { r.below(4) } else { r.below(60) }).to_u32() for _ in 0..r.below(5)])
+}
+
+fn same_set(a: LayerMask, b: Plain) -> bool {
+    for l in 0u32..60 { if a.sees(l) != plain_on(b, l) { return false } }
+    true
+}
+
+test "layers without a limit agree with a plain look at the sets, for cameras, lights, shadows, and fog" {
+    let r = bitey.Random.seeded(21)
+    let (engine, scene, assets, frame) = (
+        bitey.engine.World.default(),
+        World.default(),
+        bitey.content.World.default(),
+        Frame { size: bitey.UVec2 { x: 64, y: 64 } },
+    )
+    for i in 0..150u64 { if i < 11 || i >= 64 { engine.globals.insert(i, bitey.GlobalTransform {}) } }
+    for i in 64..150u64 { scene.meshes.insert(i, MeshInstance {}) }
+    let on: Vec<Plain> = [Plain { word: 1, own: .None } for _ in 0..150]
+    let sees: Vec<Plain> = [Plain { word: 1, own: .None } for _ in 0..150]
+    let (suns, lamps): (u64, u64) = (0, 0)
+    for round in 0..160u64 {
+        let wide = round % 20 < 14
+        let quiet = round % 20 != 14 && r.chance(0.5)
+        for i in 0..150u64 {
+            if (i >= 11 && i < 64) || (i >= 64 && quiet && round > 0) { continue }
+            let (word, eye) = (some_word(mut r), some_word(mut r))
+            let (own, own_eye) = (some_list(mut r, wide), some_list(mut r, wide && i < 11))
+            scene.visibility.insert(i, Visibility { layers: word })
+            if own.is_some() || own_eye.is_some() {
+                scene.layer_sets.insert(i, LayerSet { on: own.clone(), sees: own_eye.clone() })
+            } else {
+                scene.layer_sets.remove(i)
+            }
+            on[i] = Plain { word, own: move own }
+            sees[i] = Plain { word: eye, own: move own_eye }
+            if i < 4 {
+                scene.cameras.insert(i, Camera { layers: eye, active: r.chance(0.9) })
+            } else if i < 11 {
+                scene.lights.insert(
+                    i,
+                    Light { kind: if i < 6 { .Directional } else { .Point }, layers: eye, shadows: true, range: 5.0, intensity: 100.0 },
+                )
+            }
+        }
+        extract(mut frame, engine, scene, assets)
+        assert !frame.layers.crowded
+        assert frame.layers.wide == !scene.layer_sets.is_empty()
+        for view in frame.views {
+            let .Some(eye) = view.entity else { continue }
+            if eye >= 4 { continue }
+            let mask = scene.mask_of(eye, view.plain)
+            assert same_set(mask, sees[eye])
+            for i in 64..150u64 { assert (frame.instances[i].layers & view.layers != 0) == plain_meets(on[i], sees[eye]) }
+            for i in 64..150u64 { assert mask.meets(scene, i, on[i].word) == plain_meets(on[i], sees[eye]) }
+            for row in frame.lights {
+                assert (row.layers & view.layers != 0) == plain_meets(on[row.entity], sees[eye])
+                assert (row.light.layers & view.lit != 0) == plain_meets(sees[row.entity], sees[eye])
+            }
+        }
+        for row in frame.lights {
+            for i in 64..150u64 { assert (frame.instances[i].layers & row.light.layers != 0) == plain_meets(on[i], sees[row.entity]) }
+        }
+        let shadows = Shadows {}
+        shadows.plan(frame.views, frame)
+        for pass in shadows.passes {
+            if pass.atlas { continue }
+            let light: Option<u32> = .None
+            for v in 0..frame.views.len() {
+                for s in shadows.suns[v] {
+                    if s.count > 0 && pass.layer >= s.first && pass.layer < s.first + s.count {
+                        light = .Some(frame.lights[s.light].entity)
+                    }
+                }
+            }
+            let .Some(sun) = light else {
+                assert false
+                continue
+            }
+            suns += 1
+            let all = sees[sun].own.is_none() && sees[sun].word == std.u32.MAX
+            for i in 64..150u64 {
+                assert (frame.instances[i].layers & pass.view.layers != 0) == plain_meets(
+                    on[i],
+                    if all { sees[pass.view.entity ?? 0] } else { sees[sun] },
+                )
+            }
+        }
+        for pass in shadows.passes {
+            if !pass.atlas { continue }
+            let .Some(lamp) = pass.view.entity else {
+                assert false
+                continue
+            }
+            lamps += 1
+            let all = sees[lamp].own.is_none() && sees[lamp].word == std.u32.MAX
+            for i in 64..150u64 {
+                let casts = plain_meets(on[i], sees[lamp])
+                if all {
+                    casts = false
+                    for view in frame.views {
+                        if view.entity is .Some(eye) {
+                            if eye < 4 && plain_meets(on[lamp], sees[eye]) && plain_meets(on[i], sees[eye]) { casts = true }
+                        }
+                    }
+                }
+                assert (frame.instances[i].layers & pass.view.layers != 0) == casts
+            }
+        }
+        engine.globals.turn()
+        scene.visibility.turn()
+        scene.layer_sets.turn()
+        scene.meshes.turn()
+    }
+    assert suns > 200 && lamps > 200
+}
+
+test "more sets than there is room for are said once, and see every layer" {
+    let (engine, scene, assets, frame) = (bitey.engine.World.default(), World.default(), bitey.content.World.default(), Frame {})
+    for i in 0..40u64 {
+        engine.globals.insert(i, bitey.GlobalTransform {})
+        scene.lights.insert(i, Light {})
+        scene.layer_sets.insert(i, LayerSet { sees: .Some([100 + i.to_u32()]) })
+    }
+    extract(mut frame, engine, scene, assets)
+    assert frame.layers.crowded
+    assert frame.lights[0].light.layers.popcount() == 1
+    assert frame.lights[39].light.layers == std.u32.MAX
+}

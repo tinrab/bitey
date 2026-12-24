@@ -1,0 +1,233 @@
+namespace bitey.render
+
+const RAY_LEAF: u32 = 0x8000_0000
+const RAY_NONE: u32 = 0xFFFF_FFFF
+const RAY_NODE_WORDS: u64 = 16
+const RAY_TRIANGLES: u64 = 4
+priv const RAY_BINS: u64 = 12
+priv const RAY_DEEP: u64 = 34
+priv const RAY_FAR: f32 = 1.0e30
+
+@derive(Default) pub struct RayTree {
+    pub nodes: Vec<u32> = []
+    pub order: Vec<u32> = []
+    pub levels: Vec<bitey.gpu.Span> = []
+}
+@derive(Copy) priv struct RayBin {
+    lo: bitey.Vec3 = bitey.Vec3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 }
+    hi: bitey.Vec3 = bitey.Vec3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 }
+    count: u32 = 0
+}
+@derive(Copy) priv struct RayWork { first: u32, count: u32 }
+@derive(Copy) priv struct RayCut { axis: u64 = 3, at: f32 = 0.0, scale: f32 = 0.0, bin: u64 = 0, cost: f32 = 1.0e30 }
+
+priv fn ray_axis(v: bitey.Vec3, axis: u64) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+priv fn ray_area(lo: bitey.Vec3, hi: bitey.Vec3) -> f32 {
+    let size = hi.sub(lo)
+    if size.x < 0.0 { return 0.0 }
+    size.x * size.y + size.y * size.z + size.z * size.x
+}
+priv fn ray_center(b: bitey.Aabb) -> bitey.Vec3 { b.min.add(b.max).scaled(0.5) }
+
+priv fn ray_bin(at: f32, low: f32, scale: f32) -> u64 {
+    let place = (at - low) * scale
+    if !(place > 0.0) { return 0 }
+    std.num.min(place.to_u64(), RAY_BINS - 1)
+}
+
+priv fn ray_cut(boxes: [bitey.Aabb], order: [u32], work: RayWork, wide: bool) -> RayCut {
+    let from = work.first.to_u64()
+    let to = from + work.count.to_u64()
+    let low = bitey.Vec3 { x: RAY_FAR, y: RAY_FAR, z: RAY_FAR }
+    let high = bitey.Vec3 { x: -RAY_FAR, y: -RAY_FAR, z: -RAY_FAR }
+    for k in from..to {
+        let c = ray_center(boxes[order[k]])
+        low = low.min(c)
+        high = high.max(c)
+    }
+    let size = high.sub(low)
+    let longest: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+    let best = RayCut {}
+    for axis in 0u64..3 {
+        if !wide && axis != longest { continue }
+        let length = ray_axis(size, axis)
+        if !(length > 0.0) { continue }
+        let start = ray_axis(low, axis)
+        let scale = RAY_BINS.to_f32() / length
+        let bins: Vec<RayBin> = Vec.filled(RAY_BINS, RayBin {})
+        for k in from..to {
+            let b = boxes[order[k]]
+            let bin = ray_bin(ray_axis(ray_center(b), axis), start, scale)
+            bins[bin].lo = bins[bin].lo.min(b.min)
+            bins[bin].hi = bins[bin].hi.max(b.max)
+            bins[bin].count += 1
+        }
+        let right: Vec<f32> = Vec.filled(RAY_BINS, 0.0)
+        let sum = RayBin {}
+        for back in 1..RAY_BINS {
+            let bin = bins[RAY_BINS - back]
+            sum.lo = sum.lo.min(bin.lo)
+            sum.hi = sum.hi.max(bin.hi)
+            sum.count += bin.count
+            right[RAY_BINS - back] = ray_area(sum.lo, sum.hi) * sum.count.to_f32()
+        }
+        sum = RayBin {}
+        for k in 1..RAY_BINS {
+            let bin = bins[k - 1]
+            sum.lo = sum.lo.min(bin.lo)
+            sum.hi = sum.hi.max(bin.hi)
+            sum.count += bin.count
+            if sum.count == 0 || sum.count == work.count { continue }
+            let cost = ray_area(sum.lo, sum.hi) * sum.count.to_f32() + right[k]
+            if cost < best.cost { best = RayCut { axis, at: start, scale, bin: k, cost } }
+        }
+    }
+    best
+}
+
+priv fn ray_split(boxes: [bitey.Aabb], mut order: Vec<u32>, work: RayWork, wide: bool) -> u32 {
+    let cut = ray_cut(boxes, order, work, wide)
+    if cut.axis == 3 { return work.count / 2 }
+    let low = work.first.to_u64()
+    let high = low + work.count.to_u64()
+    while low < high {
+        if ray_bin(ray_axis(ray_center(boxes[order[low]]), cut.axis), cut.at, cut.scale) < cut.bin {
+            low += 1
+        } else {
+            high -= 1
+            let (a, b) = (order[low], order[high])
+            order[low] = b
+            order[high] = a
+        }
+    }
+    low.to_u32() - work.first
+}
+
+priv fn ray_bounds(boxes: [bitey.Aabb], order: [u32], work: RayWork) -> bitey.Aabb {
+    let low = bitey.Vec3 { x: RAY_FAR, y: RAY_FAR, z: RAY_FAR }
+    let high = bitey.Vec3 { x: -RAY_FAR, y: -RAY_FAR, z: -RAY_FAR }
+    for k in work.first.to_u64()..(work.first + work.count).to_u64() {
+        low = low.min(boxes[order[k]].min)
+        high = high.max(boxes[order[k]].max)
+    }
+    bitey.Aabb { min: low, max: high }
+}
+
+fn ray_empty_box() -> bitey.Aabb {
+    bitey.Aabb { min: bitey.Vec3 { x: RAY_FAR, y: RAY_FAR, z: RAY_FAR }, max: bitey.Vec3 { x: RAY_FAR, y: RAY_FAR, z: RAY_FAR } }
+}
+
+fn ray_put_side(mut nodes: Vec<u32>, node: u64, side: u64, b: bitey.Aabb, link: u32) {
+    let at = node * RAY_NODE_WORDS + side * 8
+    nodes[at] = b.min.x.to_bits()
+    nodes[at + 1] = b.min.y.to_bits()
+    nodes[at + 2] = b.min.z.to_bits()
+    nodes[at + 3] = link
+    nodes[at + 4] = b.max.x.to_bits()
+    nodes[at + 5] = b.max.y.to_bits()
+    nodes[at + 6] = b.max.z.to_bits()
+    nodes[at + 7] = 0
+}
+
+fn ray_side(nodes: [u32], node: u64, side: u64) -> bitey.Aabb {
+    let at = node * RAY_NODE_WORDS + side * 8
+    bitey.Aabb {
+        min: bitey.Vec3 { x: f32.from_bits(nodes[at]), y: f32.from_bits(nodes[at + 1]), z: f32.from_bits(nodes[at + 2]) }
+        max: bitey.Vec3 { x: f32.from_bits(nodes[at + 4]), y: f32.from_bits(nodes[at + 5]), z: f32.from_bits(nodes[at + 6]) }
+    }
+}
+
+fn ray_leaf(first: u32, count: u32) -> u32 { RAY_LEAF | ((count - 1) << 28) | first }
+
+fn ray_tree(boxes: [bitey.Aabb], most: u64, wide: bool) -> RayTree {
+    let out = RayTree {}
+    let count = boxes.len()
+    out.order = [k.to_u32() for k in 0..count]
+    for _ in 0..RAY_NODE_WORDS { out.nodes.push(0) }
+    ray_put_side(mut out.nodes, 0, 0, ray_empty_box(), RAY_NONE)
+    ray_put_side(mut out.nodes, 0, 1, ray_empty_box(), RAY_NONE)
+    out.levels.push(bitey.gpu.Span { at: 0, count: 1 })
+    if count == 0 { return out }
+    let whole = RayWork { first: 0, count: count.to_u32() }
+    if count <= most {
+        ray_put_side(mut out.nodes, 0, 0, ray_bounds(boxes, out.order, whole), ray_leaf(0, whole.count))
+        return out
+    }
+    let line: Vec<RayWork> = [whole]
+    let done: u64 = 0
+    while done < line.len() {
+        let end = line.len()
+        for node in done..end {
+            let work = line[node]
+            let left = if out.levels.len() > RAY_DEEP { work.count / 2 } else { ray_split(boxes, mut out.order, work, wide) }
+            let sides: [RayWork; 2] = [
+                RayWork { first: work.first, count: left },
+                RayWork { first: work.first + left, count: work.count - left },
+            ]
+            for side in 0u64..2 {
+                let part = sides[side]
+                let link = ray_leaf(part.first, 1)
+                if part.count.to_u64() <= most {
+                    link = ray_leaf(part.first, part.count)
+                } else {
+                    link = line.len().to_u32()
+                    line.push(part)
+                    for _ in 0..RAY_NODE_WORDS { out.nodes.push(0) }
+                }
+                let around = ray_bounds(boxes, out.order, part)
+                ray_put_side(mut out.nodes, node, side, around, link)
+            }
+        }
+        if line.len() > end { out.levels.push(bitey.gpu.Span { at: end.to_u32(), count: (line.len() - end).to_u32() }) }
+        done = end
+    }
+    out
+}
+
+fn ray_refit(mut nodes: Vec<u32>, order: [u32], boxes: [bitey.Aabb]) -> f32 {
+    let count = nodes.len() / RAY_NODE_WORDS
+    let cost: f32 = 0.0
+    for back in 1..=count {
+        let node = count - back
+        for side in 0u64..2 {
+            let link = nodes[node * RAY_NODE_WORDS + side * 8 + 3]
+            if link == RAY_NONE { continue }
+            let around = ray_empty_box()
+            if link & RAY_LEAF != 0 {
+                around = ray_bounds(boxes, order, RayWork { first: link & 0x0FFF_FFFF, count: ((link >> 28) & 7) + 1 })
+            } else {
+                let a = ray_side(nodes, link.to_u64(), 0)
+                let b = ray_side(nodes, link.to_u64(), 1)
+                around = bitey.Aabb { min: a.min.min(b.min), max: a.max.max(b.max) }
+            }
+            ray_put_side(mut nodes, node, side, around, link)
+            cost += ray_area(around.min, around.max)
+        }
+    }
+    cost
+}
+
+fn ray_mesh_boxes(mesh: bitey.content.Mesh) -> Vec<bitey.Aabb> {
+    let triangles = mesh.indices.len() / 3
+    let corners = mesh.vertices.len() / bitey.content.VERTEX_WORDS
+    let out: Vec<bitey.Aabb> = Vec.with_capacity(triangles)
+    for t in 0..triangles {
+        let (a, b, c) = (mesh.indices[t * 3].to_u64(), mesh.indices[t * 3 + 1].to_u64(), mesh.indices[t * 3 + 2].to_u64())
+        if a >= corners || b >= corners || c >= corners { return [] }
+        let (p, q, r) = (mesh.position(a), mesh.position(b), mesh.position(c))
+        out.push(bitey.Aabb { min: p.min(q.min(r)), max: p.max(q.max(r)) })
+    }
+    out
+}
+
+fn ray_mesh_triangles(mesh: bitey.content.Mesh, order: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(order.len() * 4)
+    for t in order {
+        let at = t.to_u64() * 3
+        out.push(mesh.indices[at])
+        out.push(mesh.indices[at + 1])
+        out.push(mesh.indices[at + 2])
+        out.push(t)
+    }
+    out
+}

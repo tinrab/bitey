@@ -1,0 +1,115 @@
+namespace bitey.audio
+
+pub struct Traffic { priv post: Post = Post {}, priv report: Report = Report {}, priv over: bool = false }
+
+pub fn open_line() -> std.sync.Mutex<Traffic> { std.sync.Mutex.new(Traffic {}) }
+
+pub fn close_line(move line: std.sync.Mutex<Traffic>) { let _ = std.sync.Mutex.into_inner(move line) }
+
+priv fn hang_up(line: std.sync.Mutex<Traffic>, move player: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
+    line.with { mut t => t.over = true }
+    player.join_ok()
+}
+
+priv fn bank_key(h: bitey.Handle<Sound>) -> u64 { h.generation.to_u64() * 4294967296 + h.index.to_u64() }
+
+priv fn line_take(mut c: Core, mut bank: Map<u64, Sound>, move post: Post) {
+    let Post { orders, parcels, food } = move post
+    for p in move parcels {
+        let Parcel { sound, samples } = move p
+        core_renew(mut c, sound)
+        match move samples {
+            .Some(s) => bank.insert(bank_key(sound), move s)
+            .None => { let _ = bank.remove(bank_key(sound)) }
+        }
+    }
+    for o in orders { core_order(mut c, o) }
+    core_feed(mut c, move food)
+}
+
+priv fn perform<M: Maker>(line: std.sync.Mutex<Traffic>) needs { Speaker, std.sys.Clock } {
+    let c = core_new()
+    let bank: Map<u64, Sound> = Map.new()
+    let mine = Report {}
+    let post = Post {}
+    loop {
+        let over = line.with { mut t =>
+            std.mem.swap(mut t.post, mut post)
+            t.over
+        }
+        if over { return }
+        line_take(mut c, mut bank, std.mem.take(mut post))
+        core_fill<M>(mut c) { h => bank.get_view(bank_key(h)) }
+        core_report(mut c, std.sys.Clock.now(), mut mine)
+        line.with { mut t =>
+            t.report.ended.append_move(std.mem.take(mut mine.ended))
+            std.mem.swap(mut t.report.places, mut mine.places)
+            t.report.mixed = mine.mixed
+            t.report.heard = mine.heard
+            t.report.clock = mine.clock
+        }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+
+@inline pub fn play_along<M: Maker>(line: std.sync.Mutex<Traffic>, turns: || -> ()) needs { Speaker, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let player = fork { perform<M>(line) }
+        defer hang_up(line, move player)
+        turns()
+    }
+}
+
+@inline pub fn play_beside<M: Maker>(turns: (std.sync.Mutex<Traffic>) -> ()) needs { Speaker, std.sys.Clock, std.tasks.Tasks } {
+    let line = open_line()
+    defer close_line(move line)
+    play_along<M>(line) { turns(line) }
+}
+
+priv fn mixer_parcels(mut m: Mixer, find: bitey.Handle<Sound> -> Option<view Sound>) {
+    let at: u64 = 0
+    while at < m.wanted.len() {
+        let h = m.wanted[at]
+        if find(h) is .Some(sound) {
+            m.post.parcels.push(Parcel { sound: h, samples: .Some(sound.to_owned()) })
+            m.sent.push(move h)
+            let _ = m.wanted.swap_remove(at) ?? bitey.Handle {}
+        } else { at += 1 }
+    }
+    at = 0
+    while at < m.sent.len() {
+        let h = m.sent[at]
+        if find(h).is_some() {
+            at += 1
+            continue
+        }
+        m.post.parcels.push(Parcel { sound: h })
+        let _ = m.sent.swap_remove(at) ?? bitey.Handle {}
+    }
+}
+
+pub fn Mixer.send(
+    mut m: Mixer,
+    line: std.sync.Mutex<Traffic>,
+    find: bitey.Handle<Sound> -> Option<view Sound>,
+) needs { Speaker, std.sys.Clock } {
+    Speaker.wake()
+    mixer_rules(mut m)
+    mixer_parcels(mut m, find)
+    let post = std.mem.take(mut m.post)
+    let report = std.mem.take(mut m.report)
+    line.with { mut t =>
+        t.post.orders.append_move(std.mem.take(mut post.orders))
+        t.post.parcels.append_move(std.mem.take(mut post.parcels))
+        t.post.food.append_move(std.mem.take(mut post.food))
+        report.mixed = t.report.mixed
+        report.heard = t.report.heard
+        report.clock = t.report.clock
+        report.ended.append_move(std.mem.take(mut t.report.ended))
+        report.places.clear()
+        report.places.append_copy(t.report.places)
+    }
+    m.report = move report
+    m.now = std.sys.Clock.now()
+    mixer_learn(mut m)
+}

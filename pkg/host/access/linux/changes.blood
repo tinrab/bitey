@@ -1,0 +1,172 @@
+namespace bitey.host
+
+priv const SPI_OBJECT: str = "org.a11y.atspi.Event.Object"
+priv const SPI_WINDOW: str = "org.a11y.atspi.Event.Window"
+
+fn BusLine.tell(mut l: BusLine, path: str, class: str, member: str, detail: str, first: i32, second: i32, value: BusWriter) {
+    let w = BusWriter {}
+    w.text(detail)
+    w.i32(first)
+    w.i32(second)
+    w.bytes.push_bytes(value.bytes)
+    w.nothing(8)
+    l.signal(path, class, member, "siiva{sv}", w)
+}
+
+priv fn spi_no_value() -> BusWriter {
+    let w = BusWriter {}
+    w.any_i32(0)
+    w
+}
+
+priv fn spi_text_value(text: str) -> BusWriter {
+    let w = BusWriter {}
+    w.any_text(text)
+    w
+}
+
+fn BusLine.tell_link(mut l: BusLine, path: str, detail: str, place: i32, child: str) {
+    let w = BusWriter {}
+    w.text(detail)
+    w.i32(place)
+    w.i32(0)
+    w.kind("(so)")
+    let me = l.name.clone()
+    spi_link(mut w, me, child)
+    w.nothing(8)
+    l.signal(path, SPI_OBJECT, "ChildrenChanged", "siiva{sv}", w)
+}
+
+fn Bridge.show(mut b: Bridge, move now: AccessWindow, said: [bitey.Said]) {
+    let me = b.tree.windows.len()
+    for i in 0..b.tree.windows.len() { if b.tree.windows[i].id == now.id { me = i } }
+    if now.nodes.len() == 0 {
+        if me < b.tree.windows.len() { b.forget(me) }
+        return
+    }
+    now.focus = bitey.access_focus(now.nodes)
+    let root = spi_path(now.id, now.nodes[0].id)
+    if me == b.tree.windows.len() {
+        let active = now.active
+        let focus = now.focus
+        let id = now.id
+        b.tree.windows.push(move now)
+        b.line.tell_link(SPI_ROOT, "add", me.to_i32(), root)
+        if active { b.activate(root, true) }
+        if active && focus != 0 { b.line.tell(spi_path(id, focus), SPI_OBJECT, "StateChanged", "focused", 1, 0, spi_no_value()) }
+    } else {
+        let old = std.mem.replace(mut b.tree.windows[me], move now)
+        b.compare(old, me, root)
+    }
+    for s in said { b.line.tell(root, SPI_OBJECT, "Announcement", "", if s.urgent { 2 } else { 1 }, 0, spi_text_value(s.text)) }
+}
+
+fn Bridge.forget(mut b: Bridge, me: u64) {
+    let root = spi_path(b.tree.windows[me].id, b.tree.windows[me].nodes[0].id)
+    let _ = b.tree.windows.try_remove(me)
+    b.line.tell_link(SPI_ROOT, "remove", me.to_i32(), root)
+}
+
+fn Bridge.activate(mut b: Bridge, root: str, on: bool) {
+    b.line.tell(root, SPI_WINDOW, if on { "Activate" } else { "Deactivate" }, "", 0, 0, spi_text_value(""))
+    b.line.tell(root, SPI_OBJECT, "StateChanged", "active", if on { 1 } else { 0 }, 0, spi_no_value())
+}
+
+priv fn spi_parent_id(nodes: [bitey.AccessNode], i: u64) -> u64 {
+    if nodes[i].parent == bitey.NO_PARENT { 0 } else { nodes[nodes[i].parent].id }
+}
+
+fn Bridge.compare(mut b: Bridge, old: AccessWindow, me: u64, root: str) {
+    let id = old.id
+    let before = access_places(old.nodes)
+    let after = access_places(b.tree.windows[me].nodes)
+    let count = b.tree.windows[me].nodes.len()
+    let active = b.tree.windows[me].active
+    let focus = b.tree.windows[me].focus
+    if old.title != b.tree.windows[me].title {
+        b.line.tell(root, SPI_OBJECT, "PropertyChange", "accessible-name", 0, 0, spi_text_value(b.tree.windows[me].title))
+    }
+    for i in 0..old.nodes.len() {
+        let parent = spi_parent_id(old.nodes, i)
+        let gone = if after.lookup(old.nodes[i].id) is .Some(j) {
+            spi_parent_id(b.tree.windows[me].nodes, j) != parent
+        } else {
+            after.contains(parent)
+        }
+        if gone && parent != 0 { b.line.tell_link(spi_path(id, parent), "remove", 0, spi_path(id, old.nodes[i].id)) }
+    }
+    for i in 0..count {
+        let node = b.tree.windows[me].nodes[i].clone()
+        let parent = spi_parent_id(b.tree.windows[me].nodes, i)
+        let .Some(j) = before.lookup(node.id) else {
+            if parent != 0 && before.contains(parent) {
+                b.line.tell_link(spi_path(id, parent), "add", b.tree.place(.Node { window: me, node: i }), spi_path(id, node.id))
+            }
+            continue
+        }
+        if parent != 0 && spi_parent_id(old.nodes, j) != parent {
+            b.line.tell_link(spi_path(id, parent), "add", b.tree.place(.Node { window: me, node: i }), spi_path(id, node.id))
+        }
+        b.compare_node(old.nodes[j], node, spi_path(id, node.id))
+    }
+    if active && !old.active { b.activate(root, true) }
+    let had = if old.active { old.focus } else { 0 }
+    let has = if active { focus } else { 0 }
+    if had != has {
+        if had != 0 { b.line.tell(spi_path(id, had), SPI_OBJECT, "StateChanged", "focused", 0, 0, spi_no_value()) }
+        if has != 0 { b.line.tell(spi_path(id, has), SPI_OBJECT, "StateChanged", "focused", 1, 0, spi_no_value()) }
+    }
+    if !active && old.active { b.activate(root, false) }
+}
+
+fn Bridge.compare_node(mut b: Bridge, old: bitey.AccessNode, now: bitey.AccessNode, path: str) {
+    if old.name != now.name && now.parent != bitey.NO_PARENT {
+        b.line.tell(path, SPI_OBJECT, "PropertyChange", "accessible-name", 0, 0, spi_text_value(now.name))
+    }
+    if old.about != now.about { b.line.tell(path, SPI_OBJECT, "PropertyChange", "accessible-description", 0, 0, spi_text_value(now.about)) }
+    if old.role != now.role {
+        let w = BusWriter {}
+        w.kind("u")
+        w.u32(spi_role(now).code)
+        b.line.tell(path, SPI_OBJECT, "PropertyChange", "accessible-role", 0, 0, w)
+    }
+    if old.state != now.state {
+        let was = spi_states(old, 0, false)
+        let is_now = spi_states(now, 0, false)
+        for bit in 0..64u32 {
+            if ((was ^ is_now) >> bit) & 1 == 0 || spi_state_name(bit).len() == 0 { continue }
+            b.line.tell(path, SPI_OBJECT, "StateChanged", spi_state_name(bit), ((is_now >> bit) & 1).to_i32(), 0, spi_no_value())
+        }
+    }
+    if now.range is .Some(r) && old.range != now.range {
+        let w = BusWriter {}
+        w.any_f64(r.now)
+        b.line.tell(path, SPI_OBJECT, "PropertyChange", "accessible-value", 0, 0, w)
+    } else if old.value != now.value && !spi_edits(now) {
+        b.line.tell(path, SPI_OBJECT, "PropertyChange", "accessible-value", 0, 0, spi_text_value(now.value))
+    }
+    if !spi_edits(now) { return }
+    if old.value != now.value { b.line.tell_text(path, old.value, now.value) }
+    let had = old.caret ?? bitey.AccessCaret {}
+    let has = now.caret ?? bitey.AccessCaret {}
+    if had == has { return }
+    if had.at != has.at {
+        b.line.tell(path, SPI_OBJECT, "TextCaretMoved", "", spi_chars_to(now.value, has.at.to_u64()).to_i32(), 0, spi_no_value())
+    }
+    if had.from != has.from || had.to != has.to { b.line.tell(path, SPI_OBJECT, "TextSelectionChanged", "", 0, 0, spi_text_value("")) }
+}
+
+fn BusLine.tell_text(mut l: BusLine, path: str, old: str, now: str) {
+    let least = std.num.min(old.len(), now.len())
+    let head: u64 = 0
+    while head < least && old.byte(head) == now.byte(head) { head += 1 }
+    head = std.num.min(old.floor_char_boundary(head), now.floor_char_boundary(head))
+    let tail: u64 = 0
+    while tail < least - head && old.byte(old.len() - 1 - tail) == now.byte(now.len() - 1 - tail) { tail += 1 }
+    while tail > 0 && !old.is_char_boundary(old.len() - tail) { tail -= 1 }
+    let place = spi_chars_to(now, head).to_i32()
+    let lost: str = old[head..old.len() - tail].clone()
+    let came: str = now[head..now.len() - tail].clone()
+    if lost.len() > 0 { l.tell(path, SPI_OBJECT, "TextChanged", "delete", place, spi_count(lost).to_i32(), spi_text_value(lost)) }
+    if came.len() > 0 { l.tell(path, SPI_OBJECT, "TextChanged", "insert", place, spi_count(came).to_i32(), spi_text_value(came)) }
+}

@@ -1,0 +1,536 @@
+namespace bitey.render
+
+pub struct Renderer {
+    pub core: Core
+    pub frame: Frame = Frame {}
+    pub before: Before = Before {}
+    pub animation: Skinning = Skinning {}
+    pub materials: MaterialPasses = MaterialPasses {}
+    pub environment: Environment = Environment {}
+    pub nearby: Nearby = Nearby {}
+    pub shadows: Shadows = Shadows {}
+    pub lights: Lights = Lights {}
+    pub culling: GpuCull = GpuCull {}
+    pub atmosphere: Atmosphere = Atmosphere {}
+    pub glass: Glass = Glass {}
+    pub grids: GridDraw = GridDraw {}
+    pub sprites: Sprites = Sprites {}
+    pub particles: Particles = Particles {}
+    pub lines: LineDraw = LineDraw {}
+    pub volumes: Volumes = Volumes {}
+    pub air_pass: AirPass = AirPass {}
+    pub bloom: BloomPass = BloomPass {}
+    pub tonemap: Tonemap = Tonemap {}
+    pub sharp: Sharp = Sharp {}
+    pub overlay: OverlayDraw = OverlayDraw {}
+    pub wires: Wires = Wires {}
+    pub decals: Decals = Decals {}
+    pub deferred: Deferred = Deferred {}
+    pub focus: FocusBlur = FocusBlur {}
+    pub motion: Streaks = Streaks {}
+    pub rays: RayScene = RayScene {}
+    pub ray_light: RayLighting = RayLighting {}
+    pub gathering: Gathering = Gathering {}
+    pub meshlets: MeshletDraws = MeshletDraws {}
+    pub commands: Vec<bitey.gpu.Command> = []
+    pub passes: Vec<GamePass> = []
+    pub owned: Owned = Owned {}
+    pub copies: Vec<PictureCopy> = []
+    pub occlusion: OcclusionPass = OcclusionPass {}
+    pub reflections: ReflectionPass = ReflectionPass {}
+    pub samples: Samples = Samples {}
+    pub marking: KindMarks = KindMarks {}
+    pub layers: Layers = Layers {}
+    pub temporal: Temporal = Temporal {}
+    pub exposure: Exposure = Exposure {}
+    pub finish: Finish = Finish {}
+    pub debug: DebugShow = DebugShow {}
+    pub times: PassTimes = PassTimes {}
+    pub old_passes: Vec<PassMade> = []
+    pub changed_shaders: Vec<str> = []
+    pub last_pass: u32 = 0
+    pub glyph_bytes: Vec<u8> = []
+    pub glyph_slot: u32 = 0
+    pub glyph_slot_of: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub glyph_mark: u64 = 0
+    pub side_overlays: Vec<SideOverlay> = []
+    pub paints: Vec<Option<PaintKind>> = []
+    pub canvases: Vec<Canvas> = []
+}
+pub struct SideOverlay { pub draw: OverlayDraw, pub glyph_bytes: Vec<u8> = [], pub glyph_mark: u64 = 0 }
+
+pub fn Renderer.new(surface: bitey.gpu.Format) -> Renderer needs { bitey.gpu.Gpu } { renderer_over(Core.new(surface)) }
+
+priv fn renderer_over(move core: Core) -> Renderer needs { bitey.gpu.Gpu } {
+    let animation = Skinning.new(mut core)
+    let materials = MaterialPasses.new(mut core)
+    let environment = Environment.new(mut core)
+    let shadows = Shadows.new()
+    let lights = Lights.new(mut core)
+    let culling = GpuCull.new(mut core)
+    let atmosphere = Atmosphere.new(mut core)
+    let glass = Glass.new(mut core)
+    let grids = GridDraw.new(mut core)
+    let sprites = Sprites.new(mut core)
+    let particles = Particles.new(mut core)
+    let lines = LineDraw.new(mut core)
+    let bloom = BloomPass.new(mut core)
+    let tonemap = Tonemap.new(mut core)
+    let sharp = Sharp.new(mut core)
+    let overlay = OverlayDraw.new(mut core)
+    let wires = Wires.new(mut core)
+    let decals = Decals.new(mut core)
+    let deferred = Deferred.new(mut core)
+    let focus = FocusBlur.new(mut core)
+    let motion = Streaks.new(mut core)
+    let rays = RayScene.new(mut core)
+    let meshlets = MeshletDraws.new(mut core)
+    let exposure = Exposure.new(mut core)
+    Renderer {
+        core: move core
+        animation: move animation
+        materials: move materials
+        environment: move environment
+        shadows: move shadows
+        lights: move lights
+        culling: move culling
+        atmosphere: move atmosphere
+        glass: move glass
+        grids: move grids
+        sprites: move sprites
+        particles: move particles
+        lines: move lines
+        bloom: move bloom
+        tonemap: move tonemap
+        sharp: move sharp
+        overlay: move overlay
+        wires: move wires
+        decals: move decals
+        deferred: move deferred
+        focus: move focus
+        motion: move motion
+        rays: move rays
+        meshlets: move meshlets
+        exposure: move exposure
+    }
+}
+
+pub fn Renderer.draw(
+    mut r: Renderer,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    overlay: Overlay,
+) needs { bitey.gpu.Gpu } {
+    r.draw_windows(engine, scene, assets, overlay, [])
+}
+
+priv fn window_peak(w: bitey.Window, format: bitey.gpu.Format) -> f32 {
+    if w.hdr && format == .Rgba16Float { std.num.max(if w.bright.peak > 0.0 { w.bright.peak } else { w.now.glow.peak }, 1.0) } else { 1.0 }
+}
+
+pub fn Renderer.draw_windows(
+    mut r: Renderer,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    overlay: Overlay,
+    side_overlays: [Overlay],
+) needs { bitey.gpu.Gpu } {
+    let s = bitey.gpu.Gpu.acquire()
+    let sides: Vec<SideSurface> = []
+    for w in engine.windows.all {
+        if !w.window.open || w.window.now.pixels.x == 0 || w.window.now.pixels.y == 0 { continue }
+        let surface = bitey.gpu.Gpu.acquire_window(w.id, w.window.now.pixels)
+        if surface.ready && surface.width > 0 && surface.height > 0 {
+            sides.push(SideSurface { window: w.id, surface, peak: window_peak(w.window, surface.format) })
+        }
+    }
+    let main = s.ready && s.width > 0 && s.height > 0
+    if main { r.core.format = s.format }
+    r.core.copies = !main || s.copies
+    for side in sides { if !side.surface.copies { r.core.copies = false } }
+    r.start_frame(overlay)
+    r.keep_side_glyphs(engine.windows, side_overlays)
+    if !main && sides.len() == 0 {
+        return
+    }
+    r.frame.sides = move sides
+    r.frame.sides_only = !main
+    if !main {
+        s.width = 1
+        s.height = 1
+    }
+    r.finish_frame(s, engine, scene, assets, overlay, side_overlays, true)
+}
+
+pub fn Renderer.skip(mut r: Renderer, overlay: Overlay) needs { bitey.gpu.Gpu } {
+    r.start_frame(overlay)
+}
+
+priv fn Renderer.start_frame(mut r: Renderer, overlay: Overlay) needs { bitey.gpu.Gpu } {
+    r.follow_device(bitey.gpu.Gpu.limits())
+    let texture = r.overlay.glyphs
+    take_glyphs(texture, mut r.glyph_bytes, mut r.glyph_mark, overlay.glyphs)
+}
+
+pub fn Renderer.draw_to(
+    mut r: Renderer,
+    surface: bitey.gpu.Surface,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    overlay: Overlay,
+) needs { bitey.gpu.Gpu } {
+    r.core.format = surface.format
+    r.start_frame(overlay)
+    r.frame.sides.clear()
+    r.frame.sides_only = false
+    r.finish_frame(surface, engine, scene, assets, overlay, [], false)
+}
+
+priv fn Renderer.finish_frame(
+    mut r: Renderer,
+    surface: bitey.gpu.Surface,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    overlay: Overlay,
+    side_overlays: [Overlay],
+    shows: bool,
+) needs { bitey.gpu.Gpu } {
+    r.frame.size = bitey.UVec2 { x: surface.width, y: surface.height }
+    r.core.peak = window_peak(engine.window, r.core.format)
+    bitey.render.extract(mut r.frame, engine, scene, assets)
+    if r.frame.layers.crowded {
+        r.core.problem("more than 31 different sets of layers are looked through at once, and the rest see every layer")
+    }
+    r.frame.overlay = overlay.without_glyphs()
+    r.prepare(assets, surface.texture, surface.width, surface.height)
+    for k in 0..r.side_overlays.len() {
+        let shown = false
+        for o in side_overlays {
+            if o.window != r.side_overlays[k].draw.window { continue }
+            shown = true
+            r.side_overlays[k].draw.prepare_with(mut r.core, o)
+        }
+        if !shown { r.side_overlays[k].draw.steps.clear() }
+    }
+    r.commands.clear()
+    r.record()
+    r.samples.rewrite(r.layers, mut r.core, mut r.commands)
+    let timed = r.times.on && r.core.limits.timestamps
+    if timed {
+        r.times.read(bitey.gpu.Gpu.timestamps())
+        r.times.stamp(mut r.commands)
+    }
+    bitey.gpu.Gpu.finish(mut r.commands, shows)
+}
+
+priv fn Renderer.keep_side_glyphs(mut r: Renderer, windows: bitey.Windows, side_overlays: [Overlay]) needs { bitey.gpu.Gpu } {
+    let old = std.mem.take(mut r.side_overlays)
+    for s in move old { if windows.find(s.draw.window).is_some() { r.side_overlays.push(move s) } else { s.draw.release() } }
+    for o in side_overlays {
+        if windows.find(o.window).is_none() { continue }
+        let at = r.side_overlays.len()
+        for i in 0..r.side_overlays.len() { if r.side_overlays[i].draw.window == o.window { at = i } }
+        if at == r.side_overlays.len() {
+            let draw = OverlayDraw.new(mut r.core)
+            draw.window = o.window
+            r.side_overlays.push(SideOverlay { draw: move draw })
+        }
+        let texture = r.side_overlays[at].draw.glyphs
+        let mark = r.side_overlays[at].glyph_mark
+        take_glyphs(texture, mut r.side_overlays[at].glyph_bytes, mut mark, o.glyphs)
+        r.side_overlays[at].glyph_mark = mark
+    }
+}
+
+priv fn Renderer.prepare(
+    mut r: Renderer,
+    assets: bitey.content.World,
+    texture: bitey.gpu.TextureId,
+    width: u32,
+    height: u32,
+) needs { bitey.gpu.Gpu } {
+    r.pass_wants()
+    r.core.fit_views(mut r.frame.views)
+    let views = r.frame.views.clone()
+    r.temporal.place_views(mut views)
+    r.core.begin(r.frame, views, assets, texture, width, height)
+    r.core.settle(false)
+    r.begin_passes()
+    r.before.prepare(r.core, r.frame)
+    r.animation.prepare(mut r.core, r.frame, assets, mut r.before)
+    r.materials.prepare(mut r.core, r.frame, assets, r.owned)
+    r.before.finish(mut r.core)
+    r.core.prepare_effects(r.frame)
+    r.ray_light.start(mut r.core, mut r.rays)
+    r.gathering.start(mut r.core, mut r.rays)
+    r.occlusion.prepare(mut r.core)
+    r.reflections.prepare(mut r.core)
+    r.core.fit_kind_marks(r.materials.kinds)
+    r.samples.prepare(mut r.core)
+    r.marking.prepare(mut r.core, r.samples)
+    r.layers.prepare(mut r.core)
+    r.glass.prepare(mut r.core, r.frame, assets)
+    r.nearby.prepare(mut r.core, r.frame, assets)
+    r.environment.prepare(mut r.core, r.frame, assets)
+    r.shadows.prepare(mut r.core, r.frame)
+    r.decals.prepare(mut r.core, r.frame)
+    r.lights.prepare(mut r.core, r.frame, r.shadows, r.decals, assets)
+    r.core.find_features(r.frame, !r.ray_light.views.items.is_empty())
+    r.core.cull(r.frame)
+    r.materials.build_seen(mut r.core, r.frame)
+    r.meshlets.prepare(mut r.core, r.frame, assets, r.materials)
+    r.rays.prepare(mut r.core, r.frame, assets)
+    r.ray_light.prepare(mut r.core, r.frame, r.environment, r.rays)
+    r.gathering.prepare(mut r.core, r.frame, r.environment, r.rays, r.materials.rows)
+    r.culling.prepare(mut r.core, r.frame, assets)
+    r.atmosphere.prepare(mut r.core, r.frame, assets)
+    r.grids.prepare(mut r.core, r.frame, assets)
+    r.lend_glyphs()
+    r.sprites.prepare(mut r.core, r.frame, assets)
+    r.particles.prepare(mut r.core, r.frame, assets)
+    r.lines.prepare(mut r.core, r.frame, assets)
+    r.prepare_deferred()
+    r.wires.prepare(mut r.core, r.frame, r.materials)
+    r.core.sort_runs()
+    r.volumes.prepare(mut r.core, r.frame)
+    r.environment.bind(mut r.core, r.frame)
+    r.air_pass.prepare(mut r.core, r.environment)
+    r.temporal.prepare(mut r.core)
+    r.focus.prepare(mut r.core)
+    r.motion.prepare(mut r.core)
+    r.exposure.prepare(mut r.core, r.frame, assets)
+    r.bloom.prepare(mut r.core)
+    r.finish.prepare(mut r.core)
+    r.tonemap.prepare(mut r.core)
+    r.sharp.prepare(mut r.core)
+    r.debug.prepare(mut r.core, r.culling)
+    r.overlay.prepare(mut r.core, r.frame, assets)
+    r.prepare_canvases(assets)
+    r.prepare_passes(assets)
+    r.core.bind(assets)
+    r.layers.bind(r.core)
+    r.core.geometry.changed_meshes.clear()
+}
+
+priv fn Renderer.lend_glyphs(mut r: Renderer) {
+    let atlas = r.overlay.glyphs
+    if r.glyph_slot == 0 {
+        r.glyph_slot = r.core.add_slot(atlas)
+    } else if r.glyph_slot_of != atlas {
+        r.core.replace_slot(r.glyph_slot, atlas)
+    }
+    r.glyph_slot_of = atlas
+    r.sprites.letters = if r.glyph_slot <= FLAT_SLOT { r.glyph_slot } else { picture_word(r.glyph_slot, LETTER_WRAPS) }
+}
+
+priv fn Renderer.record(mut r: Renderer) {
+    r.exposure.lend(r.core, mut r.commands)
+    r.core.record_stack(mut r.commands)
+    r.run_stage(.Prepare, 0)
+    r.record_canvases()
+    r.animation.record(r.core, mut r.commands)
+    r.rays.record(mut r.commands)
+    r.culling.record(r.core, mut r.commands)
+    r.nearby.record(mut r.commands)
+    r.environment.record(r.core, mut r.commands)
+    r.lights.flat.record(mut r.commands)
+    r.shadows.record(r.core, r.materials, r.meshlets, r.sprites, mut r.commands)
+    r.particles.record(mut r.commands)
+    for v in 0..r.core.cameras { r.record_view(v) }
+    r.meshlets.record_end(r.core, mut r.commands)
+}
+
+priv fn Renderer.record_view(mut r: Renderer, v: u64) {
+    let groups = r.scene_groups(v)
+    let gathers = r.gathering.on(v)
+    r.record_before(v, groups, gathers)
+    if r.core.views[v].draws != .Everything {
+        r.show_debug(v, groups)
+        r.record_overlays(v)
+        return
+    }
+    r.hold_surfaces(v, groups)
+    if r.core.views[v].debug.view == .Emissive && r.deferred.on(v) {
+        r.show_debug(v, groups)
+        r.record_overlays(v)
+        return
+    }
+    r.record_solid(v, groups, gathers)
+    r.record_clear_things(v, groups, gathers)
+    r.record_finish(v, groups)
+}
+
+priv fn Renderer.show_debug(mut r: Renderer, v: u64, groups: SceneGroups) {
+    if r.core.targets[v].finishes { r.debug.record(r.core, groups, mut r.commands) }
+}
+
+priv fn Renderer.record_before(mut r: Renderer, v: u64, groups: SceneGroups, gathers: bool) {
+    let from = r.commands.len()
+    r.tonemap.take(r.core, v, mut r.commands)
+    r.core.record_clear(v, mut r.commands)
+    r.exposure.record_backdrop(r.core, v, mut r.commands)
+    if gathers {
+        r.atmosphere.record(r.core, v, mut r.commands)
+        r.gathering.record(r.core, r.rays, v, mut r.commands)
+    }
+    r.materials.record_depth(r.core, r.before, v, mut r.commands)
+    r.meshlets.record_depth(r.core, v, mut r.commands)
+    r.meshlets.record_looks(r.core, groups, mut r.commands)
+    r.sprites.record_depth(r.core, v, mut r.commands)
+    r.before.record_sky(r.core, r.materials.blank, v, mut r.commands)
+    r.run_stage(.Depth, v)
+    r.samples.span(v, from, r.commands.len(), false)
+    r.samples.first(v, mut r.commands)
+}
+
+priv fn Renderer.record_solid(mut r: Renderer, v: u64, groups: SceneGroups, gathers: bool) {
+    r.ray_light.record(r.core, r.rays, v, mut r.commands)
+    r.lights.copy_depth(r.core, v, mut r.commands)
+    r.occlusion.record(r.core, v, mut r.commands)
+    r.reflections.record(v, mut r.commands)
+    let from = r.commands.len()
+    r.light_surfaces(v, groups)
+    if !gathers {
+        r.meshlets.record_scene(r.core, groups, .Opaque, mut r.commands)
+        r.materials.record_scene(r.core, groups, .Opaque, mut r.commands)
+    }
+    r.sprites.record_solid(r.core, r.lights, v, mut r.commands)
+    r.run_stage(.Opaque, v)
+    if !gathers {
+        from = r.record_marked(groups, from)
+        r.atmosphere.record(r.core, v, mut r.commands)
+    }
+    r.volumes.record(r.core, groups, mut r.commands)
+    r.air_pass.record(r.core, v, mut r.commands)
+    if !gathers {
+        r.meshlets.record_scene(r.core, groups, .Fogless, mut r.commands)
+        r.materials.record_scene(r.core, groups, .Fogless, mut r.commands)
+    }
+    r.samples.span(v, from, r.commands.len(), false)
+}
+
+priv fn Renderer.record_clear_things(mut r: Renderer, v: u64, groups: SceneGroups, gathers: bool) {
+    if r.glass.active { r.samples.join(v, mut r.commands) }
+    if !gathers { r.glass.record(r.core, v, mut r.commands) }
+    let layered = r.layers.on(v)
+    r.layers.begin(v, mut r.commands)
+    let from = r.record_runs(v, groups, r.commands.len(), layered)
+    r.record_top(v)
+    r.samples.span(v, from, r.commands.len(), layered)
+    from = r.commands.len()
+    r.layers.record(r.core, v, mut r.commands)
+    r.run_stage(.Transparent, v)
+    r.samples.span(v, from, r.commands.len(), false)
+    r.samples.join(v, mut r.commands)
+    r.reflections.keep(v, mut r.commands)
+}
+
+priv fn Renderer.record_finish(mut r: Renderer, v: u64, groups: SceneGroups) {
+    if !r.core.targets[v].finishes {
+        r.core.keep_depth(v, mut r.commands)
+        return
+    }
+    r.run_stage(.Hdr, v)
+    let upscaled = r.core.views[v].sharpness == .Upscaled
+    if !upscaled { r.temporal.record(v, mut r.commands) }
+    if !r.gathering.on(v) { r.focus.record(r.core, v, mut r.commands) }
+    r.motion.record(r.core, v, mut r.commands)
+    if upscaled { r.temporal.record(v, mut r.commands) }
+    r.exposure.record(r.core, v, mut r.commands)
+    r.bloom.record(v, mut r.commands)
+    r.tonemap.record(r.core, v, mut r.commands)
+    r.run_stage(.Ldr, v)
+    if r.core.targets[v].hands_to_next {
+        r.core.keep_depth(v, mut r.commands)
+        return
+    }
+    r.sharp.record(r.core, v, mut r.commands)
+    r.finish.record(r.core, v, mut r.commands)
+    if r.core.views[v].debug.view != .None {
+        if r.core.views[v].debug.view == .Overdraw { r.record_overdraw(v) }
+        r.debug.record(r.core, groups, mut r.commands)
+    }
+    r.record_overlays(v)
+    r.core.keep_depth(v, mut r.commands)
+}
+
+priv fn Renderer.record_runs(mut r: Renderer, v: u64, groups: SceneGroups, start: u64, layered: bool) -> u64 {
+    let from = start
+    if r.core.runs.views[v].is_empty() { return from }
+    let first = true
+    let glass = false
+    let gathers = r.gathering.on(v)
+    for part in r.core.split_glass(v, if layered || !r.glass.active { 1 } else { r.core.views[v].glass_steps }) {
+        let run = part.run
+        if run.kind == .LinesOnTop || run.kind == .Meshes && gathers { continue }
+        if part.looks && !first {
+            r.commands.push(.EndRender)
+            r.samples.span(v, from, r.commands.len(), layered)
+            r.samples.join(v, mut r.commands)
+            r.glass.record(r.core, v, mut r.commands)
+            from = r.commands.len()
+            first = true
+        }
+        let deep = run.kind is .Meshes && r.core.run_transmits(run)
+        if first || deep != glass {
+            if !first { r.commands.push(.EndRender) }
+            if deep { r.core.begin_glass(v, "sorted glass", mut r.commands) } else { r.core.begin_scene(v, "sorted", mut r.commands) }
+            r.core.use_view(v, mut r.commands)
+            first = false
+            glass = deep
+        }
+        match run.kind {
+            .Meshes => r.materials.record_run(r.core, groups, run, mut r.commands)
+            .Sprites => r.sprites.record_run(r.core, r.lights, run, v, false, mut r.commands)
+            .Particles => r.particles.record_run(r.core, r.lights, run, v, false, mut r.commands)
+            .Lines => r.lines.record_run(r.core, run, v, mut r.commands)
+            .Grids => r.grids.record_run(r.core, run, v, mut r.commands)
+            .Wires => r.wires.record_run(r.core, r.materials, run, v, mut r.commands)
+            .LinesOnTop => {}
+        }
+    }
+    if !first { r.commands.push(.EndRender) }
+    from
+}
+
+priv fn Renderer.record_top(mut r: Renderer, v: u64) {
+    let first = true
+    for run in r.core.runs.views[v] {
+        if run.kind != .LinesOnTop { continue }
+        if first {
+            r.core.begin_scene(v, "lines on top", mut r.commands)
+            r.core.use_view(v, mut r.commands)
+            first = false
+        }
+        r.lines.record_run(r.core, run, v, mut r.commands)
+    }
+    if !first { r.commands.push(.EndRender) }
+}
+
+priv fn Renderer.record_overlays(mut r: Renderer, v: u64) {
+    if r.core.shows_overlay(v) {
+        let window = r.core.views[v].window
+        if window.is_main() { r.overlay.record(r.core, v, mut r.commands) }
+        for k in 0..r.side_overlays.len() {
+            if r.side_overlays[k].draw.window == window { r.side_overlays[k].draw.record(r.core, v, mut r.commands) }
+        }
+    }
+    r.run_stage(.Overlay, v)
+}
+
+priv fn Renderer.record_overdraw(mut r: Renderer, v: u64) {
+    r.core.begin_overdraw(v, mut r.commands)
+    r.materials.record_overdraw(r.core, v, mut r.commands)
+    for run in r.core.runs.views[v] {
+        match run.kind {
+            .Sprites => r.sprites.record_run(r.core, r.lights, run, v, true, mut r.commands)
+            .Particles => r.particles.record_run(r.core, r.lights, run, v, true, mut r.commands)
+            .Meshes | .Grids | .Wires | .Lines | .LinesOnTop => {}
+        }
+    }
+    r.commands.push(.EndRender)
+}

@@ -1,0 +1,222 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Ord, std.Json, std.Show) pub enum Level { Trace, Debug, Info, Warn, Error, Off }
+@derive(std.Eq, std.Json, std.Show) pub struct LogLine {
+    pub level: Level
+    pub target: str
+    pub text: str
+    pub count: u32 = 1
+    pub at: f64 = 0.0
+}
+
+@derive(std.Eq, Default, std.Json, std.Show) pub struct LevelRule { pub target: str = "", pub level: Level = .Info }
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum LogTimes { None, @std.Default(default) Running, Clock }
+@derive(std.Eq, Default, std.Json) pub struct Logs {
+    pub lines: Vec<LogLine> = []
+    pub most: u64 = 256
+    pub level: Level = .Info
+    pub rules: Vec<LevelRule> = []
+    pub times: LogTimes = LogTimes.Running
+    pub now: f64 = 0.0
+    pub epoch: i64 = 0
+    pub colored: bool = false
+    pub dropped: u64 = 0
+    pub printed: u64 = 0
+    pub said: Vec<u64> = []
+}
+
+pub fn Level.name(l: Level) -> str {
+    match l {
+        .Trace => "trace"
+        .Debug => "debug"
+        .Info => "info"
+        .Warn => "warn"
+        .Error => "error"
+        .Off => "off"
+    }
+}
+pub fn Level.from_name(name: str) -> Option<Level> {
+    match name {
+        "trace" => .Some(.Trace)
+        "debug" => .Some(.Debug)
+        "info" => .Some(.Info)
+        "warn" => .Some(.Warn)
+        "error" => .Some(.Error)
+        "off" => .Some(.Off)
+        _ => .None
+    }
+}
+pub fn Level.rank(l: Level) -> u8 {
+    match l {
+        .Trace => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+        .Off => 5
+    }
+}
+pub fn LogLine.shown(line: LogLine) -> str {
+    let out = "${line.level.name()} ${line.target}: ${line.text}"
+    if line.count > 1 { out.push(" (${line.count} times)") }
+    out
+}
+pub fn Logs.shown(l: Logs, line: LogLine) -> str {
+    match l.times {
+        .None => line.shown()
+        .Running => "${log_seconds(line.at)} ${line.shown()}"
+        .Clock => if l.epoch == 0 { "${log_seconds(line.at)} ${line.shown()}" } else { "${log_clock(l.epoch, line.at)} ${line.shown()}" }
+    }
+}
+pub fn Level.tint(l: Level) -> str {
+    match l {
+        .Trace => "\x1b[2m"
+        .Debug => "\x1b[36m"
+        .Info => "\x1b[32m"
+        .Warn => "\x1b[33m"
+        .Error => "\x1b[1;31m"
+        .Off => ""
+    }
+}
+pub fn Logs.tinted(l: Logs, line: LogLine) -> str {
+    let (whole, name) = (l.shown(line), line.level.name())
+    let start = whole.len() - line.shown().len()
+    let end = start + name.len()
+    "\x1b[2m${whole[0..start]}\x1b[0m${line.level.tint()}$name\x1b[0m\x1b[2m${whole[end..end + line.target.len() + 2]}\x1b[0m${whole[end + line.target.len() + 2..whole.len()]}"
+}
+pub fn Logs.color_from(mut l: Logs, terminal: bool) needs { std.sys.Env } {
+    let forced = std.sys.Env.var("CLICOLOR_FORCE") ?? ""
+    let refused = std.sys.Env.var("NO_COLOR") ?? ""
+    l.colored = refused.len() == 0 && ((forced.len() > 0 && forced != "0") || (terminal && (std.sys.Env.var("TERM") ?? "") != "dumb"))
+}
+priv fn log_seconds(at: f64) -> str {
+    let text = std.text.fmt_f64_fixed(at, 3)
+    let out = ""
+    let k = text.len()
+    while k < 9 {
+        out.push(" ")
+        k += 1
+    }
+    out.push(text)
+    out
+}
+priv fn log_clock(epoch: i64, at: f64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: epoch + (at * 1.0e9).to_i64() })
+}
+
+pub fn Logs.allows(l: Logs, level: Level, target: str) -> bool {
+    let least = l.level
+    let longest: u64 = 0
+    for rule in l.rules {
+        let fits = target == rule.target || (target.starts_with(rule.target) && target.byte(rule.target.len()) == '.')
+        if fits && rule.target.len() >= longest {
+            least = rule.level
+            longest = rule.target.len()
+        }
+    }
+    level != .Off && level.rank() >= least.rank()
+}
+pub fn Logs.set_level(mut l: Logs, target: str, level: Level) {
+    if target.len() == 0 {
+        l.level = level
+        return
+    }
+    for rule in mut l.rules {
+        if rule.target == target {
+            rule.level = level
+            return
+        }
+    }
+    l.rules.push(LevelRule { target: target.clone(), level })
+}
+
+pub fn Logs.filter(mut l: Logs, text: str) fails { std.Malformed } {
+    let at: u64 = 0
+    for part in text.split(",") {
+        let rule = part.trim()
+        if rule.len() > 0 {
+            let pair = rule.split("=")
+            let word = pair[pair.len() - 1].trim()
+            let target = if pair.len() == 2 { pair[0].trim().clone() } else { "" }
+            if pair.len() > 2 { fail std.Malformed { at } }
+            if Level.from_name(word) is .Some(level) {
+                l.set_level(target, level)
+            } else {
+                fail std.Malformed { at }
+            }
+        }
+        at += part.len() + 1
+    }
+}
+pub fn Logs.filter_from(mut l: Logs, name: str) needs { std.sys.Env } {
+    let text = std.sys.Env.var(name) ?? ""
+    try {
+        l.filter(text)?
+    } catch {
+        std.Malformed { at } => l.warn(
+            "bitey.log",
+            "$name can't be read at letter ${at + 1}: '$text'; write it like warn,game.ai=debug,game.sound=off",
+        )
+    }
+}
+
+pub fn Logs.add(mut l: Logs, level: Level, target: str, text: str) {
+    if !l.allows(level, target) { return }
+    let n = l.lines.len()
+    if n > 0 && l.lines[n - 1].level == level && l.lines[n - 1].target == target && l.lines[n - 1].text == text {
+        l.lines[n - 1].count += 1
+        return
+    }
+    let most = std.num.max(l.most, 1)
+    if n >= most * 2 {
+        let kept: Vec<LogLine> = Vec.with_capacity(most * 2)
+        for i in (n - most)..n { kept.push(l.lines[i].clone()) }
+        l.dropped += n - most
+        l.lines = move kept
+    }
+    l.lines.push(LogLine { level, target: target.clone(), text: text.clone(), at: l.now })
+}
+pub fn Logs.trace(mut l: Logs, target: str, text: str) { l.add(.Trace, target, text) }
+pub fn Logs.debug(mut l: Logs, target: str, text: str) { l.add(.Debug, target, text) }
+pub fn Logs.info(mut l: Logs, target: str, text: str) { l.add(.Info, target, text) }
+pub fn Logs.warn(mut l: Logs, target: str, text: str) { l.add(.Warn, target, text) }
+pub fn Logs.error(mut l: Logs, target: str, text: str) { l.add(.Error, target, text) }
+pub fn Logs.once(mut l: Logs, level: Level, target: str, text: str) { l.once_for("$target\n$text", level, target, text) }
+pub fn Logs.once_for(mut l: Logs, key: str, level: Level, target: str, text: str) {
+    if !l.allows(level, target) { return }
+    let hash = std.hash.fnv1a(key)
+    let (lo, hi): (u64, u64) = (0, l.said.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if l.said[middle] < hash { lo = middle + 1 } else { hi = middle }
+    }
+    if lo < l.said.len() && l.said[lo] == hash { return }
+    l.said.push(hash)
+    let k = l.said.len() - 1
+    while k > lo {
+        l.said.swap(k, k - 1)
+        k -= 1
+    }
+    l.add(level, target, text)
+}
+pub fn Logs.recent(l: Logs, count: u64) -> [LogLine] {
+    let n = l.lines.len()
+    let from = if n > count { n - count } else { 0 }
+    l.lines.view_of()[from..n]
+}
+pub fn Logs.flush(mut l: Logs) needs { std.sys.Stdio } {
+    for i in l.line_after(l.printed)..l.lines.len() {
+        std.sys.Stdio.eprintln(if l.colored { l.tinted(l.lines[i]) } else { l.shown(l.lines[i]) })
+    }
+    l.printed = l.count()
+}
+pub fn Logs.count(l: Logs) -> u64 { l.dropped + l.lines.len() }
+fn Logs.line_after(l: Logs, seen: u64) -> u64 { if seen > l.count() || seen < l.dropped { 0 } else { seen - l.dropped } }
+pub fn Logs.log(mut l: Logs, level: Level, target: str, text: str) needs { std.sys.Stdio } {
+    l.add(level, target, text)
+    l.flush()
+}
+pub fn Logs.clear(mut l: Logs) {
+    l.dropped += l.lines.len()
+    l.lines.clear()
+}

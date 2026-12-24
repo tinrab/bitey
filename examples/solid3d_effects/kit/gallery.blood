@@ -1,0 +1,115 @@
+namespace solid3d_effects.kit
+
+pub const CEL: str = """
+fn shade(surface: Surface, row: CelLook) -> vec4f {
+    var plain = surface;
+    plain.color = vec3f(1.0);
+    plain.metallic = 0.0;
+    plain.roughness = 1.0;
+    let light = full_lighting(plain);
+    let strength = max(light.r, max(light.g, light.b));
+    let step = (floor(sqrt(strength) * row.steps) + 0.6) / row.steps;
+    let hue = light / max(strength, 0.0001);
+    let edge = smoothstep(0.62, 0.7, 1.0 - dot(surface.normal, surface.view));
+    return vec4f(mix(surface.color * hue * step * step, row.rim * hue * strength, edge) + surface.emissive, surface.alpha);
+}
+"""
+@derive(Copy, bitey.gpu.Row) pub struct CelLook { pub rim: bitey.Vec3 = bitey.Vec3 { x: 0.9, y: 0.95, z: 1.0 }, pub steps: f32 = 4.0 }
+
+const ARM_JOINTS: u32 = 6
+const ARM_RINGS: u32 = 48
+const ARM_SIDES: u32 = 16
+const ARM_STEP: f32 = 0.42
+
+pub fn tiles() -> bitey.content.Image {
+    let i = bitey.content.Image.new(512, 512, .Rgba8Srgb)
+    let r = bitey.Random.seeded(4)
+    let tones: Vec<f32> = [r.range(0.75, 1.0) for _ in 0..64]
+    for y in 0..512u32 {
+        for x in 0..512u32 {
+            let gap = x % 64 < 3 || y % 64 < 3
+            let tone = tones[(y / 64) * 8 + x / 64] * r.range(0.96, 1.0)
+            i.set_pixel(x, y, bitey.Color.hex(if gap { 0x2A2C33 } else { 0x8F949E }).scaled(tone).with_alpha(if gap { 0.0 } else { 1.0 }))
+        }
+    }
+    i
+}
+
+pub fn edges(picture: bitey.content.Image, steep: f32) -> bitey.content.Image {
+    let i = picture.normals(steep, 3)
+    i.build_mips()
+    i
+}
+
+pub fn star(points: u32) -> bitey.content.Image {
+    let i = bitey.content.Image.new(256, 256, .Rgba8Srgb)
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let p = bitey.Vec2 { x: x.to_f32() - 127.5, y: y.to_f32() - 127.5 }
+            let far = 78.0 + 26.0 * (p.angle() * points.to_f32()).cos()
+            let shape = std.num.max(bitey.saturate(far - p.length()), bitey.saturate(5.0 - (p.length() - 118.0).abs()))
+            i.set_pixel(x, y, bitey.Color { r: 1.0, g: 1.0, b: 1.0, a: shape })
+        }
+    }
+    i.build_mips()
+    i
+}
+
+fn arm() -> bitey.content.Mesh {
+    let mesh = bitey.content.Mesh {}
+    for r in 0..ARM_RINGS + 1 {
+        let part = r.to_f32() / ARM_RINGS.to_f32()
+        let along = part * (ARM_JOINTS - 1).to_f32()
+        let joint = std.num.min(along.floor().to_u32(), ARM_JOINTS - 2)
+        let second = (bitey.saturate(along - joint.to_f32()) * 255.0 + 0.5).floor().to_u32()
+        let radius = 0.22 * (1.0 - part * 0.82)
+        let color = bitey.Color.hex(0x2EC4B6).mix(bitey.Color.hex(0xFF9F1C), part, .Oklab)
+        for k in 0..ARM_SIDES {
+            let (sin, cos) = std.f32.sin_cos(k.to_f32() / ARM_SIDES.to_f32() * std.f32.TAU)
+            let out = bitey.Vec3 { x: cos, z: -sin }
+            let _ = mesh.push(
+                bitey.content.Vertex { position: out.scaled(radius).add(bitey.Vec3 { y: along * ARM_STEP }), normal: out, color },
+            )
+            mesh.skin.push(joint | ((joint + 1) << 8))
+            mesh.skin.push((255 - second) | (second << 8))
+        }
+    }
+    for r in 0..ARM_RINGS { for k in 0..ARM_SIDES {
+        let (a, b) = (r * ARM_SIDES + k, r * ARM_SIDES + (k + 1) % ARM_SIDES)
+        mesh.triangle(a, b, b + ARM_SIDES)
+        mesh.triangle(a, b + ARM_SIDES, a + ARM_SIDES)
+    } }
+    mesh.finish()
+    mesh
+}
+
+pub fn arm_model(mut assets: bitey.content.World) -> bitey.Handle<bitey.content.Model> {
+    let mesh = assets.meshes.add(arm())
+    let material = assets.materials.add(bitey.content.Material { roughness: 0.3 })
+    let model = bitey.content.Model {
+        nodes: [bitey.content.ModelNode { name: "skin", parts: [bitey.content.ModelPart { mesh, material }], skin: .Some(0) }]
+    }
+    let skin = bitey.content.Skin {}
+    for j in 0..ARM_JOINTS {
+        let above: Option<u32> = if j == 0 { .None } else { .Some(j) }
+        model.nodes.push(
+            bitey.content.ModelNode {
+                name: "joint $j"
+                parent: above
+                transform: bitey.Transform.new(0.0, if j == 0 { 0.0 } else { ARM_STEP }, 0.0)
+            },
+        )
+        skin.joints.push(j + 1)
+        skin.inverse.push(bitey.Affine3.from_translation(bitey.Vec3 { y: -j.to_f32() * ARM_STEP }))
+    }
+    model.skins.push(move skin)
+    assets.models.add(move model)
+}
+
+pub fn spread(mut mesh: bitey.content.Mesh, times: f32) {
+    for i in 0..mesh.vertex_count() {
+        let uv = mesh.uv(i)
+        mesh.vertices[i * bitey.content.VERTEX_WORDS + 4] = (uv.x * times).to_bits()
+        mesh.vertices[i * bitey.content.VERTEX_WORDS + 5] = (uv.y * times).to_bits()
+    }
+}

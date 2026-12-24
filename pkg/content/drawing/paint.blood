@@ -1,0 +1,490 @@
+namespace bitey.content
+
+@derive(Default) priv struct Sheet2 {
+    priv x: i32 = 0
+    priv y: i32 = 0
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv pixels: Vec<f32> = []
+}
+
+priv const SHEET_MOST_SIDE: f32 = 16384.0
+
+priv fn sheet_new(x: i32, y: i32, width: u32, height: u32) -> Sheet2 {
+    Sheet2 { x, y, width, height, pixels: Vec.filled(width.to_u64() * height.to_u64() * 4, 0.0) }
+}
+
+priv fn sheet_rect(s: Sheet2) -> bitey.Rect {
+    bitey.Rect.sized(bitey.Vec2.new(s.x.to_f32(), s.y.to_f32()), bitey.Vec2.new(s.width.to_f32(), s.height.to_f32()))
+}
+
+priv fn sheet_over(r: bitey.Rect) -> Option<Sheet2> {
+    let low = r.min.floor()
+    let high = r.max.ceil()
+    if !low.is_finite() || !high.is_finite() || !(high.x > low.x) || !(high.y > low.y) { return .None }
+    let wide = std.f32.min(high.x - low.x, SHEET_MOST_SIDE)
+    let tall = std.f32.min(high.y - low.y, SHEET_MOST_SIDE)
+    if low.x.abs() > 1.0e8 || low.y.abs() > 1.0e8 { return .None }
+    .Some(sheet_new(low.x.to_i32(), low.y.to_i32(), wide.to_u32(), tall.to_u32()))
+}
+
+priv fn sheet_place(s: Sheet2, place: bitey.Affine2) -> bitey.Affine2 {
+    bitey.Affine2 { at: bitey.Vec2 { x: place.at.x - s.x.to_f32(), y: place.at.y - s.y.to_f32() }, ..place }
+}
+
+priv fn sheet_put(mut s: Sheet2, at: u64, c: bitey.Vec4, amount: f32) {
+    let rest = 1.0 - c.w * amount
+    s.pixels[at] = s.pixels[at] * rest + c.x * amount
+    s.pixels[at + 1] = s.pixels[at + 1] * rest + c.y * amount
+    s.pixels[at + 2] = s.pixels[at + 2] * rest + c.z * amount
+    s.pixels[at + 3] = s.pixels[at + 3] * rest + c.w * amount
+}
+
+priv fn color_laid(c: bitey.Vec4) -> bitey.Vec4 { bitey.Vec4 { x: c.x * c.w, y: c.y * c.w, z: c.z * c.w, w: c.w } }
+
+priv fn sheet_cut(mut s: Sheet2, by: bitey.Cover) {
+    let i: u64 = 0
+    for y in 0..s.height {
+        for x in 0..s.width {
+            let k = by.at(x, y).to_f32() / 255.0
+            for c in 0u64..4 { s.pixels[i + c] = s.pixels[i + c] * k }
+            i += 4
+        }
+    }
+}
+
+priv fn sheet_clip(mut s: Sheet2, d: Drawing, index: Option<u32>, here: bitey.Affine2) {
+    let at = index
+    let deep: u32 = 0
+    while at is .Some(i) {
+        if i.to_u64() >= d.clips.len() || deep > 64 { return }
+        deep += 1
+        sheet_cut(mut s, d.clips[i].path.transformed(sheet_place(s, here)).cover(d.clips[i].rule, s.width, s.height))
+        at = d.clips[i].up
+    }
+}
+
+priv fn sheet_mask(mut s: Sheet2, d: Drawing, index: Option<u32>, here: bitey.Affine2) {
+    let at = index
+    let deep: u32 = 0
+    while at is .Some(i) {
+        if i.to_u64() >= d.masks.len() || deep > 64 { return }
+        deep += 1
+        let own = sheet_new(s.x, s.y, s.width, s.height)
+        drawing_all(d.masks[i].drawing, mut own, here.mul(d.masks[i].place))
+        let edge = bitey.Path {}
+        edge.rect(d.masks[i].area)
+        sheet_cut(mut own, edge.transformed(sheet_place(s, here)).cover(.Winding, s.width, s.height))
+        for k in 0..s.pixels.len() / 4 {
+            let o = k * 4
+            let amount = if d.masks[i].bright {
+                own.pixels[o] * 0.2126 + own.pixels[o + 1] * 0.7152 + own.pixels[o + 2] * 0.0722
+            } else {
+                own.pixels[o + 3]
+            }
+            for c in 0u64..4 { s.pixels[o + c] = s.pixels[o + c] * amount }
+        }
+        at = d.masks[i].up
+    }
+}
+
+priv fn mixing_lum(r: f32, g: f32, b: f32) -> f32 { r * 0.3 + g * 0.59 + b * 0.11 }
+
+priv fn mixing_with_lum(r: f32, g: f32, b: f32, to: f32) -> [f32; 3] {
+    let by = to - mixing_lum(r, g, b)
+    let out: [f32; 3] = [r + by, g + by, b + by]
+    let low = std.f32.min(out[0], std.f32.min(out[1], out[2]))
+    let high = std.f32.max(out[0], std.f32.max(out[1], out[2]))
+    for k in 0u64..3 {
+        if low < 0.0 && to > low { out[k] = to + (out[k] - to) * to / (to - low) }
+        if high > 1.0 && high > to { out[k] = to + (out[k] - to) * (1.0 - to) / (high - to) }
+    }
+    out
+}
+
+priv fn mixing_with_range(c: [f32; 3], span: f32) -> [f32; 3] {
+    let low = std.f32.min(c[0], std.f32.min(c[1], c[2]))
+    let high = std.f32.max(c[0], std.f32.max(c[1], c[2]))
+    if !(high > low) { return [0.0, 0.0, 0.0] }
+    let k = span / (high - low)
+    [(c[0] - low) * k, (c[1] - low) * k, (c[2] - low) * k]
+}
+
+priv fn mixing_range(c: [f32; 3]) -> f32 { std.f32.max(c[0], std.f32.max(c[1], c[2])) - std.f32.min(c[0], std.f32.min(c[1], c[2])) }
+
+priv fn mixing_one(how: Mixing, under: f32, over: f32) -> f32 {
+    match how {
+        .Multiply => under * over
+        .Screen => under + over - under * over
+        .Overlay => mixing_one(.HardLight, over, under)
+        .Darken => std.f32.min(under, over)
+        .Lighten => std.f32.max(under, over)
+        .Dodge => if under <= 0.0 { 0.0 } else if over >= 1.0 { 1.0 } else { std.f32.min(under / (1.0 - over), 1.0) }
+        .Burn => if under >= 1.0 { 1.0 } else if over <= 0.0 { 0.0 } else { 1.0 - std.f32.min((1.0 - under) / over, 1.0) }
+        .HardLight => if over <= 0.5 { under * over * 2.0 } else { under + (over * 2.0 - 1.0) - under * (over * 2.0 - 1.0) }
+        .SoftLight => {
+            if over <= 0.5 { return under - (1.0 - over * 2.0) * under * (1.0 - under) }
+            let d = if under <= 0.25 { ((under * 16.0 - 12.0) * under + 4.0) * under } else { std.f32.max(under, 0.0).sqrt() }
+            under + (over * 2.0 - 1.0) * (d - under)
+        }
+        .Difference => (under - over).abs()
+        .Exclusion => under + over - under * over * 2.0
+        _ => over
+    }
+}
+
+priv fn mixing_color(how: Mixing, under: [f32; 3], over: [f32; 3]) -> [f32; 3] {
+    match how {
+        .Hue => {
+            let c = mixing_with_range(over, mixing_range(under))
+            mixing_with_lum(c[0], c[1], c[2], mixing_lum(under[0], under[1], under[2]))
+        }
+        .Saturation => {
+            let c = mixing_with_range(under, mixing_range(over))
+            mixing_with_lum(c[0], c[1], c[2], mixing_lum(under[0], under[1], under[2]))
+        }
+        .Color => mixing_with_lum(over[0], over[1], over[2], mixing_lum(under[0], under[1], under[2]))
+        .Luminosity => mixing_with_lum(under[0], under[1], under[2], mixing_lum(over[0], over[1], over[2]))
+        _ => [mixing_one(how, under[0], over[0]), mixing_one(how, under[1], over[1]), mixing_one(how, under[2], over[2])]
+    }
+}
+
+pub fn Mixing.laid(how: Mixing, under: bitey.Vec4, over: bitey.Vec4) -> bitey.Vec4 {
+    let left = 1.0 - over.w
+    let open = 1.0 - under.w
+    let out = bitey.Vec4 { x: under.x * left + over.x, y: under.y * left + over.y, z: under.z * left + over.z, w: under.w * left + over.w }
+    if how is .Normal || under.w <= 0.0 || over.w <= 0.0 { return out }
+    let c = mixing_color(
+        how,
+        [under.x / under.w, under.y / under.w, under.z / under.w],
+        [over.x / over.w, over.y / over.w, over.z / over.w],
+    )
+    let both = under.w * over.w
+    bitey.Vec4 {
+        x: under.x * left + over.x * open + c[0] * both
+        y: under.y * left + over.y * open + c[1] * both
+        z: under.z * left + over.z * open + c[2] * both
+        w: out.w
+    }
+}
+
+priv fn sheet_join(mut under: Sheet2, over: Sheet2, opacity: f32, how: Mixing) {
+    for y in 0..over.height {
+        let row = over.y + y.to_i32() - under.y
+        if row < 0 || row >= under.height.to_i32() { continue }
+        for x in 0..over.width {
+            let column = over.x + x.to_i32() - under.x
+            if column < 0 || column >= under.width.to_i32() { continue }
+            let i = (y.to_u64() * over.width.to_u64() + x.to_u64()) * 4
+            let a = over.pixels[i + 3] * opacity
+            if a <= 0.0 { continue }
+            let o = (row.to_u64() * under.width.to_u64() + column.to_u64()) * 4
+            let c = bitey.Vec4 { x: over.pixels[i] * opacity, y: over.pixels[i + 1] * opacity, z: over.pixels[i + 2] * opacity, w: a }
+            if how is .Normal {
+                sheet_put(mut under, o, c, 1.0)
+                continue
+            }
+            let m = how.laid(bitey.Vec4 { x: under.pixels[o], y: under.pixels[o + 1], z: under.pixels[o + 2], w: under.pixels[o + 3] }, c)
+            under.pixels[o] = m.x
+            under.pixels[o + 1] = m.y
+            under.pixels[o + 2] = m.z
+            under.pixels[o + 3] = m.w
+        }
+    }
+}
+
+priv fn tile_sheet(t: TilePaint, whole: bitey.Affine2) -> Sheet2 {
+    let wide = std.f32.clamp((t.area.width() * whole.x.length()).ceil(), 1.0, 4096.0)
+    let tall = std.f32.clamp((t.area.height() * whole.y.length()).ceil(), 1.0, 4096.0)
+    let s = sheet_new(0, 0, wide.to_u32(), tall.to_u32())
+    drawing_all(
+        t.drawing,
+        mut s,
+        bitey.Affine2 { x: bitey.Vec2 { x: wide / t.area.width() }, y: bitey.Vec2 { y: tall / t.area.height() } },
+    )
+    s
+}
+
+priv fn sheet_wrapped(s: Sheet2, u: f32, v: f32) -> bitey.Vec4 {
+    let x = (u - u.floor()) * s.width.to_f32() - 0.5
+    let y = (v - v.floor()) * s.height.to_f32() - 0.5
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    let wide = s.width.to_i64()
+    let tall = s.height.to_i64()
+    let left = (x.floor().to_i64() + wide) % wide
+    let top = (y.floor().to_i64() + tall) % tall
+    let right = (left + 1) % wide
+    let low = (top + 1) % tall
+    let out = bitey.Vec4 {}
+    for (cx, cy, k) in [
+        (left, top, (1.0 - fx) * (1.0 - fy)),
+        (right, top, fx * (1.0 - fy)),
+        (left, low, (1.0 - fx) * fy),
+        (right, low, fx * fy),
+    ] {
+        if k <= 0.0 { continue }
+        let at = (cy * wide + cx).to_u64() * 4
+        out.x += s.pixels[at] * k
+        out.y += s.pixels[at + 1] * k
+        out.z += s.pixels[at + 2] * k
+        out.w += s.pixels[at + 3] * k
+    }
+    out
+}
+
+priv fn drawing_lay(mut s: Sheet2, d: Drawing, paint: Paint, c: bitey.Cover, place: bitey.Affine2, opacity: f32) {
+    if c.bytes.is_empty() { return }
+    let i: u64 = 0
+    let flat = bitey.Vec4 {}
+    let blend: Option<u32> = .None
+    let tiles: Option<u32> = .None
+    match paint {
+        .None => return
+        .Color { color } => flat = color_laid(color.to_srgb())
+        .Blend { index } => blend = .Some(index)
+        .Tiles { index } => tiles = .Some(index)
+    }
+    let table: Vec<bitey.Vec4> = []
+    let into = place.inverse()
+    let tile = Sheet2 {}
+    let area = bitey.Rect {}
+    if blend is .Some(b) {
+        if b.to_u64() >= d.blends.len() { return }
+        for k in 0..=256u32 { table.push(color_laid(d.blends[b].shade(k.to_f32() / 256.0))) }
+        into = d.blends[b].place.inverse().mul(into)
+    }
+    if tiles is .Some(t) {
+        if t.to_u64() >= d.tiles.len() { return }
+        area = d.tiles[t].area
+        if !(area.width() > 0.0) || !(area.height() > 0.0) { return }
+        tile = tile_sheet(d.tiles[t], place.mul(d.tiles[t].place))
+        into = d.tiles[t].place.inverse().mul(into)
+    }
+    let fade = opacity
+    if tiles is .Some(t) { fade *= d.tiles[t].fade }
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let cover = c.bytes[i]
+            i += 1
+            if cover == 0 { continue }
+            let color = flat
+            if blend is .Some(b) {
+                let p = into.point(bitey.Vec2 { x: (c.x + x).to_f32() + 0.5, y: (c.y + y).to_f32() + 0.5 })
+                let t = d.blends[b].wrapped(blend_span(d.blends[b], p))
+                color = table[(bitey.saturate(t) * 256.0 + 0.5).to_u64()]
+            }
+            if tiles is .Some(_) {
+                let p = into.point(bitey.Vec2 { x: (c.x + x).to_f32() + 0.5, y: (c.y + y).to_f32() + 0.5 })
+                let u = (p.x - area.min.x) / area.width()
+                let v = (p.y - area.min.y) / area.height()
+                if !u.is_finite() || !v.is_finite() { continue }
+                color = sheet_wrapped(tile, u, v)
+            }
+            let at = ((c.y + y).to_u64() * s.width.to_u64() + (c.x + x).to_u64()) * 4
+            sheet_put(mut s, at, color, cover.to_f32() / 255.0 * fade)
+        }
+    }
+}
+
+priv fn drawing_ends(d: Drawing) -> Vec<u64> {
+    let ends: Vec<u64> = Vec.from_fn(d.elements.len()) { i => i + 1 }
+    let i = d.elements.len()
+    while i > 0 {
+        i -= 1
+        if d.elements[i].up is .Some(up) { if up.to_u64() < i && ends[up] < ends[i] { ends[up] = ends[i] } }
+    }
+    ends
+}
+
+priv fn drawing_reach(d: Drawing, ends: [u64], i: u64, here: bitey.Affine2) -> bitey.Rect {
+    let e: view Element = d.elements[i]
+    let out = bitey.Rect { min: bitey.Vec2.splat(1.0), max: bitey.Vec2.splat(-1.0) }
+    if e.filter is .Some(f) { if f.to_u64() < d.filters.len() { return here.bounds(d.filters[f].area) } }
+    if !e.path.is_empty() {
+        out = e.path.transformed(here).bounds()
+        if e.stroke != .None {
+            let far = if e.style.join is .Miter { std.f32.max(e.style.miter_limit, 1.5) } else { 1.5f32 }
+            out = out.grown(e.style.width * 0.5 * far * std.f32.max(here.x.length(), here.y.length()) + 1.0)
+        }
+    }
+    let k = i + 1
+    while k < ends[i] {
+        if d.elements[k].visible {
+            let r = drawing_reach(d, ends, k, here.mul(d.elements[k].place))
+            if !r.is_inverted() {
+                out = if out.is_inverted() { r } else { bitey.Rect { min: out.min.min(r.min), max: out.max.max(r.max) } }
+            }
+        }
+        k = ends[k]
+    }
+    out
+}
+
+priv fn drawing_stroke(mut s: Sheet2, d: Drawing, i: u64, place: bitey.Affine2, opacity: f32) {
+    let e: view Element = d.elements[i]
+    if e.stroke == .None || !(e.style.width > 0.0) { return }
+    let fine = 0.1 / std.f32.max(place.area().abs().sqrt(), 0.000001f32)
+    let lines = bitey.stroke_outlines(e.path.outlines(fine), e.style, fine)
+    for line in mut lines { for p in mut line.points { p = place.point(p) } }
+    let c = bitey.cover_outlines(lines, .Winding, s.width, s.height)
+    drawing_lay(mut s, d, e.stroke, c, place, opacity)
+}
+
+priv fn drawing_body(mut s: Sheet2, d: Drawing, ends: [u64], i: u64, here: bitey.Affine2, opacity: f32) {
+    let e: view Element = d.elements[i]
+    if !e.path.is_empty() {
+        let place = sheet_place(s, here)
+        if e.stroke_first { drawing_stroke(mut s, d, i, place, opacity) }
+        if e.fill != .None {
+            let c = e.path.transformed(place).cover(e.rule, s.width, s.height)
+            drawing_lay(mut s, d, e.fill, c, place, opacity)
+        }
+        if !e.stroke_first { drawing_stroke(mut s, d, i, place, opacity) }
+    }
+    let k = i + 1
+    while k < ends[i] {
+        drawing_put(mut s, d, ends, k, here)
+        k = ends[k]
+    }
+}
+
+priv fn drawing_put(mut s: Sheet2, d: Drawing, ends: [u64], i: u64, up: bitey.Affine2) {
+    let e: view Element = d.elements[i]
+    if !e.visible || !(e.opacity > 0.0) { return }
+    let here = up.mul(e.place)
+    let shapes = ends[i] > i + 1 || (e.fill != .None && e.stroke != .None)
+    if !(e.opacity < 1.0 && shapes) && e.clip is .None && e.mask is .None && e.filter is .None && e.mixing is .Normal && !e.isolated {
+        drawing_body(mut s, d, ends, i, here, e.opacity)
+        return
+    }
+    let whole = sheet_rect(s)
+    let reach = drawing_reach(d, ends, i, here)
+    if reach.is_inverted() { return }
+    if e.filter is .Some(_) { whole = whole.grown(std.f32.max(whole.width(), whole.height())) }
+    if e.clip is .Some(c) {
+        if c.to_u64() < d.clips.len() && e.filter is .None { reach = reach.intersect(here.bounds(d.clips[c].path.bounds())) }
+    }
+    let room = bitey.Rect { min: reach.min.max(whole.min), max: reach.max.min(whole.max) }
+    let .Some(own) = sheet_over(room) else { return }
+    drawing_body(mut own, d, ends, i, here, 1.0)
+    if e.filter is .Some(f) { if f.to_u64() < d.filters.len() { own = filter_run(d.filters[f], here, own) } }
+    sheet_clip(mut own, d, e.clip, here)
+    sheet_mask(mut own, d, e.mask, here)
+    sheet_join(mut s, own, e.opacity, e.mixing)
+}
+
+priv fn drawing_all(d: Drawing, mut s: Sheet2, place: bitey.Affine2) {
+    let ends = drawing_ends(d)
+    let k: u64 = 0
+    while k < ends.len() {
+        drawing_put(mut s, d, ends, k, place)
+        k = ends[k]
+    }
+}
+
+pub fn Drawing.fit(d: Drawing, width: u32, height: u32) -> bitey.Affine2 {
+    let size = d.view.size().max(bitey.Vec2.splat(0.000001f32))
+    let k = std.f32.min(width.to_f32() / size.x, height.to_f32() / size.y)
+    let at = bitey.Vec2 {
+        x: (width.to_f32() - size.x * k) * 0.5 - d.view.min.x * k
+        y: (height.to_f32() - size.y * k) * 0.5 - d.view.min.y * k
+    }
+    bitey.Affine2 { x: bitey.Vec2 { x: k }, y: bitey.Vec2 { y: k }, at }
+}
+
+pub fn Drawing.picture(d: Drawing, width: u32, height: u32) -> Image {
+    d.picture_at(d.fit(std.num.clamp<u32>(width, 1, IMAGE_MAX_SIDE), std.num.clamp<u32>(height, 1, IMAGE_MAX_SIDE)), width, height)
+}
+
+pub fn Drawing.picture_at(d: Drawing, place: bitey.Affine2, width: u32, height: u32) -> Image {
+    let w = std.num.clamp<u32>(width, 1, IMAGE_MAX_SIDE)
+    let h = std.num.clamp<u32>(height, 1, IMAGE_MAX_SIDE)
+    let s = sheet_new(0, 0, w, h)
+    drawing_all(d, mut s, place)
+    let bytes: Vec<u8> = Vec.with_capacity(s.pixels.len())
+    for i in 0..s.pixels.len() / 4 {
+        let a = s.pixels[i * 4 + 3]
+        for k in 0u64..3 { bytes.push((if a > 0.0 { bitey.saturate(s.pixels[i * 4 + k] / a) } else { 0.0 } * 255.0 + 0.5).to_u8()) }
+        bytes.push((bitey.saturate(a) * 255.0 + 0.5).to_u8())
+    }
+    image_bleed(w, h, mut bytes)
+    Image { width: w, height: h, bytes: move bytes }
+}
+
+pub fn Drawing.alone(d: Drawing, i: u32) -> Drawing {
+    let out = Drawing {
+        blends: d.blends.clone()
+        clips: d.clips.clone()
+        tiles: d.tiles.clone()
+        masks: d.masks.clone()
+        filters: d.filters.clone()
+    }
+    if i.to_u64() >= d.elements.len() { return out }
+    let end = drawing_ends(d)[i]
+    for k in i.to_u64()..end {
+        let e = d.elements[k].clone()
+        if k == i.to_u64() {
+            e.up = .None
+            e.place = d.place_of(i)
+        } else if e.up is .Some(up) { e.up = .Some(up - i) }
+        out.elements.push(move e)
+    }
+    let ends = drawing_ends(out)
+    let box = drawing_reach(out, ends, 0, out.elements[0].place)
+    out.view = if box.is_inverted() { bitey.Rect {} } else { box }
+    out.size = out.view.size()
+    out
+}
+
+priv fn image_bleed(width: u32, height: u32, mut bytes: Vec<u8>) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y * w + x) * 4
+            if bytes[at + 3] != 0 { continue }
+            let best: u8 = 0
+            for (nx, ny) in [(x + 1, y), (x, y + 1), (x + w - 1, y), (x, y + h - 1)] {
+                let other = ((ny % h) * w + nx % w) * 4
+                if bytes[other + 3] <= best { continue }
+                best = bytes[other + 3]
+                for k in 0u64..3 { bytes[at + k] = bytes[other + k] }
+            }
+        }
+    }
+}
+
+priv fn image_lay(mut i: Image, c: bitey.Cover, color: bitey.Color) {
+    let at: u64 = 0
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let a = c.bytes[at].to_f32() / 255.0 * color.a
+            at += 1
+            if a <= 0.0 { continue }
+            let old = i.pixel(c.x + x, c.y + y)
+            let sum = a + old.a * (1.0 - a)
+            let k = a / sum
+            i.set_pixel(
+                c.x + x,
+                c.y + y,
+                bitey.Color {
+                    r: old.r + (color.r - old.r) * k
+                    g: old.g + (color.g - old.g) * k
+                    b: old.b + (color.b - old.b) * k
+                    a: sum
+                },
+            )
+        }
+    }
+}
+
+pub fn Image.fill_path(mut i: Image, path: bitey.Path, color: bitey.Color) {
+    image_lay(mut i, path.cover(.Winding, i.width, i.height), color)
+}
+
+pub fn Image.stroke_path(mut i: Image, path: bitey.Path, style: bitey.Stroke, color: bitey.Color) {
+    image_lay(mut i, path.cover_stroke(style, i.width, i.height), color)
+}
+
+pub fn Image.from_svg(bytes: [u8], width: u32, height: u32) -> Image fails { Drawing.Error } { parse_svg(bytes)?.picture(width, height) }

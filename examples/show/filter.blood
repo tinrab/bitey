@@ -1,0 +1,86 @@
+namespace show
+
+pub struct Filter {
+    pub name: str
+    pub source: str
+    pub values: Vec<f32> = []
+    pub stage: bitey.render.Stage = .Ldr
+    pub measures: bool = false
+    pub on: bool = true
+    pub buffers: Vec<bitey.render.GameBuffer> = []
+    pub passes: Vec<bitey.render.PassId> = []
+}
+
+const FILTER_VALUES: u64 = 64
+
+const FILTER_HEAD: str = """
+#import bitey::screen
+#if MEASURE
+@group(0) @binding(5) var<storage, read_write> memory: array<vec4f>;
+#else
+@group(0) @binding(5) var<storage, read> memory: array<vec4f>;
+#endif
+@group(0) @binding(0) var<storage, read> values: array<vec4f>;
+@group(0) @binding(1) var picture: texture_2d<f32>;
+@group(0) @binding(2) var light: texture_2d<f32>;
+@group(0) @binding(3) var depth: texture_depth_2d;
+@group(0) @binding(4) var smooth_sampler: sampler;
+"""
+
+pub fn Stage.filter(mut s: Stage, move f: Filter) { s.filters.push(move f) }
+
+pub fn Stage.tune(mut s: Stage, name: str, values: [f32], on: bool) {
+    for f in mut s.filters {
+        if f.name != name { continue }
+        f.values = values.to_vec()
+        f.on = on
+    }
+}
+
+fn filter_words(values: [f32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(FILTER_VALUES, 0)
+    for k in 0..std.num.min(values.len(), FILTER_VALUES) { out[k] = values[k].to_bits() }
+    out
+}
+
+fn Filter.add(mut f: Filter, camera: u64, mut r: bitey.render.Renderer) {
+    f.buffers = [r.add_buffer("filter values", 0, filter_words([])), r.add_buffer("filter memory", 0, filter_words([]))]
+    let shader = "$FILTER_HEAD${f.source}"
+    let binds: Vec<bitey.render.Bind> = [.Read { buffer: f.buffers[0] }, .Picture, .Light, .Depth, .Smooth]
+    if f.measures {
+        let more = binds.clone()
+        more.push(.Write { buffer: f.buffers[1] })
+        f.passes.push(
+            r.add_pass(
+                bitey.render.GamePass {
+                    camera: .Some(camera)
+                    shader: shader.clone()
+                    entry: "filter_measure"
+                    conditions: ["MEASURE"]
+                    binds: move more
+                    ..bitey.render.GamePass.new("${f.name} measure", f.stage, .Compute { x: 1, y: 1, z: 1 })
+                },
+            ),
+        )
+    }
+    binds.push(.Read { buffer: f.buffers[1] })
+    f.passes.push(
+        r.add_pass(
+            bitey.render.GamePass {
+                camera: .Some(camera)
+                shader: move shader
+                entry: "filter_fragment"
+                binds: move binds
+                ..bitey.render.GamePass.new(f.name, f.stage, .Screen)
+            },
+        ),
+    )
+}
+
+pub fn prepare_filters(mut filters: Vec<Filter>, camera: u64, mut r: bitey.render.Renderer) {
+    for f in mut filters {
+        if f.buffers.is_empty() { f.add(camera, mut r) }
+        r.write_buffer(f.buffers[0], 0, filter_words(f.values))
+        for pass in f.passes { r.set_pass_on(pass, f.on) }
+    }
+}

@@ -1,0 +1,542 @@
+namespace bitey.ui
+
+const COLOR_WIDE: f32 = 208.0
+const COLOR_TALL: f32 = 144.0
+const COLOR_STRIP: f32 = 16.0
+
+@derive(Copy, std.Eq, std.Show) pub enum ColorPlane {
+    Square
+    Wheel
+    RedGreen
+    RedBlue
+    GreenBlue
+    HueStrength
+    HueLight
+    EvenHueStrength
+    EvenHueLight
+}
+@derive(Copy, std.Eq, std.Show) pub enum ColorPart { Red, Green, Blue, Hue, Strength, Light, EvenHue, EvenStrength, EvenLight, Alpha }
+@derive(Copy, std.Eq, std.Show) pub enum ColorScale { None, Rgb, Hsl, Even }
+
+pub const ColorPlane.ALL: [ColorPlane; 9] = [
+    .Square, .Wheel, .RedGreen, .RedBlue, .GreenBlue, .HueStrength, .HueLight, .EvenHueStrength, .EvenHueLight,
+]
+
+@derive(Copy) pub struct ColorOptions { pub alpha: bool = false, pub plane: ColorPlane = .Square, pub scale: ColorScale = .None }
+
+pub struct ColorKit {
+    pub look: ColorOptions = ColorOptions {}
+    pub colors: Vec<bitey.Color> = []
+    pub recent: Vec<bitey.Color> = []
+    pub most: u32 = 16
+}
+
+pub fn ColorPlane.word(p: ColorPlane) -> str {
+    match p {
+        .Square => "Square"
+        .Wheel => "Wheel"
+        .RedGreen => "Red and green"
+        .RedBlue => "Red and blue"
+        .GreenBlue => "Green and blue"
+        .HueStrength => "Hue and strength"
+        .HueLight => "Hue and light"
+        .EvenHueStrength => "Even hue and strength"
+        .EvenHueLight => "Even hue and light"
+    }
+}
+
+pub fn ColorKit.used(mut k: ColorKit, color: bitey.Color) {
+    let packed = color.packed()
+    k.recent.retain { c => c.packed() != packed }
+    k.recent.push(color)
+    let i = k.recent.len() - 1
+    while i > 0 {
+        k.recent.swap(i, i - 1)
+        i -= 1
+    }
+    k.recent.truncate(std.num.min(k.recent.len(), k.most.to_u64()))
+}
+
+pub fn ColorPlane.split(p: ColorPlane, c: bitey.Color) -> bitey.Vec3 {
+    let s = c.to_srgb()
+    match p {
+        .Square | .Wheel => {
+            let v = c.to_hsv()
+            bitey.Vec3 { x: v.x / 360.0, y: v.y, z: v.z }
+        }
+        .RedGreen => bitey.Vec3 { x: s.x, y: s.y, z: s.z }
+        .RedBlue => bitey.Vec3 { x: s.x, y: s.z, z: s.y }
+        .GreenBlue => bitey.Vec3 { x: s.y, y: s.z, z: s.x }
+        .HueStrength | .HueLight => {
+            let v = c.to_hsl()
+            if p is .HueStrength { bitey.Vec3 { x: v.x / 360.0, y: v.y, z: v.z } } else { bitey.Vec3 { x: v.x / 360.0, y: v.z, z: v.y } }
+        }
+        .EvenHueStrength | .EvenHueLight => {
+            let v = c.to_okhsl()
+            let x = v.x / 360.0 - (v.x / 360.0).floor()
+            if p is .EvenHueStrength { bitey.Vec3 { x, y: v.y, z: v.z } } else { bitey.Vec3 { x, y: v.z, z: v.y } }
+        }
+    }
+}
+
+pub fn ColorPlane.join(p: ColorPlane, v: bitey.Vec3) -> bitey.Color {
+    let hue = v.x * 360.0
+    match p {
+        .Square | .Wheel => bitey.Color.hsv(hue, v.y, v.z)
+        .RedGreen => bitey.Color.srgb(v.x, v.y, v.z)
+        .RedBlue => bitey.Color.srgb(v.x, v.z, v.y)
+        .GreenBlue => bitey.Color.srgb(v.z, v.x, v.y)
+        .HueStrength => bitey.Color.hsl(hue, v.y, v.z)
+        .HueLight => bitey.Color.hsl(hue, v.z, v.y)
+        .EvenHueStrength => bitey.Color.okhsl(hue, std.f32.min(v.y, 1.0), v.z)
+        .EvenHueLight => bitey.Color.okhsl(hue, std.f32.min(v.z, 1.0), v.y)
+    }
+}
+
+priv fn plane_turns(p: ColorPlane) -> bool { !(p is .RedGreen | .RedBlue | .GreenBlue) }
+
+priv fn plane_kept(p: ColorPlane, next: bitey.Vec3, before: bitey.Vec3) -> bitey.Vec3 {
+    if !plane_turns(p) { return next }
+    let out = next
+    let (strength, light) = if p is .HueLight | .EvenHueLight { (next.z, next.y) } else { (next.y, next.z) }
+    let dark = light <= 0.001 || (light >= 0.999 && !(p is .Square | .Wheel))
+    if strength <= 0.001 || dark { out.x = before.x }
+    if dark { if p is .HueLight | .EvenHueLight { out.z = before.z } else { out.y = before.y } }
+    out
+}
+
+pub fn Ui.color_picker(mut u: Ui, key: u64, mut color: bitey.Color, o: ColorOptions = ColorOptions {}) {
+    let changed = picker_run(mut u, key, mut color, o)
+    u.keep.changed = changed
+}
+
+priv fn plane_labels(p: ColorPlane) -> (str, str) {
+    match p {
+        .Square => ("Strength and brightness", "Hue")
+        .Wheel => ("Hue and strength", "Brightness")
+        .RedGreen => ("Red and green", "Blue")
+        .RedBlue => ("Red and blue", "Green")
+        .GreenBlue => ("Green and blue", "Red")
+        .HueStrength | .EvenHueStrength => ("Hue and strength", "Light")
+        .HueLight | .EvenHueLight => ("Hue and light", "Strength")
+    }
+}
+
+priv fn color_plane_part(mut u: Ui, p: ColorPlane, mut v: bitey.Vec3, room: bitey.Vec2) {
+    let round = p is .Wheel
+    let square = p is .Square
+    let side = std.f32.min(room.x, room.y)
+    let size = if round { bitey.Vec2 { x: side, y: side } } else { room }
+    let half = side * 0.5
+    let (pad_name, strip_name) = plane_labels(p)
+    let (x, y) = if square { (v.y, v.z) } else { (v.x, v.y) }
+    let third = if square { v.x } else { v.z }
+    let t = press_open(mut u, 1, .Stack, Box { w: .Fixed(size.x), h: .Fixed(size.y) }, Flags.GRAB)
+    if t.held || t.pressed {
+        if round {
+            let (dx, dy) = (t.at.x / half - 1.0, t.at.y / half - 1.0)
+            let turn = dy.atan2(dx) / std.f32.TAU
+            x = if turn < 0.0 { turn + 1.0 } else { turn }
+            y = std.f32.clamp((dx * dx + dy * dy).sqrt(), 0.0, 1.0)
+        } else {
+            x = std.f32.clamp(t.at.x / size.x, 0.0, 1.0)
+            y = 1.0 - std.f32.clamp(t.at.y / size.y, 0.0, 1.0)
+        }
+    }
+    u.claim(t.id, Claims { bits: CLAIM_ARROWS | CLAIM_DRAG_X | CLAIM_DRAG_Y })
+    if t.focused {
+        x += (take_any(mut u, bitey.Key.RIGHT).to_f32() - take_any(mut u, bitey.Key.LEFT).to_f32()) * if round { 0.0111 } else { 0.02 }
+        x = if round { x - x.floor() } else { std.f32.clamp(x, 0.0, 1.0) }
+        y = std.f32.clamp(y + (take_any(mut u, bitey.Key.UP).to_f32() - take_any(mut u, bitey.Key.DOWN).to_f32()) * 0.02, 0.0, 1.0)
+    }
+    u.describe(t.id, .Slider, pad_name, "${std.f32.round(x * 100.0).to_u32()}%, ${std.f32.round(y * 100.0).to_u32()}%")
+    v = if square { bitey.Vec3 { x: third, y: x, z: y } } else { bitey.Vec3 { x, y, z: third } }
+    let look = if round { u.look_now(bitey.render.QuadLook { radius: half }) } else { u.look(bitey.render.QuadLook { radius: 4.0 }) }
+    u.hues(FILL, FILL, .Plane(p), third, look)
+    let turn = x * std.f32.TAU
+    let spot = if round {
+        bitey.Vec2 { x: half + turn.cos() * y * half, y: half + turn.sin() * y * half }
+    } else {
+        bitey.Vec2 { x: x * size.x, y: (1.0 - y) * size.y }
+    }
+    let shown = p.join(v).packed()
+    color_spot(mut u, spot, shown)
+    u.end()
+    let h = press_open(mut u, 2, .Stack, Box { w: .Fixed(COLOR_STRIP), h: .Fixed(size.y) }, Flags.GRAB)
+    let along = if square { third } else { 1.0 - third }
+    if h.held || h.pressed { along = std.f32.clamp(h.at.y / size.y, 0.0, 1.0) }
+    u.claim(h.id, Claims { bits: CLAIM_DRAG_Y | if u.steering() { CLAIM_LINES } else { CLAIM_ARROWS } })
+    if h.focused {
+        let turned = take_any(mut u, bitey.Key.DOWN).to_f32() - take_any(mut u, bitey.Key.UP).to_f32() + (
+            take_any(mut u, bitey.Key.RIGHT).to_f32() - take_any(mut u, bitey.Key.LEFT).to_f32()
+        ) * if square { 1.0 } else {
+            -1.0
+        }
+        along = std.f32.clamp(along + turned * 0.0125, 0.0, 1.0)
+    }
+    if u.wished_number(h.id) is .Some(n) { along = std.f32.clamp(if square { n.to_f32() } else { 1.0 - n.to_f32() }, 0.0, 1.0) }
+    third = if square { std.f32.min(along, 0.99999) } else { 1.0 - along }
+    if square { v.x = third } else { v.z = third }
+    describe_share(mut u, h.id, strip_name, third, true)
+    if square { u.hues(FILL, FILL, .Strip, 0.0, look) } else {
+        let stops: Vec<bitey.render.GradientStop> = []
+        for i in 0..9u32 { stops.push(bitey.render.GradientStop.new(p.join(bitey.Vec3 { z: 1.0 - i.to_f32() / 8.0, ..v }))) }
+        let fall = u.gradient_now(bitey.render.Gradient { mix: .Srgb, ..bitey.render.Gradient.linear(bitey.render.TO_BOTTOM, stops) })
+        let shade = u.look_now(bitey.render.QuadLook { gradient: fall, radius: 4.0 })
+        u.rect(FILL, FILL, shade)
+    }
+    color_handle(mut u, along * size.y)
+    u.end()
+}
+
+pub fn Ui.color_plane(mut u: Ui, key: u64, mut color: bitey.Color, plane: ColorPlane, size: bitey.Vec2) {
+    let changed = plane_run(mut u, key, mut color, plane, size)
+    u.keep.changed = changed
+}
+
+priv fn plane_run(mut u: Ui, key: u64, mut color: bitey.Color, plane: ColorPlane, size: bitey.Vec2) -> bool {
+    let before = color
+    let k = color_slot(mut u, part_of(u.id(key), .Plane(plane_code(plane).to_u64())))
+    let packed = color.with_alpha(1.0).packed()
+    let v = u.keep.colors[k].parts
+    if u.keep.colors[k].of != .Some(packed) {
+        v = if u.keep.colors[k].of is .Some(_) { plane_kept(plane, plane.split(color), v) } else { plane.split(color) }
+    }
+    let old = v
+    let gap = u.theme.gap + 3.0
+    let _ = ui_open(mut u, key, .Row, Box { gap }, 0)
+    let mirrored = u.straight()
+    color_plane_part(mut u, plane, mut v, size)
+    u.mirrored = mirrored
+    u.end()
+    if v != old { color = plane.join(v).with_alpha(color.a) }
+    u.keep.colors[k].parts = v
+    u.keep.colors[k].of = .Some(color.with_alpha(1.0).packed())
+    color != before
+}
+
+priv fn describe_share(mut u: Ui, id: Id, name: str, value: f32, upright: bool) {
+    let node = bitey.AccessNode {
+        id: id.bits
+        role: .Slider
+        value: "${std.f32.round(value * 100.0).to_u32()}%"
+        state: bitey.AccessState { upright }
+        range: .Some(bitey.AccessRange { now: value.to_f64(), step: 0.02 })
+    }
+    node.name.push(name)
+    u.describe_as(move node)
+}
+
+priv fn part_place(p: ColorPart) -> (ColorPlane, u32, str) {
+    match p {
+        .Red => (.RedGreen, 0, "Red")
+        .Green => (.RedGreen, 1, "Green")
+        .Blue => (.RedGreen, 2, "Blue")
+        .Hue => (.HueStrength, 0, "Hue")
+        .Strength => (.HueStrength, 1, "Strength")
+        .Light => (.HueStrength, 2, "Light")
+        .EvenHue => (.EvenHueStrength, 0, "Hue")
+        .EvenStrength => (.EvenHueStrength, 1, "Strength")
+        .EvenLight => (.EvenHueStrength, 2, "Light")
+        .Alpha => (.RedGreen, 3, "Opacity")
+    }
+}
+
+priv fn vec_with(v: bitey.Vec3, at: u32, value: f32) -> bitey.Vec3 {
+    match at { 0 => bitey.Vec3 { x: value, ..v }, 1 => bitey.Vec3 { y: value, ..v }, _ => bitey.Vec3 { z: value, ..v } }
+}
+
+pub fn Ui.color_slider(mut u: Ui, key: u64, mut color: bitey.Color, p: ColorPart, w: Len = .Fill(1.0)) {
+    let changed = color_part_run(mut u, key, mut color, p, w)
+    u.keep.changed = changed
+}
+
+priv fn color_part_run(mut u: Ui, key: u64, mut color: bitey.Color, p: ColorPart, w: Len) -> bool {
+    let (plane, at, name) = part_place(p)
+    let opacity = at > 2
+    let turns = plane_turns(plane)
+    let memory = part_of(u.current(), if plane is .HueStrength { .Strength } else { .Hue })
+    let v = plane.split(color)
+    if turns {
+        let kept = u.recall(memory)
+        v = plane_kept(plane, v, bitey.Vec3 { x: f32.from_bits((kept & 0xFFFF_FFFF).to_u32()), y: f32.from_bits((kept >> 32).to_u32()) })
+    }
+    let before = if opacity { color.a } else { match at { 0 => v.x, 1 => v.y, _ => v.z } }
+    let value = before
+    let knob = COLOR_STRIP
+    let mirrored = u.straight()
+    let t = press_open(mut u, key, .Stack, Box { w, h: .Fixed(COLOR_STRIP), min_w: 60.0 }, Flags.GRAB)
+    let wide = std.f32.max(t.rect.width() - knob, 1.0)
+    if t.held || t.pressed { value = std.f32.clamp((t.at.x - knob * 0.5) / wide, 0.0, 1.0) }
+    u.claim(t.id, Claims { bits: CLAIM_JUMPS | CLAIM_DRAG_X | if u.steering() { CLAIM_SIDES } else { CLAIM_ARROWS } })
+    if t.focused {
+        let more = take_any(mut u, bitey.Key.UP).to_f32() + take_any(
+            mut u,
+            bitey.Key.RIGHT,
+        ).to_f32() - take_any(mut u, bitey.Key.DOWN).to_f32() - take_any(mut u, bitey.Key.LEFT).to_f32()
+        value = std.f32.clamp(value + more * if at == 0 && turns { 0.005556 } else { 0.01 }, 0.0, 1.0)
+        if take_any(mut u, bitey.Key.HOME) > 0 { value = 0.0 }
+        if take_any(mut u, bitey.Key.END) > 0 { value = 1.0 }
+    }
+    if u.wished_number(t.id) is .Some(n) { value = std.f32.clamp(n.to_f32(), 0.0, 1.0) }
+    describe_share(mut u, t.id, name, value, false)
+    let changed = value != before
+    if changed {
+        if opacity { color.a = value } else {
+            v = vec_with(v, at, value)
+            color = plane.join(v).with_alpha(color.a)
+        }
+    }
+    if turns { u.remember(memory, v.x.to_bits().to_u64() | (v.y.to_bits().to_u64() << 32)) }
+    let round = u.look(bitey.render.QuadLook { radius: COLOR_STRIP * 0.5 })
+    if opacity { u.hues(FILL, FILL, .Checks, 0.0, round) }
+    let stops: Vec<bitey.render.GradientStop> = []
+    let count: u32 = if opacity { 1 } else if turns { 12 } else { 1 }
+    for i in 0..=count {
+        let along = i.to_f32() / count.to_f32()
+        stops.push(
+            bitey.render.GradientStop.new(
+                if opacity { color.with_alpha(along) } else { plane.join(vec_with(v, at, std.f32.min(along, 0.99999))) },
+            ),
+        )
+    }
+    let across = u.gradient_now(bitey.render.Gradient { mix: .Srgb, ..bitey.render.Gradient.linear(bitey.render.TO_RIGHT, stops) })
+    let shade = u.look_now(bitey.render.QuadLook { gradient: across, radius: COLOR_STRIP * 0.5 })
+    u.rect(FILL, FILL, shade)
+    color_spot(mut u, bitey.Vec2 { x: knob * 0.5 + value * wide, y: COLOR_STRIP * 0.5 }, color.with_alpha(1.0).packed())
+    u.end()
+    u.mirrored = mirrored
+    changed
+}
+
+pub fn Ui.swatch(mut u: Ui, w: Len, h: Len, color: bitey.Color) {
+    let theme = u.theme
+    let round = u.look(bitey.render.QuadLook { radius: theme.radius })
+    let clear = color.a < 1.0
+    let own = u.tree.nodes.len()
+    let _ = ui_open(mut u, own, .Stack, Box { w, h }, 0)
+    if clear { u.hues(FILL, FILL, .Checks, 0.0, round) }
+    let look = u.look_now(bitey.render.QuadLook { fill: color.packed(), border: theme.palette.edge, width: 1.0, radius: theme.radius })
+    u.rect(FILL, FILL, look)
+    u.end()
+}
+
+pub fn Ui.swatches(mut u: Ui, key: u64, colors: [bitey.Color], mut color: bitey.Color, columns: u32) {
+    let changed = swatches_run(mut u, key, colors, mut color, columns)
+    u.keep.changed = changed
+}
+
+priv fn swatches_run(mut u: Ui, key: u64, colors: [bitey.Color], mut color: bitey.Color, columns: u32) -> bool {
+    let theme = u.theme
+    let changed = false
+    let size = theme.row * 0.86
+    ui_grid(mut u, key, GridPlan { columns: Track.fixed(size).times(std.num.max(columns, 1)) }, Box { gap: 5.0 })
+    let grid = u.current()
+    u.describe(grid, .Group, "Colors", "")
+    let now = color.packed()
+    for i in 0..colors.len() {
+        let c = colors[i]
+        let mine = c.packed() == now
+        let t = press_open(mut u, i + 1, .Stack, Box { w: .Fixed(size), h: .Fixed(size) }, Flags.FOCUS)
+        u.describe_as(
+            bitey.AccessNode { id: t.id.bits, role: .Button, name: hex_text(c, c.a < 1.0), state: bitey.AccessState { chosen: mine } },
+        )
+        if mine { u.outline(theme.palette.accent, 2.0, 1.0) } else if t.over { u.outline(theme.palette.muted, 1.0, 1.0) }
+        u.swatch(FILL, FILL, c)
+        u.end()
+        if t.clicked && !mine {
+            color = c
+            changed = true
+        }
+    }
+    u.end()
+    changed
+}
+
+priv fn color_spot(mut u: Ui, spot: bitey.Vec2, fill: u32) {
+    let outer = u.look(bitey.render.QuadLook { border: 0xB000_0000, width: 1.0, radius: 8.0 })
+    let ring = u.look_now(bitey.render.QuadLook { fill, border: 0xFFFF_FFFF, width: 2.0, radius: 7.0 })
+    u.rect_at(
+        bitey.Rect { min: bitey.Vec2 { x: spot.x - 7.0, y: spot.y - 7.0 }, max: bitey.Vec2 { x: spot.x + 7.0, y: spot.y + 7.0 } },
+        ring,
+    )
+    u.rect_at(
+        bitey.Rect { min: bitey.Vec2 { x: spot.x - 8.0, y: spot.y - 8.0 }, max: bitey.Vec2 { x: spot.x + 8.0, y: spot.y + 8.0 } },
+        outer,
+    )
+}
+
+priv fn color_handle(mut u: Ui, y: f32) {
+    let handle = u.look(bitey.render.QuadLook { fill: 0xFFFF_FFFF, border: 0xB000_0000, width: 1.0, radius: 3.0 })
+    u.rect_at(bitey.Rect { min: bitey.Vec2 { x: -3.0, y: y - 3.0 }, max: bitey.Vec2 { x: COLOR_STRIP + 3.0, y: y + 3.0 } }, handle)
+}
+
+priv struct ColorKept { id: Id = Id {}, seen: u64 = 0, of: Option<u32> = .None, parts: bitey.Vec3 = bitey.Vec3 {}, hex: str = "" }
+
+priv fn color_slot(mut u: Ui, id: Id) -> u64 {
+    let frame = u.frame
+    for i in 0..u.keep.colors.len() {
+        if u.keep.colors[i].id == id {
+            u.keep.colors[i].seen = frame
+            return i
+        }
+    }
+    u.keep.colors.retain { c => c.seen + 600 >= frame }
+    u.keep.colors.push(ColorKept { id, seen: frame })
+    u.keep.colors.len() - 1
+}
+
+priv fn plane_code(p: ColorPlane) -> u32 {
+    match p {
+        .Square => 0
+        .Wheel => 2
+        .RedGreen => 4
+        .RedBlue => 5
+        .GreenBlue => 6
+        .HueStrength => 7
+        .HueLight => 8
+        .EvenHueStrength => 9
+        .EvenHueLight => 10
+    }
+}
+
+priv fn picker_run(mut u: Ui, key: u64, mut color: bitey.Color, look: ColorOptions) -> bool {
+    let theme = u.theme
+    let id = u.id(key)
+    let seat = part_of(id, .Plane(plane_code(look.plane).to_u64()))
+    let before = color
+    let named = hex_text(color, look.alpha)
+    let packed = color.with_alpha(1.0).packed()
+    let k = color_slot(mut u, seat)
+    if u.keep.colors[k].of != .Some(packed) {
+        let next = look.plane.split(color)
+        if u.keep.colors[k].of is .Some(_) { next = plane_kept(look.plane, next, u.keep.colors[k].parts) }
+        u.keep.colors[k].parts = next
+        u.keep.colors[k].hex = named.clone()
+    }
+    let v = u.keep.colors[k].parts
+    let old = v
+    let _ = ui_open(mut u, key, .Col, Box { gap: theme.gap }, 0)
+    u.describe(id, .Group, "Color", named)
+    let _ = ui_open(mut u, 1, .Row, Box { gap: theme.gap + 3.0 }, 0)
+    let mirrored = u.straight()
+    color_plane_part(
+        mut u,
+        look.plane,
+        mut v,
+        if look.plane is .Wheel {
+            bitey.Vec2 { x: COLOR_TALL + 24.0, y: COLOR_TALL + 24.0 }
+        } else {
+            bitey.Vec2 { x: COLOR_WIDE, y: COLOR_TALL }
+        },
+    )
+    u.mirrored = mirrored
+    u.end()
+    let moved = v != old
+    if moved { color = look.plane.join(v).with_alpha(color.a) }
+    let parts: Vec<ColorPart> = match look.scale {
+        .None => []
+        .Rgb => [.Red, .Green, .Blue]
+        .Hsl => [.Hue, .Strength, .Light]
+        .Even => [.EvenHue, .EvenStrength, .EvenLight]
+    }
+    for i in 0..parts.len() {
+        if color_part_run(mut u, 10 + i, mut color, parts[i], FILL) { moved = true }
+    }
+    let _ = ui_open(mut u, 2, .Row, Box { w: FILL, gap: theme.gap, align: .Center }, 0)
+    u.swatch(.Fixed(theme.control), .Fixed(theme.control), color)
+    let hex = u.keep.colors[k].hex.clone()
+    if moved { hex = hex_text(color, look.alpha) }
+    if field_edit(mut u, 1, mut hex, FieldOptions { hint: "#", w: .Fixed(96.0) }).changed {
+        let parsed: Option<bitey.Color> = try {
+            Option.Some(bitey.Color.parse(hex.trim())?)
+        } catch {
+            std.Malformed { .. } => Option<bitey.Color>.None
+        }
+        if parsed is .Some(c) { color = if look.alpha { c } else { c.with_alpha(color.a) } }
+    }
+    if look.alpha && color_part_run(mut u, 2, mut color, .Alpha, FILL) { hex = hex_text(color, look.alpha) }
+    u.keep.colors[k].hex = move hex
+    u.end()
+    u.end()
+    let last = color.with_alpha(1.0).packed()
+    if last != packed && color != before { v = plane_kept(look.plane, look.plane.split(color), v) }
+    u.keep.colors[k].parts = v
+    u.keep.colors[k].of = .Some(last)
+    color != before
+}
+
+pub fn Ui.color_editor(mut u: Ui, key: u64, mut color: bitey.Color, mut kit: ColorKit) {
+    let changed = editor_run(mut u, key, mut color, mut kit)
+    u.keep.changed = changed
+}
+
+priv fn editor_run(mut u: Ui, key: u64, mut color: bitey.Color, mut kit: ColorKit) -> bool {
+    let theme = u.theme
+    let id = u.id(key)
+    let before = color
+    let _ = ui_open(mut u, key, .Col, Box { gap: theme.gap }, 0)
+    let planes: Vec<(ColorPlane, str)> = []
+    for i in 0..9u64 { planes.push((ColorPlane.ALL[i], ColorPlane.ALL[i].word())) }
+    u.dropdown(1, planes, mut kit.look.plane)
+    let look = kit.look
+    let _ = picker_run(mut u, 2, mut color, look)
+    let scales: [(ColorScale, str); 4] = [(.None, "None"), (.Rgb, "RGB"), (.Hsl, "HSL"), (.Even, "Even")]
+    u.radios(3, scales, mut kit.look.scale)
+    let columns = std.f32.floor((COLOR_WIDE + COLOR_STRIP + theme.gap + 8.0) / (theme.row * 0.86 + 5.0)).to_u32()
+    if kit.colors.len() > 0 { let _ = swatches_run(mut u, 4, kit.colors, mut color, columns) }
+    if kit.recent.len() > 0 {
+        u.caption("Recent")
+        let _ = swatches_run(mut u, 5, kit.recent, mut color, columns)
+    }
+    u.end()
+    let waiting = part_of(id, .Waiting)
+    if color != before { u.remember(waiting, 1) }
+    if u.recall(waiting) != 0 && u.input.down_on[1] == Id.NONE && color == before {
+        u.remember(waiting, 0)
+        kit.used(color)
+        u.moving = true
+    }
+    color != before
+}
+
+priv fn hex_text(color: bitey.Color, alpha: bool) -> str {
+    let p = color.packed()
+    let out = "#"
+    for i in 0..(if alpha { 4u32 } else { 3u32 }) {
+        let b = (p >> (i * 8)) & 255
+        for n in [b >> 4, b & 15] { out.push(std.text.from_scalar(if n < 10 { 48 + n } else { 87 + n })) }
+    }
+    out
+}
+
+pub fn Ui.color_button(mut u: Ui, key: u64, mut color: bitey.Color, o: ColorOptions = ColorOptions {}) {
+    let changed = color_opener(mut u, key, mut color, o)
+    u.keep.changed = changed
+}
+
+priv fn color_opener(mut u: Ui, key: u64, mut color: bitey.Color, look: ColorOptions) -> bool {
+    let theme = u.theme
+    let id = u.id(key)
+    let b = Box { w: .Fixed(theme.control * 1.6), left: 5.0, right: 5.0, top: 5.0, bottom: 5.0, ..theme.button(.Plain) }
+    let t = press_open(mut u, key, .Row, b, Flags.FOCUS)
+    let open = u.popup_is_open(id) || t.clicked
+    u.describe_as(
+        bitey.AccessNode {
+            id: id.bits
+            role: .Button
+            value: hex_text(color, look.alpha)
+            state: bitey.AccessState { open: .Some(open), menu: true }
+        },
+    )
+    if color.a < 1.0 { u.swatch(FILL, FILL, color) } else {
+        let shade = u.look_now(bitey.render.QuadLook { fill: color.packed(), radius: 3.0 })
+        u.rect(FILL, FILL, shade)
+    }
+    u.end()
+    if t.clicked { opening_add(mut u, id, t.at, false) }
+    if !popup_begin(mut u, id, .Below(id), theme.panel(), false) { return false }
+    let changed = picker_run(mut u, 1, mut color, look)
+    popup_end(mut u)
+    changed
+}

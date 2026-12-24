@@ -1,0 +1,85 @@
+namespace bitey
+
+@derive(std.Eq) pub enum Value {
+    None
+    Flag(bool)
+    Number(f64)
+    Text(str)
+    Entity(bitey.Entity)
+    List { items: Vec<Value> }
+    Record { names: Vec<str>, values: Vec<Value> }
+}
+impl Default for Value { fn default() -> Value { .None } }
+
+pub fn Value.number(v: Value) -> Option<f64> { if v is .Number(x) { .Some(x) } else { .None } }
+pub fn Value.flag(v: Value) -> Option<bool> { if v is .Flag(x) { .Some(x) } else { .None } }
+pub fn Value.text(v: Value) -> Option<str> { if v is .Text(x) { .Some(x.clone()) } else { .None } }
+pub fn Value.entity(v: Value) -> Option<bitey.Entity> { if v is .Entity(x) { .Some(x) } else { .None } }
+pub fn Value.len(v: Value) -> u64 {
+    match v {
+        .List { items } => items.len()
+        .Record { names, .. } => names.len()
+        _ => 0
+    }
+}
+pub fn Value.field(v: Value, name: str) -> Option<Value> {
+    let .Record { names, values } = v else { return .None }
+    for i in 0..names.len() { if names[i] == name { return .Some(values[i].clone()) } }
+    .None
+}
+pub fn Value.kind(v: Value) -> str {
+    match v {
+        .None => "none"
+        .Flag(_) => "flag"
+        .Number(_) => "number"
+        .Text(_) => "text"
+        .Entity(_) => "entity"
+        .List { .. } => "list"
+        .Record { .. } => "record"
+    }
+}
+pub fn Value.to_json(v: Value) -> std.json.Value {
+    match v {
+        .None => .Null
+        .Flag(x) => .Bool { value: x }
+        .Number(x) => value_number(x)
+        .Text(x) => .Str { value: x.clone() }
+        .Entity(e) => .Str { value: "#${e.index}:${e.generation}" }
+        .List { items } => {
+            let inner: Vec<std.json.Value> = [items[i].to_json() for i in 0..items.len()]
+            bitey.json_list(inner)
+        }
+        .Record { names, values } => {
+            let out = std.json.object()
+            for i in 0..names.len() { out.push(names[i], values[i].to_json()) }
+            (move out).finish()
+        }
+    }
+}
+priv fn value_number(x: f64) -> std.json.Value {
+    if x == x.round() && x.abs() < 9007199254740992.0 { std.json.Value.from_i64(x.to_i64()) } else { std.json.Value.from_f64(x) }
+}
+pub fn value_of(v: std.json.Value) -> Value {
+    if v.as_bool() is .Some(x) { return .Flag(x) }
+    if v.is_number() { return .Number(v.as_f64() ?? 0.0) }
+    match v {
+        .Str { value } => if bitey.Entity.parse(value) is .Some(e) { .Entity(e) } else { .Text(value.clone()) }
+        .List { items } => { .List { items: [bitey.value_of(items[i]) for i in 0..items.len()] } }
+        .Object { keys, values } => {
+            .Record { names: [keys[i].clone() for i in 0..keys.len()], values: [bitey.value_of(values[i]) for i in 0..values.len()] }
+        }
+        _ => .None
+    }
+}
+impl std.Json for Value {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let text = bitey.Value.to_json(x).encode()
+        std.json.put(mut out, mut at, text)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Value fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0u64)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Value fails { std.json.Bad } {
+        let read: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        bitey.value_of(read)
+    }
+    fn absent() -> Value fails { std.json.Bad } { .None }
+}

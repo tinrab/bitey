@@ -1,0 +1,80 @@
+namespace bitey.host
+
+priv fn has_native_access() -> bool { std.os.target() is .Windows | .MacOs }
+
+priv fn native_reading() -> bool needs { NativeAccess } {
+    if std.os.target() is .Windows { return uia_is_reading() }
+    if std.os.target() is .MacOs { return ax_is_reading() }
+    false
+}
+
+priv fn access_window(at: sdl.Window) -> u64 needs { sdl.Api } {
+    if std.os.target() is .Windows { win32_window(at) } else { cocoa_window(at) }
+}
+
+@derive(Copy) pub enum NativeKind { Name, Value, Number, Checked, Open, Caret }
+@derive(Copy) pub struct NativeChange { kind: NativeKind, at: u64, was: u64 }
+
+priv fn native_moved(old: AccessWindow, now: AccessWindow) -> bool {
+    if old.nodes.len() != now.nodes.len() { return true }
+    for i in 0..now.nodes.len() { if old.nodes[i].id != now.nodes[i].id || old.nodes[i].parent != now.nodes[i].parent { return true } }
+    false
+}
+
+priv fn native_changes(old: AccessWindow, now: AccessWindow) -> Vec<NativeChange> {
+    let out: Vec<NativeChange> = []
+    let before = access_places(old.nodes)
+    for at in 0..now.nodes.len() {
+        let .Some(was) = before.lookup(now.nodes[at].id) else { continue }
+        let a: view bitey.AccessNode = old.nodes[was]
+        let b: view bitey.AccessNode = now.nodes[at]
+        if a.name != b.name { out.push(NativeChange { kind: .Name, at, was }) }
+        if b.range is .Some(r) {
+            let had = a.range ?? bitey.AccessRange {}
+            if had.now != r.now { out.push(NativeChange { kind: .Number, at, was }) }
+        } else if a.value != b.value {
+            out.push(NativeChange { kind: .Value, at, was })
+        }
+        if a.state.checked != b.state.checked { out.push(NativeChange { kind: .Checked, at, was }) }
+        if a.state.open != b.state.open { out.push(NativeChange { kind: .Open, at, was }) }
+        if a.caret != b.caret { out.push(NativeChange { kind: .Caret, at, was }) }
+    }
+    out
+}
+
+fn Bridge.native_find(b: Bridge, id: bitey.WindowId) -> Option<u64> {
+    for i in 0..b.panes.len() { if b.panes[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Bridge.native_show(mut b: Bridge, move now: AccessWindow, window: u64, said: [bitey.Said]) needs { NativeAccess, bitey.host.c.C } {
+    if window == 0 || now.nodes.len() == 0 { return }
+    now.focus = bitey.access_focus(now.nodes)
+    now.nodes[0].name = now.title.clone()
+    if std.os.target() is .Windows { b.uia_show(move now, window, said) } else { b.ax_show(move now, window, said) }
+}
+
+fn Bridge.native_forget(mut b: Bridge, i: u64) needs { NativeAccess, bitey.host.c.C } {
+    let p = b.panes.remove(i) catch { std.NotFound {} => return }
+    if std.os.target() is .Windows { uia_leave(p) } else { ax_leave(p) }
+    pane_leave(p.at)
+}
+
+fn Bridge.native_step(mut b: Bridge) needs { Shell, NativeAccess, bitey.host.c.C } {
+    let asks: Vec<AccessAsk> = []
+    for i in 0..b.panes.len() { pane_asks(b.panes[i], mut asks) }
+    b.tree.asks.append_move(move asks)
+    let i = b.panes.len()
+    while i > 0 {
+        i -= 1
+        if shell_find(b.panes[i].id).is_none() { b.native_forget(i) }
+    }
+}
+
+fn Bridge.native_end(mut b: Bridge) needs { NativeAccess, bitey.host.c.C } {
+    let i = b.panes.len()
+    while i > 0 {
+        i -= 1
+        b.native_forget(i)
+    }
+}

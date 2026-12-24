@@ -1,0 +1,111 @@
+namespace bitey.host
+
+const LIGHTS: [bitey.Vec3; 5] = [
+    bitey.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+    bitey.Vec3 { x: 1.0 },
+    bitey.Vec3 { y: 1.0 },
+    bitey.Vec3 { z: 1.0 },
+    bitey.Vec3 { x: 5.0, y: 5.0, z: 5.0 },
+]
+const WHITE: f32 = 2.5
+
+fn encoded(color: bitey.ScreenColor) -> Vec<f32> needs { bitey.gpu.Gpu } {
+    let bytes: Vec<u8> = []
+    for light in LIGHTS {
+        for v in [light.x, light.y, light.z, 1.0] { for k in 0u32..4 { bytes.push(((v.to_bits() >> (k * 8)) & 255).to_u8()) } }
+    }
+    let picture = bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc { label: "lights", width: 5, height: 1, format: .Rgba32Float })
+    bitey.gpu.Gpu.write_texture(picture, bitey.gpu.TextureRegion { width: 5, height: 1 }, bytes)
+    let level = bitey.gpu.Gpu.create_buffer(bitey.gpu.BufferDesc { label: "screen", size: 16, usage: bitey.gpu.BufferUsage.UNIFORM })
+    bitey.gpu.Gpu.write_buffer(level, 0, bitey.gpu.screen_words(color, WHITE))
+    let out = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "encoded"
+            width: 5
+            height: 1
+            format: .Rgba32Float
+            usage: bitey.gpu.TextureUsage { target: true, copied: true }
+        },
+    )
+    let slots = bitey.gpu.screen_slots()
+    let group = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc {
+            label: "encode"
+            slots: slots.clone()
+            bindings: [bitey.gpu.Binding.buffer(level, 16), bitey.gpu.Binding.texture(picture)]
+        },
+    )
+    let made = bitey.gpu.Gpu.create_render(
+        bitey.gpu.RenderDesc {
+            label: "encode"
+            source: bitey.gpu.SCREEN_ENCODER
+            groups: [move slots]
+            colors: [bitey.gpu.ColorDesc { format: .Rgba32Float }]
+            cull: .None
+        },
+    )
+    let .Ok(pipeline) = made else { return [] }
+    bitey.gpu.Gpu.submit([
+        .BeginRender {
+            label: "encode"
+            colors: [bitey.gpu.Target { texture: out, clear: .Some(bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }]
+            depth: .None
+        }
+        .SetPipeline { id: pipeline }
+        .SetGroup { index: 0, id: group }
+        .Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 }
+        .EndRender
+    ])
+    let read = bitey.gpu.Gpu.read_texture(out, 0, 0)
+    let all: Vec<f32> = []
+    for k in 0u64..20 { if k % 4 != 3 { all.push(f32.from_bits(std.bytes.load_u32_le(read, k * 4))) } }
+    all
+}
+
+fn near(found: [f32], wanted: [f32; 15]) -> bool {
+    if found.len() != 15 { return false }
+    for k in 0u64..15 { if std.f32.abs(found[k] - wanted[k]) > 0.0002 { return false } }
+    true
+}
+
+test "light at 200 nits, its primaries, and 1,000 nits reach every color space as the standards say" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        GpuNative,
+        Offscreen(GpuOptions { software: true, size: bitey.UVec2 { x: 64, y: 64 } }),
+        Wgpu,
+    } {
+        assert near(encoded(.Linear), [2.5, 2.5, 2.5, 2.5, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 2.5, 12.5, 12.5, 12.5])
+        assert near(
+            encoded(.Pq),
+            [
+                0.57913, 0.57913, 0.57913, 0.53103, 0.32579, 0.21909, 0.46678, 0.57039, 0.34607, 0.2885, 0.1959,
+                0.56765, 0.75183, 0.75183, 0.75183,
+            ],
+        )
+        assert near(
+            encoded(.ExtendedSrgb),
+            [1.49047, 1.49047, 1.49047, 1.49047, 0.0, 0.0, 0.0, 1.49047, 0.0, 0.0, 0.0, 1.49047, 2.96703, 2.96703, 2.96703],
+        )
+        assert near(
+            encoded(.ExtendedP3),
+            [1.49047, 1.49047, 1.49047, 1.3696, 0.31897, 0.22855, 0.69708, 1.46888, 0.46254, 0.0, 0.0, 1.43127, 2.96703, 2.96703, 2.96703],
+        )
+        assert bitey.gpu.Gpu.errors().is_empty()
+    }
+}
+
+test "a color space that a screen refuses falls back in a fixed order" {
+    let all = bitey.ScreenColors { bits: 62 }
+    let no_linear = bitey.ScreenColors { bits: 58 }
+    let extended = bitey.ScreenColors { bits: 50 }
+    let least = bitey.ScreenColors { bits: 2 }
+    assert bitey.gpu.choose_screen(.Auto, all) == .Linear
+    assert bitey.gpu.choose_screen(.ExtendedP3, all) == .ExtendedP3
+    assert bitey.gpu.choose_screen(.Standard, all) == .Standard
+    assert bitey.gpu.choose_screen(.Linear, no_linear) == .Pq
+    assert bitey.gpu.choose_screen(.Pq, extended) == .ExtendedP3
+    assert bitey.gpu.choose_screen(.Pq, least) == .Standard
+}

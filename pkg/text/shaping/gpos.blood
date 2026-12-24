@@ -1,0 +1,286 @@
+namespace bitey.text
+
+priv fn gpos_value(face: FaceView, at: u64, form: u64, table: u64, mut g: ShapeGlyph) {
+    let p = at
+    let bit: u64 = 1
+    while bit <= 128 {
+        if form & bit == 0 {
+            bit *= 2
+            continue
+        }
+        let v: f32 = if bit < 16 { font_i16(face.bytes, p) } else { gpos_device(face, table, font_u16(face.bytes, p)) }
+        p += 2
+        match bit {
+            1 | 16 => { g.x += v }
+            2 | 32 => { g.y += v }
+            4 | 64 => { g.advance += v }
+            _ => {}
+        }
+        bit *= 2
+    }
+}
+
+priv fn gpos_device(face: FaceView, table: u64, offset: u64) -> f32 {
+    if offset == 0 || face.font.coords.is_empty() || face.font.store == 0 { return 0.0 }
+    let at = table + offset
+    if font_u16(face.bytes, at + 4) != 0x8000 { return 0.0 }
+    vary_delta(
+        face.bytes,
+        face.font.store,
+        VaryAt { outer: font_u16(face.bytes, at), inner: font_u16(face.bytes, at + 2) },
+        face.font.coords,
+    )
+}
+
+priv fn gpos_size(form: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n += form >> i & 1 }
+    n * 2
+}
+
+priv fn gpos_anchor(face: FaceView, at: u64) -> bitey.Vec2 {
+    let v = bitey.Vec2 { x: font_i16(face.bytes, at + 2), y: font_i16(face.bytes, at + 4) }
+    if font_u16(face.bytes, at) == 3 {
+        v.x += gpos_device(face, at, font_u16(face.bytes, at + 6))
+        v.y += gpos_device(face, at, font_u16(face.bytes, at + 8))
+    }
+    v
+}
+
+fn gpos_apply(face: FaceView, mut b: ShapeBuffer, i: u64, kind: u8, at: u64, props: u32, depth: u32) -> Option<u64> {
+    let glyph = b.g[i].glyph.to_u64()
+    let form = font_u16(face.bytes, at)
+    match kind {
+        1 => {
+            let .Some(row) = ot_covered(face.bytes, at + font_u16(face.bytes, at + 2), glyph) else { return .None }
+            let what = font_u16(face.bytes, at + 4)
+            let g = b.g[i]
+            if form == 1 { gpos_value(face, at + 6, what, at, mut g) } else {
+                if row >= font_u16(face.bytes, at + 6) { return .None }
+                gpos_value(face, at + 8 + row * gpos_size(what), what, at, mut g)
+            }
+            b.g[i] = g
+            .Some(i + 1)
+        }
+        2 => gpos_pair(face, mut b, i, at, form, props)
+        3 => gpos_cursive(face, mut b, i, at, props)
+        4 | 5 | 6 => gpos_mark(face, mut b, i, kind, at, props)
+        7 => ot_context(face, mut b, i, at, .Plain, props, .Pos, depth)
+        8 => ot_context(face, mut b, i, at, .Chained, props, .Pos, depth)
+        _ => .None
+    }
+}
+
+priv fn gpos_pair(face: FaceView, mut b: ShapeBuffer, i: u64, at: u64, form: u64, props: u32) -> Option<u64> {
+    let glyph = b.g[i].glyph.to_u64()
+    let .Some(row) = ot_covered(face.bytes, at + font_u16(face.bytes, at + 2), glyph) else { return .None }
+    let .Some(j) = ot_next(face, b, i, OtMatch { kind: .Any, props, mask: b.mask }, 0, 0) else { return .None }
+    let other = b.g[j].glyph.to_u64()
+    let one = font_u16(face.bytes, at + 4)
+    let two = font_u16(face.bytes, at + 6)
+    let step = gpos_size(one) + gpos_size(two)
+    let values: u64 = 0
+    let table = at
+    if form == 1 {
+        if row >= font_u16(face.bytes, at + 8) { return .None }
+        let set = at + font_u16(face.bytes, at + 10 + row * 2)
+        table = set
+        let count = font_u16(face.bytes, set)
+        let lo = font_search(face.bytes, set + 2, count, step + 2, other)
+        let p = set + 2 + lo * (step + 2)
+        if lo >= count || font_u16(face.bytes, p) != other { return .None }
+        values = p + 2
+    } else {
+        let left = ot_class(face.bytes, at + font_u16(face.bytes, at + 8), glyph)
+        let right = ot_class(face.bytes, at + font_u16(face.bytes, at + 10), other)
+        let columns = font_u16(face.bytes, at + 14)
+        if left >= font_u16(face.bytes, at + 12) || right >= columns { return .None }
+        values = at + 16 + (left * columns + right) * step
+    }
+    let a = b.g[i]
+    gpos_value(face, values, one, table, mut a)
+    b.g[i] = a
+    if two == 0 { return .Some(j) }
+    let c = b.g[j]
+    gpos_value(face, values + gpos_size(one), two, table, mut c)
+    b.g[j] = c
+    .Some(j + 1)
+}
+
+priv fn gpos_cursive(face: FaceView, mut b: ShapeBuffer, i: u64, at: u64, props: u32) -> Option<u64> {
+    let cover = at + font_u16(face.bytes, at + 2)
+    let .Some(row) = ot_covered(face.bytes, cover, b.g[i].glyph.to_u64()) else { return .None }
+    let entry = font_u16(face.bytes, at + 6 + row * 4)
+    if entry == 0 { return .None }
+    let .Some(j) = ot_previous(face, b, i, OtMatch { kind: .Any, props, mask: b.mask }, 0, 0) else { return .None }
+    let .Some(before) = ot_covered(face.bytes, cover, b.g[j].glyph.to_u64()) else { return .None }
+    let exit = font_u16(face.bytes, at + 8 + before * 4)
+    if exit == 0 { return .None }
+    let enters = gpos_anchor(face, at + entry)
+    let leaves = gpos_anchor(face, at + exit)
+    if b.rtl {
+        let move_by = leaves.x + b.g[j].x
+        b.g[j].advance -= move_by
+        b.g[j].x -= move_by
+        b.g[i].advance = enters.x + b.g[i].x
+    } else {
+        b.g[j].advance = leaves.x + b.g[j].x
+        let move_by = enters.x + b.g[i].x
+        b.g[i].advance -= move_by
+        b.g[i].x -= move_by
+    }
+    let child = i
+    let parent = j
+    let y = enters.y - leaves.y
+    if props & 1 != 0 {
+        child = j
+        parent = i
+    } else { y = -y }
+    gpos_turn(mut b, child, parent)
+    b.g[child].cursive = true
+    b.g[child].link = parent.to_i32() - child.to_i32()
+    b.g[child].y = y
+    if b.g[parent].link == 0 - b.g[child].link {
+        b.g[parent].link = 0
+        b.g[parent].y = 0.0
+    }
+    .Some(i + 1)
+}
+
+priv fn gpos_turn(mut b: ShapeBuffer, start: u64, stop: u64) {
+    let i = start
+    let link = b.g[i].link
+    if link == 0 || !b.g[i].cursive { return }
+    b.g[i].link = 0
+    let steps: u64 = 0
+    while steps < b.g.len() {
+        let to = i.to_i64() + link.to_i64()
+        if to < 0 || to >= b.g.len().to_i64() { return }
+        let j = to.to_u64()
+        if j == stop { return }
+        let next = b.g[j].link
+        let next_cursive = b.g[j].cursive
+        b.g[j].y = -b.g[i].y
+        b.g[j].link = 0 - link
+        b.g[j].cursive = true
+        if next == 0 || !next_cursive { return }
+        link = next
+        i = j
+        steps += 1
+    }
+}
+
+priv fn gpos_mark(face: FaceView, mut b: ShapeBuffer, i: u64, kind: u8, at: u64, props: u32) -> Option<u64> {
+    let .Some(row) = ot_covered(face.bytes, at + font_u16(face.bytes, at + 2), b.g[i].glyph.to_u64()) else { return .None }
+    let under = at + font_u16(face.bytes, at + 4)
+    let classes = font_u16(face.bytes, at + 6)
+    let marks = at + font_u16(face.bytes, at + 8)
+    let bases = at + font_u16(face.bytes, at + 10)
+    let mark = b.g[i]
+    let found: Option<u64> = .None
+    if kind == 6 {
+        let .Some(j) = ot_previous(face, b, i, OtMatch { kind: .Any, props: props & 0xFFFF_FFF1, mask: 0xFFFF_FFFF }, 0, 0) else {
+            return .None
+        }
+        let other = b.g[j]
+        if other.class != OT_MARK { return .None }
+        let good = if mark.lig == other.lig {
+            mark.lig == 0 || mark.part == other.part
+        } else {
+            mark.lig > 0 && mark.part == 0 || other.lig > 0 && other.part == 0
+        }
+        if !good { return .None }
+        found = .Some(j)
+    } else {
+        let j = i
+        while j > 0 {
+            j -= 1
+            let g = b.g[j]
+            if g.class == OT_MARK || g.hidden != .None && g.flags & SHAPE_CHANGED == 0 { continue }
+            if kind == 4
+                && g.flags & SHAPE_SPLIT != 0
+                && g.part > 0
+                && j > 0
+                && b.g[j - 1].class != OT_MARK
+                && b.g[j - 1].flags & SHAPE_SPLIT != 0
+                && b.g[j - 1].lig == g.lig
+                && b.g[j - 1].part + 1 == g.part
+                && ot_covered(face.bytes, under, g.glyph.to_u64()).is_none() {
+                continue
+            }
+            found = .Some(j)
+            break
+        }
+    }
+    let .Some(j) = found else { return .None }
+    let .Some(place) = ot_covered(face.bytes, under, b.g[j].glyph.to_u64()) else { return .None }
+    if row >= font_u16(face.bytes, marks) || place >= font_u16(face.bytes, bases) { return .None }
+    let class = font_u16(face.bytes, marks + 2 + row * 4)
+    if class >= classes { return .None }
+    let mark_at = marks + font_u16(face.bytes, marks + 4 + row * 4)
+    let list = bases
+    let line = place
+    if kind == 5 {
+        list = bases + font_u16(face.bytes, bases + 2 + place * 2)
+        let parts = font_u16(face.bytes, list)
+        if parts == 0 { return .None }
+        let base = b.g[j]
+        line = if base.lig != 0 && base.lig == mark.lig && mark.part > 0 { std.num.min(mark.part.to_u64(), parts) - 1 } else { parts - 1 }
+    }
+    let offset = font_u16(face.bytes, list + 2 + (line * classes + class) * 2)
+    if offset == 0 { return .None }
+    let from = gpos_anchor(face, mark_at)
+    let to = gpos_anchor(face, list + offset)
+    b.g[i].x = to.x - from.x
+    b.g[i].y = to.y - from.y
+    b.g[i].link = j.to_i32() - i.to_i32()
+    b.g[i].cursive = false
+    .Some(i + 1)
+}
+
+fn gpos_finish(mut b: ShapeBuffer) {
+    for i in 0..b.g.len() { if b.g[i].link != 0 { gpos_follow(mut b, i, 0) } }
+}
+
+priv fn gpos_follow(mut b: ShapeBuffer, i: u64, depth: u32) {
+    let link = b.g[i].link
+    let cursive = b.g[i].cursive
+    if link == 0 { return }
+    b.g[i].link = 0
+    let to = i.to_i64() + link.to_i64()
+    if to < 0 || to >= b.g.len().to_i64() || depth > 64 { return }
+    let j = to.to_u64()
+    gpos_follow(mut b, j, depth + 1)
+    b.g[i].y += b.g[j].y
+    if cursive { return }
+    b.g[i].x += b.g[j].x
+    if j >= i { return }
+    if b.rtl { for k in j + 1..=i { b.g[i].x += b.g[k].advance } } else { for k in j..i { b.g[i].x -= b.g[k].advance } }
+}
+
+fn gpos_kern_table(face: FaceView, mut b: ShapeBuffer) {
+    if face.font.kern.size < 4 || font_u16(face.bytes, face.font.kern.at) != 0 { return }
+    let at = face.font.kern.at + 4
+    for _ in 0..std.num.min(font_u16(face.bytes, face.font.kern.at + 2), 16) {
+        let coverage = font_u16(face.bytes, at + 4)
+        if coverage / 256 == 0 && coverage % 2 == 1 && coverage & 6 == 0 {
+            let count = font_u16(face.bytes, at + 6)
+            let i: u64 = 0
+            while i + 1 < b.g.len() {
+                let .Some(j) = ot_next(face, b, i, OtMatch { kind: .Any, props: 8 }, 0, 0) else {
+                    i += 1
+                    continue
+                }
+                let v = gpos_kern_pair(face.bytes, at + 14, count, b.g[i].glyph.to_u64() * 65536 + b.g[j].glyph.to_u64())
+                b.g[i].advance += v
+                i = j
+            }
+        }
+        at += font_u16(face.bytes, at + 2)
+    }
+}
+
+priv fn gpos_kern_pair(d: [u8], pairs: u64, count: u64, want: u64) -> f32 {
+    let lo = font_search_wide(d, pairs, count, 6, want)
+    if lo < count && font_u32(d, pairs + lo * 6) == want { font_i16(d, pairs + lo * 6 + 4) } else { 0.0 }
+}

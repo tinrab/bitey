@@ -1,0 +1,184 @@
+namespace bitey.audio
+
+priv const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+@derive(Copy) priv struct AacMark { at: u64, size: u64 }
+@derive(Copy) priv struct AacSeat { pair: bool, low: bool, tag: u64, line: u64 }
+
+@derive(Default) priv struct Aac {
+    slot: u64 = 4
+    rate: u32 = 0
+    setup: u64 = 2
+    roles: str = "LR"
+    seats: Vec<AacSeat> = []
+    skip: u64 = 0
+    frames: u64 = 0
+    marks: Vec<AacMark> = []
+    books: Vec<Prefix> = []
+    powers: Vec<f32> = []
+    waves: Vec<Mdct> = []
+    slopes: Vec<Vec<f32>> = []
+}
+
+priv fn aac_roles(setup: u64) -> str {
+    match setup {
+        1 => "C"
+        2 => "LR"
+        3 => "CLR"
+        4 => "CLRc"
+        5 => "CLRlr"
+        6 => "CLRlrS"
+        _ => "CLRlrlrS"
+    }
+}
+
+priv fn aac_layout(data: [u8], mut at: u64, mut a: Aac) fails { Flaw } {
+    let _ = bitey.high_bits(data, mut at, 10)
+    let counts: [u64; 4] = [0; 4]
+    for i in 0..3 { counts[i] = bitey.high_bits(data, mut at, 4) }
+    counts[3] = bitey.high_bits(data, mut at, 2)
+    let more = bitey.high_bits(data, mut at, 3)
+    let coupled = bitey.high_bits(data, mut at, 4)
+    if bitey.high_flag(data, mut at) { at += 4 }
+    if bitey.high_flag(data, mut at) { at += 4 }
+    if bitey.high_flag(data, mut at) { at += 3 }
+    if coupled > 0 { fail .Unsupported("aac with coupled channels") }
+    a.roles = ""
+    a.seats = []
+    let line: u64 = 0
+    for group in 0..4 {
+        for _ in 0..counts[group] {
+            let pair = group < 3 && bitey.high_flag(data, mut at)
+            a.seats.push(AacSeat { pair, low: group == 3, tag: bitey.high_bits(data, mut at, 4), line })
+            line += if pair { 2 } else { 1 }
+            a.roles.push(match group {
+                0 => if pair { "LR" } else { "C" }
+                3 => "S"
+                _ => if pair { "lr" } else { "c" }
+            })
+        }
+    }
+    at += more * 4
+    at = (at + 7) / 8 * 8
+    at += 8 + bitey.high_bits(data, mut at, 8) * 8
+    if line == 0 { fail .Broken("the aac description has no channels") }
+    if line > 8 { fail .Unsupported("it has more than eight channels") }
+}
+
+priv fn aac_kind(data: [u8], mut at: u64) -> u64 {
+    let kind = bitey.high_bits(data, mut at, 5)
+    if kind == 31 { 32 + bitey.high_bits(data, mut at, 6) } else { kind }
+}
+
+priv fn aac_slot(rate: u32) -> u64 {
+    let least: [u32; 11] = [92017, 75132, 55426, 46009, 37566, 27713, 23004, 18783, 13856, 11502, 9391]
+    for i in 0..11 { if rate >= least[i] { return i } }
+    11
+}
+
+priv fn aac_rate(data: [u8], mut at: u64, mut a: Aac) fails { Flaw } {
+    let slot = bitey.high_bits(data, mut at, 4)
+    if slot == 15 {
+        a.rate = bitey.high_bits(data, mut at, 24).to_u32()
+        a.slot = aac_slot(a.rate)
+        return
+    }
+    if slot > 12 { fail .Broken("the aac description is malformed") }
+    a.rate = AAC_RATES[slot]
+    a.slot = slot
+}
+
+priv fn aac_setup(mut a: Aac, setup: u64) fails { Flaw } {
+    a.setup = setup
+    if setup == 0 { return }
+    if setup > 7 { fail .Unsupported("an unknown layout of aac channels") }
+    a.roles = aac_roles(setup)
+}
+
+priv fn aac_described(data: [u8]) -> Aac fails { Flaw } {
+    let a = Aac {}
+    let at: u64 = 0
+    let kind = aac_kind(data, mut at)
+    aac_rate(data, mut at, mut a)?
+    let setup = bitey.high_bits(data, mut at, 4)
+    if kind == 5 || kind == 29 {
+        if bitey.high_bits(data, mut at, 4) == 15 { at += 24 }
+        kind = aac_kind(data, mut at)
+    }
+    if kind != 2 { fail .Unsupported("only aac of low complexity can be read") }
+    if bitey.high_flag(data, mut at) { fail .Unsupported("aac with blocks of 960 samples") }
+    if bitey.high_flag(data, mut at) { at += 14 }
+    let _ = bitey.high_flag(data, mut at)
+    aac_setup(mut a, setup)?
+    if setup == 0 { aac_layout(data, mut at, mut a)? }
+    if at > data.len() * 8 { fail .Broken("the aac description ends too soon") }
+    a
+}
+
+priv fn aac_tables(mut a: Aac) {
+    for t in 0..12 {
+        let quick: Vec<u32> = Vec.filled(1024, 0u32)
+        let pairs: Vec<(u32, u32)> = []
+        for i in AAC_STARTS[t]..AAC_STARTS[t + 1] {
+            prefix_put(mut quick, AAC_CODES[i], AAC_BITS[i].to_u64(), (i - AAC_STARTS[t]).to_u32(), 10, mut pairs)
+        }
+        a.books.push(prefix_close(mut quick, mut pairs, 10))
+    }
+    a.powers = cube_powers(8200)
+    a.waves = [mdct_new(256), mdct_new(2048)]
+    for half in [128u64, 1024] {
+        let sine: Vec<f32> = []
+        for i in 0..half { sine.push((std.f64.PI / (4 * half).to_f64() * (2 * i + 1).to_f64()).sin().to_f32()) }
+        let sums: Vec<f64> = []
+        let sum: f64 = 0.0
+        let alpha: f64 = if half == 128 { 6.0 } else { 4.0 }
+        for i in 0..=half {
+            let x = 2.0 * i.to_f64() / half.to_f64() - 1.0
+            sum += bessel(std.f64.PI * alpha * std.num.max(1.0 - x * x, 0.0).sqrt())
+            sums.push(sum)
+        }
+        let round: Vec<f32> = []
+        for i in 0..half { round.push((sums[i] / sum).sqrt().to_f32()) }
+        a.slopes.push(move sine)
+        a.slopes.push(move round)
+    }
+}
+
+priv fn adts_size(data: [u8], at: u64) -> u64 {
+    if at + 7 > data.len() || data[at] != 0xff || (data[at + 1] & 0xf6) != 0xf0 { return 0 }
+    let size = ((data[at + 3] & 3).to_u64() << 11) | (data[at + 4].to_u64() << 3) | (data[at + 5] >> 5).to_u64()
+    if size < 8 { 0 } else { size }
+}
+
+priv fn adts_open(data: [u8], from: u64) -> Aac fails { Flaw } {
+    let a = Aac {}
+    let kind = std.bytes.load_u16_be(data, from + 2) & 0xfdc0
+    let profile = (data[from + 2] >> 6).to_u64()
+    if profile != 1 { fail .Unsupported("only aac of low complexity can be read") }
+    a.slot = ((data[from + 2] >> 2) & 15).to_u64()
+    if a.slot > 12 { fail .Broken("the aac description is malformed") }
+    a.rate = AAC_RATES[a.slot]
+    aac_setup(mut a, ((data[from + 2] & 1).to_u64() << 2) | (data[from + 3] >> 6).to_u64())?
+    let at = from
+    while at < data.len() {
+        let size = adts_size(data, at)
+        if size == 0 {
+            if audio_ended(data[at..]) { break }
+            fail .Broken("an aac block is damaged")
+        }
+        if at + size > data.len() { fail .Broken("the file ends too soon") }
+        if (std.bytes.load_u16_be(data, at + 2) & 0xfdc0) != kind { fail .Unsupported("the aac format changes within the file") }
+        if (data[at + 6] & 3) != 0 { fail .Unsupported("aac with several blocks in one frame") }
+        let head: u64 = if (data[at + 1] & 1) != 0 { 7 } else { 9 }
+        if size < head { fail .Broken("an aac block is damaged") }
+        a.marks.push(AacMark { at: at + head, size: size - head })
+        at += size
+    }
+    if a.setup == 0 {
+        let first = a.marks[0].at * 8
+        if bitey.high_bits(data, mut first, 3) != 5 { fail .Broken("the aac channels are not described") }
+        aac_layout(data, mut first, mut a)?
+    }
+    a.frames = a.marks.len() * 1024
+    a
+}

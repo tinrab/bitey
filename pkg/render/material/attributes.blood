@@ -1,0 +1,73 @@
+namespace bitey.render
+
+@derive(Copy) priv struct AttributeSpan { at: u32 = 0, count: u32 = 0, entries: u32 = 0 }
+@derive(Default) pub struct MeshAttributes {
+    priv spans: Vec<AttributeSpan> = []
+}
+const ATTRIBUTE_ENTRY_WORDS: u32 = 4
+
+fn attribute_key(name: str) -> u32 {
+    let key: u32 = 2166136261
+    for i in 0..name.len() { key = (key ^ name.byte(i).to_u32()).wrapping_mul(16777619) }
+    key
+}
+
+priv fn attribute_words(attributes: Vec<bitey.content.Attribute>, base: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let next = base + attributes.len().to_u32() * ATTRIBUTE_ENTRY_WORDS
+    for a in attributes {
+        out.push(attribute_key(a.name))
+        out.push(a.width)
+        out.push(next)
+        out.push(0)
+        next += a.values.len().to_u32()
+    }
+    for a in attributes { for v in a.values { out.push(v.to_bits()) } }
+    out
+}
+
+priv fn Core.point_attributes(mut c: Core, row: u32, span: AttributeSpan) {
+    if row == NO_MESH || (c.geometry.mesh_infos[row].first_attribute == span.at && c.geometry.mesh_infos[row].attributes == span.entries) {
+        return
+    }
+    c.geometry.mesh_infos[row].first_attribute = span.at
+    c.geometry.mesh_infos[row].attributes = span.entries
+    c.write_mesh_row(row)
+}
+
+fn MeshAttributes.sync(mut a: MeshAttributes, mut core: Core, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    let wide = bitey.content.VERTEX_WORDS.to_u32()
+    for mesh in core.geometry.changed_meshes.clone() {
+        while a.spans.len() <= mesh.to_u64() { a.spans.push(AttributeSpan {}) }
+        let old = a.spans[mesh]
+        let _ = core.geometry.vertex_ranges.release(old.at / wide, old.count)
+        let span = AttributeSpan {}
+        if assets.meshes.at(mesh.to_u64()) is .Some(m) {
+            let all: Vec<bitey.content.Attribute> = []
+            if m.uv2.len() > 0 {
+                let second = m.uv2.clone()
+                let full = m.vertices.len() / bitey.content.VERTEX_WORDS * 2
+                while second.len() < full { second.push(0.0) }
+                second.truncate(full)
+                all.push(bitey.content.Attribute { name: "uv2", width: 2, values: move second })
+            }
+            for one in m.attributes { all.push(one.clone()) }
+            if all.len() > 0 {
+                let count = all.len().to_u32() * ATTRIBUTE_ENTRY_WORDS
+                for one in all { count += one.values.len().to_u32() }
+                let rows = (count + wide - 1) / wide
+                if core.has_room(core.geometry.vertex_ranges, rows, bitey.content.VERTEX_WORDS) {
+                    span = AttributeSpan { at: core.geometry.vertex_ranges.alloc(rows) * wide, count: rows, entries: all.len().to_u32() }
+                    if core.geometry.vertices.write(span.at.to_u64(), attribute_words(all, span.at)) { core.stale = true }
+                }
+            }
+        }
+        a.spans[mesh] = span
+        core.point_attributes(core.mesh_row(mesh), span)
+    }
+    let owned: Vec<OwnMesh> = []
+    for entity in core.geometry.own_meshes.keys_view() { if core.geometry.own_meshes.lookup(entity) is .Some(own) { owned.push(own) } }
+    for own in owned {
+        core.point_attributes(own.row, if own.mesh.to_u64() < a.spans.len() { a.spans[own.mesh] } else { AttributeSpan {} })
+    }
+}

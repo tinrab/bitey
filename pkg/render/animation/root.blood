@@ -1,0 +1,74 @@
+namespace bitey.render
+
+@derive(std.Json) pub struct RootMotion { pub node: str = "", pub vertical: bool = false, pub turning: bool = true, pub apply: bool = true }
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct RootMove {
+    pub translation: bitey.Vec3 = bitey.Vec3 {}
+    pub turn: f32 = 0.0
+    pub seconds: f32 = 0.0
+}
+
+priv fn leaf_travel(root: bitey.content.Root, clip: bitey.content.Clip, leaf: TimedLeaf) -> bitey.content.Travel {
+    let step = leaf.step
+    if step.from == step.to && step.wraps == 0 { return bitey.content.Travel {} }
+    let from = root.at_time(clip, leaf_time(leaf.speed, step.from, clip.length))
+    let to = root.at_time(clip, leaf_time(leaf.speed, step.to, clip.length))
+    if step.wraps == 0 { return to.since(from) }
+    let start = root.at_time(clip, leaf_time(leaf.speed, if step.backward { 1.0 } else { 0.0 }, clip.length))
+    let end = root.at_time(clip, leaf_time(leaf.speed, if step.backward { 0.0 } else { 1.0 }, clip.length))
+    let out = end.since(from)
+    let whole = end.since(start)
+    for _ in 1..std.num.min(step.wraps, 64) { out = out.then(whole) }
+    out.then(to.since(start))
+}
+
+priv fn travel_moves(clip: bitey.content.Clip, node: u64) -> bool {
+    for track in clip.tracks { if track.node.to_u64() == node && (track.channel is .Translation | .Rotation) { return true } }
+    false
+}
+
+fn blend_travel(
+    root: bitey.content.Root,
+    leaves: [TimedLeaf],
+    layers: [AnimationLayer],
+    assets: bitey.content.World,
+) -> bitey.content.Travel {
+    let out = bitey.content.Travel {}
+    let k: u64 = 0
+    while k < leaves.len() {
+        let l = leaves[k].layer
+        let end = k
+        while end < leaves.len() && leaves[end].layer == l { end += 1 }
+        let amount = std.f32.clamp(layers[l].weight, 0.0, 1.0)
+        let sum = bitey.content.Travel {}
+        let cover: f32 = 0.0
+        if !layers[l].additive {
+            for leaf in leaves[k..end] {
+                if leaf.additive { continue }
+                let .Some(clip) = assets.clips.get(leaf.clip) else { continue }
+                let share = leaf.weight * bitey.content.mask_at(leaf.mask, root.node) * bitey.content.mask_at(layers[l].mask, root.node)
+                if !(share > 0.0) || !travel_moves(clip, root.node) { continue }
+                let one = leaf_travel(root, clip, leaf)
+                sum.translation = sum.translation.add_scaled(one.translation, share)
+                sum.turn += one.turn * share
+                cover += share
+            }
+        }
+        let keep = 1.0 - cover * amount
+        out = bitey.content.Travel {
+            translation: out.translation.scaled(keep).add_scaled(sum.translation, amount)
+            turn: out.turn * keep + sum.turn * amount
+        }
+        k = end
+    }
+    out
+}
+
+priv fn apply_root(mut engine: bitey.engine.World, mut scene: World, row: u64, moved: RootMove, apply: bool) {
+    scene.root_moves.insert(row, moved)
+    if !apply || (moved.translation == bitey.Vec3 {} && moved.turn == 0.0) { return }
+    let t_on = engine.transforms.on(row)
+    for t in mut t_on {
+        t.translation = t.translation.add(t.rotation.rotate(moved.translation.mul(t.scale)))
+        t.rotation = t.rotation.mul(bitey.Quat.from_rotation_y(moved.turn)).normalized()
+    }
+}

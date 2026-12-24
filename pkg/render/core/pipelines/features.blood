@@ -1,0 +1,120 @@
+namespace bitey.render
+
+const LAMP_SHADOWS: u32 = 1
+const SOFT_SHADOWS: u32 = 2
+const AREA_LIGHTS: u32 = 4
+const CONTACT_SHADOWS: u32 = 8
+const LIGHT_PICTURES: u32 = 16
+const DECALS_SHOWN: u32 = 32
+const PROBES: u32 = 64
+const RAY_LIGHT: u32 = 128
+const SCREEN_LIGHT: u32 = 256
+const FLAT_LIGHTS: u32 = 512
+const LIT_PARTICLES: u32 = 1024
+pub const EVERY_FEATURE: u32 = 2047
+
+priv const FEATURE_NAMES: [(u32, str); 11] = [
+    (LAMP_SHADOWS, "NO_LAMP_SHADOWS")
+    (SOFT_SHADOWS, "NO_SOFT_SHADOWS")
+    (AREA_LIGHTS, "NO_AREA_LIGHTS")
+    (CONTACT_SHADOWS, "NO_CONTACT_SHADOWS")
+    (LIGHT_PICTURES, "NO_LIGHT_PICTURES")
+    (DECALS_SHOWN, "NO_DECALS")
+    (PROBES, "NO_PROBES")
+    (RAY_LIGHT, "NO_RAY_LIGHT")
+    (SCREEN_LIGHT, "NO_SCREEN_LIGHT")
+    (FLAT_LIGHTS, "NO_FLAT_LIGHTS")
+    (LIT_PARTICLES, "NO_LIT_PARTICLES")
+]
+
+fn push_lacking(features: u32, among: u32, mut flags: Vec<str>) {
+    for (bit, name) in FEATURE_NAMES { if among & bit != 0 && features & bit == 0 { flags.push(name.clone()) } }
+}
+
+pub fn Renderer.expect(mut r: Renderer, features: u32) { r.core.pipelines.features |= features & EVERY_FEATURE }
+
+fn frame_features(frame: Frame) -> u32 {
+    let out: u32 = 0
+    for row in frame.lights {
+        let l = row.light
+        if l.shadows && !(l.kind is .Directional) { out |= LAMP_SHADOWS }
+        if l.shadows && l.soft { out |= SOFT_SHADOWS }
+        if l.is_rect() { out |= AREA_LIGHTS }
+        if l.contact { out |= CONTACT_SHADOWS }
+        if l.image.is_some() { out |= LIGHT_PICTURES }
+    }
+    if !frame.decals.is_empty() { out |= DECALS_SHOWN }
+    if !frame.flat_lights.is_empty() { out |= FLAT_LIGHTS }
+    for row in frame.emitters { if row.emitter.lit { out |= LIT_PARTICLES } }
+    out
+}
+
+pub fn Core.find_features(mut c: Core, frame: Frame, traces: bool) {
+    c.pipelines.features |= frame_features(frame)
+    if !c.near_boxes.is_empty() { c.pipelines.features |= PROBES }
+    if traces { c.pipelines.features |= RAY_LIGHT }
+    let none = c.effects.nothing
+    for row in c.effects.rows {
+        if row.around.occlusion != none.occlusion || row.around.reflections != none.reflections { c.pipelines.features |= SCREEN_LIGHT }
+    }
+}
+
+pub fn Core.builds_later(c: Core, old: bitey.gpu.PipelineId) -> bool { old.is_some() && !c.pipelines.waits && c.limits.builds_beside }
+
+pub fn Core.holds_back(c: Core, id: bitey.gpu.PipelineId) -> bool { c.pipelines.holds && c.is_making(id) }
+
+pub fn Core.is_making(c: Core, id: bitey.gpu.PipelineId) -> bool { c.pipelines.making.contains(id) }
+
+pub fn Core.is_ripe(mut c: Core, old: bitey.gpu.PipelineId, made: bitey.gpu.PipelineId) -> bool needs { bitey.gpu.Gpu } {
+    if old == made || old.is_none() || made.is_none() { return true }
+    let ripe = !c.is_making(made)
+    let keys = c.pipelines.variants.keys_view().to_vec()
+    for key in keys {
+        if key.id != old { continue }
+        c.pipelines.later = true
+        let (id, _) = c.variant(made, key.samples, key.layered)
+        c.pipelines.later = false
+        if c.is_making(id) { ripe = false }
+    }
+    ripe
+}
+
+pub fn Core.swapped(
+    mut c: Core,
+    old: bitey.gpu.PipelineId,
+    made: bitey.gpu.PipelineId,
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    c.pipelines.later = false
+    if !c.builds_later(old) || c.is_ripe(old, made) || bitey.gpu.Gpu.pipeline_state(old, false) == .Gone { made } else { old }
+}
+
+pub fn Core.settle(mut c: Core, waits: bool) needs { bitey.gpu.Gpu } {
+    if c.pipelines.making.is_empty() { return }
+    let all = std.mem.take(mut c.pipelines.making)
+    for id in all { match bitey.gpu.Gpu.pipeline_state(id, waits) {
+        .Making => c.pipelines.making.push(id)
+        .Refused => c.refuse(id)
+        _ => {}
+    } }
+}
+
+priv fn Core.refuse(mut c: Core, id: bitey.gpu.PipelineId) needs { bitey.gpu.Gpu } {
+    let keys: Vec<PipelineKey> = []
+    for key in c.pipelines.made.keys_view() { if c.pipelines.made.lookup(key) == .Some(id) { keys.push(key.clone()) } }
+    for key in keys {
+        c.problem("pipeline ${key.shader}: the graphics driver refused to build ${key.label}")
+        c.pipelines.made.insert(key.clone(), bitey.gpu.PipelineId {})
+    }
+    let variants: Vec<VariantKey> = []
+    for key in c.pipelines.variants.keys_view() { if c.pipelines.variants.lookup(key) == .Some(id) { variants.push(key) } }
+    for key in variants {
+        c.problem("the graphics driver refused to build a pipeline for ${key.samples} samples")
+        c.pipelines.variants.insert(key, bitey.gpu.PipelineId {})
+    }
+    id.release()
+    c.pipelines.epoch += 1
+}
+
+pub fn Core.begun(mut c: Core, id: bitey.gpu.PipelineId) { if c.limits.builds_beside && id.is_some() { c.pipelines.making.push(id) } }
+
+pub fn Core.build_kind(c: Core) -> bitey.gpu.Build { if c.pipelines.later { .Later } else { .Beside } }

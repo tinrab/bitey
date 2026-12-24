@@ -1,0 +1,103 @@
+namespace solid3d_effects.motion_blur
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub carts: bitey.Column<f32>
+    pub wheels: bitey.Column<f32>
+    pub blur: bitey.render.MotionBlur = bitey.render.MotionBlur { shutter: 1.0, samples: 14 }
+    pub on: bool = true
+    pub rides: bool = true
+    pub cuts: bool = true
+    pub place: u32 = 0
+    pub cut: u32 = 0
+}
+
+fn track(along: f32, aside: f32) -> bitey.Vec3 {
+    let bend = 1.0 + 0.22 * (along * 3.0).sin()
+    bitey.Vec3 { x: along.cos() * (11.0 * bend + aside), z: along.sin() * (7.0 * bend + aside) }
+}
+
+fn cart(mut w: World, mut s: show.Stage, n: u64) {
+    let body = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 0.8, y: 0.32, z: 1.6 }))
+    let seat = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 0.62, y: 0.3, z: 0.7 }))
+    let wheel = s.assets.meshes.add(bitey.content.Mesh.cylinder(0.24, 0.16, 7))
+    let paint = s.assets.materials.add(
+        bitey.content.Material { color: bitey.Color.oklch(0.68, 0.18, n.to_f32() * 47.0), roughness: 0.25 },
+    )
+    let dark = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x1B1D22), roughness: 0.6 })
+    let i = w.spawn_mesh(body, paint, bitey.Transform.IDENTITY)
+    w.carts.insert(i, n.to_f32() * 0.63)
+    let top = w.spawn_mesh(seat, dark, bitey.Transform.new(0.0, 0.3, 0.1))
+    w.engine.children.attach(top, i)
+    for k in 0..4u64 {
+        let x = if k % 2 == 0 { 0.45f32 } else { -0.45f32 }
+        let z = if k < 2 { 0.5f32 } else { -0.5f32 }
+        let round = w.spawn_mesh(wheel, dark, bitey.Transform.new(x, -0.12, z))
+        w.wheels.insert(round, 0.0)
+        w.engine.children.attach(round, i)
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        s.surround(mut w.scene, show.Sky { ground: bitey.Color.hex(0x3D5A3A) })
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(80.0, 1))
+        let grass = s.assets.images.add(bitey.content.Image.checker(512))
+        let green = s.assets.materials.add(
+            bitey.content.Material { color: bitey.Color.hex(0x6FA35B), color_image: grass, roughness: 0.9 },
+        )
+        let _ = w.spawn_mesh(ground, green, bitey.Transform.new(0.0, -0.02, 0.0))
+        let post = s.assets.meshes.add(bitey.content.Mesh.cone(0.22, 0.6, 24))
+        let orange = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xF26B21), roughness: 0.6 })
+        for n in 0..90u64 {
+            let aside = if n % 2 == 0 { 2.0f32 } else { -2.0f32 }
+            let at = track((n / 2).to_f32() / 45.0 * std.f32.TAU, aside)
+            let _ = w.spawn_mesh(post, orange, bitey.Transform.from_translation(at.add(bitey.Vec3 { y: 0.3 })))
+        }
+        for n in 0..10u64 { cart(mut w, mut s, n) }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let now = w.engine.time.elapsed.to_f32()
+        for i in w.carts.rows() {
+            let .Some(phase) = w.carts.get(i) else { continue }
+            let along = phase + now * (1.3 + 0.12 * (now * 0.4 + phase * 5.0).sin())
+            let aside = (phase * 9.0).sin()
+            let at = track(along, aside).add(bitey.Vec3 { y: 0.36 })
+            let next = track(along + 0.02, aside).add(bitey.Vec3 { y: 0.36 })
+            w.engine.transforms.insert(i, bitey.Transform.from_translation(at).looking_at(next, bitey.Vec3.UP))
+        }
+        for i in w.wheels.rows() {
+            let turn = bitey.Quat.from_rotation_x(now * -35.0).mul(bitey.Quat.from_rotation_z(std.f32.PI * 0.5))
+            w.engine.transforms.edit(i) { mut t => t.rotation = turn }
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let place = (w.engine.time.elapsed / 3.0).to_u32()
+        if place != w.place {
+            w.place = place
+            if w.cuts { w.cut += 1 }
+        }
+        let along = w.engine.time.elapsed.to_f32() * 1.3 + (place % 2).to_f32() * 2.5
+        let eye = if w.rides { track(along - 0.35, 0.0).add(bitey.Vec3 { y: 1.6 }) } else { bitey.Vec3 { x: 3.0, y: 3.2, z: 14.0 } }
+        let target = if w.rides { track(along + 0.2, 0.0) } else { bitey.Vec3 { y: 0.0, z: 5.0 } }
+        w.engine.transforms.insert(s.eye, bitey.Transform.from_translation(eye).looking_at(target, bitey.Vec3.UP))
+        let blur: Option<bitey.render.MotionBlur> = if w.on { .Some(w.blur) } else { .None }
+        let eyes = w.scene.cameras.on(s.eye)
+        let cut = w.cut
+        for c in mut eyes {
+            c.motion_blur = blur
+            c.cut = cut
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.panel("Motion blur") { s =>
+            s.ui.checkbox("On", mut w.on)
+            s.ui.checkbox("Ride along", mut w.rides)
+            s.ui.checkbox("Forget the picture before a jump", mut w.cuts)
+            s.dial("Shutter", mut w.blur.shutter, 0.0, 3.0)
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } { show.run<World>(show.solid("Motion blur")) }

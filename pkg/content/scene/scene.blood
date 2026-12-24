@@ -1,0 +1,337 @@
+namespace bitey.content
+
+priv const SCENE_FORMAT: str = "bitey.scene"
+priv const SCENE_VERSION: u64 = 1
+priv const SCENE_DEPTH: u64 = 32
+
+pub struct SceneValue { pub path: str, pub text: str, priv links: bool = false }
+pub struct SceneNode { pub id: str, pub parent: Option<u64> = .None, pub group: u64 = 0, pub values: Vec<SceneValue> = [] }
+pub struct Scene {
+    pub materials: Vec<SceneValue> = []
+    pub nodes: Vec<SceneNode> = []
+    pub resources: Vec<SceneValue> = []
+    pub problems: Vec<str> = []
+    priv by_id: Map<str, u64> = Map.new()
+}
+
+pub struct Prefabs { priv files: Map<str, std.json.Value> = Map.new(), pub problems: Vec<str> = [], pub most: u64 = 100000 }
+pub fn Prefabs.new() -> Prefabs { Prefabs {} }
+
+pub fn Prefabs.add(mut p: Prefabs, path: str, text: str) fails { bitey.FileError } {
+    let root = parse_json(text, path)?
+    scene_header(root, path)?
+    p.files.insert(path.clone(), move root)
+}
+pub fn Prefabs.has(p: Prefabs, path: str) -> bool { p.files.contains(path) }
+pub fn Prefabs.add_folder(mut p: Prefabs, folder: str) needs { std.sys.Fs } {
+    let found: Vec<WalkedText> = []
+    walk_texts(folder, "", ".json", 0, mut found, mut p.problems)
+    for f in found {
+        let added = try p.add(f.name, f.text)
+        if added is .Err(e) { p.problems.push(e.message()) }
+    }
+}
+
+priv fn scene_wrong(path: str, reason: str) -> bitey.FileError {
+    .Malformed { path: path.clone(), line: 1, column: 1, reason: reason.clone() }
+}
+priv fn scene_header(root: std.json.Value, path: str) fails { bitey.FileError } {
+    let .Some(format) = root.get_view("format") else { fail scene_wrong(path, "a scene starts with `\"format\": \"bitey.scene\"`") }
+    if format.as_str() != Option.Some(SCENE_FORMAT) { fail scene_wrong(path, "this isn't a scene") }
+    let version = if root.get_view("version") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    if version == 0 || version > SCENE_VERSION {
+        fail scene_wrong(path, "scenes of version $version can't be read; this program reads up to $SCENE_VERSION")
+    }
+    let .Some(entities) = root.get_view("entities") else { fail scene_wrong(path, "a scene has `entities`") }
+    if !entities.is_object() { fail scene_wrong(path, "`entities` is an object, with an entity under each ID") }
+}
+
+pub fn decode_scene(text: str, path: str, prefabs: Prefabs) -> Scene fails { bitey.FileError } {
+    let root = parse_json(text, path)?
+    scene_header(root, path)?
+    scene_built(root, path, prefabs)
+}
+pub fn Prefabs.scene(p: Prefabs, path: str) -> Scene fails { bitey.FileError } {
+    let .Some(root) = p.files.get_view(path) else { fail bitey.FileError.Read { path: path.clone(), reason: "no such scene" } }
+    scene_built(root, path, p)
+}
+pub fn read_scene(path: str, prefabs: Prefabs) -> Scene needs { std.sys.Fs } fails { bitey.FileError } {
+    let .Some(text) = bitey.read_file(path)? else { fail bitey.FileError.Read { path: path.clone(), reason: "no such file" } }
+    decode_scene(text, path, prefabs)?
+}
+
+priv struct SketchRoom { left: u64, over: bool = false }
+priv struct Sketch { id: str, parent: Option<str>, group: Option<u64>, values: Vec<(str, std.json.Value)> }
+
+priv fn scene_built(root: std.json.Value, path: str, prefabs: Prefabs) -> Scene {
+    let s = Scene {}
+    let trail: Vec<str> = [path.clone()]
+    let room = SketchRoom { left: prefabs.most }
+    let sketches = scene_sketches(root, path, prefabs, trail, mut room, mut s.problems)
+    if room.over { s.problems.push("$path: its prefabs make more than ${prefabs.most} entities, so some are left out") }
+    for k in sketches {
+        if s.by_id.contains(k.id) {
+            s.problems.push("$path: two entities are called `${k.id}`")
+            continue
+        }
+        s.by_id.insert(k.id.clone(), s.by_id.len())
+    }
+    if root.get_view("resources") is .Some(all) && all is .Object {
+        keys, values
+    } {
+        for i in 0..keys.len() {
+            s.resources.push(SceneValue { path: keys[i].clone(), text: values[i].encode(), links: scene_links(values[i]) })
+        }
+    }
+    scene_materials(root, path, prefabs, trail, mut s)
+    let placed = Map.new<str, bool>()
+    let waiting: Vec<u64> = [i for i in 0..sketches.len()]
+    s.by_id = Map.new()
+    while waiting.len() > 0 {
+        let left: Vec<u64> = []
+        for i in waiting {
+            let k = sketches[i].clone()
+            if placed.contains(k.id) { continue }
+            let up: Option<u64> = .None
+            if k.parent is .Some(parent) {
+                up = s.by_id.lookup(parent)
+                if up.is_none() {
+                    left.push(i)
+                    continue
+                }
+            }
+            let group = k.group ?? (if up is .Some(p) { s.nodes[p].group } else { 0 })
+            let values: Vec<SceneValue> = []
+            for v in k.values { values.push(SceneValue { path: v.0.clone(), text: v.1.encode(), links: scene_links(v.1) }) }
+            placed.insert(k.id.clone(), true)
+            s.by_id.insert(k.id.clone(), s.nodes.len())
+            s.nodes.push(SceneNode { id: k.id.clone(), parent: up, group, values: move values })
+        }
+        if left.len() == waiting.len() {
+            for i in left {
+                s.problems.push("$path: the parent of `${sketches[i].id}`, `${sketches[i].parent ?? ""}`, is missing or a descendant of it")
+            }
+            break
+        }
+        waiting = move left
+    }
+    s
+}
+
+priv fn scene_sketches(
+    root: std.json.Value,
+    path: str,
+    prefabs: Prefabs,
+    trail: Vec<str>,
+    mut room: SketchRoom,
+    mut problems: Vec<str>,
+) -> Vec<Sketch> {
+    let out: Vec<Sketch> = []
+    let .Some(entities) = root.get_view("entities") else { return out }
+    let .Object { keys, values } = entities else { return out }
+    for i in 0..keys.len() {
+        if room.left == 0 {
+            room.over = true
+            break
+        }
+        let (id, from) = (keys[i].clone(), values[i].clone())
+        if id.len() == 0 {
+            problems.push("$path: an entity has no ID")
+            continue
+        }
+        if !from.is_object() {
+            problems.push("$path: `$id` isn't an object")
+            continue
+        }
+        for f in scene_fields(from) { if !scene_known(f) { problems.push("$path: `$id` has an unknown field `$f`") } }
+        let parent = if from.get_view("parent") is .Some(p) { p.as_str() } else { Option<str>.None }
+        let group = if from.get_view("group") is .Some(g) { g.as_u64() } else { Option<u64>.None }
+        if group is .Some(g) && g >= bitey.MOST_GROUPS {
+            problems.push("$path: `$id` has group $g, and ${bitey.MOST_GROUPS - 1} is the last one")
+            group = .None
+        }
+        let own = Sketch { id: id.clone(), parent: parent.clone(), group, values: [] }
+        let prefab = if from.get_view("prefab") is .Some(p) { p.as_str() } else { Option<str>.None }
+        if prefab is .Some(file) {
+            let inner = prefab_sketches(id, file, from, path, prefabs, trail, mut room, mut problems)
+            if inner.len() > 0 {
+                inner[0].parent = parent.clone()
+                if group.is_some() { inner[0].group = group }
+                if from.get_view("components") is .Some(change) { sketch_change(mut inner[0], change, path, mut problems) }
+                for k in inner { out.push(k.clone()) }
+                continue
+            }
+        }
+        if from.get_view("components") is .Some(change) { sketch_change(mut own, change, path, mut problems) }
+        room.left = room.left.saturating_sub(1)
+        out.push(move own)
+    }
+    out
+}
+priv fn scene_known(field: str) -> bool {
+    field == "parent" || field == "group" || field == "components" || field == "prefab" || field == "changes" || field == "removed"
+}
+priv fn scene_fields(of: std.json.Value) -> Vec<str> {
+    let .Object { keys, .. } = of else { return [] }
+    [keys[i].clone() for i in 0..keys.len()]
+}
+
+priv fn sketch_change(mut k: Sketch, change: std.json.Value, path: str, mut problems: Vec<str>) {
+    let .Object { keys, values } = change else {
+        problems.push("$path: the components of `${k.id}` aren't an object")
+        return
+    }
+    for i in 0..keys.len() {
+        let at = for j in 0..k.values.len() { if k.values[j].0 == keys[i] { break Option.Some(j) } } else { Option<u64>.None }
+        if values[i].is_null() {
+            if at is .Some(_) { k.values.retain { v => v.0 != keys[i] } }
+            continue
+        }
+        if at is .Some(j) {
+            k.values[j] = (keys[i].clone(), bitey.json_merged(k.values[j].1, values[i]))
+        } else {
+            k.values.push((keys[i].clone(), values[i].clone()))
+        }
+    }
+}
+
+priv fn prefab_sketches(
+    id: str,
+    file: str,
+    from: std.json.Value,
+    path: str,
+    prefabs: Prefabs,
+    trail: Vec<str>,
+    mut room: SketchRoom,
+    mut problems: Vec<str>,
+) -> Vec<Sketch> {
+    if trail.contains(file) {
+        problems.push("$path: `$id` uses `$file`, which uses itself")
+        return []
+    }
+    if trail.len() > SCENE_DEPTH {
+        problems.push("$path: `$id` is nested too deeply")
+        return []
+    }
+    let .Some(root) = prefabs.files.get_view(file) else {
+        problems.push("$path: `$id` uses `$file`, which isn't loaded")
+        return []
+    }
+    let deeper = trail.clone()
+    deeper.push(file.clone())
+    let inner = scene_sketches(root, file, prefabs, deeper, mut room, mut problems)
+    let tops: Vec<str> = [k.id.clone() for k in inner if k.parent.is_none()]
+    let names = Map.new<str, str>()
+    let single = tops.len() == 1
+    if !single { room.left = room.left.saturating_sub(1) }
+    for k in inner { names.insert(k.id.clone(), if single && k.id == tops[0] { id.clone() } else { "$id/${k.id}" }) }
+    let removed: Vec<str> = []
+    if from.get_view("removed") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(v) && v.as_str() is .Some(gone) { removed.push(gone.clone()) } }
+    }
+    for gone in removed { if !names.contains(gone) { problems.push("$path: `$id` removes `$gone`, which `$file` doesn't have") } }
+    let grown = true
+    while grown {
+        grown = false
+        for k in inner {
+            if k.parent is .Some(up) && removed.contains(up) && !removed.contains(k.id) {
+                removed.push(k.id.clone())
+                grown = true
+            }
+        }
+    }
+    let head = Sketch { id: id.clone(), parent: .None, group: .None, values: [] }
+    let out: Vec<Sketch> = []
+    for k in inner {
+        if removed.contains(k.id) { continue }
+        let name = names.lookup(k.id) ?? k.id.clone()
+        let up: Option<str> = if k.parent is .Some(p) {
+            .Some(names.lookup(p) ?? p.clone())
+        } else if single {
+            .None
+        } else {
+            .Some(id.clone())
+        }
+        let values: Vec<(str, std.json.Value)> = [(v.0.clone(), scene_renamed(v.1, names)) for v in k.values]
+        let mine = Sketch { id: name, parent: up, group: k.group, values: move values }
+        if single && k.id == tops[0] { head = move mine } else { out.push(move mine) }
+    }
+    if from.get_view("changes") is .Some(changes) && changes is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(name) = names.lookup(keys[i]) else {
+                problems.push("$path: `$id` changes `${keys[i]}`, which `$file` doesn't have")
+                continue
+            }
+            if name == id {
+                sketch_change(mut head, values[i], path, mut problems)
+                continue
+            }
+            for j in 0..out.len() { if out[j].id == name { sketch_change(mut out[j], values[i], path, mut problems) } }
+        }
+    }
+    let all: Vec<Sketch> = [move head]
+    for k in out { all.push(k.clone()) }
+    all
+}
+
+priv fn scene_link(value: std.json.Value) -> Option<str> {
+    let .Object { keys, values } = value else { return .None }
+    if keys.len() != 1 || keys[0] != "@entity" { return .None }
+    values[0].as_str()
+}
+priv fn scene_links(value: std.json.Value) -> bool {
+    if scene_link(value) is .Some(_) { return true }
+    match value {
+        .Object { values, .. } => { for i in 0..values.len() { if scene_links(values[i]) { return true } } }
+        .List { items } => { for i in 0..items.len() { if scene_links(items[i]) { return true } } }
+        _ => {}
+    }
+    false
+}
+priv fn scene_renamed(value: std.json.Value, names: Map<str, str>) -> std.json.Value {
+    if !scene_links(value) { return value.clone() }
+    if scene_link(value) is .Some(id) { return scene_link_to(names.lookup(id) ?? id.clone()) }
+    match value {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys[i], scene_renamed(values[i], names)) }
+            (move out).finish()
+        }
+        .List { items } => {
+            let inner: Vec<std.json.Value> = [scene_renamed(items[i], names) for i in 0..items.len()]
+            bitey.json_list(inner)
+        }
+        _ => value.clone()
+    }
+}
+priv fn scene_link_to(id: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("@entity", std.json.Value.Str { value: id.clone() })
+    (move out).finish()
+}
+
+pub fn Scene.new() -> Scene { Scene {} }
+pub fn Scene.index_of(s: Scene, id: str) -> Option<u64> { s.by_id.lookup(id) }
+pub fn Scene.roots(s: Scene) -> Vec<u64> { [i for i in 0..s.nodes.len() if s.nodes[i].parent.is_none()] }
+priv fn scene_materials(root: std.json.Value, path: str, prefabs: Prefabs, trail: Vec<str>, mut s: Scene) {
+    if root.get_view("entities") is .Some(entities) && entities is .Object { values, .. } {
+        for i in 0..values.len() {
+            let .Some(prefab) = values[i].get_view("prefab") else { continue }
+            let .Some(file) = prefab.as_str() else { continue }
+            if trail.contains(file) || trail.len() > SCENE_DEPTH { continue }
+            let .Some(inner) = prefabs.files.get_view(file) else { continue }
+            let deeper = trail.clone()
+            deeper.push(file.clone())
+            scene_materials(inner, file, prefabs, deeper, mut s)
+        }
+    }
+    let .Some(shelf) = root.get_view("materials") else { return }
+    let .Object { keys, values } = shelf else {
+        s.problems.push("$path: `materials` is an object, with a material under each name")
+        return
+    }
+    for i in 0..keys.len() {
+        s.materials.retain { m => m.path != keys[i] }
+        s.materials.push(SceneValue { path: keys[i].clone(), text: values[i].encode(), links: true })
+    }
+}

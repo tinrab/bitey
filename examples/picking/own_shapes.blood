@@ -1,0 +1,114 @@
+namespace picking.own_shapes
+
+@derive(Copy, Default) pub struct Link { pub from: u64 = 0, pub to: u64 = 0 }
+
+const COLORS: [u32; 6] = [0xE4572E, 0xF3A712, 0x5FB36A, 0x3A86C8, 0xA173C9, 0xD66BA0]
+const PLACES: [(f32, f32); 6] = [(-440.0, 120.0), (-430.0, -170.0), (-60.0, 190.0), (-20.0, -90.0), (400.0, 150.0), (380.0, -180.0)]
+const LINKS: [(u64, u64); 7] = [(0, 2), (0, 3), (1, 3), (2, 4), (3, 4), (3, 5), (1, 5)]
+const PARTS: u64 = 32
+const REACH: f32 = 9.0
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub nodes: bitey.Column<bool>
+    pub links: bitey.Column<Link>
+    pub hover: bitey.Hover
+}
+
+fn World.place(w: World, i: u64) -> bitey.Vec2 { if w.engine.transforms.get(i) is .Some(t) { t.translation.xy() } else { bitey.Vec2 {} } }
+
+fn World.curve(w: World, link: Link, part: u64) -> bitey.Vec2 {
+    let (a, d) = (w.place(link.from), w.place(link.to))
+    let bend = bitey.Vec2 { x: (d.x - a.x) * 0.5 }
+    let t = part.to_f32() / PARTS.to_f32()
+    let (b, c) = (a.add(bend), d.sub(bend))
+    let (ab, bc, cd) = (a.lerp(b, t), b.lerp(c, t), c.lerp(d, t))
+    ab.lerp(bc, t).lerp(bc.lerp(cd, t), t)
+}
+
+fn World.away(w: World, link: Link, p: bitey.Vec2) -> f32 {
+    let best: f32 = std.f32.INFINITY
+    for k in 0..PARTS {
+        let a = w.curve(link, k)
+        let way = w.curve(link, k + 1).sub(a)
+        let t = bitey.saturate(p.sub(a).dot(way) / std.f32.max(way.dot(way), 0.0001))
+        best = std.f32.min(best, p.distance(a.add(way.scaled(t))))
+    }
+    best
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let image = s.assets.images.add(picking.kit.piece(0))
+        let rows: Vec<u64> = []
+        for k in 0u64..6 {
+            let (x, y) = PLACES[k]
+            let node = bitey.render.Sprite { image, size: bitey.Vec2.splat(110.0), color: bitey.Color.hex(COLORS[k]), order: 2.0 }
+            let i = w.spawn_sprite(node, bitey.Transform.new(x, y, 0.0))
+            w.nodes.insert(i, true)
+            w.scene.pointing.insert(i, bitey.render.Pointing { cursor: .Some(.Hand), held_cursor: .Some(.Move) })
+            rows.push(i)
+        }
+        for k in 0u64..7 {
+            let (from, to) = LINKS[k]
+            let i = w.engine.entities.spawn()
+            w.links.insert(i, Link { from: rows[from], to: rows[to] })
+            w.scene.pointing.insert(i, bitey.render.Pointing { cursor: .Some(.Cross) })
+        }
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let node = show.spot(s.options, bitey.Vec3 { x: -20.0, y: -90.0 })
+        let to = node.add(bitey.Vec2 { x: 30.0, y: 20.0 })
+        show.glide(
+            frame,
+            [show.stop(0, node, true), show.stop(20, to, false), show.stop(50, to.add(bitey.Vec2 { x: 158.0, y: 28.0 }), false)],
+        )
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        w.hover.begin(w.engine)
+        s.ui.cover(mut w.hover)
+        s.picker.pick(mut w.hover, w.engine, w.scene, s.assets)
+        for k in 0..w.hover.steps.len() {
+            for sight in w.hover.steps[k].rays.clone() {
+                for i in w.links.rows() {
+                    let .Some(link) = w.links.get(i) else { continue }
+                    if w.away(link, sight.ray.origin.xy()) < REACH {
+                        w.hover.steps[k].hits.push(
+                            bitey.Hit { entity: i, distance: 1000.0, order: 1.0, camera: sight.camera, camera_order: sight.order },
+                        )
+                    }
+                }
+            }
+        }
+        w.hover.finish(w.engine)
+        bitey.render.dress_pointer(mut w.hover, mut w.engine, w.scene)
+        for e in w.hover.events {
+            let .Some(i) = e.on else { continue }
+            if e.kind != .Drag || !w.nodes.has(i) { continue }
+            w.engine.transforms.edit(i) { mut t => t.translation = t.translation.add(bitey.Vec3 { x: e.by.x, y: -e.by.y }) }
+        }
+        for i in w.links.rows() {
+            let .Some(link) = w.links.get(i) else { continue }
+            let lit = w.hover.is_over(i)
+            let points: Vec<bitey.Vec3> = [w.curve(link, k).extend(-1.0) for k in 0..PARTS + 1]
+            let first = w.scene.lines.all.len()
+            w.scene.lines.path(points, bitey.Color.hex(if lit { 0xFFFFFF } else { 0x6B7A90 }))
+            for k in first..w.scene.lines.all.len() { w.scene.lines.all[k].width = if lit { 8.0 } else { 4.0 } }
+        }
+        for i in w.nodes.rows() {
+            let scale: f32 = if w.hover.is_held(i) { 1.12 } else if w.hover.is_over(i) { 1.06 } else { 1.0 }
+            w.engine.transforms.edit(i) { mut t => t.scale = bitey.Vec3.splat(scale) }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            pointer: true
+            help: "The links are curves that only this program knows; drag a node, point at a link"
+            ..show.flat("Shapes of the program's own")
+        },
+    )
+}

@@ -1,0 +1,98 @@
+namespace skirmish.units
+
+const BUCKETS: u64 = 32
+const WIDE: f32 = 2.0
+const LARGEST: f32 = 2.6
+
+@derive(Copy) pub struct Member { pub row: u64, pub at: bitey.Vec2, pub radius: f32, pub side: Side, pub kind: Kind }
+@derive(Default) pub struct Crowd { priv starts: Vec<u32> = [], pub members: Vec<Member> = [] }
+
+priv fn crowd_axis(v: f32) -> u64 { std.num.clamp((v + skirmish.land.HALF) / WIDE, 0.0, BUCKETS.to_f32() - 0.5).to_u64() }
+priv fn crowd_bucket(p: bitey.Vec2) -> u64 { crowd_axis(p.y) * BUCKETS + crowd_axis(p.x) }
+
+pub fn Crowd.gather(mut c: Crowd, units: bitey.Column<Unit>, transforms: bitey.Column<bitey.Transform>, entities: bitey.Entities) {
+    let found: Vec<Member> = []
+    c.starts = [0u32 for _ in 0..BUCKETS * BUCKETS + 1]
+    for i in units.rows().with(transforms) {
+        if !entities.is_alive(i) { continue }
+        let .Some(unit) = units.get(i) else { continue }
+        let .Some(t) = transforms.get(i) else { continue }
+        let at = t.translation.xz()
+        c.starts[crowd_bucket(at) + 1] += 1
+        found.push(Member { row: i, at, radius: unit.radius, side: unit.side, kind: unit.kind })
+    }
+    for b in 0..BUCKETS * BUCKETS {
+        let before = c.starts[b]
+        c.starts[b + 1] += before
+    }
+    let next = c.starts.clone()
+    c.members = found.clone()
+    for m in found {
+        let b = crowd_bucket(m.at)
+        c.members[next[b]] = m
+        next[b] += 1
+    }
+}
+
+pub fn Crowd.each_near(c: Crowd, p: bitey.Vec2, reach: f32, visit: Member -> ()) {
+    if c.starts.len() == 0 { return }
+    for z in crowd_axis(p.y - reach - LARGEST)..=crowd_axis(p.y + reach + LARGEST) {
+        let row = z * BUCKETS
+        let (first, last) = (c.starts[row + crowd_axis(p.x - reach - LARGEST)], c.starts[row + crowd_axis(p.x + reach + LARGEST) + 1])
+        for k in first..last {
+            let m = c.members[k]
+            let far = reach + m.radius
+            if p.distance_squared(m.at) <= far * far { visit(m) }
+        }
+    }
+}
+
+pub fn Crowd.nearest(c: Crowd, p: bitey.Vec2, reach: f32, side: Side) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.f32.MAX
+    c.each_near(p, reach) { m =>
+        let d = p.distance(m.at) - m.radius
+        if m.side == side && d < least {
+            least = d
+            best = .Some(m.row)
+        }
+    }
+    best
+}
+
+@derive(bitey.System)
+pub fn gather(mut crowd: Crowd, units: bitey.Column<Unit>, transforms: bitey.Column<bitey.Transform>, entities: bitey.Entities) {
+    crowd.gather(units, transforms, entities)
+}
+
+@derive(bitey.System)
+pub fn part(crowd: Crowd, ground: skirmish.land.Ground, mut motions: bitey.Column<Motion>) {
+    for m in crowd.members {
+        let motion = motions.on(m.row)
+        if motion.len() == 0 { continue }
+        let push = bitey.Vec2 {}
+        crowd.each_near(m.at, m.radius + 0.15) { other =>
+            if other.row != m.row {
+                let away = m.at.sub(other.at)
+                let d = away.length()
+                let room = m.radius + other.radius + 0.15
+                if d > 0.001 {
+                    push = push.add_scaled(away, (room - d) / (d * room))
+                } else {
+                    push.x += if m.row < other.row { -1.0 } else { 1.0 }
+                }
+            }
+        }
+        for prop in ground.props {
+            let away = m.at.sub(prop.at)
+            let room = prop.trunk() + m.radius
+            if prop.trunk() <= 0.0 || away.length_squared() >= room * room { continue }
+            let d = std.num.max(away.length(), 0.01)
+            let out = away.scaled(1.0 / d)
+            let side = if out.perp().dot(motion[0].goal.sub(m.at)) >= 0.0 { out.perp() } else { out.perp().neg() }
+            push = push.add_scaled(out, 2.2 * (room - d) / room)
+            if motion[0].moving { push = push.add_scaled(side, 0.45) }
+        }
+        motion[0].push = push
+    }
+}

@@ -1,0 +1,59 @@
+namespace ecs
+
+@derive(Default) pub struct Host { pub line: str = "" }
+@derive(Copy, Default, std.Json) pub struct Beanstalk { pub height: u32 = 0, pub leaves: u32 = 0 }
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub stalk: Beanstalk
+}
+
+@export("ecs_live") pub fn live(call: u64) { ecs.hotpatching_systems.answer(call) }
+
+namespace ecs.hotpatching_systems
+
+const SECONDS: u64 = 120
+
+@derive(bitey.System)
+pub fn grow(mut stalk: ecs.Beanstalk) { stalk.height += 1 }
+
+@derive(bitey.System)
+pub fn sprout(mut stalk: ecs.Beanstalk) { if stalk.height % 2 == 0 { stalk.leaves += 1 } }
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: ecs.World)
+    @bitey.add(call: grow) fn grow(p: grow.Inputs)
+    @bitey.add(call: sprout) fn sprout(p: sprout.Inputs)
+}
+
+pub fn answer(call: u64) {
+    bitey.tools.serve_reload<ecs.Host, ecs.World>(call) { ask, mut host, mut w =>
+        match ask {
+            .Tick => Tick.step(mut w)
+            .Frame => { host.line = "height ${w.stalk.height}, leaves ${w.stalk.leaves}" }
+            _ => {}
+        }
+    }
+}
+
+pub fn run() needs { bitey.Libraries, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let folder = bitey.tools.live_folder()
+    let watched = folder.len() > 0
+    let host = ecs.Host {}
+    let live = bitey.tools.Reload.new<ecs.Host>("ecs_live", folder)
+    let _ = live.run(.Start, mut host) { c => answer(c) }
+    for _ in 0..if watched { SECONDS } else { 4 } {
+        let changed = live.poll(mut host) { c => answer(c) }
+        if changed { show.print("the systems of ${live.loaded} take over") }
+        if live.note.len() > 0 {
+            show.print(live.note)
+            live.note = ""
+        }
+        let _ = live.run(.Tick, mut host) { c => answer(c) }
+        let _ = live.run(.Frame, mut host) { c => answer(c) }
+        show.print(host.line)
+        if watched { std.sys.Clock.sleep(std.time.seconds(1)) }
+    }
+    let _ = live.run(.Stop, mut host) { c => answer(c) }
+    if !watched { show.print("run `just live ecs hotpatching_systems`, and change a system while it grows") }
+}

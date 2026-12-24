@@ -1,0 +1,201 @@
+namespace bitey.content
+
+priv struct GltfChannel {
+    priv sampler: u64
+    priv node: u32
+    priv channel: Channel
+    priv morphs: u64 = 0
+    priv path: str = ""
+    priv factors: Vec<f32> = []
+}
+
+priv fn gltf_channel(item: std.json.DocNode, tree: GltfTree) -> Option<(u64, u64)> fails { Model.Error } {
+    let sampler = gltf_need(item, "sampler")?
+    let .Some(target) = json_get(item, "target") else { fail .Malformed { text: "it has no target" } }
+    let aim = gltf_index(target, "node")?
+    let .Some(node) = aim else { return .None }
+    if node >= tree.places.len() { fail .Malformed { text: "it names node $node of ${tree.places.len()}" } }
+    .Some((sampler, node))
+}
+
+priv fn gltf_events(item: std.json.DocNode) -> Vec<ClipEvent> fails { Model.Error } {
+    let out: Vec<ClipEvent> = []
+    let item_all = gltf_extensions(item)
+    let .Some(holder) = json_get(item_all, "BITEY_animation_events") else { return out }
+    let .Some(list) = gltf_list(holder, "events")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(event) {
+        out.push(
+            ClipEvent {
+                time: gltf_number(event, "time", 0.0)?
+                name: gltf_text(event, "name")
+                value: gltf_number(event, "value", 0.0)?
+                text: gltf_text(event, "text")
+            },
+        )
+    }
+    out
+}
+
+priv fn gltf_pointed(
+    doc: std.json.DocNode,
+    item: std.json.DocNode,
+    tree: GltfTree,
+    file: GltfFile,
+    options: ModelOptions,
+) -> Option<Vec<GltfAim>> fails { Model.Error } {
+    let .Some(target) = json_get(item, "target") else { return .None }
+    let target_all = gltf_extensions(target)
+    if json_get(target_all, "BITEY_animation_field") is .Some(own) { return .Some(gltf_own_aim(own, tree)?) }
+    if json_get(target_all, "KHR_animation_pointer") is .Some(holder) {
+        return .Some(gltf_aims(doc, gltf_text(holder, "pointer"), tree, file, options)?)
+    }
+    .None
+}
+
+fn GltfWork.channels(
+    mut w: GltfWork,
+    doc: std.json.DocNode,
+    n: std.json.DocNode,
+    tree: GltfTree,
+    morphs: Vec<u64>,
+) -> Vec<GltfChannel> fails { Model.Error } {
+    let out: Vec<GltfChannel> = []
+    let .Some(list) = gltf_list(n, "channels")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let pointed = try { gltf_pointed(doc, item, tree, w.file, w.options)? } catch {
+            e => {
+                w.warnings.push("a channel of an animation was left out: ${e.message()}")
+                continue
+            }
+        }
+        if pointed is .Some(aims) {
+            let sampler = gltf_index(item, "sampler")? ?? std.u64.MAX
+            for aim in aims {
+                out.push(
+                    GltfChannel {
+                        sampler
+                        node: aim.node
+                        channel: aim.channel
+                        morphs: if aim.node == OWN_NODE { 0 } else { morphs[aim.node] }
+                        path: aim.path.clone()
+                        factors: aim.factors.clone()
+                    },
+                )
+            }
+            continue
+        }
+        let found = try { gltf_channel(item, tree)? } catch {
+            e => {
+                w.warnings.push("a channel of an animation was left out: ${e.message()}")
+                continue
+            }
+        }
+        let .Some((sampler, node)) = found else { continue }
+        let .Some(target) = json_get(item, "target") else { continue }
+        let .Some(place) = tree.places[node] else { continue }
+        let path = gltf_text(target, "path")
+        let channel: Option<Channel> = match path {
+            "translation" => .Some(.Translation)
+            "rotation" => .Some(.Rotation)
+            "scale" => .Some(.Scale)
+            "weights" => .Some(.Weights)
+            _ => .None
+        }
+        let .Some(known) = channel else {
+            w.warnings.push("an animation of '$path' was left out")
+            continue
+        }
+        out.push(GltfChannel { sampler, node: place, channel: known, morphs: morphs[place] })
+    }
+    out
+}
+
+priv fn gltf_track(samplers: std.json.DocNode, c: GltfChannel, mut data: GltfData) -> Option<Track> fails { Model.Error } {
+    let .Some(sampler) = samplers.at(c.sampler) else { fail .Malformed { text: "there is no animation sampler ${c.sampler}" } }
+    let how = gltf_text(sampler, "interpolation")
+    let interpolation: Interpolation = match how {
+        "" | "LINEAR" => .Linear
+        "STEP" => .Step
+        "CUBICSPLINE" => .Cubic
+        _ => fail .Malformed { text: "no interpolation '$how'" }
+    }
+    let times = gltf_floats(mut data, gltf_need(sampler, "input")?, 1)?
+    for i in 0..times.len() {
+        if times[i] < 0.0 || (i > 0 && times[i] < times[i - 1]) { fail .Malformed { text: "the times of an animation go backwards" } }
+    }
+    if c.channel is .Field | .Turn { return gltf_field_track(sampler, c, interpolation, move times, mut data)? }
+    let width: u64 = match c.channel {
+        .Rotation => 4
+        .Weights => 1
+        _ => 3
+    }
+    let values = gltf_floats(mut data, gltf_need(sampler, "output")?, width)?
+    let numbers: u64 = if c.channel is .Weights { c.morphs } else { width }
+    let each: u64 = if interpolation is .Cubic { numbers * 3 } else { numbers }
+    if times.len() == 0 || numbers == 0 { return .None }
+    if values.len() < times.len() * each { fail .Malformed { text: "an animation has ${values.len()} values for ${times.len()} times" } }
+    values.truncate(times.len() * each)
+    .Some(Track { node: c.node, channel: c.channel, interpolation, times: move times, values: move values })
+}
+
+priv fn gltf_field_track(
+    sampler: std.json.DocNode,
+    c: GltfChannel,
+    interpolation: Interpolation,
+    move times: Vec<f32>,
+    mut data: GltfData,
+) -> Option<Track> fails { Model.Error } {
+    let output = gltf_need(sampler, "output")?
+    if output >= data.accessors.len() { fail .Malformed { text: "there is no accessor $output" } }
+    let keys = times.len() * (if interpolation is .Cubic { 3 } else { 1 })
+    if keys == 0 { return .None }
+    let own = c.factors.len() == 0
+    let width: u64 = if own { 1 } else { data.accessors[output].width }
+    let values = gltf_floats(mut data, output, width)?
+    if own {
+        if values.len() < keys || values.len() % keys != 0 {
+            fail .Malformed { text: "an animation has ${values.len()} values for ${times.len()} times" }
+        }
+        return .Some(
+            Track { node: c.node, channel: c.channel, path: c.path.clone(), interpolation, times: move times, values: move values },
+        )
+    }
+    if width != 1 && width != c.factors.len() { fail .Malformed { text: "'${c.path}' takes ${c.factors.len()} numbers, not $width" } }
+    if values.len() < keys * width { fail .Malformed { text: "an animation has ${values.len()} values for ${times.len()} times" } }
+    let scaled: Vec<f32> = Vec.with_capacity(keys * c.factors.len())
+    for i in 0..keys { for j in 0..c.factors.len() { scaled.push(values[i * width + (if width == 1 { 0 } else { j })] * c.factors[j]) } }
+    .Some(Track { node: c.node, channel: c.channel, path: c.path.clone(), interpolation, times: move times, values: move scaled })
+}
+
+fn GltfWork.clips(mut w: GltfWork, doc: std.json.DocNode, tree: GltfTree, morphs: Vec<u64>) -> Vec<Clip> fails { Model.Error } {
+    let out: Vec<Clip> = []
+    let .Some(list) = gltf_list(doc, "animations")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let clip = Clip { name: gltf_text(item, "name") }
+        let channels = w.channels(doc, item, tree, morphs)?
+        if gltf_list(item, "samplers")? is .Some(samplers) {
+            for c in channels {
+                let track = try { gltf_track(samplers, c, mut w.data)? } catch {
+                    e => {
+                        w.warnings.push("a channel of the animation '${clip.name}' was left out: ${e.message()}")
+                        continue
+                    }
+                }
+                match move track {
+                    .Some(found) => {
+                        clip.length = std.f32.max(clip.length, found.times[found.times.len() - 1])
+                        clip.tracks.push(move found)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        clip.events = gltf_events(item)?
+        for e in clip.events { clip.length = std.f32.max(clip.length, e.time) }
+        out.push(move clip)
+    }
+    out
+}

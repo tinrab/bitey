@@ -1,0 +1,508 @@
+namespace bitey.tools
+
+@derive(Copy, std.Eq, std.Json) pub enum InspectorTab { Entities, World, Assets, Systems, Acts, Pointer, Numbers }
+@derive(Copy, std.Eq) pub struct PointerHit {
+    pub entity: bitey.Entity = bitey.Entity {}
+    pub far: f32 = 0.0
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub facing: Option<bitey.Vec3> = .None
+    pub blocks: bool = true
+}
+pub struct Preset { pub name: str, pub kind: str, pub parts: Vec<bitey.remote.Part> }
+
+pub struct Inspector {
+    pub on: bool = true
+    pub lent: bool = false
+    pub picked: Vec<bitey.Entity> = []
+    pub tab: InspectorTab = .Entities
+    pub filter: str = ""
+    pub left: f32 = 270.0
+    pub right: f32 = 340.0
+    pub most: u64 = 5000
+    pub every: u64 = 20
+    pub folder: str = "levels"
+    pub level: str = ""
+    pub problems: Vec<str> = []
+    pub presets: Vec<Preset> = []
+    pub bench: Workbench = Workbench {}
+    pub stage: Stage = Stage {}
+    pub shelf: Shelf = Shelf {}
+    pub rows: Vec<EntityRow> = []
+    pub hidden: u64 = 0
+    pub total: u64 = 0
+    pub clock: Clock = Clock {}
+    pub hits: Vec<PointerHit> = []
+    pub covered: bool = false
+    pub far: Option<Far> = .None
+    pub room: bitey.Rect = bitey.Rect { max: bitey.Vec2 { x: 1.0, y: 1.0 } }
+    acts: Vec<Act> = []
+    pad: Pad = Pad {}
+    view: bitey.ui.TreeView = bitey.ui.TreeView { movable: true }
+    next: u64 = 0
+    entity: Option<bitey.Entity> = .None
+    parts: Vec<bitey.remote.Part> = []
+    dates: Vec<PartDates> = []
+    resource: str = ""
+    resource_text: str = ""
+    asset: Option<AssetRow> = .None
+    asset_text: str = ""
+    asset_find: str = ""
+    resource_find: str = ""
+    watcher_find: str = ""
+    number_find: str = ""
+    numbers: Vec<bitey.remote.NumberRow> = []
+    group: u64 = 0
+    news: Map<str, f64> = Map.new()
+    news_of: Option<bitey.Entity> = .None
+    systems: Vec<SystemRow> = []
+    watchers: Vec<Watcher> = []
+    undo: str = ""
+    redo: str = ""
+    changes: u64 = 0
+    saved: u64 = 0
+    files: Vec<str> = []
+    models: Vec<str> = []
+    listed: bool = false
+    opened: bool = false
+    drafts: Map<str, str> = Map.new()
+    save_to: str = ""
+    open_from: str = ""
+    kept: Option<str> = .None
+    naming: str = ""
+    now: f64 = 0.0
+    shown: Vec<bitey.Entity> = []
+    reveal: bool = false
+}
+impl Default for Inspector { fn default() -> Inspector { Inspector {} } }
+pub fn Inspector.hidden() -> Inspector { Inspector { on: false } }
+pub fn Inspector.pick(mut n: Inspector, e: bitey.Entity) { n.choose([e]) }
+pub fn Inspector.choose(mut n: Inspector, all: [bitey.Entity]) {
+    n.picked = all.to_vec()
+    n.tab = .Entities
+    n.asset = .None
+    n.reveal = true
+}
+pub fn Inspector.refresh(mut n: Inspector) { n.next = 0 }
+pub fn Inspector.act(mut n: Inspector, move a: Act) { n.acts.push(move a) }
+pub fn Inspector.steps(mut n: Inspector, move entries: Vec<bitey.Entry>, mut time: bitey.Time) -> Vec<bitey.Entry> {
+    n.bench.steps.take(move entries, mut time)
+}
+pub fn Inspector.dirty(n: Inspector) -> bool { n.changes != n.saved }
+
+pub fn Inspector.ask(mut n: Inspector, frame: u64) -> Inquiry {
+    let due = frame >= n.next
+    if due { n.next = frame + n.every }
+    Inquiry {
+        picked: n.picked.clone()
+        filter: n.filter.clone()
+        known: n.shelf.leaves.len() > 0
+        rows: due
+        resource: if n.tab is .World { n.resource.clone() } else { "" }
+        assets: due
+        asset: n.asset.clone()
+        systems: n.tab is .Systems
+        watchers: n.tab is .Acts
+        numbers: n.tab is .Numbers
+        most: n.most
+        acts: std.mem.take(mut n.acts)
+    }
+}
+pub fn Inspector.take(mut n: Inspector, move f: Findings) {
+    if f.shapes is .Some(s) {
+        n.shelf.leaves = s.leaves.clone()
+        n.shelf.types = bitey.Types.new()
+        n.shelf.types.add_text(s.types)
+    }
+    if f.rows is .Some(r) {
+        n.rows = r.all.clone()
+        n.hidden = r.hidden
+        n.total = r.total
+        if n.filter.len() == 0 { n.shelf.rows = r.all.clone() }
+    }
+    if f.assets is .Some(a) { n.shelf.assets = a.clone() }
+    if f.picked is .Some(p) {
+        n.picked = p.clone()
+        n.reveal = true
+    }
+    if n.news_of != f.entity { n.news.clear() } else {
+        for p in f.parts {
+            for old in n.parts { if old.path == p.path && old.value != p.value { n.news.insert(p.path.clone(), n.now) } }
+        }
+    }
+    n.news_of = f.entity
+    n.entity = f.entity
+    n.group = f.group
+    n.numbers = f.numbers.clone()
+    n.parts = f.parts.clone()
+    n.dates = f.dates.clone()
+    n.resource_text = f.resource.clone()
+    n.asset_text = f.asset.clone()
+    n.systems = f.systems.clone()
+    n.watchers = f.watchers.clone()
+    n.clock = f.clock
+    n.undo = f.undo.clone()
+    n.redo = f.redo.clone()
+    n.changes = f.changes
+    if n.opened && f.changed {
+        n.opened = false
+        n.saved = n.changes
+    }
+    if f.level is .Some(text) { n.kept = .Some(text.clone()) }
+    for p in f.problems { if !n.problems.contains(p) { n.problems.push(p.clone()) } }
+    if n.problems.len() > 6 { n.problems.drop_front(n.problems.len() - 6) }
+}
+
+pub fn Inspector.show<W: bitey.World + bitey.Saved>(mut n: Inspector, mut ui: bitey.ui.Ui, mut w: W, mut assets: bitey.content.World) {
+    if !n.on { return }
+    let ask = n.ask(ui.frame)
+    let found = n.bench.answer(mut w, mut assets, ask)
+    n.take(move found)
+    n.draw(mut ui)
+}
+
+priv fn tool_theme(t: bitey.ui.Theme) -> bitey.ui.Theme {
+    bitey.ui.Theme { size: 13.0, small: 11.5, large: 15.0, control: 23.0, row: 21.0, pad: 7.0, gap: 5.0, ..t }
+}
+
+pub fn Inspector.draw(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    n.now = ui.now
+    if !n.on { return }
+    let (theme, style) = (ui.theme, ui.style)
+    ui.theme = tool_theme(theme)
+    ui.style = ui.theme.body()
+    let size = ui.size
+    let high = ui.theme.control + 10.0
+    let most = std.f32.max(size.x * 0.4, 160.0)
+    n.left = std.f32.min(n.left, most)
+    n.right = std.f32.min(n.right, most)
+    let sides = bitey.Vec2 { x: std.f32.max(size.x, 1.0), y: std.f32.max(size.y, 1.0) }
+    n.room = bitey.Rect {
+        min: bitey.Vec2 { x: n.left / sides.x, y: high / sides.y }
+        max: bitey.Vec2 { x: 1.0 - n.right / sides.x, y: 1.0 }
+    }
+    let flat = ui.look(bitey.render.QuadLook { fill: ui.theme.palette.panel, border: ui.theme.palette.line, width: 1.0 })
+    let box = bitey.ui.Box { look: flat, gap: 5.0 }
+    let base = bitey.ui.key("bitey.tools.inspector")
+    ui.pin(
+        base,
+        bitey.Vec2 {},
+        bitey.Vec2 {},
+        .Row,
+        bitey.ui.Box { w: .Fixed(size.x), h: .Fixed(high), align: .Center, ..box }.pad(6.0, 5.0),
+    ) { ui =>
+        n.bar(mut ui)
+    }
+    ui.pin(
+        bitey.ui.part(base, 1),
+        bitey.Vec2 {},
+        bitey.Vec2 { y: high },
+        .Row,
+        w: .Fixed(n.left),
+        h: .Fixed(size.y - high),
+        look: flat,
+    ) { ui =>
+        ui.col(1, bitey.ui.Box { gap: 5.0, ..bitey.ui.Box.full().pad(6.0, 6.0) }) { ui => n.lists(mut ui) }
+        ui.splitter(2, .Right, mut n.left, 160.0, most)
+    }
+    ui.pin(
+        bitey.ui.part(base, 2),
+        bitey.Vec2 { x: 1.0 },
+        bitey.Vec2 { y: high },
+        .Row,
+        w: .Fixed(n.right),
+        h: .Fixed(size.y - high),
+        look: flat,
+    ) { ui =>
+        ui.splitter(1, .Left, mut n.right, 200.0, most)
+        ui.col(2, bitey.ui.Box { gap: 5.0, ..bitey.ui.Box.full().pad(6.0, 6.0) }) { ui => n.details(mut ui) }
+    }
+    n.notices(mut ui, bitey.ui.part(base, 3))
+    if n.stage.band is .Some(r) {
+        let look = ui.look(bitey.render.QuadLook { fill: 0x3034_A0FF, border: 0xFF34_A0FF, width: 1.0 })
+        ui.pin(bitey.ui.part(base, 4), bitey.Vec2 {}, r.min, .Row, w: .Fixed(r.width()), h: .Fixed(r.height()), look: look) { _ => () }
+    }
+    if std.mem.replace(mut n.pad.go_to, .None) is .Some(e) { n.choose([e]) }
+    let opened = std.mem.replace(mut n.pad.open_asset, .None)
+    if opened.is_some() { n.asset = move opened }
+    ui.theme = theme
+    ui.style = style
+}
+
+priv fn Inspector.notices(mut n: Inspector, mut ui: bitey.ui.Ui, key: u64) {
+    if n.problems.len() == 0 { return }
+    let theme = ui.theme
+    let closed = false
+    ui.pin(
+        key,
+        bitey.Vec2 { x: 0.0, y: 1.0 },
+        bitey.Vec2 { x: n.left + 10.0, y: -10.0 },
+        .Col,
+        bitey.ui.Box { look: theme.skin.popup, gap: 3.0, max_w: std.f32.max(ui.size.x - n.left - n.right - 20.0, 120.0) }.pad(10.0, 7.0),
+    ) { ui =>
+        ui.row(1, gap: 8.0, align: .Center) { ui =>
+            ui.text(
+                if n.problems.len() == 1 { "Something went wrong" } else { "${n.problems.len()} things went wrong" },
+                bitey.text.Style { color: theme.palette.danger, ..theme.body() },
+            )
+            if ui.mark_button(1, .Cross) { closed = true }
+        }
+        for p in n.problems { ui.text(p, theme.caption()) }
+    }
+    if closed { n.problems.clear() }
+}
+
+priv fn seg(mut ui: bitey.ui.Ui, key: u64, text: str, mine: bool, w: bitey.ui.Len) -> bool {
+    let theme = ui.theme
+    let t = ui.selectable(key, mine, bitey.ui.Box { w, ..theme.button(.Quiet) }.pad(7.0, 0.0), bitey.ui.Flags.FOCUS) { ui, _ =>
+        ui.text(text, if mine { theme.body() } else { theme.muted() })
+    }
+    t.clicked
+}
+priv fn rule(mut ui: bitey.ui.Ui) {
+    let look = ui.theme.skin.line
+    ui.rect(.Fixed(1.0), .Fixed(ui.theme.row - 4.0), look)
+}
+
+priv fn level_name(path: str) -> str {
+    let short = short_asset(path)
+    if short.ends_with(".json") { short[0..short.len() - 5].clone() } else { short }
+}
+priv fn Inspector.level_path(n: Inspector, name: str) -> str { if n.folder.len() == 0 { "$name.json" } else { "${n.folder}/$name.json" } }
+
+priv fn Inspector.bar(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let theme = ui.theme
+    ui.menu("Level") { ui =>
+        if ui.menu_item("New") {
+            n.acts.push(.Open { text: "" })
+            n.level = ""
+        }
+        ui.submenu("Open") { ui =>
+            n.listed = false
+            if n.files.len() == 0 { ui.text("nothing in `${n.folder}`", theme.faint()) }
+            for i in 0..n.files.len() { if ui.menu_item(level_name(n.files[i]), key: .Some(i)) { n.open_from = n.files[i].clone() } }
+        }
+        ui.menu_line()
+        if n.level.len() > 0 && ui.menu_item("Save", side: "Ctrl+S", key: .Some(3)) { n.save_level("") }
+        let name = n.naming.clone()
+        let sent = false
+        ui.row(4, bitey.ui.Box { gap: 4.0, align: .Center }.pad(6.0, 2.0)) { ui =>
+            ui.text_field(1, mut name, hint: "a name", w: .Fixed(130.0), most: 60)
+            sent = ui.entered().submitted
+            n.naming = name.clone()
+            if ui.button("Save as") { sent = true }
+        }
+        if sent && name.trim().len() > 0 {
+            n.save_level(n.level_path(name.trim()))
+            ui.close()
+        }
+    }
+    ui.menu("Add") { ui =>
+        n.add_menu(mut ui)
+    }
+    rule(mut ui)
+    ui.disabled(n.undo.len() == 0) { ui => if ui.button("Undo", tone: .Quiet, key: .Some(3)) { n.acts.push(.Undo) } }
+    ui.disabled(n.redo.len() == 0) { ui => if ui.button("Redo", tone: .Quiet, key: .Some(4)) { n.acts.push(.Redo) } }
+    if n.undo.len() > 0 { ui.tooltip(3, n.undo) }
+    if n.redo.len() > 0 { ui.tooltip(4, n.redo) }
+    if n.stage.here {
+        rule(mut ui)
+        for (key, name, mode) in [(5u64, "Move", bitey.render.HandleMode.Move), (6, "Turn", .Turn), (7, "Size", .Size)] {
+            if seg(mut ui, key, name, n.stage.handles.mode == mode, .Fit) { n.stage.handles.mode = mode }
+        }
+        rule(mut ui)
+        if seg(mut ui, 8, if n.stage.handles.space is .Local { "Local" } else { "World" }, false, .Fit) {
+            n.stage.handles.space = if n.stage.handles.space is .Local { .World } else { .Local }
+        }
+        ui.tooltip(8, "Whose axes the handles follow")
+        if seg(mut ui, 9, "Snap", n.stage.handles.snapping, .Fit) { n.stage.handles.snapping = !n.stage.handles.snapping }
+        if seg(mut ui, 10, "Fly", n.stage.free, .Fit) { n.stage.free = !n.stage.free }
+        if seg(mut ui, 14, "Play here", n.lent, .Fit) { n.lent = !n.lent }
+        ui.tooltip(14, "The keys and the pointer go to the game while the inspector stays")
+        ui.tooltip(
+            10,
+            "Look from anywhere: hold the right button and move with W, A, S, D, Q, and E; the wheel goes closer, and F goes to what is picked",
+        )
+    }
+    ui.space()
+    ui.text(if n.level.len() > 0 { level_name(n.level) } else { "a level without a name" }, theme.muted())
+    if n.dirty() { ui.text("changed", theme.faint()) }
+    ui.space()
+    if !n.clock.there { return }
+    if n.clock.paused { ui.text("tick ${n.clock.tick}", theme.faint()) }
+    if ui.button(if n.clock.paused { "Play" } else { "Pause" }, tone: if n.clock.paused { .Accent } else { .Plain }, key: .Some(11)) {
+        n.acts.push(.Pause { on: !n.clock.paused })
+    }
+    ui.tooltip(11, "F8")
+    if ui.button("Step", key: .Some(12)) { n.acts.push(.Step { ticks: 1 }) }
+    ui.tooltip(12, "One tick, F10")
+    let speeds: [f32; 7] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 10.0]
+    let names: [str; 7] = ["0.1x", "0.25x", "0.5x", "1x", "2x", "4x", "10x"]
+    let chosen: u32 = 0xFFFF_FFFF
+    for i in 0..speeds.len() { if speeds[i] == n.clock.scale { chosen = i.to_u32() } }
+    ui.dropdown(13, bitey.ui.numbered(names), mut chosen, .Fixed(66.0))
+    if ui.changed() { n.acts.push(.Speed { scale: speeds[chosen] }) }
+    ui.tooltip(13, "How fast the game runs")
+}
+
+pub fn Inspector.save_level(mut n: Inspector, path: str) {
+    if path.len() > 0 { n.level = path.clone() }
+    if n.level.len() == 0 {
+        n.problems.push("give the level a name first: Level, then a name and Save as")
+        return
+    }
+    n.save_to = n.level.clone()
+    n.acts.push(.Keep { entities: [] })
+}
+pub fn Inspector.open_level(mut n: Inspector, path: str) { n.open_from = path.clone() }
+
+pub fn Inspector.spawn(mut n: Inspector, name: str, at: bitey.Vec3, turn: bitey.Quat, move parts: Vec<(str, str)>) {
+    let out: Vec<bitey.remote.Part> = []
+    let place = leaf_of(n.shelf.leaves, "bitey.Transform")
+    let called = leaf_of(n.shelf.leaves, "bitey.Name")
+    if called.len() > 0 && name.len() > 0 {
+        out.push(bitey.remote.Part { path: called, value: "{\"text\":${std.json.encode<str>(name)}}" })
+    }
+    if place.len() > 0 {
+        out.push(
+            bitey.remote.Part {
+                path: place
+                value: std.json.encode<bitey.Transform>(bitey.Transform { rotation: turn, ..bitey.Transform.from_translation(at) })
+            },
+        )
+    }
+    for (component, value) in parts {
+        let path = leaf_of(n.shelf.leaves, component)
+        if path.len() > 0 { out.push(bitey.remote.Part { path, value: value.clone() }) }
+    }
+    n.acts.push(.Spawn { under: .None, group: 0, parts: move out })
+    n.tab = .Entities
+}
+pub fn Inspector.has(n: Inspector, component: str) -> bool { leaf_of(n.shelf.leaves, component).len() > 0 }
+pub fn Inspector.fresh_material(mut n: Inspector) -> str {
+    let k: u64 = 1
+    while n.shelf.assets.any({ a => a.kind == "material" && a.name == "paint $k" }) { k += 1 }
+    let name = "paint $k"
+    n.acts.push(.NewAsset { kind: "material", name: name.clone() })
+    n.shelf.assets.push(AssetRow { kind: "material", id: 0, name: name.clone(), made: true })
+    name
+}
+priv fn Inspector.add_menu(mut n: Inspector, mut ui: bitey.ui.Ui) {
+    let at = n.stage.drop_at
+    if ui.menu_item("Empty") { n.spawn("", at, bitey.Quat {}, []) }
+    if n.has("bitey.render.MeshInstance") {
+        ui.menu_line()
+        for name in bitey.content.SHAPES {
+            if !ui.menu_item(capital(spaced_words(name)), key: .Some(bitey.ui.key(name))) { continue }
+            let paint = n.fresh_material()
+            let lift: f32 = if name == "plane" {
+                0.0
+            } else if name == "tile" {
+                0.05
+            } else if name == "torus" {
+                0.2
+            } else if name == "capsule" {
+                1.0
+            } else {
+                0.5
+            }
+            let shape = if name == "sphere" { "sphere 0.5 32" } else { name.clone() }
+            n.spawn(
+                "",
+                bitey.Vec3 { y: at.y + lift, ..at },
+                bitey.Quat {},
+                [
+                    (
+                        "bitey.render.MeshInstance",
+                        "{\"mesh\":{\"@mesh\":\"shape:$shape\"},\"material\":{\"@material\":${std.json.encode<str>(paint)}}}",
+                    ),
+                ],
+            )
+        }
+        if n.models.len() > 0 && n.stage.here {
+            ui.submenu("Model") { ui =>
+                for i in 0..n.models.len() {
+                    if ui.menu_item(short_asset(n.models[i]), key: .Some(i)) { n.stage.wanted.push(n.models[i].clone()) }
+                }
+            }
+        }
+    }
+    if n.has("bitey.render.Light") {
+        ui.menu_line()
+        let down = bitey.Quat.from_euler_yxz(0.6, -0.9, 0.0)
+        if ui.menu_item("Lamp", key: .Some(3)) {
+            n.spawn("", bitey.Vec3 { y: at.y + 2.0, ..at }, bitey.Quat {}, [("bitey.render.Light", "{\"kind\":\"Point\"}")])
+        }
+        if ui.menu_item("Spotlight", key: .Some(4)) {
+            n.spawn(
+                "",
+                bitey.Vec3 { y: at.y + 3.0, ..at },
+                bitey.Quat.from_rotation_x(-std.f32.HALF_PI),
+                [("bitey.render.Light", "{\"kind\":\"Spot\",\"intensity\":3000,\"shadows\":true}")],
+            )
+        }
+        if ui.menu_item("Sun") {
+            n.spawn(
+                "sun",
+                bitey.Vec3 { y: at.y + 5.0, ..at },
+                down,
+                [("bitey.render.Light", "{\"kind\":\"Directional\",\"intensity\":3,\"shadows\":true}")],
+            )
+        }
+    }
+    if n.has("bitey.render.Camera") {
+        if ui.menu_item("Camera", key: .Some(6)) {
+            let from = n.stage.eye.transform()
+            if n.stage.free { n.spawn("camera", from.translation, from.rotation, [("bitey.render.Camera", "{}")]) }
+            else {
+                n.spawn(
+                    "camera",
+                    bitey.Vec3 { x: at.x, y: at.y + 2.0, z: at.z + 6.0 },
+                    bitey.Quat.from_rotation_x(-0.25),
+                    [("bitey.render.Camera", "{}")],
+                )
+            }
+        }
+        ui.tooltip(6, "A camera where you look from now")
+    }
+    if n.has("bitey.render.Sprite") { if ui.menu_item("Sprite") { n.spawn("", at, bitey.Quat {}, [("bitey.render.Sprite", "{}")]) } }
+    if n.has("bitey.render.Emitter") {
+        if ui.menu_item("Particles", key: .Some(8)) { n.spawn("", at, bitey.Quat {}, [("bitey.render.Emitter", "{}")]) }
+    }
+    if n.presets.len() > 0 { ui.menu_line() }
+    for i in 0..n.presets.len() {
+        if !ui.menu_item(n.presets[i].name, key: .Some(100 + i)) { continue }
+        let parts = [(p.path.clone(), p.value.clone()) for p in n.presets[i].parts]
+        let name = n.presets[i].name.clone()
+        n.spawn(name, at, bitey.Quat {}, move parts)
+    }
+}
+priv fn capital(text: str) -> str { if text.len() == 0 { "" } else { std.text.upper(text[0..1]).concat(text[1..]) } }
+
+pub fn Inspector.hears(n: Inspector) -> bool { n.on && !n.lent }
+pub fn Inspector.hold_input(n: Inspector, mut input: bitey.Input) -> Option<bitey.Input> {
+    if n.hears() { .Some(std.mem.replace(mut input, bitey.Input {})) } else { .None }
+}
+pub fn Inspector.give_input(n: Inspector, mut input: bitey.Input, move held: Option<bitey.Input>) {
+    if held is .Some(old) { input = old.clone() }
+}
+
+pub fn Inspector.keys(mut n: Inspector, input: bitey.Input, ui: bitey.ui.Ui) {
+    if !n.on || ui.wants_keyboard() { return }
+    let control = input.mods().command()
+    if input.pressed(bitey.Key.F8) { n.acts.push(.Pause { on: !n.clock.paused }) }
+    if input.pressed(bitey.Key.F10) { n.acts.push(.Step { ticks: 1 }) }
+    if n.lent { return }
+    if control {
+        if input.pressed(bitey.Key.Z) { n.acts.push(if input.mods().shift { .Redo } else { .Undo }) }
+        if input.pressed(bitey.Key.Y) { n.acts.push(.Redo) }
+        if input.pressed(bitey.Key.S) { n.save_level("") }
+        if input.pressed(bitey.Key.D) && n.picked.len() > 0 { n.acts.push(.Copy { entities: n.picked.clone() }) }
+        return
+    }
+    if input.pressed(bitey.Key.DELETE) && n.picked.len() > 0 { n.acts.push(.Despawn { entities: n.picked.clone() }) }
+    if input.button_held(bitey.Button.RIGHT) { return }
+    if input.pressed(bitey.Key.W) { n.stage.handles.mode = .Move }
+    if input.pressed(bitey.Key.E) { n.stage.handles.mode = .Turn }
+    if input.pressed(bitey.Key.R) { n.stage.handles.mode = .Size }
+    if input.pressed(bitey.Key.F) { n.stage.go_to = true }
+}

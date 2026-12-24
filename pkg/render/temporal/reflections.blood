@@ -1,0 +1,174 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Reflections {
+    pub strength: f32 = 1.0
+    pub roughest: f32 = 0.5
+    pub thickness: f32 = 0.25
+    pub reach: f32 = 60.0
+    pub steps: u32 = 48
+    pub edge: f32 = 0.1
+}
+
+const SEEN_LEVELS: u32 = 7
+
+@derive(Copy, bitey.gpu.Row) pub struct ReflectionRow {
+    pub last_from_now: bitey.Mat4
+    pub strength: f32
+    pub roughest: f32
+    pub thickness: f32
+    pub reach: f32
+    pub steps: u32
+    pub edge: f32
+    pub levels: f32
+    pub shift: f32
+}
+@derive(Copy, std.Eq) pub struct ReflectionKey {
+    pub entity: Option<u64>
+    pub target: EffectView
+    pub motion: bitey.gpu.TextureId
+    pub normals: bitey.gpu.TextureId
+    pub uniforms: bitey.gpu.BufferId
+}
+@derive(Default) pub struct ReflectionMade {
+    pub seen: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub image: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub levels: u32 = 0
+    pub trace: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub blurs: Vec<bitey.gpu.GroupId> = []
+    pub ready: bool = false
+}
+pub struct ReflectionPass {
+    pub rows: bitey.gpu.Arena = bitey.gpu.Arena.new("reflections", bitey.gpu.BufferUsage.UNIFORM)
+    pub views: Vec<ViewKept<ReflectionKey, ReflectionMade>> = []
+    pub trace: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub copy: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub down: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+fn ReflectionPass.new(mut core: Core) -> ReflectionPass { ReflectionPass {} }
+
+priv fn reflection_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.DEPTH,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.SAMPLER,
+    ]
+}
+
+priv fn reflection_made(
+    core: Core,
+    rows: bitey.gpu.Arena,
+    index: u64,
+    key: ReflectionKey,
+    mut parts: ViewParts,
+) -> ReflectionMade needs { bitey.gpu.Gpu } {
+    let target = key.target
+    let levels = std.num.min(bitey.gpu.mip_count(target.width, target.height), SEEN_LEVELS)
+    let seen = parts.image(bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc {
+        label: "seen before"
+        width: target.width
+        height: target.height
+        mips: levels
+        format: HDR
+        usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+    }))
+    let trace = parts.group(bitey.gpu.GroupDesc {
+        label: "reflections"
+        slots: reflection_slots()
+        bindings: [
+            core.effects.uniform(target)
+            rows.row<ReflectionRow>(index)
+            bitey.gpu.Binding.texture(target.depth)
+            bitey.gpu.Binding.texture(key.normals)
+            bitey.gpu.Binding.texture(key.motion)
+            bitey.gpu.Binding.texture(seen)
+            bitey.gpu.Binding.sampler(core.clamp)
+        ]
+    })
+    let blurs: Vec<bitey.gpu.GroupId> = [parts.group(core.bloom_desc(index, bitey.gpu.Binding.texture(target.color)))]
+    for level in 0u32..(levels - 1) { blurs.push(parts.group(core.bloom_desc(index, bitey.gpu.Binding.mip(seen, level)))) }
+    let image = parts.image(lens_image("reflections", target.width, target.height, HDR))
+    ReflectionMade { seen, image, levels, trace, blurs }
+}
+
+priv fn reflection_row(view: View) -> ReflectionRow {
+    let look = view.reflections ?? Reflections {}
+    ReflectionRow {
+        last_from_now: view.previous_world_to_clip.mul(view.clip_to_world)
+        strength: if view.fresh { 0.0 } else { look.strength }
+        roughest: std.num.clamp(look.roughest, 0.01, 1.0)
+        thickness: std.num.max(look.thickness, 0.001)
+        reach: std.num.max(look.reach, 0.01)
+        steps: std.num.clamp(look.steps, 4, 256)
+        edge: std.num.clamp(look.edge, 0.0, 0.5)
+        levels: SEEN_LEVELS.to_f32()
+        shift: view.wobble.to_f32() * 0.61803399
+    }
+}
+
+fn ReflectionPass.prepare(mut r: ReflectionPass, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.views[v].reflections.is_some() { any = true } }
+    fit_views(mut r.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    r.trace = core.screen("bitey::reflections", "reflection_fragment", reflection_slots(), HDR, .Opaque)
+    r.copy = core.screen("bitey::bloom", "bloom_copy", bloom_slots(), HDR, .Opaque)
+    r.down = core.screen("bitey::bloom", "bloom_down", bloom_slots(), HDR, .Opaque)
+    r.rows.clear()
+    for v in 0..core.cameras { let _ = r.rows.push_row(reflection_row(core.views[v])) }
+    let _ = r.rows.upload()
+    for v in 0..core.cameras {
+        if core.views[v].reflections.is_none() {
+            r.views[v].release()
+            continue
+        }
+        let key = ReflectionKey {
+            entity: core.views[v].entity
+            target: core.effects.rows[v].view
+            motion: core.targets[v].motion
+            normals: core.targets[v].normals
+            uniforms: r.rows.id()
+        }
+        if r.views[v].renews(key) {
+            r.views[v].made = reflection_made(core, r.rows, v, key, mut r.views[v].parts)
+        } else {
+            r.views[v].made.ready = true
+        }
+        core.effects.rows[v].around.reflections = r.views[v].made.image
+    }
+}
+
+fn ReflectionPass.record(r: ReflectionPass, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= r.views.len() || !r.views[view].on() { return }
+    let target = bitey.gpu.Target { texture: r.views[view].made.image }
+    if r.views[view].made.ready {
+        effect_pass(mut out, "reflections", target, r.trace, r.views[view].made.trace)
+        return
+    }
+    out.push(
+        .BeginRender {
+            label: "no reflections"
+            colors: [bitey.gpu.Target { clear: .Some(bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }), ..target }]
+            depth: .None
+        },
+    )
+    out.push(.EndRender)
+}
+
+fn ReflectionPass.keep(r: ReflectionPass, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= r.views.len() || !r.views[view].on() { return }
+    effect_pass(mut out, "seen", bitey.gpu.Target { texture: r.views[view].made.seen }, r.copy, r.views[view].made.blurs[0])
+    for level in 1u32..r.views[view].made.levels {
+        effect_pass(
+            mut out,
+            "seen blur",
+            bitey.gpu.Target { texture: r.views[view].made.seen, mip: level },
+            r.down,
+            r.views[view].made.blurs[level],
+        )
+    }
+}

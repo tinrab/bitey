@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source "$(dirname "$0")/../shared"
+root=$(dirname "$tools")
+blood=$(command -v "$blood")
+work=$(mktemp -d)
+trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
+
+mkdir "$work/engine"
+(cd "$root" && git ls-files -z --cached --others --exclude-standard --deduplicate -- pkg workspace.blood package.lock examples tests tools/ship/parts.txt | xargs -0 ls -d 2>/dev/null | tar cf - -T -) | tar xf - -C "$work/engine"
+git -C "$work/engine" init -q -b main
+git -C "$work/engine" add -A
+git -C "$work/engine" -c user.name=check -c user.email=check@localhost -c commit.gpgsign=false commit -qm check
+
+"$tools/game/new" "$work/game" cubes "file://$work/engine" >/dev/null
+cd "$work/game"
+git init -q -b main
+export BLOOD_PKG_ALLOW_LOCAL=1
+$blood pkg lock
+before=$(sha256sum package.lock)
+git -C "$work/engine" -c user.name=check -c user.email=check@localhost -c commit.gpgsign=false commit -q --allow-empty -m newer
+$blood pkg update
+if [ "$before" = "$(sha256sum package.lock)" ]; then
+	echo "updating the game didn't move the pinned commit" >&2
+	exit 1
+fi
+$blood check
+$blood lint *.blood
+$blood test
+$blood build cubes.main -o play
+./play headless 60
+
+python -I "$tools/ship/without.py" --check "$root"
+cut -d ' ' -f 1 "$tools/ship/parts.txt" | sort -u >without.txt
+lean=$(python -I "$tools/ship/without.py" cubes . "$work/without")
+cd "$lean"
+$blood pkg lock
+$blood build cubes.main -o play
+./play headless 60

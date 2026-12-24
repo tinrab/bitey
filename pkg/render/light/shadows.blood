@@ -1,0 +1,394 @@
+namespace bitey.render
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct ContactShadows {
+    @bitey.Saved(range: "0..", unit: "m", tip: "how far from a surface the search goes") pub length: f32 = 0.3
+    @bitey.Saved(range: "1..64") pub steps: u32 = 16
+    @bitey.Saved(range: "0..", tip: "how thick things are, as a part of the length") pub thickness: f32 = 0.35
+}
+
+const SHADOW_ROW_WORDS: u64 = 28
+const SHADOW_ROWS: u64 = 512
+const NO_SHADOW: u32 = 0xFFFF_FFFF
+const MOST_SUNS: u64 = 4
+const MOST_CASCADE_LAYERS: u32 = 256
+const FULL_CASCADE_LAYERS: u32 = 16
+
+pub struct ShadowPass {
+    pub view: View = View {}
+    pub index: u64 = 0
+    pub atlas: bool = false
+    pub layer: u32 = 0
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub size: u32 = 0
+}
+@derive(Copy, Default) pub struct SunShadow { pub light: u32 = 0, pub first: u32 = 0, pub count: u32 = 0 }
+
+pub struct Shadows {
+    pub cascades: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub cascade_size: u32 = 0
+    pub cascade_wanted: u32 = 256
+    pub cascade_layers: u32 = 0
+    pub atlas: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub atlas_size: u32 = 0
+    pub sampler: bitey.gpu.SamplerId = bitey.gpu.SamplerId {}
+    pub rows: bitey.gpu.Pool = bitey.gpu.Pool.new("shadow rows", bitey.gpu.BufferUsage.UNIFORM)
+    pub words: Vec<u32> = []
+    pub passes: Vec<ShadowPass> = []
+    pub suns: Vec<Vec<SunShadow>> = []
+    pub casters: Casters = Casters {}
+    pub locals: Vec<u32> = []
+    pub sizes: Map<u32, u32> = Map.new()
+    pub version: u64 = 0
+    pub most: u32 = 4096
+}
+
+fn Shadows.plan(mut s: Shadows, views: Vec<View>, frame: Frame) {
+    s.words.clear()
+    s.passes.clear()
+    s.suns.clear()
+    s.locals.clear()
+    for _i in 0..frame.lights.len() { s.locals.push(NO_SHADOW) }
+    s.plan_suns(views, frame)
+    s.plan_locals(views, frame)
+}
+
+fn sun_spread(size: f32) -> f32 { (std.num.clamp(size, 0.0, 2.0) * 0.5).tan() }
+
+fn light_radius(light: Light) -> f32 {
+    if light.kind is .Point && light.shape is .Rect {
+        width, height
+    } {
+        return std.num.max(light.size * 0.5, (width.abs() + height.abs()) * 0.25)
+    }
+    std.num.max(light.size, 0.0) * 0.5
+}
+
+fn shadow_side(wanted: u32, most: u32) -> u32 {
+    let side: u32 = 256
+    while side < wanted && side < most { side *= 2 }
+    side
+}
+
+fn sun_rows(lights: Vec<LightRow>, layers: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..lights.len() {
+        if lights[i].light.kind is .Directional && lights[i].layers & layers != 0 && out.len() < MOST_SUNS { out.push(i.to_u32()) }
+    }
+    out
+}
+
+fn shadow_layers(light: Light, seen: u32) -> u32 { if light.layers == std.u32.MAX { seen } else { light.layers } }
+
+priv fn Shadows.plan_suns(mut s: Shadows, views: Vec<View>, frame: Frame) {
+    s.casters.sync(frame)
+    let size = cascade_side(views, frame, s.most)
+    s.cascade_wanted = size
+    let layer: u32 = 0
+    for view in views {
+        let shades: Vec<SunShadow> = []
+        for sun in sun_rows(frame.lights, view.layers) {
+            let row = frame.lights[sun]
+            let shape = row.light.cascades ?? frame.settings.cascades
+            let count = shape.maps()
+            let room = view.layers != 0 && layer + count <= MOST_CASCADE_LAYERS && shape.distance > 0.0
+            if !row.light.shadows || !room {
+                shades.push(SunShadow { light: sun })
+                continue
+            }
+            let fitted = fit_cascades(view, row.direction, shape, size)
+            let layers = shadow_layers(row.light, view.layers)
+            let top = s.casters.top(fitted, layers)
+            let spread = sun_spread(row.light.size)
+            shades.push(SunShadow { light: sun, first: (s.words.len() / SHADOW_ROW_WORDS).to_u32(), count })
+            for c in mut fitted {
+                c.top = std.num.max(c.top, top)
+                let matrix = c.world_to_clip()
+                push_shadow_row(
+                    mut s.words,
+                    matrix,
+                    bitey.Vec4 { z: 1.0, w: 1.0 },
+                    [c.texel, c.until],
+                    layer,
+                    [row.light.bias * 0.5, row.light.normal_bias, spread, shape.fades(), c.depth()],
+                )
+                s.passes.push(ShadowPass {
+                    view: View {
+                        entity: view.entity
+                        world_to_clip: matrix
+                        world_to_view: axes_view(c.axes, c.center)
+                        eye: view.eye
+                        up: view.up
+                        back: view.back
+                        frustum: bitey.Frustum { planes: cascade_planes(c) }
+                        width: size
+                        height: size
+                        near: 0.0
+                        layers
+                    }
+                    layer
+                    size
+                })
+                layer += 1
+            }
+        }
+        s.suns.push(move shades)
+    }
+}
+
+priv fn axes_view(a: LightAxes, eye: bitey.Vec3) -> bitey.Mat4 {
+    bitey.Mat4 {
+        x: bitey.Vec4 { x: a.right.x, y: a.up.x, z: a.back.x }
+        y: bitey.Vec4 { x: a.right.y, y: a.up.y, z: a.back.y }
+        z: bitey.Vec4 { x: a.right.z, y: a.up.z, z: a.back.z }
+        w: bitey.Vec4 { x: -eye.x, y: -eye.y, z: -eye.z, w: 1.0 }
+    }
+}
+
+priv fn cascade_side(views: Vec<View>, frame: Frame, most: u32) -> u32 {
+    let size = shadow_side(frame.settings.shadow_size, most)
+    let layers: u32 = 0
+    for view in views {
+        if view.layers == 0 { continue }
+        for sun in sun_rows(frame.lights, view.layers) {
+            if frame.lights[sun].light.shadows { layers += (frame.lights[sun].light.cascades ?? frame.settings.cascades).maps() }
+        }
+    }
+    let room = FULL_CASCADE_LAYERS
+    while layers > room && size > 256 {
+        size = size / 2
+        room *= 4
+    }
+    size
+}
+
+priv fn cascade_planes(c: Cascade) -> [bitey.Vec4; 6] {
+    [
+        c.axes.right.extend(c.half - c.center.x)
+        c.axes.right.neg().extend(c.half + c.center.x)
+        c.axes.up.extend(c.half - c.center.y)
+        c.axes.up.neg().extend(c.half + c.center.y)
+        c.axes.back.neg().extend(c.top)
+        c.axes.back.extend(c.radius - c.center.z)
+    ]
+}
+
+priv fn local_planes(at: bitey.Vec3, a: LightAxes, slope: f32, near: f32, far: f32) -> [bitey.Vec4; 6] {
+    let forward = a.back.neg()
+    let shrink = 1.0 / (1.0 + slope * slope).sqrt()
+    let side = forward.scaled(slope * shrink)
+    let left = side.add_scaled(a.right, shrink)
+    let right = side.add_scaled(a.right, -shrink)
+    let low = side.add_scaled(a.up, shrink)
+    let high = side.add_scaled(a.up, -shrink)
+    [
+        left.extend(-left.dot(at))
+        right.extend(-right.dot(at))
+        low.extend(-low.dot(at))
+        high.extend(-high.dot(at))
+        forward.extend(-forward.dot(at) - near)
+        a.back.extend(far - a.back.dot(at))
+    ]
+}
+
+priv fn screen_share(view: View, s: bitey.Sphere) -> f32 {
+    let height = view.height.to_f32()
+    let zoom = view.view_to_clip.y.y.abs()
+    if view.is_orthographic() { return s.radius * zoom * height }
+    let away = view.eye.sub(s.center).length()
+    if away <= s.radius { return height * std.num.max(zoom, 1.0) }
+    std.num.min(s.radius * zoom / (away * away - s.radius * s.radius).sqrt(), 2.0) * height
+}
+
+priv fn Shadows.plan_locals(mut s: Shadows, views: Vec<View>, frame: Frame) {
+    let side = shadow_side(frame.settings.shadow_size, s.most) * 2
+    let most = side / 4
+    let wishes: Vec<ShadowWish> = []
+    let kept: Map<u32, u32> = Map.new()
+    let seen: Vec<u32> = []
+    let watchers: Vec<u64> = Vec.filled(frame.lights.len(), 0)
+    for i in 0..frame.lights.len() {
+        seen.push(0)
+        let row = frame.lights[i]
+        if !row.light.shadows || row.light.kind is .Directional || !(row.light.range > 0.0) || !(row.light.intensity > 0.0) { continue }
+        let sphere = light_sphere(row)
+        let share: f32 = 0.0
+        for v in 0..views.len() {
+            if views[v].layers & row.layers == 0 || !views[v].frustum.sees_sphere(sphere) { continue }
+            if seen[i] == 0 { watchers[i] = v }
+            share = std.num.max(share, screen_share(views[v], sphere))
+            seen[i] = seen[i] | views[v].layers
+        }
+        if share < 2.0 { continue }
+        let spot = row.light.kind is .Spot
+        let before = s.sizes.lookup(row.entity) ?? 0
+        let size = tile_size(if spot { share } else { share * 0.5 }, before, most)
+        kept.insert(row.entity, size)
+        wishes.push(ShadowWish { light: i.to_u32(), entity: row.entity, faces: if spot { 1 } else { 6 }, size })
+    }
+    s.sizes = kept
+    let tiles = pack_tiles(wishes, side)
+    for tile in tiles {
+        let row = frame.lights[tile.light]
+        let spot = row.light.kind is .Spot
+        let axes = if spot { LightAxes.of(row.direction) } else { point_face(tile.face) }
+        let near = std.num.clamp(row.light.near ?? row.light.range * 0.002, 0.001, row.light.range * 0.99)
+        if row.light.near.is_none() { near = std.num.max(near, 0.02) }
+        let slope = tile_slope(row, tile.size)
+        let matrix = local_shadow_matrix(row.at, axes, slope, near)
+        let index = (s.words.len() / SHADOW_ROW_WORDS).to_u32()
+        if tile.face == 0 && index.to_u64() + 6 > SHADOW_ROWS { break }
+        if tile.face == 0 { s.locals[tile.light] = index }
+        let whole = side.to_f32()
+        let part = tile.size.to_f32() / whole
+        let rect = bitey.Vec4 { x: tile.x.to_f32() / whole, y: tile.y.to_f32() / whole, z: part, w: part }
+        push_shadow_row(
+            mut s.words,
+            matrix,
+            rect,
+            [2.0 * slope / tile.size.to_f32(), row.light.range],
+            0,
+            [row.light.bias * 0.5, row.light.normal_bias, light_radius(row.light), near, 0.0],
+        )
+        s.passes.push(ShadowPass {
+            view: View {
+                entity: .Some(row.entity.to_u64())
+                world_to_clip: matrix
+                world_to_view: local_view(axes, row.at)
+                eye: row.at
+                up: views[watchers[tile.light]].up
+                back: views[watchers[tile.light]].back
+                frustum: bitey.Frustum { planes: local_planes(row.at, axes, slope, near, row.light.range) }
+                width: tile.size
+                height: tile.size
+                near
+                layers: shadow_layers(row.light, seen[tile.light])
+            }
+            atlas: true
+            x: tile.x
+            y: tile.y
+            size: tile.size
+        })
+    }
+}
+
+priv fn local_view(a: LightAxes, at: bitey.Vec3) -> bitey.Mat4 { axes_view(a, a.into(at)) }
+
+priv fn push_shadow_row(mut out: Vec<u32>, matrix: bitey.Mat4, rect: bitey.Vec4, sizes: [f32; 2], layer: u32, more: [f32; 5]) {
+    bitey.gpu.push_matrix(mut out, matrix)
+    bitey.gpu.push_vec4(mut out, rect)
+    for v in sizes { out.push(v.to_bits()) }
+    out.push(layer)
+    for v in more { out.push(v.to_bits()) }
+}
+
+fn Shadows.new() -> Shadows needs { bitey.gpu.Gpu } {
+    let s = Shadows {}
+    s.sampler = bitey.gpu.Gpu.create_sampler(bitey.gpu.SamplerDesc { mips: .Nearest, wrap: .Clamp, compare: .Some(.GreaterEqual) })
+    s.fit_cascade_texture(1, 1)
+    s.fit_atlas_texture(1)
+    s
+}
+
+priv fn Shadows.fit_cascade_texture(mut s: Shadows, size: u32, layers: u32) needs { bitey.gpu.Gpu } {
+    if size == s.cascade_size && layers <= s.cascade_layers { return }
+    if s.cascade_size > 0 { s.cascades.release() }
+    s.cascades = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "shadow cascades"
+            width: size
+            height: size
+            layers
+            format: .Depth32Float
+            shape: .D2Array
+            usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+        },
+    )
+    s.cascade_size = size
+    s.cascade_layers = layers
+    s.version += 1
+}
+
+priv fn Shadows.fit_atlas_texture(mut s: Shadows, size: u32) needs { bitey.gpu.Gpu } {
+    if size == s.atlas_size { return }
+    if s.atlas_size > 0 { s.atlas.release() }
+    s.atlas = bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "shadow atlas"
+            width: size
+            height: size
+            format: .Depth32Float
+            usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+        },
+    )
+    s.atlas_size = size
+    s.version += 1
+}
+
+fn Shadows.upload(mut s: Shadows, settings: Settings) needs { bitey.gpu.Gpu } {
+    let layers: u32 = 0
+    let local = false
+    for p in s.passes {
+        if p.atlas { local = true } else { layers += 1 }
+    }
+    let size = shadow_side(settings.shadow_size, s.most)
+    if layers > 0 { s.fit_cascade_texture(s.cascade_wanted, layers) }
+    if local { s.fit_atlas_texture(size * 2) }
+    if s.words.is_empty() {
+        for _i in 0..SHADOW_ROW_WORDS { s.words.push(0) }
+    }
+    if s.rows.reserve(SHADOW_ROWS * SHADOW_ROW_WORDS) { s.version += 1 }
+    let _ = s.rows.write(0, s.words)
+}
+
+fn Shadows.prepare(mut s: Shadows, mut core: Core, frame: Frame) needs { bitey.gpu.Gpu } {
+    s.most = core.limits.side / 2
+    s.plan(core.camera_views(), frame)
+    for p in mut s.passes { p.index = core.add_view(p.view) }
+    s.upload(frame.settings)
+}
+
+fn Shadows.record(
+    s: Shadows,
+    core: Core,
+    materials: MaterialPasses,
+    meshlets: MeshletDraws,
+    sprites: Sprites,
+    mut out: Vec<bitey.gpu.Command>,
+) {
+    let inside = false
+    let cleared = false
+    for p in s.passes {
+        if meshlets.shows(p.index) {
+            if inside { out.push(.EndRender) }
+            inside = false
+            meshlets.record_cull(p.index, false, mut out)
+        }
+        if !p.atlas {
+            out.push(
+                .BeginRender {
+                    label: "shadow cascade"
+                    colors: []
+                    depth: .Some(bitey.gpu.DepthTarget { texture: s.cascades, layer: p.layer, clear: .Some(0.0) })
+                },
+            )
+        } else if !inside {
+            out.push(
+                .BeginRender {
+                    label: "shadow atlas"
+                    colors: []
+                    depth: .Some(bitey.gpu.DepthTarget { texture: s.atlas, clear: if cleared { .None } else { .Some(0.0) } })
+                },
+            )
+            inside = true
+            cleared = true
+        }
+        out.push(.SetViewport { x: p.x.to_f32(), y: p.y.to_f32(), width: p.size.to_f32(), height: p.size.to_f32() })
+        out.push(.SetScissor { x: p.x, y: p.y, width: p.size, height: p.size })
+        materials.record_shadow(core, p.index, mut out)
+        meshlets.record_shadow(core, p.index, mut out)
+        sprites.record_shadow(core, p.index, mut out)
+        if !p.atlas { out.push(.EndRender) }
+    }
+    if inside { out.push(.EndRender) }
+}

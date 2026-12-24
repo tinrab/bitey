@@ -1,0 +1,237 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum ArcWay { Short, Long }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum GridEdge { Shown, Hidden }
+
+pub fn Lines.ellipse(mut l: Lines, center: bitey.Vec3, x: bitey.Vec3, y: bitey.Vec3, color: bitey.Color) {
+    l.arc(center, x, y, 0.0, std.f32.TAU, color)
+}
+
+pub fn Lines.arc_between(mut l: Lines, center: bitey.Vec3, from: bitey.Vec3, to: bitey.Vec3, way: ArcWay, color: bitey.Color) {
+    let a = from.sub(center)
+    let b = to.sub(center)
+    let radius = a.length()
+    let normal = a.cross(b).normalized_or(a.any_perpendicular())
+    let y = normal.cross(a).normalized().scaled(radius)
+    let turn = a.angle_to(b)
+    l.arc(center, a, y, 0.0, match way { .Short => turn, .Long => turn - std.f32.TAU }, color)
+}
+
+pub fn Lines.curve(mut l: Lines, points: [bitey.Vec3], color: bitey.Color) { line_curve(mut l, points, color, color, false) }
+
+pub fn Lines.curve_ring(mut l: Lines, points: [bitey.Vec3], color: bitey.Color) { line_curve(mut l, points, color, color, true) }
+
+pub fn Lines.curve_colors(mut l: Lines, points: [bitey.Vec3], a: bitey.Color, b: bitey.Color) { line_curve(mut l, points, a, b, false) }
+
+pub fn Lines.curve_ring_colors(mut l: Lines, points: [bitey.Vec3], a: bitey.Color, b: bitey.Color) {
+    line_curve(mut l, points, a, b, true)
+}
+
+priv fn line_curve(mut l: Lines, points: [bitey.Vec3], a: bitey.Color, b: bitey.Color, closed: bool) {
+    let samples = bitey.Spline<bitey.Vec3> { points: points.to_vec(), closed }.samples(curve_steps(points.len(), l.pen.pieces()))
+    if a == b {
+        line_path(mut l, samples, [a], closed)
+        return
+    }
+    let colors: Vec<bitey.Color> = Vec.with_capacity(samples.len())
+    for i in 0..samples.len() { colors.push(a.lerp(b, i.to_f32() / std.num.max(samples.len() - 1, 1).to_f32())) }
+    line_path(mut l, samples, colors, closed)
+}
+
+priv fn curve_steps(points: u64, segments: u32) -> u64 { points * std.num.max(segments.to_u64() / 4, 2) + 1 }
+
+pub fn Lines.triangle(mut l: Lines, a: bitey.Vec3, b: bitey.Vec3, c: bitey.Vec3, color: bitey.Color) { l.ring([a, b, c], color) }
+
+pub fn Lines.obb(mut l: Lines, b: bitey.Obb, color: bitey.Color) {
+    let at = bitey.Affine3.from_parts(bitey.Vec3.ONE, b.rotation, b.center)
+    l.box_at(at, bitey.Aabb { min: b.half.neg(), max: b.half }, color)
+}
+
+pub fn Lines.cylinder(mut l: Lines, a: bitey.Vec3, b: bitey.Vec3, radius: f32, color: bitey.Color) {
+    l.frustum_cone(a, b, radius, radius, color)
+}
+
+pub fn Lines.frustum_cone(mut l: Lines, a: bitey.Vec3, b: bitey.Vec3, from: f32, to: f32, color: bitey.Color) {
+    let axis = b.sub(a)
+    let (x, y) = line_basis(axis)
+    if from > 0.0 { l.circle(a, axis, from, color) }
+    if to > 0.0 { l.circle(b, axis, to, color) }
+    for side in [x, y, x.neg(), y.neg()] { l.line(a.add_scaled(side, from), b.add_scaled(side, to), color) }
+}
+
+pub fn Lines.torus(mut l: Lines, center: bitey.Vec3, normal: bitey.Vec3, radius: f32, tube: f32, color: bitey.Color) {
+    let n = normal.normalized()
+    let (x, y) = line_basis(n)
+    l.circle(center.add_scaled(n, tube), n, radius, color)
+    l.circle(center.add_scaled(n, -tube), n, radius, color)
+    l.circle(center, n, radius + tube, color)
+    l.circle(center, n, radius - tube, color)
+    for i in 0u32..8 {
+        let a = i.to_f32() * std.f32.TAU / 8.0
+        let out = x.scaled(a.cos()).add_scaled(y, a.sin())
+        l.ellipse(center.add_scaled(out, radius), out.scaled(tube), n.scaled(tube), color)
+    }
+}
+
+pub fn Lines.plane(mut l: Lines, center: bitey.Vec3, normal: bitey.Vec3, half: f32, color: bitey.Color) {
+    let n = normal.normalized()
+    let (x, y) = line_basis(n)
+    let a = x.scaled(half)
+    let b = y.scaled(half)
+    l.ring([center.sub(a).sub(b), center.add(a).sub(b), center.add(a).add(b), center.sub(a).add(b)], color)
+    l.line(center.sub(a), center.add(a), color)
+    l.line(center.sub(b), center.add(b), color)
+    l.arrow(center, center.add_scaled(n, half * 0.5), color)
+}
+
+pub fn Lines.double_arrow(mut l: Lines, from: bitey.Vec3, to: bitey.Vec3, color: bitey.Color) {
+    l.arrow(from, to, color)
+    let length = from.distance(to)
+    if length >= 0.000001f32 { l.arrow_head(to, from, l.pen.tip_of(length), color) }
+}
+
+pub fn Lines.rounded_rect(mut l: Lines, at: bitey.Affine3, size: bitey.Vec2, radius: f32, color: bitey.Color) {
+    l.rounded_corners(at, size, [radius, radius, radius, radius], color)
+}
+
+pub fn Lines.rounded_corners(mut l: Lines, at: bitey.Affine3, size: bitey.Vec2, radii: [f32; 4], color: bitey.Color) {
+    let hx = size.x.abs() * 0.5
+    let hy = size.y.abs() * 0.5
+    let points: Vec<bitey.Vec3> = []
+    let signs = [
+        bitey.Vec2 { x: 1.0, y: 1.0 },
+        bitey.Vec2 { x: -1.0, y: 1.0 },
+        bitey.Vec2 { x: -1.0, y: -1.0 },
+        bitey.Vec2 { x: 1.0, y: -1.0 },
+    ]
+    for corner in 0u64..4 {
+        let r = std.num.max(std.num.min(radii[(corner + 2) % 4], std.num.min(hx, hy)), 0.0)
+        let steps: u32 = if r > 0.0 { std.num.max(l.pen.pieces() / 4, 1) } else { 0 }
+        for i in 0..=steps {
+            let part: f32 = if steps == 0 { 0.0 } else { i.to_f32() / steps.to_f32() }
+            let a = (corner.to_f32() + part) * std.f32.HALF_PI
+            let px = signs[corner].x * (hx - r) + a.cos() * r
+            let py = signs[corner].y * (hy - r) + a.sin() * r
+            points.push(at.at.add_scaled(at.x, px).add_scaled(at.y, py))
+        }
+    }
+    l.ring(points, color)
+}
+
+pub fn Lines.rounded_box(mut l: Lines, at: bitey.Affine3, b: bitey.Aabb, radius: f32, color: bitey.Color) {
+    let h = b.half()
+    let r = std.num.max(std.num.min(radius, h.min_element()), 0.0)
+    let c = at.point(b.center())
+    let axes = [at.x, at.y, at.z]
+    let halves = h.to_array()
+    let sides = [-1.0f32, 1.0f32]
+    for n in 0u64..3 {
+        let u = (n + 1) % 3
+        let v = (n + 2) % 3
+        let reach = axes[n].scaled(halves[n] - r)
+        for su in sides {
+            for sv in sides {
+                let middle = c.add_scaled(axes[u], su * (halves[u] - r)).add_scaled(axes[v], sv * (halves[v] - r))
+                if r <= 0.0 {
+                    l.line(middle.sub(reach), middle.add(reach), color)
+                    continue
+                }
+                let a = middle.add_scaled(axes[u], su * r)
+                let d = middle.add_scaled(axes[v], sv * r)
+                l.line(a.sub(reach), a.add(reach), color)
+                l.line(d.sub(reach), d.add(reach), color)
+                l.arc(middle.sub(reach), axes[u].scaled(su * r), axes[v].scaled(sv * r), 0.0, std.f32.HALF_PI, color)
+                l.arc(middle.add(reach), axes[u].scaled(su * r), axes[v].scaled(sv * r), 0.0, std.f32.HALF_PI, color)
+            }
+        }
+    }
+}
+
+pub fn Lines.grid_at(mut l: Lines, at: bitey.Affine3, columns: u32, rows: u32, cell: bitey.Vec2, edge: GridEdge, color: bitey.Color) {
+    let hx = columns.to_f32() * cell.x * 0.5
+    let hy = rows.to_f32() * cell.y * 0.5
+    for i in 0..=columns {
+        if edge is .Hidden && (i == 0 || i == columns) { continue }
+        let k = i.to_f32() * cell.x - hx
+        l.line(at.point(bitey.Vec3 { x: k, y: -hy }), at.point(bitey.Vec3 { x: k, y: hy }), color)
+    }
+    for i in 0..=rows {
+        if edge is .Hidden && (i == 0 || i == rows) { continue }
+        let k = i.to_f32() * cell.y - hy
+        l.line(at.point(bitey.Vec3 { x: -hx, y: k }), at.point(bitey.Vec3 { x: hx, y: k }), color)
+    }
+}
+
+pub fn Lines.lattice(
+    mut l: Lines,
+    at: bitey.Affine3,
+    columns: u32,
+    rows: u32,
+    floors: u32,
+    cell: bitey.Vec3,
+    edge: GridEdge,
+    color: bitey.Color,
+) {
+    let h = bitey.Vec3 { x: columns.to_f32() * cell.x * 0.5, y: rows.to_f32() * cell.y * 0.5, z: floors.to_f32() * cell.z * 0.5 }
+    let (from, less) = if edge is .Shown { (0u32, 0u32) } else { (1u32, 1u32) }
+    for i in from..columns + 1 - less {
+        let x = i.to_f32() * cell.x - h.x
+        for j in from..rows + 1 - less {
+            let y = j.to_f32() * cell.y - h.y
+            l.line(at.point(bitey.Vec3 { x, y, z: -h.z }), at.point(bitey.Vec3 { x, y, z: h.z }), color)
+        }
+        for k in from..floors + 1 - less {
+            let z = k.to_f32() * cell.z - h.z
+            l.line(at.point(bitey.Vec3 { x, y: -h.y, z }), at.point(bitey.Vec3 { x, y: h.y, z }), color)
+        }
+    }
+    for j in from..rows + 1 - less {
+        let y = j.to_f32() * cell.y - h.y
+        for k in from..floors + 1 - less {
+            let z = k.to_f32() * cell.z - h.z
+            l.line(at.point(bitey.Vec3 { x: -h.x, y, z }), at.point(bitey.Vec3 { x: h.x, y, z }), color)
+        }
+    }
+}
+
+pub fn Lines.disc(mut l: Lines, center: bitey.Vec3, x: bitey.Vec3, y: bitey.Vec3, from: f32, to: f32, color: bitey.Color) {
+    if from == to { return }
+    l.push(
+        Line {
+            from: center
+            to: x
+            pivot: y
+            color
+            layers: l.pen.layers
+            on_top: l.pen.on_top
+            bias: l.pen.bias
+            order: l.pen.order
+            flags: LINE_FILL | LINE_ARC
+            arc_from: from
+            arc_to: to
+            steps: l.pen.segments
+        },
+    )
+}
+
+pub fn Lines.fill_cone(mut l: Lines, base: bitey.Vec3, tip: bitey.Vec3, radius: f32, color: bitey.Color) {
+    let (nx, ny) = line_basis(tip.sub(base))
+    let x = nx.scaled(radius)
+    let y = ny.scaled(radius)
+    l.disc(base, x, y, 0.0, std.f32.TAU, color)
+    let steps: u32 = std.num.max(l.pen.pieces() / 2, 3)
+    let last = base.add(x)
+    for i in 1..=steps {
+        let a = std.f32.TAU * i.to_f32() / steps.to_f32()
+        let next = base.add_scaled(x, a.cos()).add_scaled(y, a.sin())
+        l.fill(last, next, tip, color)
+        last = next
+    }
+}
+
+pub fn Lines.fill_box(mut l: Lines, at: bitey.Affine3, b: bitey.Aabb, color: bitey.Color) {
+    let p = [bitey.Vec3 {}; 8]
+    for i in 0u64..8 { p[i] = at.point(line_corner(b, i)) }
+    let faces = [[0u64, 1, 3, 2], [4u64, 5, 7, 6], [0u64, 1, 5, 4], [2u64, 3, 7, 6], [0u64, 2, 6, 4], [1u64, 3, 7, 5]]
+    for face in faces { l.fill_quad(p[face[0]], p[face[1]], p[face[2]], p[face[3]], color) }
+}

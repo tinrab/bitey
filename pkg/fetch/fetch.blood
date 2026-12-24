@@ -1,0 +1,118 @@
+namespace bitey.fetch
+
+pub struct Options {
+    pub cache: str = ""
+    pub most: u64 = 268435456
+    pub seconds: f32 = 60.0
+    pub redirects: u32 = 5
+}
+
+pub fn is_web(path: str) -> bool { path.starts_with("https://") || path.starts_with("http://") }
+
+pub layer WebFiles(move options: Options): std.sys.Fs needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if !is_web(path) { return std.sys.Fs.read(path)? }
+        fetch(path, options)?
+    }
+    ..
+}
+
+pub layer Trust(move pem: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(pem)
+        .Pem { bytes: move bytes }
+    }
+}
+
+pub fn fetch(url: str, options: Options) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    let file = if options.cache.len() > 0 { std.path.join(options.cache, kept_name(url)) } else { "" }
+    let old = if file.len() > 0 { kept_read(file, url) } else { Option<Kept>.None }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    if old is .Some(k) && k.head.fresh_until > now && k.head.stored <= now { return k.body.clone() }
+    let asked = try ask(url, old, options)
+    match move asked {
+        .Err(e) => {
+            if old is .Some(k) { return k.body.clone() }
+            fail std.sys.IoError { kind: failed_kind(e), path: "$url: ${e.describe()}" }
+        }
+        .Ok(got) => {
+            let answer = move got
+            if answer.status == 304 {
+                if old is .Some(k) {
+                    kept_write(file, renewed(k.head, answer, now), k.body)
+                    return k.body.clone()
+                }
+                fail std.sys.IoError { kind: .Invalid, path: url.clone() }
+            }
+            if answer.status == 404 || answer.status == 410 {
+                if file.len() > 0 && old.is_some() { kept_drop(file) }
+                fail std.sys.IoError { kind: .NotFound, path: url.clone() }
+            }
+            if answer.status < 200 || answer.status > 299 {
+                if answer.status >= 500 && old is .Some(k) { return k.body.clone() }
+                fail std.sys.IoError { kind: status_kind(answer.status), path: "$url: the server answered ${answer.status}" }
+            }
+            if file.len() > 0 && !no_store(answer) { kept_write(file, renewed(KeptHead { url: url.clone() }, answer, now), answer.body) }
+            std.mem.take(mut answer.body)
+        }
+    }
+}
+
+priv fn ask(url: str, old: Option<Kept>, options: Options) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    let ms = std.num.max((options.seconds * 1000.0).to_u64(), 1)
+    let headers: Vec<(str, str)> = []
+    if old is .Some(k) {
+        if k.head.tag.len() > 0 { headers.push(("If-None-Match", k.head.tag.clone())) }
+        if k.head.changed.len() > 0 { headers.push(("If-Modified-Since", k.head.changed.clone())) }
+    }
+    let timeout = http.ClientTimeout { connect_ms: std.num.min(ms, 10000), headers_ms: ms, total_ms: ms, idle_ms: ms }
+    let address = web_address(url)
+    let more = http.RequestOptions { headers: move headers, timeout: .Some(timeout), max_response_bytes: .Some(options.most) }
+    let asked = try http.ClientRequest.get(address).with_options(more)
+    let request = match move asked {
+        .Ok(whole) => move whole
+        .Err(_) => http.ClientRequest.get(address).with_timeout(timeout).with_max_response_bytes(options.most)
+    }
+    http.execute_with_redirects(request, http.RedirectConfig { max_redirects: options.redirects })?
+}
+
+priv fn web_address(url: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let at: u64 = 0
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c > ' ' && c < 127 && c != '"' && c != '<' && c != '>' && c != '\\' && c != '^' && c != '`' && c != '{' && c != '|' && c != '}' {
+            continue
+        }
+        out.push(url[at..i])
+        let (high, low) = ((c >> 4).to_u64(), (c & 15).to_u64())
+        out.push("%")
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+        at = i + 1
+    }
+    out.push(url[at..])
+    out
+}
+
+priv fn failed_kind(e: http.ClientError) -> std.sys.IoKind {
+    match e {
+        .Response { status, .. } => status_kind(status)
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .TimedOut
+            .Insecure | .Downgrade { .. } | .Tls { .. } => .Denied
+            .InvalidUrl { .. } | .InvalidHeader { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => .Invalid
+            _ => .BrokenPipe
+        }
+    }
+}
+priv fn status_kind(status: u16) -> std.sys.IoKind {
+    match status {
+        401 | 403 => .Denied
+        404 | 410 => .NotFound
+        408 | 504 => .TimedOut
+        _ => .Invalid
+    }
+}

@@ -1,0 +1,182 @@
+namespace bitey.content
+
+priv fn image_plain(i: Image, what: str) fails { Image.Error } {
+    if i.format.is_compressed() { fail image_unsupported("", "$what needs an image that isn't compressed; unpack it first") }
+    image_check(i)?
+}
+
+pub fn Image.part(i: Image, x: u32, y: u32, width: u32, height: u32) -> Image fails { Image.Error } {
+    image_plain(i, "cutting out a part")?
+    if width == 0 || height == 0 || x.to_u64() + width.to_u64() > i.width.to_u64() || y.to_u64() + height.to_u64() > i.height.to_u64() {
+        fail image_unsupported("", "a part of $width by $height at $x, $y isn't inside an image of ${i.width} by ${i.height}")
+    }
+    let size = i.format.block_bytes()
+    let row = i.format.row_bytes(i.width)
+    let wide = width.to_u64() * size
+    let slices = image_slices(i.layers, i.depth, 0)
+    let bytes: Vec<u8> = Vec.with_capacity(wide * height.to_u64() * slices)
+    for slice in 0..slices {
+        let base = slice * row * i.height.to_u64() + x.to_u64() * size
+        for line in y.to_u64()..y.to_u64() + height.to_u64() {
+            bytes.push_bytes(i.bytes.view_of()[base + line * row..base + line * row + wide])
+        }
+    }
+    Image {
+        width
+        height
+        layers: i.layers
+        depth: i.depth
+        format: i.format
+        wrap: i.wrap
+        wrap_y: i.wrap_y
+        filter: i.filter
+        bytes: move bytes
+    }
+}
+
+pub fn Image.sheet(i: Image, columns: u32, rows: u32) -> Image fails { Image.Error } {
+    image_plain(i, "cutting a sheet")?
+    if i.layers != 1 || i.depth != 1 { fail image_unsupported("", "a sheet is one image without layers or depth") }
+    if columns == 0 || rows == 0 || i.width % columns != 0 || i.height % rows != 0 {
+        fail image_unsupported("", "a sheet of ${i.width} by ${i.height} can't be cut into $columns by $rows equal pictures")
+    }
+    let width = i.width / columns
+    let height = i.height / rows
+    let layers = columns.to_u64() * rows.to_u64()
+    if layers > IMAGE_MAX_LAYERS.to_u64() { fail image_unsupported("", "an image can have at most $IMAGE_MAX_LAYERS layers, not $layers") }
+    let row = i.format.row_bytes(i.width)
+    let wide = i.format.row_bytes(width)
+    let bytes: Vec<u8> = Vec.with_capacity(row * i.height.to_u64())
+    for r in 0..rows.to_u64() {
+        for c in 0..columns.to_u64() {
+            for line in 0..height.to_u64() {
+                let from = (r * height.to_u64() + line) * row + c * wide
+                bytes.push_bytes(i.bytes.view_of()[from..from + wide])
+            }
+        }
+    }
+    Image { width, height, layers: layers.to_u32(), format: i.format, wrap: i.wrap, wrap_y: i.wrap_y, filter: i.filter, bytes: move bytes }
+}
+
+pub fn Image.paste(mut i: Image, other: Image, x: i32, y: i32) fails { Image.Error } {
+    image_plain(i, "pasting")?
+    let flat = other.converted(i.format)?
+    let size = i.format.block_bytes()
+    let left = std.num.max<i64>(x.to_i64(), 0)
+    let right = std.num.min<i64>(x.to_i64() + flat.width.to_i64(), i.width.to_i64())
+    let top = std.num.max<i64>(y.to_i64(), 0)
+    let low = std.num.min<i64>(y.to_i64() + flat.height.to_i64(), i.height.to_i64())
+    if right <= left { return }
+    let wide = (right - left).to_u64() * size
+    let remade = i.mips > 1
+    let whole = i.level(0).size * image_slices(i.layers, i.depth, 0)
+    let slices = std.num.min(image_slices(i.layers, i.depth, 0), image_slices(flat.layers, flat.depth, 0))
+    for slice in 0..slices {
+        for line in top..low {
+            let from = (
+                slice * flat.height.to_u64() + (line - y.to_i64()).to_u64()
+            ) * flat.format.row_bytes(flat.width) + (left - x.to_i64()).to_u64() * size
+            let to = (slice * i.height.to_u64() + line.to_u64()) * i.format.row_bytes(i.width) + left.to_u64() * size
+            i.bytes.copy_from_slice(to, flat.bytes.view_of(), from, wide)
+        }
+    }
+    if remade {
+        i.bytes.truncate(whole)
+        i.mips = 1
+        i.build_mips()
+    }
+}
+
+pub fn Image.grown(i: Image, width: u32, height: u32) -> Image fails { Image.Error } {
+    image_plain(i, "changing the canvas")?
+    image_check_size("", i.format, width, height, i.layers, 1, i.depth)?
+    let out = image_like(i, width, height, i.format, 1)
+    out.cube = false
+    out.paste(i, 0, 0)?
+    out
+}
+
+pub fn Image.flip_columns(mut i: Image) {
+    if i.format.is_compressed() || !i.is_valid() { return }
+    let size = i.format.block_bytes()
+    for mip in 0..i.mips {
+        let ImageLevel { at: offset, width, height, .. } = i.level(mip)
+        let row = i.format.row_bytes(width)
+        for line in 0..height.to_u64() * image_slices(i.layers, i.depth, mip) {
+            let old = i.bytes.slice(offset + line * row, offset + (line + 1) * row)
+            for x in 0..width.to_u64() {
+                i.bytes.copy_from_slice(offset + line * row + x * size, old.view_of(), (width.to_u64() - 1 - x) * size, size)
+            }
+        }
+    }
+}
+
+pub fn Image.turned(i: Image) -> Image fails { Image.Error } {
+    image_plain(i, "turning")?
+    let size = i.format.block_bytes()
+    let row = i.format.row_bytes(i.width)
+    let slices = image_slices(i.layers, i.depth, 0)
+    let bytes: Vec<u8> = Vec.with_capacity(row * i.height.to_u64() * slices)
+    for slice in 0..slices {
+        let base = slice * row * i.height.to_u64()
+        for x in 0..i.width.to_u64() {
+            for y in 0..i.height.to_u64() {
+                let from = base + (i.height.to_u64() - 1 - y) * row + x * size
+                bytes.push_bytes(i.bytes.view_of()[from..from + size])
+            }
+        }
+    }
+    Image {
+        width: i.height
+        height: i.width
+        layers: i.layers
+        depth: i.depth
+        format: i.format
+        wrap: i.wrap_y ?? i.wrap
+        wrap_y: if i.wrap_y is .Some(_) { .Some(i.wrap) } else { .None }
+        filter: i.filter
+        bytes: move bytes
+    }
+}
+
+pub fn Image.sample(i: Image, uv: bitey.Vec2) -> bitey.Color {
+    if i.format.is_compressed() || !i.is_valid() || !uv.is_finite() { return bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+    let x = uv.x * i.width.to_f32() - 0.5
+    let y = uv.y * i.height.to_f32() - 0.5
+    let down = i.wrap_y ?? i.wrap
+    if i.filter != .Smooth { return image_past(i, (x + 0.5).floor(), (y + 0.5).floor(), down) }
+    let (left, top) = (x.floor(), y.floor())
+    let above = image_past(i, left, top, down).lerp(image_past(i, left + 1.0, top, down), x - left)
+    above.lerp(image_past(i, left, top + 1.0, down).lerp(image_past(i, left + 1.0, top + 1.0, down), x - left), y - top)
+}
+
+pub fn Border.color(b: Border) -> bitey.Color {
+    match b {
+        .Clear => bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+        .Black => bitey.Color.linear(0.0, 0.0, 0.0)
+        .White => bitey.Color {}
+    }
+}
+
+priv fn image_past(i: Image, x: f32, y: f32, down: Wrap) -> bitey.Color {
+    if i.wrap is .Border { color: edge } && (x < 0.0 || x >= i.width.to_f32()) { return edge.color() }
+    if down is .Border {
+        color: edge
+    } && (y < 0.0 || y >= i.height.to_f32()) {
+        return (if i.wrap is .Border { color: first } { first } else { edge }).color()
+    }
+    i.pixel(image_wrapped(x, i.width, i.wrap), image_wrapped(y, i.height, down))
+}
+
+priv fn image_wrapped(at: f32, size: u32, wrap: Wrap) -> u32 {
+    let n = size.to_i64()
+    let k = std.f32.clamp(at, -1.0e9, 1.0e9).to_i64()
+    match wrap {
+        .Clamp | .Border { .. } => std.num.clamp<i64>(k, 0, n - 1).to_u32()
+        .Repeat => ((k % n + n) % n).to_u32()
+        .Mirror => {
+            let both = (k % (n * 2) + n * 2) % (n * 2)
+            (if both < n { both } else { n * 2 - 1 - both }).to_u32()
+        }
+    }
+}

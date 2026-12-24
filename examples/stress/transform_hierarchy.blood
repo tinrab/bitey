@@ -1,0 +1,74 @@
+namespace stress.transform_hierarchy
+
+@derive(Copy, Default) pub struct Sway { pub reach: f32 = 0.1, pub phase: f32 = 0.0, pub turn: bitey.Quat = bitey.Quat {} }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub sways: bitey.Column<Sway>
+    pub count: u64 = 1
+    pub deepest: u64 = 0
+}
+
+@derive(bitey.Each)
+fn sway(mut at: bitey.Transform, sway: Sway, @bitey.Each(is: .Shared) time: bitey.Time) {
+    at.rotation = sway.turn.mul(bitey.Quat.from_rotation_z((time.elapsed.to_f32() * 1.5 + sway.phase).sin() * sway.reach))
+}
+
+fn grow_tree(mut w: World, count: u64, mesh: bitey.Handle<bitey.content.Mesh>, paints: [bitey.Handle<bitey.content.Material>]) {
+    let trunk = w.spawn_mesh(mesh, paints[0], bitey.Transform.new(3.2, -3.4, 0.0).with_scale(bitey.Vec3.splat(1.9)))
+    let (made, depths): (Vec<u64>, Vec<u64>) = ([trunk], [0])
+    let next: u64 = 0
+    while made.len() < count {
+        for side in 0u64..3 {
+            if made.len() >= count { break }
+            let depth = depths[next] + 1
+            let turn = bitey.Quat.from_rotation_y(side.to_f32() * 2.094 + depth.to_f32()).mul(bitey.Quat.from_rotation_z(0.55))
+            let i = w.spawn_mesh(
+                mesh,
+                paints[std.num.min(depth, paints.len() - 1)],
+                bitey.Transform.new(0.0, 1.0, 0.0).with_rotation(turn).with_scale(bitey.Vec3.splat(0.68)),
+            )
+            w.sways.insert(i, Sway { reach: 0.09, phase: depth.to_f32() * 0.5, turn })
+            w.engine.children.attach(i, made[next])
+            made.push(i)
+            depths.push(depth)
+            w.deepest = std.num.max(w.deepest, depth)
+        }
+        next += 1
+    }
+}
+
+fn grow_chain(mut w: World, count: u64, mesh: bitey.Handle<bitey.content.Mesh>, paint: bitey.Handle<bitey.content.Material>) {
+    let turn = bitey.Quat.from_euler_yxz(0.012, 0.0, 0.22)
+    let above = w.spawn_mesh(mesh, paint, bitey.Transform.new(-0.4, 0.4, 0.0).with_scale(bitey.Vec3.splat(0.42)))
+    for _ in 1..count {
+        let i = w.spawn_mesh(mesh, paint, bitey.Transform.new(0.0, 1.0, 0.0).with_rotation(turn).with_scale(bitey.Vec3.splat(0.996)))
+        w.sways.insert(i, Sway { reach: 0.01, turn })
+        w.engine.children.attach(i, above)
+        above = i
+    }
+    w.deepest = std.num.max(w.deepest, count - 1)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let twig = bitey.content.Mesh.cylinder(0.09, 1.0, 6).transformed(bitey.Affine3.from_translation(bitey.Vec3 { y: 0.5 }))
+        let mesh = s.assets.meshes.add(move twig)
+        let colors: [u32; 6] = [0x6B4A32, 0x7C5A35, 0x7F7A3A, 0x6F9440, 0x5FAE4C, 0x7CC75A]
+        let paints = [s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(x), roughness: 0.6 }) for x in colors]
+        let blue = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x3A86C8), roughness: 0.6 })
+        grow_tree(mut w, std.num.max(w.count / 2, 1), mesh, paints)
+        grow_chain(mut w, std.num.max(w.count / 2, 1), mesh, blue)
+    }
+    fn tick(mut w: World, mut s: show.Stage) { sway.each(mut w.engine.transforms, w.sways, w.engine.time) }
+    fn frame(mut w: World, mut s: show.Stage) { s.note("${w.engine.children.count()} nested transforms, up to ${w.deepest} deep") }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let view = show.View.Solid { eye: bitey.Vec3 { y: 0.8, z: 11.0 }, target: bitey.Vec3 {} }
+    show.play(
+        World { count: stress.kit.count(2000), ..World.default() },
+        stress.kit.every_frame(show.Options { view, ..show.solid("Nested transforms") }),
+    )
+}

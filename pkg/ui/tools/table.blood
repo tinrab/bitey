@@ -1,0 +1,238 @@
+namespace bitey.ui
+
+priv struct RowRun { widths: Vec<f32> = [], ends: Vec<bool> = [], next: u64 = 0 }
+
+pub fn Ui.table(mut u: Ui, key: u64, mut t: Table, b: Box = Box {}, body: (mut Ui, mut Table, u64) -> ()) {
+    table_begin(mut u, key, mut t, b)
+    let mine = RowRun { widths: t.widths.clone() }
+    for c in t.columns { mine.ends.push(c.end) }
+    let before = std.mem.replace(mut u.keep.row, move mine)
+    for place in t.first..t.last {
+        let row = table_row(mut u, t, place)
+        u.keep.row.next = 0
+        body(mut u, mut t, row)
+        u.end()
+    }
+    u.keep.row = move before
+    u.gap(t.rows.len().saturating_sub(t.last).to_f32() * t.row_height)
+    u.end()
+    u.end()
+}
+
+pub fn Ui.cell(mut u: Ui, body: (mut Ui) -> ()) {
+    let _ = cell_open(mut u)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.cell_text(mut u: Ui, text: str) {
+    let end = cell_open(mut u)
+    u.text(text, u.theme.tool().aligned(if end { .End } else { .Start }).cut(), FILL)
+    u.end()
+}
+
+priv fn cell_open(mut u: Ui) -> bool {
+    let i = u.keep.row.next
+    u.keep.row.next = i + 1
+    let count = u.keep.row.widths.len()
+    let known = i < count
+    let wide: f32 = if known { u.keep.row.widths[i] } else { 0.0 }
+    let end = known && u.keep.row.ends[i]
+    let _ = ui_open(
+        mut u,
+        i + 1,
+        .Row,
+        Box { w: .Fixed(wide), h: .Fill(1.0), left: 6.0, right: 6.0, gap: 4.0, align: .Center, justify: if end { .End } else { .Start } },
+        CLIP,
+    )
+    let me = u.current()
+    u.describe_as(bitey.AccessNode { id: me.bits, role: .Cell, place: i.to_u32() + 1, count: count.to_u32() })
+    end
+}
+
+priv fn table_begin(mut u: Ui, key: u64, mut t: Table, b: Box) {
+    let body = tool_outer(mut u, key, b)
+    t.body = body
+    t.opened = .None
+    let focused = u.is_focused(body)
+    let seen = u.scrolled(body)
+    let wide = if seen.view.x > 0.0 { seen.view.x } else { u.size.x }
+    let tall = if seen.view.y > 0.0 { seen.view.y } else { u.size.y }
+    t.lay_columns(wide)
+    let shift = u.scroll_ahead(body).at.x
+    table_head(mut u, mut t, shift)
+    table_keys(mut u, mut t, focused)
+    let room = Box { w: .Fill(1.0), h: .Fill(1.0) }
+    let touch = u.open(TOOL_BODY, .Col, room, Flags { bits: CLIP | SCROLL | SCROLL_X | BLOCK | SENSE | FOCUS | GRAB })
+    tool_keep_focus(mut u, body)
+    u.claim(body, Claims { bits: CLAIM_LINES | CLAIM_JUMPS | CLAIM_ENTER })
+    let (cursor, many) = (t.selection.cursor, t.selection.limit is .Many)
+    let active = if cursor is .Some(row) { u.id(row + 1).bits } else { 0 }
+    u.describe_as(
+        bitey.AccessNode { id: body.bits, role: .Table, state: bitey.AccessState { many }, count: t.rows.len().to_u32(), active },
+    )
+    if many {
+        u.claim_command(body, bitey.Key.A)
+        u.claim_key(body, bitey.Key.SPACE)
+    }
+    table_pointer(mut u, mut t, touch, seen.at)
+    if t.reveal {
+        t.reveal = false
+        let place: Option<u64> = if cursor is .Some(row) { t.place_of(row) } else { .None }
+        if place is .Some(at) {
+            let y = at.to_f32() * t.row_height
+            tool_reveal(
+                mut u,
+                body,
+                bitey.Rect.sized(bitey.Vec2.new(seen.at.x, y), bitey.Vec2.new(0.0, t.row_height)),
+                bitey.Vec2 { x: t.total, y: t.rows.len().to_f32() * t.row_height },
+            )
+        }
+    }
+    let now = u.scroll_ahead(body)
+    t.lay_rows(now.at.y, tall)
+    if t.first > 0 { t.first -= 1 }
+    if t.last < t.rows.len() { t.last += 1 }
+    let total = t.total
+    u.gap(t.first.to_f32() * t.row_height)
+    u.rect(.Fixed(total), .Fixed(0.0), Look.NONE)
+}
+
+priv fn table_head(mut u: Ui, mut t: Table, shift: f32) {
+    let head = u.theme.skin.head
+    let line = u.theme.skin.line
+    let accent = u.theme.skin.accent_line
+    let tall = t.head_height
+    let _ = u.open(12, .Row, Box { w: .Fill(1.0), h: .Fixed(tall), look: head }, Flags { bits: CLIP | BLOCK })
+    let sorted: Option<u32> = .None
+    for i in 0..t.columns.len() {
+        if t.columns[i].hidden { continue }
+        let x = t.lefts[i] - shift
+        let w = t.widths[i]
+        let end = t.columns[i].end
+        let flags = if t.columns[i].sortable { SENSE } else { 0 }
+        let cell = u.open_at(
+            100 + i,
+            bitey.Rect.sized(bitey.Vec2.new(x, 0.0), bitey.Vec2.new(w, tall)),
+            .Row,
+            Box { left: 6.0, right: 8.0, gap: 4.0, align: .Center, look: head },
+            Flags { bits: flags | CLIP },
+        )
+        let style = u.theme.tool_quiet().aligned(if end { .End } else { .Start }).cut()
+        let place: Option<u64> = .None
+        for k in 0..t.keys.len() { if t.keys[k].column.to_u64() == i { place = .Some(k) } }
+        u.describe(
+            cell.id,
+            .Header,
+            t.columns[i].title,
+            if place is .Some(k) { if t.keys[k].down { "descending" } else { "ascending" } } else { "" },
+        )
+        u.text(t.columns[i].title, if place is .Some(_) { bitey.text.Style { color: u.theme.palette.text, ..style } } else { style }, FILL)
+        if place is .Some(k) {
+            let _ = ui_open(mut u, 1, .Stack, Box { w: .Fixed(12.0), h: .Fixed(12.0) }, 0)
+            u.mark_at(
+                bitey.Vec2 {},
+                if t.keys[k].down { .Down } else { .Up },
+                12.0,
+                if k == 0 { u.theme.skin.accent_line } else { u.theme.skin.mark_faint },
+            )
+            u.end()
+        }
+        u.end()
+        if cell.clicked { sorted = .Some(i.to_u32()) }
+    }
+    for i in 0..t.columns.len() {
+        if t.columns[i].hidden { continue }
+        let x = t.lefts[i] - shift + t.widths[i]
+        let grip = u.open_at(
+            1000 + i,
+            bitey.Rect.sized(bitey.Vec2.new(x - 4.0, 0.0), bitey.Vec2.new(8.0, tall)),
+            .Stack,
+            Box {},
+            Flags.SENSE,
+        )
+        u.claim(grip.id, Claims.DRAG_X)
+        u.rect_at(
+            bitey.Rect.sized(bitey.Vec2.new(3.0, 0.0), bitey.Vec2.new(1.0, tall)),
+            if grip.over || grip.held { accent } else { line },
+        )
+        u.end()
+        if grip.over || grip.held { u.shape = .ResizeX }
+        if grip.pressed { t.grab = t.widths[i] }
+        if grip.held || grip.released {
+            t.grab += grip.drag.x
+            if grip.drag.x != 0.0 {
+                let to = t.grab
+                t.resize(i.to_u32(), to)
+                u.moving = true
+            }
+        }
+    }
+    u.end()
+    u.rect(.Fill(1.0), .Fixed(1.0), line)
+    if sorted is .Some(i) {
+        t.sort_on(i)
+        u.moving = true
+    }
+}
+
+priv fn table_keys(mut u: Ui, mut t: Table, focused: bool) {
+    if !focused || u.keys.len() == 0 { return }
+    let page = t.page()
+    let s = std.mem.take(mut t.selection)
+    for i in 0..u.keys.len() {
+        let k = u.keys[i]
+        if k.used { continue }
+        let did = pick_key(mut s, k, page, t.rows.len()) { place => t.rows[place].to_u64() }
+        if did is .Nothing { continue }
+        if did is .Step { t.reveal = true }
+        if did is .Enter { t.opened = s.cursor }
+        u.keys[i].used = true
+        u.ring = true
+    }
+    t.selection = move s
+}
+
+priv fn table_pointer(mut u: Ui, mut t: Table, touch: Touch, scroll: bitey.Vec2) {
+    t.hovered = if touch.over { table_under(t, touch.at.y + scroll.y) } else { .None }
+    if tool_press(u, t.body) is .Some(p) {
+        let under = table_under(t, tool_local(u, t.body, p.at).y + scroll.y)
+        if under is .Some(row) {
+            t.pick(row, pick_how(p.mods))
+            if p.count == 2 { t.opened = under }
+        } else if p.mods == bitey.Mods.NONE {
+            t.selection.clear()
+        }
+    }
+    if tool_right_press(u, t.body) is .Some(p) {
+        let under = table_under(t, tool_local(u, t.body, p.at).y + scroll.y)
+        if under is .Some(row) { if !t.is_picked(row) { t.pick(row, .Only) } }
+    }
+}
+
+priv fn table_under(t: Table, y: f32) -> Option<u64> {
+    if y < 0.0 { return .None }
+    let place = (y / t.row_height).to_u64()
+    if place < t.rows.len() { .Some(t.rows[place].to_u64()) } else { .None }
+}
+
+priv fn table_row(mut u: Ui, t: Table, place: u64) -> u64 {
+    let row = t.rows[place].to_u64()
+    let hovered = if t.hovered is .Some(under) { under == row } else { false }
+    let fill = if t.is_picked(row) {
+        if u.is_focused(t.body) { u.theme.skin.row_on } else { u.theme.skin.row_dim }
+    } else if hovered { u.theme.skin.row_hot } else if place % 2 == 1 { u.theme.skin.stripe } else { Look.NONE }
+    let wide = std.f32.max(t.total, u.scrolled(t.body).view.x)
+    let _ = ui_open(mut u, row + 1, .Row, Box { w: .Fixed(wide), h: .Fixed(t.row_height), align: .Center, look: fill }, 0)
+    let me = u.current()
+    u.describe_as(
+        bitey.AccessNode {
+            id: me.bits
+            role: .Row
+            state: bitey.AccessState { chosen: t.is_picked(row) }
+            place: (place + 1).to_u32()
+            count: t.rows.len().to_u32()
+        },
+    )
+    row
+}

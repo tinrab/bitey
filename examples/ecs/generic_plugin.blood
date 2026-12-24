@@ -1,0 +1,69 @@
+namespace ecs.generic_plugin.stock
+
+@derive(Copy, Default) pub struct Holds { pub count: u32 = 0 }
+@derive(Copy) pub struct Gained<T> { pub who: u64, pub what: T }
+
+@derive(bitey.World) pub struct World<T: std.Storable> {
+    pub holds: bitey.Column<Holds> = bitey.Column.new()
+    pub gained: bitey.Events<Gained<T>> = bitey.Events {}
+    pub first: Option<T> = .None
+}
+pub fn World.new<T: std.Storable>() -> World<T> { World<T> {} }
+pub fn World.give<T: std.Copy + std.Storable>(mut w: World<T>, who: u64, what: T) {
+    if !w.holds.has(who) { w.holds.insert(who, Holds {}) }
+    w.holds.edit(who) { mut mine => mine.count += 1 }
+    w.gained.send(Gained<T> { who, what })
+}
+pub fn World.settle<T: std.Copy + std.Storable>(mut w: World<T>) {
+    if w.first.is_none() && w.gained.now.len() > 0 { w.first = .Some(w.gained.now[0].what) }
+}
+
+namespace ecs.generic_plugin
+
+@derive(Copy, bitey.World) pub enum Fruit { Apple, Pear }
+@derive(Copy, bitey.World) pub struct Coin { pub worth: u32 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub fruit: ecs.generic_plugin.stock.World<Fruit> = ecs.generic_plugin.stock.World.new()
+    pub coins: ecs.generic_plugin.stock.World<Coin> = ecs.generic_plugin.stock.World.new()
+    pub news: bitey.Late<ecs.generic_plugin.stock.Gained<Coin>>
+    pub purse: Purse
+}
+@derive(Copy, Default) pub struct Purse { pub worth: u32 = 0 }
+
+@derive(bitey.System) pub fn count(mut purse: Purse, news: bitey.Late<ecs.generic_plugin.stock.Gained<Coin>>) {
+    for one in news.now { purse.worth += one.what.worth }
+}
+@derive(bitey.System) pub fn pick(
+    entities: bitey.Entities,
+    mut fruit: ecs.generic_plugin.stock.World<Fruit>,
+    mut coins: ecs.generic_plugin.stock.World<Coin>,
+) {
+    for i in entities.living() {
+        fruit.give(i, if i % 2 == 0 { Fruit.Apple } else { Fruit.Pear })
+        if i % 3 == 0 { coins.give(i, Coin { worth: 5 }) }
+    }
+}
+@derive(bitey.System) pub fn settle_fruit(mut fruit: ecs.generic_plugin.stock.World<Fruit>) { fruit.settle() }
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: count) fn count(p: count.Inputs)
+    @bitey.add(call: pick) fn pick(p: pick.Inputs)
+    @bitey.add(call: settle_fruit) fn settle_fruit(p: settle_fruit.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    for _ in 0..7 { let _ = w.entities.spawn() }
+    for day in 1..4 {
+        if day == 2 { w.entities.despawn(6) }
+        Tick.step(mut w)
+        show.print(
+            "day $day: ${w.fruit.holds.count()} hold fruit, ${w.coins.holds.count()} hold coins, the purse knows of ${w.purse.worth}",
+        )
+    }
+    show.print("the first fruit was ${if w.fruit.first is .Some(.Apple) { "an apple" } else { "something else" }}")
+}

@@ -1,0 +1,625 @@
+namespace bitey.ui
+
+const HANG_LEAST: f32 = 120.0
+pub const LAYER_GAP: f32 = 4.0
+
+@inline priv fn align_by(a: bitey.text.Align, free: f32) -> f32 { match a { .Start => 0.0, .Center => free * 0.5, .End => free } }
+
+priv fn ui_each(u: Ui, i: u64, n: Node, free: f32) -> f32 {
+    if n.fill <= 0.0 { return 0.0 }
+    let room = std.f32.max(free, 0.0)
+    let each = room / n.fill
+    if n.flags & NODE_TIGHT == 0 { return each }
+    let row = n.flow is .Row
+    for _ in 0..4u32 {
+        let fixed: f32 = 0.0
+        let weight: f32 = 0.0
+        let c = i + 1
+        while c < n.end.to_u64() {
+            let m = u.tree.nodes[c].clone()
+            c = m.end.to_u64()
+            if m.flags & FLOAT != 0 { continue }
+            let k = len_weight(if row { m.wl } else { m.hl })
+            if k <= 0.0 { continue }
+            let want = k * each
+            let got = if row { between(want, m.min_w, m.max_w) } else { between(want, m.min_h, m.max_h) }
+            if got != want { fixed += got } else { weight += k }
+        }
+        if weight <= 0.0 { break }
+        let next = std.f32.max(room - fixed, 0.0) / weight
+        if next == each { break }
+        each = next
+    }
+    each
+}
+
+priv fn child_wide(n: Node, m: Node, own: Place, inner: f32, each: f32, cut: f32) -> f32 {
+    let sides = own.margin.left + own.margin.right
+    let w = match n.flow {
+        .Row => if m.wl is .Fill(k) { k * each } else { len_in(m.wl, m.w, inner) }
+        .Grid(cols) => if m.wl is .Fill(_) { grid_slot(inner, n.gap, cols) - sides } else {
+            len_in(m.wl, m.w, grid_slot(inner, n.gap, cols))
+        }
+        .WrapDown => len_in(m.wl, m.w, inner)
+        _ => if m.wl is .Fill(_) { inner - sides } else { len_in(m.wl, m.w, inner) }
+    }
+    let kept = between(w, m.min_w, m.max_w)
+    if n.flow is .Row { cut_by(kept, own.shrink, cut, m.min_w) } else { kept }
+}
+
+priv fn ui_main(u: Ui, i: u64, n: Node, room: f32) -> f32 {
+    if n.flags & NODE_TIGHT == 0 { return n.main }
+    let row = n.flow is .Row
+    if !row && !(n.flow is .Col) { return n.main }
+    let sum: f32 = 0.0
+    let count: u32 = 0
+    let c = i + 1
+    while c < n.end.to_u64() {
+        let m: view Node = u.tree.nodes[c]
+        if m.flags & FLOAT == 0 {
+            count += 1
+            let around = own_room(u, m)
+            sum += if row { around.x } else { around.y }
+            let l = if row { m.wl } else { m.hl }
+            if !(l is .Fill(_)) {
+                sum += if row { between(len_in(l, m.w, room), m.min_w, m.max_w) } else { between(len_in(l, m.h, room), m.min_h, m.max_h) }
+            }
+        }
+        c = m.end.to_u64()
+    }
+    sum + if count > 1 { n.gap * (count - 1).to_f32() } else { 0.0 }
+}
+
+priv fn ui_squeeze(u: Ui, i: u64, n: Node, over: f32) -> f32 {
+    let sum: f32 = 0.0
+    let c = i + 1
+    while c < n.end.to_u64() {
+        let m: view Node = u.tree.nodes[c]
+        if m.flags & FLOAT == 0 && m.flags & SCROLL != 0 && m.hl is .Fit { sum += m.h }
+        c = m.end.to_u64()
+    }
+    if sum <= 0.0 { 1.0 } else { std.f32.max(sum - over, 0.0) / sum }
+}
+
+@inline priv fn grid_slot(inner: f32, gap: f32, cols: u32) -> f32 { std.f32.max((inner - gap * (cols - 1).to_f32()) / cols.to_f32(), 0.0) }
+
+priv fn layer_size(u: Ui, n: Node) -> bitey.Vec2 {
+    let w = if n.wl is .Fill(_) { u.size.x } else { std.f32.min(len_in(n.wl, n.w, u.size.x), u.size.x) }
+    let h = if n.hl is .Fill(_) { u.size.y } else { std.f32.min(len_in(n.hl, n.h, u.size.y), u.size.y) }
+    bitey.Vec2 { x: between(w, n.min_w, n.max_w), y: between(h, n.min_h, n.max_h) }
+}
+
+priv fn ui_resolve(mut u: Ui) {
+    let i: u64 = 0
+    while i < u.tree.nodes.len() {
+        let n = u.tree.nodes[i].clone()
+        if n.flags & NODE_WRAPS == 0 || n.more & MORE_DONE != 0 {
+            i = n.end.to_u64()
+            continue
+        }
+        if !(n.flow is .Leaf) { ui_widths(mut u, i, n) }
+        i += 1
+    }
+    while i > 0 {
+        i -= 1
+        let n = u.tree.nodes[i].clone()
+        if n.flags & NODE_WRAPS == 0 || n.flow is .Leaf || n.more & MORE_DONE != 0 { continue }
+        if n.flow is .Wrap | .WrapDown | .Table(_) {
+            let inner = ui_inner(u, n)
+            let (w, h) = (0.0f32, 0.0f32)
+            if n.flow is .Table(t) {
+                let kids = ui_children(u, i, n.end.to_u64())
+                w = track_sum(u.tree.tables[t].wide, 0, u.tree.tables[t].count, n.gap)
+                h = ui_table_tall(mut u, t, kids, gap_between(n), .None)
+            } else if n.flow is .WrapDown {
+                let (wide, tall) = ui_shelves(mut u, i, mut n)
+                w = wide
+                h = tall
+            } else {
+                let (wide, tall, _) = ui_wrap_extent(u, i, n, inner)
+                w = wide
+                h = tall
+            }
+            n.main = h
+            n.cross = w
+            n.h = between(len_fits(n.hl, h + ui_bar_under(u, n) + n.top + n.bottom), n.min_h, n.max_h)
+            if n.ratio > 0.0 && n.hl is .Fit { n.h = between(n.w / n.ratio, n.min_h, n.max_h) }
+            u.tree.nodes[i] = n
+            continue
+        }
+        let o = Opened { node: i.to_u32() }
+        let c = i + 1
+        while c < n.end.to_u64() {
+            let m = u.tree.nodes[c].clone()
+            if m.flags & FLOAT == 0 {
+                let around = own_room(u, m)
+                ui_gather(n.flow, mut o, m.w, m.h, m.wl, m.hl, around)
+            }
+            c = m.end.to_u64()
+        }
+        let (_, h) = ui_extent(mut n, o)
+        if n.more & MORE_BASE != 0 && n.flow is .Row {
+            ui_seat_on_base(u, i, mut n)
+            h = n.cross
+        }
+        h += ui_bar_under(u, n)
+        n.fill = o.fill
+        n.h = between(len_fits(n.hl, h + n.top + n.bottom), n.min_h, n.max_h)
+        if n.ratio > 0.0 && n.hl is .Fit { n.h = between(n.w / n.ratio, n.min_h, n.max_h) }
+        u.tree.nodes[i] = n
+    }
+}
+
+priv fn ui_inner(u: Ui, n: Node) -> f32 {
+    let inner = std.f32.max(n.w - n.left - n.right, 0.0)
+    if n.flags & SCROLL != 0 && n.flags & NO_BARS == 0 && ui_overflowed(u, n.id) {
+        std.f32.max(inner - std.f32.max(BAR_ROOM - n.right, 0.0), 0.0)
+    } else {
+        inner
+    }
+}
+
+priv fn ui_widths(mut u: Ui, i: u64, n: Node) {
+    let inner = ui_inner(u, n)
+    if n.flow is .Table(t) {
+        let kids = ui_children(u, i, n.end.to_u64())
+        let _ = ui_table_wide(mut u, t, kids, n.gap, .Some(inner))
+        if n.spread is .Grow {
+            let more = if u.tree.tables[t].plan.down { u.tree.tables[t].plan.more } else { Track {} }
+            let sizes = std.mem.take(mut u.tree.tables[t].wide)
+            track_grow(u.tree.tables[t].plan.columns, more, mut sizes, n.gap, inner)
+            u.tree.tables[t].wide = move sizes
+        }
+    }
+    let left = if n.flow is .Row { inner - ui_main(u, i, n, inner) } else { 0.0 }
+    let each = ui_each(u, i, n, left)
+    let cut = ui_cut(u, i, n, inner, -left)
+    let line = WrapLine { end: 0 }
+    let grow: f32 = 0.0
+    let c = i + 1
+    while c < n.end.to_u64() {
+        let m = u.tree.nodes[c].clone()
+        if n.flow is .Wrap && c >= line.end {
+            line = ui_line(u, n, c, inner)
+            grow = if line.fill > 0.0 { std.f32.max(inner - line.long, 0.0) / line.fill } else { 0.0 }
+        }
+        let own = own_of(u, m)
+        let sides = own.margin.left + own.margin.right
+        let w = if m.flags & OVER != 0 {
+            layer_size(u, m).x
+        } else if m.flags & FLOAT != 0 {
+            if m.wl is .Fill(_) { n.w } else { len_in(m.wl, m.w, n.w) }
+        } else if n.flow is .Wrap {
+            between(len_in(m.wl, m.w, inner) + len_weight(m.wl) * grow, m.min_w, std.f32.max(std.f32.min(m.max_w, inner - sides), m.min_w))
+        } else if n.flow is .Table(t) {
+            let cell = u.tree.cells[m.cell - 1]
+            let room = track_sum(u.tree.tables[t].wide, cell.col, cell.cols, n.gap) - sides
+            between(
+                if m.wl is .Fill(_) {
+                    room
+                } else {
+                    len_in(m.wl, if m.flags & NODE_WRAPS != 0 { std.f32.min(m.w, room) } else { m.w }, room)
+                },
+                m.min_w,
+                m.max_w,
+            )
+        } else {
+            child_wide(n, m, own, inner, each, cut)
+        }
+        if m.flags & NODE_WRAPS != 0 && m.wl is .Fit && m.flags & FLOAT == 0 && n.flags & SCROLL_X == 0 && !(n.flow is .WrapDown) {
+            w = std.f32.min(w, inner - sides)
+        }
+        if m.flags & NODE_TEXT != 0 {
+            let h = ui_relay(mut u, m.run, w)
+            u.tree.nodes[c].h = h
+        }
+        if m.ratio > 0.0 && m.flow is .Leaf && m.hl is .Fit { u.tree.nodes[c].h = w / m.ratio }
+        if m.more & MORE_DONE != 0 && w != m.w { part_undo(mut u, c) }
+        u.tree.nodes[c].w = w
+        c = m.end.to_u64()
+    }
+}
+
+priv fn ui_relay(mut u: Ui, run: u32, w: f32) -> f32 {
+    let natural = u.tree.texts[run].natural
+    let style = u.tree.texts[run].style
+    let from = u.tree.texts[run].from
+    let to = from + u.tree.texts[run].len
+    let rich = u.tree.texts[run].rich
+    let width = std.f32.max(w, 1.0)
+    if rich is .Some(r) {
+        if width + 0.01 < natural && u.tree.texts[run].width != width {
+            let laid = u.fonts.lay_spans(u.tree.rich[r].runs, style, .Some(width))
+            u.tree.rich[r].laid = move laid
+            u.tree.texts[run].width = width
+        }
+        return u.tree.rich[r].laid.height
+    }
+    if width + 0.01 < natural && u.tree.texts[run].width != width {
+        let text: view str = u.text[from..to]
+        let kept = u.fonts.keep(text, style, .Some(width))
+        u.tree.texts[run].kept = kept
+        u.tree.texts[run].width = width
+    }
+    u.fonts.kept(u.tree.texts[run].kept).height
+}
+
+@inline priv fn ui_put(mut u: Ui, c: u64, x: f32, y: f32, w: f32, h: f32, clip: u32) {
+    let m = u.tree.nodes[c].clone()
+    m.x = x
+    m.y = y
+    m.w = w
+    m.h = h
+    m.clip = clip
+    m.flags |= NODE_PLACED
+    u.tree.nodes[c] = m
+}
+
+@inline priv fn ui_across(n: Node, x: f32, w: f32) -> f32 { if n.flags & NODE_MIRROR != 0 { n.x * 2.0 + n.w - x - w } else { x } }
+
+priv fn rect_across(n: Node, r: bitey.Rect) -> bitey.Rect {
+    let wide = r.width()
+    let x = ui_across(n, r.min.x, wide)
+    bitey.Rect { min: bitey.Vec2 { x, y: r.min.y }, max: bitey.Vec2 { x: x + wide, y: r.max.y } }
+}
+
+priv fn ui_clip(mut u: Ui, n: Node, seen: bitey.Rect, room: bitey.Vec2) -> u32 {
+    let inside = seen
+    let bound = clip_bound(u, n)
+    if n.margin != 0.0 { inside = rect_both(bound.grown(n.margin), u.work.clips[n.clip]) } else { inside = rect_both(bound, seen) }
+    if room.x > 0.0 && n.flags & NODE_MIRROR != 0 {
+        inside.min.x = std.f32.max(seen.min.x, n.x + BAR_ROOM)
+    } else if room.x > 0.0 {
+        inside.max.x = std.f32.min(seen.max.x, n.x + n.w - BAR_ROOM)
+    }
+    if room.y > 0.0 { inside.max.y = std.f32.min(seen.max.y, n.y + n.h - BAR_ROOM) }
+    let link = u.work.links[n.clip]
+    let (round, deep) = ui_round(u, n)
+    let bent = is_round(link.corners)
+    if is_round(round) || bent {
+        let edge = if n.clip_to is .Outer { bitey.render.Sides {} } else { look_at(u, n.look).edges() }
+        let up = if bent { n.clip } else { link.up }
+        if is_round(round) {
+            let r = node_rect(n)
+            u.work.clips.push(
+                bitey.Rect {
+                    min: bitey.Vec2 { x: r.min.x + edge.left, y: r.min.y + edge.top }
+                    max: bitey.Vec2 { x: r.max.x - edge.right, y: r.max.y - edge.bottom }
+                },
+            )
+            u.work.links.push(bitey.render.ClipLink { place: link.place, up, corners: round, down: .Some(deep) })
+            up = (u.work.clips.len() - 1).to_u32()
+        }
+        link = bitey.render.ClipLink { place: link.place, up }
+    }
+    let clip = u.work.clips.len().to_u32()
+    u.work.clips.push(inside)
+    u.work.links.push(link)
+    clip
+}
+
+priv fn ui_place_float(mut u: Ui, i: u64, n: Node, c: u64, m: Node, state: State, clip: u32) {
+    if m.flags & NODE_BAR != 0 {
+        let r = bar_rect(n, state, m.image == 1)
+        ui_put(mut u, c, ui_across(n, r.min.x, r.width()), r.min.y, r.width(), r.height(), n.clip)
+    } else if m.flags & OVER == 0 {
+        let fw = if m.wl is .Fill(k) { n.w * std.f32.min(k, 1.0) } else { len_in(m.wl, m.w, n.w) }
+        let fh = if m.hl is .Fill(k) { n.h * std.f32.min(k, 1.0) } else { len_in(m.hl, m.h, n.h) }
+        let fx = n.x + m.x
+        let fy = n.y + m.y
+        if m.flags & NODE_PIN != 0 && u.tree.anchors[m.run] is .At(p) {
+            if i == 0 {
+                fx += pinned(n.w - fw, u.safe.left / u.zoom, u.safe.right / u.zoom, p.x)
+                fy += pinned(n.h - fh, u.safe.top / u.zoom, u.safe.bottom / u.zoom, p.y)
+            } else {
+                fx += (n.w - fw) * p.x
+                fy += (n.h - fh) * p.y
+            }
+        }
+        let spot = if i == 0 && m.flags & NODE_PIN == 0 { fx } else { ui_across(n, fx - state.scroll.x, fw) }
+        ui_put(mut u, c, spot, fy - state.scroll.y, fw, fh, clip)
+    }
+}
+
+priv fn ui_place(mut u: Ui, i: u64, n: Node, seen: bitey.Rect) {
+    let x = n.x + n.left
+    let y = n.y + n.top
+    let w = std.f32.max(n.w - n.left - n.right, 0.0)
+    let h = std.f32.max(n.h - n.top - n.bottom, 0.0)
+    let clip = n.clip
+    let state = State {}
+    if n.flags & CLIP != 0 {
+        let room = if n.flags & (SCROLL | SCROLL_X) != 0 && n.flags & NO_BARS == 0 { bar_room(n, w, h) } else { bitey.Vec2 {} }
+        w = std.f32.max(w - room.x, 0.0)
+        h = std.f32.max(h - room.y, 0.0)
+        clip = ui_clip(mut u, n, seen, room)
+    }
+    if n.flags & (SCROLL | SCROLL_X) != 0 {
+        state = ui_scrolling(mut u, n, w, h)
+        x -= state.scroll.x
+        y -= state.scroll.y
+        if n.flags & SCROLL_X != 0 { w = std.f32.max(w, state.content.x) }
+        if n.flags & SCROLL != 0 { h = std.f32.max(h, state.content.y) }
+    }
+    let end = n.end.to_u64()
+    let c = i + 1
+    let low = bitey.Vec2 { x, y }
+    let row = n.flow is .Row
+    let free = if row { w - ui_main(u, i, n, w) } else { h - ui_main(u, i, n, h) }
+    let squeeze: f32 = if free < 0.0 && n.flow is .Col && n.flags & NODE_TIGHT != 0 && n.flags & SCROLL == 0 {
+        ui_squeeze(u, i, n, -free)
+    } else {
+        1.0
+    }
+    let each = ui_each(u, i, n, free)
+    let cut = if row || n.flow is .Col { ui_cut(u, i, n, if row { w } else { h }, -free) } else { 0.0 }
+    let lattice = TableSeats {}
+    if n.flow is .Table(t) { lattice = ui_table_seats(mut u, i, t, n, w, h) }
+    let gap = n.gap
+    let base: f32 = 0.0
+    if row && n.more & MORE_BASE != 0 {
+        let (above, _) = ui_base_row(u, n, i + 1, end)
+        base = above
+    }
+    let line = WrapLine { end: 0 }
+    let lined = false
+    let grow: f32 = 0.0
+    let shelves = n.flow is .WrapDown
+    let shelf = if shelves { h } else { w }
+    let deep = if shelves { w } else { h }
+    let between_lines = gap_between(n)
+    let thicker: f32 = 0.0
+    if n.flow is .Wrap | .WrapDown && (!(n.lines is .Start) || !(n.line_spread is .None)) {
+        let (_, tall, count) = ui_wrap_extent(u, i, n, shelf)
+        let spare = std.f32.max(deep - tall, 0.0)
+        let (start, more) = spread_by(n.line_spread, spare, count)
+        let shift = if n.line_spread is .None { align_by(n.lines, spare) } else { start }
+        between_lines += more
+        if n.line_spread is .Grow && count > 0 { thicker = spare / count.to_f32() }
+        if shelves { x += shift } else { y += shift }
+    }
+    if n.fill <= 0.0 && free > 0.0 && !(n.spread is .None) && n.flow is .Row | .Col {
+        let (start, more) = spread_by(n.spread, free, own_count(u, i, n))
+        gap += more
+        if row { x += start } else { y += start }
+    } else if n.fill <= 0.0 && free > 0.0 {
+        match n.flow {
+            .Row => x += align_by(n.justify, free)
+            .Col | .Grid(_) => y += align_by(n.justify, free)
+            _ => {}
+        }
+    }
+    let col: u32 = 0
+    let tall: f32 = 0.0
+    let left = x
+    while c < end {
+        let m = u.tree.nodes[c].clone()
+        let next = m.end.to_u64()
+        if m.flags & FLOAT != 0 {
+            ui_place_float(mut u, i, n, c, m, state, clip)
+            c = next
+            continue
+        }
+        let own = own_of(u, m)
+        let s = own.margin
+        let sides = bitey.Vec2 { x: s.left + s.right, y: s.top + s.bottom }
+        let cw = child_wide(n, m, own, w, each, cut)
+        let ch = if m.hl is .Of(_, _) { between(len_in(m.hl, m.h, h), m.min_h, m.max_h) } else { m.h }
+        let px = x
+        let py = y
+        match n.flow {
+            .Row => {
+                if m.hl is .Fill(_) { ch = between(h - sides.y, m.min_h, m.max_h) }
+                px = turned(n.reversed, x, cw + sides.x, low.x, w) + s.left
+                py = y + s.top + if ui_on_base(u, n, m) && !(m.hl is .Fill(_)) { base - s.top - ui_base(u, c) } else {
+                    align_by(own.y ?? n.align, h - ch - sides.y)
+                }
+                x += cw + sides.x + gap
+            }
+            .Col => {
+                if m.hl is .Fill(k) {
+                    ch = between(k * each, m.min_h, m.max_h)
+                } else if squeeze < 1.0 && m.flags & SCROLL != 0 && m.hl is .Fit {
+                    ch = between(ch * squeeze, m.min_h, m.max_h)
+                }
+                ch = cut_by(ch, own.shrink, cut, m.min_h)
+                px = x + s.left + align_by(own.x ?? n.align, w - cw - sides.x)
+                py = turned(n.reversed, y, ch + sides.y, low.y, h) + s.top
+                y += ch + sides.y + gap
+            }
+            .Grid(cols) => {
+                if col == 0 {
+                    tall = 0.0
+                    let k = c
+                    let seen_cols: u32 = 0
+                    while k < end && seen_cols < cols {
+                        if u.tree.nodes[k].flags & FLOAT == 0 {
+                            tall = std.f32.max(tall, u.tree.nodes[k].h + own_room(u, u.tree.nodes[k]).y)
+                            seen_cols += 1
+                        }
+                        k = u.tree.nodes[k].end.to_u64()
+                    }
+                }
+                let wide = grid_slot(w, n.gap, cols)
+                if m.hl is .Fill(_) { ch = between(tall - sides.y, m.min_h, m.max_h) }
+                px = left + (wide + n.gap) * col.to_f32() + s.left + align_by(own.x ?? n.align, wide - cw - sides.x)
+                py = y + s.top + align_by(own.y ?? bitey.text.Align.Start, tall - ch - sides.y)
+                col += 1
+                if col == cols {
+                    col = 0
+                    y += tall + n.gap
+                }
+            }
+            .Wrap | .WrapDown => {
+                if c >= line.end {
+                    if lined {
+                        let step = line.thick + thicker + between_lines
+                        if shelves { x += step } else { y += step }
+                    }
+                    lined = true
+                    line = ui_line(u, n, c, shelf)
+                    let spare = std.f32.max(shelf - line.long, 0.0)
+                    grow = if line.fill > 0.0 { spare / line.fill } else { 0.0 }
+                    let (start, more) = spread_by(n.spread, if line.fill > 0.0 { 0.0 } else { spare }, line.count)
+                    gap = n.gap + more
+                    let along = if line.fill > 0.0 { 0.0 } else if n.spread is .None { align_by(n.justify, spare) } else { start }
+                    if shelves { y = low.y + along } else { x = low.x + along }
+                }
+                let thick = line.thick + thicker
+                if shelves {
+                    cw = between(if m.wl is .Fill(_) { thick - sides.x } else { len_in(m.wl, m.w, w) }, m.min_w, m.max_w)
+                    ch = between(len_in(m.hl, m.h, h) + len_weight(m.hl) * grow, m.min_h, m.max_h)
+                    px = turned(n.upward, x, thick, low.x, w) + s.left + align_by(own.x ?? n.align, thick - cw - sides.x)
+                    py = turned(n.reversed, y, ch + sides.y, low.y, h) + s.top
+                    y += ch + sides.y + gap
+                } else {
+                    cw = between(len_in(m.wl, m.w, w) + len_weight(m.wl) * grow, m.min_w, m.max_w)
+                    if m.hl is .Fill(_) { ch = between(thick - sides.y, m.min_h, m.max_h) }
+                    let across = if n.more & MORE_BASE != 0 && ui_on_base(u, n, m) && !(m.hl is .Fill(_)) {
+                        line.base - s.top - ui_base(u, c)
+                    } else {
+                        align_by(own.y ?? n.align, thick - ch - sides.y)
+                    }
+                    px = turned(n.reversed, x, cw + sides.x, low.x, w) + s.left
+                    py = turned(n.upward, y, thick, low.y, h) + s.top + across
+                    x += cw + sides.x + gap
+                }
+            }
+            .Table(t) => {
+                let r = ui_table_seat(u, t, n, c, m, own, lattice, bitey.Vec2 { x: left, y })
+                px = r.x
+                py = r.y
+                cw = r.w
+                ch = r.h
+            }
+            _ => {
+                if m.hl is .Fill(_) { ch = between(h - sides.y, m.min_h, m.max_h) }
+                px = x + s.left + align_by(own.x ?? n.align, w - cw - sides.x)
+                py = y + s.top + align_by(own.y ?? n.justify, h - ch - sides.y)
+            }
+        }
+        if own.stick { py = std.f32.max(py, n.y + n.top + s.top) }
+        if own.stick_x { px = std.f32.max(px, n.x + n.left + s.left) }
+        ui_put(mut u, c, ui_across(n, px, cw), py, cw, ch, clip)
+        c = next
+    }
+}
+
+priv fn clip_bound(u: Ui, n: Node) -> bitey.Rect {
+    let r = node_rect(n)
+    let e = if n.clip_to is .Content {
+        bitey.render.Sides { left: n.left, top: n.top, right: n.right, bottom: n.bottom }
+    } else if n.clip_to is .Outer || n.look == 0 {
+        return r
+    } else {
+        look_at(u, n.look).edges()
+    }
+    let (left, right) = if n.flags & NODE_MIRROR != 0 && n.clip_to is .Content { (e.right, e.left) } else { (e.left, e.right) }
+    bitey.Rect {
+        min: bitey.Vec2 { x: r.min.x + left, y: r.min.y + e.top }
+        max: bitey.Vec2 { x: r.max.x - right, y: r.max.y - e.bottom }
+    }
+}
+
+priv fn ui_node_rect(u: Ui, id: Id) -> bitey.Rect {
+    for n in u.tree.nodes {
+        if n.id == id && n.flags & NODE_PLACED != 0 { return ui_bounds(u, ui_place_of(u, n.clip), node_rect(n)) }
+    }
+    u.bounds_of(id)
+}
+
+priv fn ui_round(u: Ui, n: Node) -> (bitey.render.Corners, bitey.render.Corners) {
+    let none = bitey.render.Corners {}
+    if n.look == 0 || n.margin != 0.0 || n.clip_to is .Content { return (none, none) }
+    let l = look_at(u, n.look)
+    let (c, d) = l.shaped(bitey.Vec2 { x: n.w, y: n.h })
+    if !is_round(c) || !is_round(d) { return (none, none) }
+    if n.clip_to is .Outer { return (c, d) }
+    let e = l.edges()
+    let r = n.h
+    let share = std.f32.min(
+        1.0,
+        std.f32.min(
+            n.w / std.f32.max(std.f32.max(c.top_left + c.top_right, c.bottom_left + c.bottom_right), 0.001),
+            r / std.f32.max(std.f32.max(d.top_left + d.bottom_left, d.top_right + d.bottom_right), 0.001),
+        ),
+    )
+    let across = bitey.render.Corners {
+        top_left: corner_in(c.top_left * share, e.left)
+        top_right: corner_in(c.top_right * share, e.right)
+        bottom_right: corner_in(c.bottom_right * share, e.right)
+        bottom_left: corner_in(c.bottom_left * share, e.left)
+    }
+    let down = bitey.render.Corners {
+        top_left: corner_in(d.top_left * share, e.top)
+        top_right: corner_in(d.top_right * share, e.top)
+        bottom_right: corner_in(d.bottom_right * share, e.bottom)
+        bottom_left: corner_in(d.bottom_left * share, e.bottom)
+    }
+    (across, down)
+}
+
+@inline priv fn corner_in(radius: f32, by: f32) -> f32 { if radius - by >= 1.0 { radius - by } else { 0.0 } }
+
+@inline priv fn is_round(c: bitey.render.Corners) -> bool {
+    c.top_left > 0.0 || c.top_right > 0.0 || c.bottom_right > 0.0 || c.bottom_left > 0.0
+}
+
+@inline priv fn node_rect(n: Node) -> bitey.Rect {
+    bitey.Rect { min: bitey.Vec2 { x: n.x, y: n.y }, max: bitey.Vec2 { x: n.x + n.w, y: n.y + n.h } }
+}
+
+priv fn pinned(free: f32, before: f32, after: f32, part: f32) -> f32 {
+    if free >= before + after { before + (free - before - after) * part } else { free * part }
+}
+
+priv fn ui_place_layer(mut u: Ui, i: u64) {
+    let n = u.tree.nodes[i].clone()
+    let size = layer_size(u, n)
+    let back = n.flags & NODE_MIRROR != 0
+    let anchor = u.tree.anchors[n.run]
+    let hung: Option<Hang> = .None
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    match anchor {
+        .At(p) => {
+            x = p.x
+            y = p.y
+        }
+        .Pointer => {
+            x = if back { u.pointer.x - size.x - 4.0 } else { u.pointer.x + 12.0 }
+            y = u.pointer.y + 16.0
+            if x + size.x > u.size.x { x = u.pointer.x - size.x - LAYER_GAP }
+            if x < 0.0 && back { x = u.pointer.x + 12.0 }
+            if y + size.y > u.size.y { y = u.pointer.y - size.y - LAYER_GAP }
+        }
+        .Center => {
+            x = pinned(u.size.x - size.x, u.safe.left / u.zoom, u.safe.right / u.zoom, 0.5)
+            y = pinned(u.size.y - size.y, u.safe.top / u.zoom, u.safe.bottom / u.zoom, 0.5)
+        }
+        .Screen => {}
+        .Below(id) => hung = .Some(Hang { id, gap: LAYER_GAP })
+        .Above(id) => hung = .Some(Hang { id, gap: LAYER_GAP, side: .Above })
+        .Right(id) => hung = .Some(Hang { id, gap: LAYER_GAP, side: .Right })
+        .Left(id) => hung = .Some(Hang { id, gap: LAYER_GAP, side: .Left })
+        .Beside(h) => hung = .Some(h)
+    }
+    if hung is .Some(own) {
+        let h = if back { own.turned() } else { own }
+        let r = if h.id != Id.NONE { ui_node_rect(u, h.id) } else { h.rect }
+        if n.flags & SCROLL != 0 && h.side.upright() {
+            let room = std.f32.max(hang_room(r, u.size, h.side, h.gap, h.margin), hang_room(r, u.size, h.side.back(), h.gap, h.margin))
+            size.y = std.f32.min(size.y, std.f32.max(room, std.f32.min(HANG_LEAST, u.size.y)))
+        }
+        let (at, side) = hang_at(h, r, size, u.size)
+        x = at.x
+        y = at.y
+        hang_arrow(mut u, i.to_u32(), h, r, at, size, side)
+    } else {
+        x += n.x
+        y += n.y
+    }
+    x = std.f32.max(std.f32.min(x, u.size.x - size.x), 0.0)
+    y = std.f32.max(std.f32.min(y, u.size.y - size.y), 0.0)
+    ui_put(mut u, i, x, y, size.x, size.y, 0)
+}

@@ -1,0 +1,196 @@
+namespace bitey.render
+
+const RAY_LIGHT_WORDS: u64 = 32
+const RAY_SUN: u32 = 1
+const RAY_POINT: u32 = 2
+const RAY_SPOT: u32 = 3
+const RAY_RECT: u32 = 4
+const RAY_GLOW: u32 = 5
+priv const RAY_SUN_SIZE: f32 = 0.0047
+priv const RAY_LEAST_SIZE: f32 = 0.02
+
+@derive(Default) pub struct RayLights {
+    pub words: Vec<u32> = []
+    pub slot_of: Map<u64, u32> = Map.new()
+    pub free: Vec<u32> = []
+    pub used: Vec<u64> = []
+    pub powers: Vec<f32> = []
+    pub count: u32 = 0
+}
+
+fn RayLights.slots(l: RayLights) -> u32 { (l.words.len() / RAY_LIGHT_WORDS).to_u32() }
+fn RayLights.total(l: RayLights) -> u32 { l.count }
+
+priv fn RayLights.slot(mut l: RayLights, key: u64, turn: u64) -> u64 {
+    if l.slot_of.lookup(key) is .Some(slot) {
+        l.used[slot] = turn
+        return slot.to_u64()
+    }
+    let slot = l.used.len().to_u32()
+    if l.free.len() > 0 {
+        slot = l.free.pop() ?? slot
+        l.used[slot] = turn
+    } else {
+        l.used.push(turn)
+    }
+    l.slot_of.insert(key, slot)
+    slot.to_u64()
+}
+
+priv fn RayLights.put(mut l: RayLights, slot: u64, power: f32, row: [u32]) {
+    while l.words.len() < l.used.len() * RAY_LIGHT_WORDS { l.words.push(0) }
+    while l.powers.len() < l.used.len() { l.powers.push(0.0) }
+    for k in 0..RAY_LIGHT_WORDS { l.words[slot * RAY_LIGHT_WORDS + k] = row[k] }
+    l.powers[slot] = if std.f32.is_finite(power) { std.num.max(power, 0.0) } else { 0.0 }
+    l.count += 1
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct RayLightWords {
+    pub at: bitey.Vec3
+    pub kind: u32
+    pub color: bitey.Vec3
+    pub range: f32
+    pub direction: bitey.Vec3
+    pub size: f32
+    pub facts: [u32; 4] = [0; 4]
+    pub right: bitey.Vec3
+    pub wide: f32
+    pub up: bitey.Vec3
+    pub tall: f32
+    pub pick: f32 = 0.0
+    pub kept: f32 = 0.0
+    pub other: u32 = 0
+    pub layers: u32
+    pub spare: bitey.Vec4 = bitey.Vec4 {}
+}
+
+priv fn ray_light_words(mut core: Core, row: LightRow) -> RayLightWords {
+    let l = row.light
+    let facts = light_facts(l)
+    let slot = core.texture_slot_or(l.image, WHITE_SLOT)
+    let words = RayLightWords {
+        at: row.at
+        kind: match l.kind { .Directional => RAY_SUN, .Point => RAY_POINT, .Spot => RAY_SPOT }
+        color: bitey.Vec3 { x: l.color.r * facts.strength, y: l.color.g * facts.strength, z: l.color.b * facts.strength }
+        range: l.range
+        direction: row.direction
+        size: if facts.size > 0.0 { facts.size } else if l.kind is .Directional { RAY_SUN_SIZE } else { RAY_LEAST_SIZE }
+        facts: [facts.cone_scale.to_bits(), facts.cone_offset.to_bits(), slot, facts.lens.to_bits()]
+        right: row.now.right()
+        wide: std.num.max(row.now.x.length() * 0.5, 0.0001)
+        up: row.now.up()
+        tall: std.num.max(row.now.y.length() * 0.5, 0.0001)
+        layers: l.layers
+    }
+    if l.is_rect() && l.shape is .Rect { width, height } {
+        words.kind = RAY_RECT
+        words.right = words.right.scaled(width.abs() * 0.5)
+        words.up = words.up.scaled(height.abs() * 0.5)
+    }
+    words
+}
+
+priv fn RayLights.add_glow(
+    mut l: RayLights,
+    core: Core,
+    frame: Frame,
+    assets: bitey.content.World,
+    meshes: Vec<RayMesh>,
+    place: RayPlace,
+    turn: u64,
+) {
+    let one = frame.instances[place.entity]
+    let material = core.material_row(one)
+    if material == 0 { return }
+    let .Some(m) = assets.materials.at((material - 1).to_u64()) else { return }
+    let glow = m.emissive
+    let bright = 0.2126 * glow.x + 0.7152 * glow.y + 0.0722 * glow.z
+    if !(bright > 0.0) || !place.solid { return }
+    let volume = one.now.determinant().abs()
+    let area = meshes[place.mesh].area * std.f32.pow(volume, 0.6666667)
+    let slot = l.slot((place.entity.to_u64() << 1) | 1, turn)
+    let mesh = meshes[place.mesh]
+    let words = RayLightWords {
+        at: one.bounds.center
+        kind: RAY_GLOW
+        color: glow
+        range: one.bounds.radius
+        direction: bitey.Vec3.ZERO
+        size: 0.0
+        facts: [place.entity, mesh.triangles, mesh.triangles_at, place.first_vertex]
+        right: bitey.Vec3.ZERO
+        wide: 0.0
+        up: bitey.Vec3.ZERO
+        tall: 0.0
+        layers: std.u32.MAX
+    }
+    l.put(slot, bright * area * std.f32.PI, bitey.gpu.words_of(words))
+}
+
+fn RayLights.sync(
+    mut l: RayLights,
+    mut core: Core,
+    frame: Frame,
+    assets: bitey.content.World,
+    meshes: Vec<RayMesh>,
+    places: Vec<RayPlace>,
+) {
+    let turn = frame.time.frame + 1
+    l.count = 0
+    let _ = std.mem.replace(mut l.words, Vec.filled(l.used.len() * RAY_LIGHT_WORDS, 0u32))
+    let _ = std.mem.replace(mut l.powers, Vec.filled(l.used.len(), 0.0f32))
+    for row in frame.lights {
+        if !(row.light.intensity > 0.0) { continue }
+        let slot = l.slot(row.entity.to_u64() << 1, turn)
+        let bright = row.light.color.luminance() * row.light.intensity
+        l.put(
+            slot,
+            if row.light.kind is .Directional { bright * 40.0 } else { bright },
+            bitey.gpu.words_of(ray_light_words(mut core, row)),
+        )
+    }
+    for place in places { l.add_glow(core, frame, assets, meshes, place, turn) }
+    let gone: Vec<u64> = []
+    for key in l.slot_of.keys_view() { if l.slot_of.lookup(key) is .Some(slot) { if l.used[slot] != turn { gone.push(key) } } }
+    for key in gone { if l.slot_of.remove(key) is .Some(slot) { l.free.push(slot) } }
+    l.spread()
+}
+
+priv fn RayLights.spread(mut l: RayLights) {
+    let n = l.powers.len()
+    if n == 0 { return }
+    let sum: f32 = 0.0
+    for p in l.powers { sum += p }
+    if !(sum > 0.0) { return }
+    let share: Vec<f32> = []
+    let small: Vec<u64> = []
+    let large: Vec<u64> = []
+    let lit: f32 = l.count.to_f32()
+    for k in 0..n {
+        let even = if l.powers[k] > 0.0 { 0.2 / lit } else { 0.0 }
+        let part = if l.powers[k] > 0.0 { 0.8 * l.powers[k] / sum + even } else { 0.0 }
+        share.push(part)
+    }
+    let whole: f32 = 0.0
+    for p in share { whole += p }
+    let scaled: Vec<f32> = []
+    for k in 0..n {
+        let pick = share[k] / whole
+        l.words[k * RAY_LIGHT_WORDS + 24] = pick.to_bits()
+        scaled.push(pick * n.to_f32())
+        if scaled[k] < 1.0 { small.push(k) } else { large.push(k) }
+        l.words[k * RAY_LIGHT_WORDS + 25] = (1.0f32).to_bits()
+        l.words[k * RAY_LIGHT_WORDS + 26] = k.to_u32()
+    }
+    while small.len() > 0 && large.len() > 0 {
+        let a = small.pop() ?? 0
+        let b = large[large.len() - 1]
+        l.words[a * RAY_LIGHT_WORDS + 25] = scaled[a].to_bits()
+        l.words[a * RAY_LIGHT_WORDS + 26] = b.to_u32()
+        scaled[b] -= 1.0 - scaled[a]
+        if scaled[b] < 1.0 {
+            let _ = large.pop() ?? 0
+            small.push(b)
+        }
+    }
+}

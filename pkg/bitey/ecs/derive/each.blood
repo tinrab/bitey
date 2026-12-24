@@ -1,0 +1,783 @@
+namespace bitey
+
+@deriver(bitey.derive_each, attrs: bitey.EachAttrs, outputs: ["fn {T}.run", "fn {T}.page", "fn {T}.each", "struct {T}.Job", "struct {T}.Crew", "impl bitey.Crew for {T}.Crew", "fn {T}.par", "struct {T}.Inputs"],
+    uses: [
+        bitey.Page, bitey.Column, bitey.Packed, bitey.Sparse, bitey.Tree, bitey.Links, bitey.Part,
+        bitey.Entities, bitey.Events, std.Vec, bitey.Crew, bitey.Slots, bitey.LentSlots, bitey.Packet,
+        bitey.Gather, bitey.With, bitey.Without, bitey.Alive, std.Option, std.Default, bitey.Mut, bitey.See,
+    ])
+pub trait Each {}
+@derive(Copy, std.Eq) pub enum EachRole { Component, Shared, Row, Out }
+@derive(Copy, std.Eq) pub enum EachStore { Column, Sparse, Tree, Links }
+pub struct EachAttrs { pub is: bitey.EachRole = .Component, pub from: bitey.EachStore = .Column, pub any: str = "", pub cost: u64 = 2 }
+
+@derive(Copy, std.Eq) priv enum Kind { Lead, Maybe, With, Without, Alive, Shared, Row, Out }
+@derive(Copy, std.Eq) priv enum Source { Column, Sparse, Tree, Links }
+priv struct Param { name: str, kind: Kind, from: Source, item: std.meta.Ty, whole: std.meta.Ty, write: bool, list: bool, any: str }
+
+@budget(max_steps: 5000000)
+pub fn derive_each(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { each_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+priv fn sign(move name: str, ty: std.meta.Ty, write: bool) -> std.meta.ParamSig {
+    std.meta.ParamSig { name, ty, convention: if write { .Inout } else { .Read }, attrs: [], refined: .None }
+}
+priv fn pass(value: std.meta.Expr, write: bool) -> std.meta.CallArg {
+    if write { std.meta.inout_arg(value) } else { std.meta.read_arg(value) }
+}
+priv fn join(mut b: std.meta.Builder, a: Option<std.meta.Expr>, y: std.meta.Expr, any: bool) -> std.meta.Expr {
+    if a is .Some(x) { if any { quote { $x || $y } } else { quote { $x && $y } } } else { y }
+}
+priv fn wrap(mut b: std.meta.Builder, def: std.meta.Def, item: std.meta.Ty) -> std.meta.Ty { plan_named(mut b, def, [item]) }
+priv fn refuse(name: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: name.clone(), reason: "`".concat(name).concat("`: ").concat(reason) }
+}
+
+priv fn read_params(s: std.meta.Schema, params: Vec<std.meta.ParamSig>) -> Vec<Param> fails { std.meta.Refused } {
+    let option = std.meta.declared_use(s, "std.Option")?
+    let with = std.meta.declared_use(s, "bitey.With")?
+    let without = std.meta.declared_use(s, "bitey.Without")?
+    let alive = std.meta.declared_use(s, "bitey.Alive")?
+    let vec = std.meta.declared_use(s, "std.Vec")?
+    let out: Vec<Param> = []
+    for p in params {
+        let write = std.meta.is_inout(p.convention)
+        let kind = Kind.Lead
+        let (item, list) = (p.ty, false)
+        let role = std.meta.attr_variant(p.attrs, "is")? ?? "Component"
+        let named = std.meta.attr_variant(p.attrs, "from")? ?? "Column"
+        let any = std.meta.attr_str(p.attrs, "any", "")?
+        let from: Source = match named {
+            "Column" => .Column
+            "Sparse" => .Sparse
+            "Tree" => .Tree
+            "Links" => .Links
+            _ => fail refuse(p.name, "`from` is `.Column`, `.Sparse`, `.Tree`, or `.Links`")
+        }
+        match role {
+            "Component" => {}
+            "Shared" => { kind = .Shared }
+            "Row" => { kind = .Row }
+            "Out" => { kind = .Out }
+            _ => fail refuse(p.name, "`is` is `.Component`, `.Shared`, `.Row`, or `.Out`")
+        }
+        if std.meta.ty_node(s, p.ty) is std.meta.TyNode.Named { def, args } {
+            if kind == Kind.Lead && args.len() == 1 {
+                if def.id == with.id {
+                    kind = .With
+                    item = args[0]
+                }
+                if def.id == without.id {
+                    kind = .Without
+                    item = args[0]
+                }
+                if def.id == option.id {
+                    if std.meta.ty_node(s, args[0]) is std.meta.TyNode.View {
+                        elem
+                    } {
+                        kind = .Maybe
+                        item = elem
+                    }
+                }
+            }
+            if kind == Kind.Lead && def.id == alive.id { kind = .Alive }
+            if kind == Kind.Out && def.id == vec.id {
+                list = true
+                item = args[0]
+            }
+        }
+        if kind == Kind.Out && !write { fail refuse(p.name, "an output is written, so it takes `mut`") }
+        if write && kind != Kind.Lead && kind != Kind.Out {
+            fail refuse(
+                p.name,
+                "a row function writes only components it requires, and outputs marked `is: .Out`; use a column system for anything else",
+            )
+        }
+        if (from == Source.Tree || from == Source.Links) && kind != Kind.With && kind != Kind.Without {
+            fail refuse(p.name, "a tree or links can only be a filter here; take the whole `Tree` with `is: .Shared` to look at parents")
+        }
+        if any.len() > 0 && !(kind == Kind.With || kind == Kind.Without || kind == Kind.Maybe) {
+            fail refuse(p.name, "only `With`, `Without`, and an optional component can be one of `any`")
+        }
+        out.push(Param { name: p.name.clone(), kind, from, item, whole: p.ty, write, list, any })
+    }
+    out
+}
+
+priv struct Makers {
+    page: std.meta.Def
+    column: std.meta.Def
+    packed: std.meta.Def
+    sparse: std.meta.Def
+    tree: std.meta.Def
+    links: std.meta.Def
+    part: std.meta.Def
+    entities: std.meta.Def
+    events: std.meta.Def
+}
+priv fn stored_type(mut b: std.meta.Builder, m: Makers, q: Param) -> std.meta.Ty {
+    if q.kind == Kind.Alive { return std.meta.push_ty(mut b, std.meta.TyNode.Named { def: m.entities, args: [] }) }
+    if q.kind == Kind.Out { return if q.list { wrap(mut b, m.events, q.item) } else { q.whole } }
+    if q.kind == Kind.Shared { return q.whole }
+    let def = match q.from { .Column => m.column, .Sparse => m.sparse, .Tree => m.tree, .Links => m.links }
+    wrap(mut b, def, q.item)
+}
+priv fn paged_type(mut b: std.meta.Builder, m: Makers, q: Param) -> std.meta.Ty {
+    if q.kind == Kind.Alive || q.from == Source.Tree || q.from == Source.Links {
+        return std.meta.push_ty(mut b, std.meta.TyNode.Named { def: m.part, args: [] })
+    }
+    wrap(mut b, if q.from == Source.Sparse { m.packed } else { m.page }, q.item)
+}
+priv fn part_of(mut b: std.meta.Builder, q: Param, stored: std.meta.Ty, from: std.meta.Expr, p: std.meta.Expr) -> std.meta.Expr {
+    let item = q.item
+    if q.kind == Kind.Alive || q.from == Source.Tree || q.from == Source.Links {
+        return quote { bitey.Derived.part::<$(stored)>($from, $p) }
+    }
+    if q.from == Source.Sparse {
+        quote { bitey.Sparse.page::<$(item)>($from, $p) }
+    } else {
+        quote { bitey.Column.page::<$(item)>($from, $p) }
+    }
+}
+
+priv struct AnyOf { name: str, count: u64, set: std.meta.Expr, all_in: std.meta.Expr, none_in: std.meta.Expr }
+priv fn any_join(
+    mut b: std.meta.Builder,
+    mut groups: Vec<AnyOf>,
+    name: str,
+    set: std.meta.Expr,
+    all_in: std.meta.Expr,
+    none_in: std.meta.Expr,
+) {
+    for k in 0..groups.len() {
+        if groups[k].name != name { continue }
+        let (x, y, z) = (groups[k].set, groups[k].all_in, groups[k].none_in)
+        groups[k].count += 1
+        groups[k].set = quote { $x | $set }
+        groups[k].all_in = quote { $y || $all_in }
+        groups[k].none_in = quote { $z && $none_in }
+        return
+    }
+    groups.push(AnyOf { name: name.clone(), count: 1, set, all_in, none_in })
+}
+
+@derive(Copy) priv struct Names {
+    i: std.meta.Expr
+    n: std.meta.Expr
+    w: std.meta.Expr
+    m: std.meta.Expr
+    p: std.meta.Expr
+    held: std.meta.Expr
+    back_jobs: std.meta.Expr
+    crew_me: std.meta.Expr
+    crew_p: std.meta.Expr
+    base: std.meta.Expr
+}
+priv struct Setup {
+    makers: Makers
+    names: Names
+    u: std.meta.Ty
+    gather: std.meta.Def
+    default: std.meta.Def
+    writes: std.meta.Def
+    reads: std.meta.Def
+    top: u64
+    packed_lead: bool
+}
+@derive(Default) priv struct Loops {
+    runs: Vec<std.meta.ParamSig> = []
+    pages: Vec<std.meta.ParamSig> = []
+    columns: Vec<std.meta.ParamSig> = []
+    job_fields: Vec<std.meta.StructField> = []
+    crew_fields: Vec<std.meta.StructField> = []
+    inputs: Vec<std.meta.StructField> = []
+    plain: Vec<std.meta.CallArg> = []
+    step: Vec<std.meta.CallArg> = []
+    one: Vec<std.meta.CallArg> = []
+    whole: Vec<std.meta.CallArg> = []
+    word: Vec<std.meta.CallArg> = []
+    bitwise: Vec<std.meta.CallArg> = []
+    go: Vec<std.meta.CallArg> = []
+    work: Vec<std.meta.CallArg> = []
+    job_inits: Vec<std.meta.FieldInit> = []
+    crew_inits: Vec<std.meta.FieldInit> = []
+    puts: Vec<std.meta.Expr> = []
+    marks_all: Vec<std.meta.Expr> = []
+    marks_word: Vec<std.meta.Expr> = []
+    gathers: Vec<std.meta.Expr> = []
+    cuts: Vec<(str, std.meta.Ty, std.meta.Expr)> = []
+    groups: Vec<AnyOf> = []
+    parts: Vec<(str, std.meta.Ty)> = []
+    full: Option<std.meta.Expr> = .None
+    empty: Option<std.meta.Expr> = .None
+    mask: Option<std.meta.Expr> = .None
+    total: Option<std.meta.Expr> = .None
+    rows: Option<std.meta.Expr> = .None
+}
+
+priv fn row_number(mut b: std.meta.Builder, mut l: Loops, at: Setup, q: Param, me: std.meta.Expr) {
+    let (i, w, p, crew_p) = (at.names.i, at.names.w, at.names.p, at.names.crew_p)
+    let name = q.name.clone()
+    let u = at.u
+    l.runs.push(sign(name.clone(), u, false))
+    l.pages.push(sign(name.clone(), u, false))
+    l.step.push(pass(quote { $me + $i }, false))
+    l.one.push(pass(quote { $me + $i }, false))
+    l.whole.push(pass(me, false))
+    l.word.push(pass(quote { $me + $w * 64 }, false))
+    l.bitwise.push(pass(me, false))
+    l.go.push(pass(quote { $p * 1024 }, false))
+    l.work.push(pass(quote { $crew_p * 1024 }, false))
+}
+
+priv fn column_param(s: std.meta.Schema, mut b: std.meta.Builder, mut l: Loops, at: Setup, q: Param, k: u64, me: std.meta.Expr) {
+    let crew_me = at.names.crew_me
+    let name = q.name.clone()
+    let stored = stored_type(mut b, at.makers, q)
+    let col = std.meta.param(mut b, l.columns.len().to_u32())
+    l.columns.push(sign(name.clone(), stored, q.write))
+    l.plain.push(pass(col, q.write))
+    l.inputs.push(std.meta.StructField { name: name.clone(), ty: wrap(mut b, if q.write { at.writes } else { at.reads }, stored) })
+    if !q.write {
+        l.crew_fields.push(
+            std.meta.StructField { name: name.clone(), ty: std.meta.push_ty(mut b, std.meta.TyNode.View { elem: stored }) },
+        )
+        l.crew_inits.push(std.meta.FieldInit { name: name.clone(), value: col })
+    }
+    match q.kind {
+        .Shared => row_shared(mut b, mut l, q, stored, col, me, crew_me)
+        .Out => row_output(mut b, mut l, at, q, col, me)
+        _ => row_store(s, mut b, mut l, at, q, k, stored, col, me)
+    }
+}
+
+priv fn row_shared(
+    mut b: std.meta.Builder,
+    mut l: Loops,
+    q: Param,
+    stored: std.meta.Ty,
+    col: std.meta.Expr,
+    me: std.meta.Expr,
+    crew_me: std.meta.Expr,
+) {
+    let name = q.name.clone()
+    l.runs.push(sign(name.clone(), stored, false))
+    l.pages.push(sign(name.clone(), stored, false))
+    l.step.push(pass(me, false))
+    l.one.push(pass(me, false))
+    l.whole.push(pass(me, false))
+    l.word.push(pass(me, false))
+    l.bitwise.push(pass(me, false))
+    l.go.push(pass(col, false))
+    l.work.push(pass(quote { $crew_me.$(name) }, false))
+}
+
+priv fn row_output(mut b: std.meta.Builder, mut l: Loops, at: Setup, q: Param, col: std.meta.Expr, me: std.meta.Expr) {
+    let (p, held, back_jobs) = (at.names.p, at.names.held, at.names.back_jobs)
+    let (item, name) = (q.item, q.name.clone())
+    let (gather, default) = (at.gather, at.default)
+    let own = quote { $held[0].job.$(name) }
+    let landed = quote { $back_jobs[$p].job.$(name) }
+    l.runs.push(sign(name.clone(), q.whole, true))
+    l.pages.push(sign(name.clone(), q.whole, true))
+    l.step.push(pass(me, true))
+    l.one.push(pass(me, true))
+    l.whole.push(pass(me, true))
+    l.word.push(pass(me, true))
+    l.bitwise.push(pass(me, true))
+    l.job_fields.push(std.meta.StructField { name: name.clone(), ty: q.whole })
+    l.work.push(pass(own, true))
+    if q.list {
+        l.go.push(pass(quote { $col.now }, true))
+        l.job_inits.push(std.meta.FieldInit { name: name.clone(), value: quote { std.Vec.new::<$(item)>() } })
+        l.puts.push(quote { bitey.Derived.append_events::<$(item)>(mut $col, mut $landed) })
+    } else {
+        let part = "part_".concat(name)
+        let piece = std.meta.local(mut b, part)
+        l.go.push(pass(piece, true))
+        l.parts.push((move part, q.whole))
+        l.gathers.push(quote { $gather.gather::<$(q.whole)>(mut $col, move $piece) })
+        l.job_inits.push(std.meta.FieldInit { name: name.clone(), value: quote { $default.default::<$(q.whole)>() } })
+        l.puts.push(quote { bitey.Derived.gather_part::<$(q.whole)>(mut $col, mut $landed) })
+    }
+}
+
+priv fn row_store(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    mut l: Loops,
+    at: Setup,
+    q: Param,
+    k: u64,
+    stored: std.meta.Ty,
+    col: std.meta.Expr,
+    me: std.meta.Expr,
+) {
+    let (w, p, held, back_jobs, crew_me, crew_p) = (
+        at.names.w,
+        at.names.p,
+        at.names.held,
+        at.names.back_jobs,
+        at.names.crew_me,
+        at.names.crew_p,
+    )
+    let (item, name) = (q.item, q.name.clone())
+    let own = quote { $held[0].job.$(name) }
+    let landed = quote { $back_jobs[$p].job.$(name) }
+    let paged = paged_type(mut b, at.makers, q)
+    l.pages.push(sign(name.clone(), paged, q.write))
+    if q.write {
+        l.job_fields.push(std.meta.StructField { name: name.clone(), ty: paged })
+        l.work.push(pass(own, true))
+        if q.from == Source.Sparse {
+            l.job_inits.push(std.meta.FieldInit { name: name.clone(), value: quote { bitey.Sparse.lift::<$(item)>(mut $col, $p) } })
+            l.puts.push(quote { bitey.Sparse.swap::<$(item)>(mut $col, $p, mut $landed) })
+        } else {
+            l.job_inits.push(std.meta.FieldInit { name: name.clone(), value: quote { bitey.Column.lift::<$(item)>(mut $col, $p) } })
+            l.puts.push(quote { bitey.Column.swap::<$(item)>(mut $col, $p, mut $landed) })
+        }
+    } else {
+        let from = quote { $crew_me.$(name) }
+        l.work.push(pass(part_of(mut b, q, stored, from, crew_p), false))
+    }
+    l.go.push(pass(if q.kind == Kind.Lead { quote { $col.pages[$p] } } else { part_of(mut b, q, stored, col, p) }, q.write))
+    l.bitwise.push(pass(me, q.write))
+    let tags = if q.kind == Kind.Alive || q.from == Source.Tree || q.from == Source.Links { me } else { quote { $me.marks } }
+    let bits = quote { $tags.bits[$w] }
+    if q.any.len() > 0 {
+        let there = q.kind != Kind.Without
+        let set = if there { bits } else { quote { $bits ^ 18446744073709551615 } }
+        let all_in = if there { quote { $tags.live == 1024 } } else { quote { $tags.live == 0 } }
+        let none_in = if there { quote { $tags.live == 0 } } else { quote { $tags.live == 1024 } }
+        any_join(mut b, mut l.groups, q.any, set, all_in, none_in)
+    }
+    match q.kind {
+        .Lead => {
+            lead_marks(mut b, mut l, at, q, tags, bits)
+            lead_size(mut b, mut l, q, col)
+            if at.packed_lead { lead_packed(mut b, mut l, at, q, paged, me) } else { lead_dense(mut b, mut l, at, q, k, me) }
+        }
+        .Maybe => row_maybe(mut b, mut l, at, q, paged, me)
+        _ => row_filter(mut b, mut l, q, marker_of(s, mut b, q), paged, me, tags, bits)
+    }
+}
+
+priv fn lead_marks(mut b: std.meta.Builder, mut l: Loops, at: Setup, q: Param, tags: std.meta.Expr, bits: std.meta.Expr) {
+    let w = at.names.w
+    if q.write {
+        l.marks_all.push(quote { $tags.touched = 65535 })
+        l.marks_word.push(quote { $tags.touched = $tags.touched | (1u64 << $w) })
+    }
+    l.full = .Some(join(mut b, l.full, quote { $tags.live == 1024 }, false))
+    l.empty = .Some(join(mut b, l.empty, quote { $tags.live == 0 }, true))
+    l.mask = .Some(if l.mask is .Some(x) { quote { $x & $bits } } else { bits })
+}
+
+priv fn lead_size(mut b: std.meta.Builder, mut l: Loops, q: Param, col: std.meta.Expr) {
+    let item = q.item
+    let len = if q.from == Source.Sparse {
+        quote { bitey.Sparse.size::<$(item)>($col) }
+    } else {
+        quote { bitey.Column.size::<$(item)>($col) }
+    }
+    l.total = .Some(if l.total is .Some(x) { quote { bitey.Derived.shorter($x, $len) } } else { len })
+    let live = if q.from == Source.Sparse {
+        quote { bitey.Sparse.count::<$(item)>($col) }
+    } else {
+        quote { bitey.Column.count::<$(item)>($col) }
+    }
+    l.rows = .Some(if l.rows is .Some(x) { quote { bitey.Derived.shorter($x, $live) } } else { live })
+}
+
+priv fn lead_packed(mut b: std.meta.Builder, mut l: Loops, at: Setup, q: Param, paged: std.meta.Ty, me: std.meta.Expr) {
+    let i = at.names.i
+    let (item, name) = (q.item, q.name.clone())
+    l.runs.push(sign(name.clone(), paged, q.write))
+    l.one.push(
+        pass(
+            if q.from == Source.Sparse {
+                quote { $me.at[bitey.Packed.slot::<$(item)>($me, $i)] }
+            } else {
+                quote { $me.at[$i] }
+            },
+            q.write,
+        ),
+    )
+}
+
+priv fn lead_dense(mut b: std.meta.Builder, mut l: Loops, at: Setup, q: Param, k: u64, me: std.meta.Expr) {
+    let (i, n, w) = (at.names.i, at.names.n, at.names.w)
+    let (item, name) = (q.item, q.name.clone())
+    let slice_ty = std.meta.push_ty(mut b, std.meta.TyNode.Slice { elem: item })
+    l.runs.push(sign(name.clone(), slice_ty, q.write))
+    let cell = if k == at.top || q.write { quote { $me[$i] } } else {
+        l.cuts.push(("s_".concat(name), slice_ty, quote { $me[0..$n] }))
+        let cut = std.meta.local(mut b, "s_".concat(name))
+        quote { $cut[$i] }
+    }
+    l.step.push(pass(cell, q.write))
+    l.one.push(pass(quote { $me.at[$i] }, q.write))
+    l.whole.push(pass(quote { $me.at[0..1024] }, q.write))
+    l.word.push(pass(quote { $me.at[$w * 64..$w * 64 + 64] }, q.write))
+}
+
+priv fn row_maybe(mut b: std.meta.Builder, mut l: Loops, at: Setup, q: Param, paged: std.meta.Ty, me: std.meta.Expr) {
+    let (i, base) = (at.names.i, at.names.base)
+    let (item, name) = (q.item, q.name.clone())
+    l.runs.push(sign(name.clone(), paged, false))
+    if q.from == Source.Sparse {
+        l.step.push(pass(quote { bitey.Packed.peek::<$(item)>($me, $base + $i) }, false))
+        l.one.push(pass(quote { bitey.Packed.peek::<$(item)>($me, $i) }, false))
+    } else {
+        l.step.push(pass(quote { bitey.Page.peek::<$(item)>($me, $base + $i) }, false))
+        l.one.push(pass(quote { bitey.Page.peek::<$(item)>($me, $i) }, false))
+    }
+    l.whole.push(pass(me, false))
+    l.word.push(pass(me, false))
+}
+
+priv fn row_filter(
+    mut b: std.meta.Builder,
+    mut l: Loops,
+    q: Param,
+    marker: std.meta.Expr,
+    paged: std.meta.Ty,
+    me: std.meta.Expr,
+    tags: std.meta.Expr,
+    bits: std.meta.Expr,
+) {
+    let name = q.name.clone()
+    l.runs.push(sign(name.clone(), paged, false))
+    l.step.push(pass(marker, false))
+    l.one.push(pass(marker, false))
+    l.whole.push(pass(me, false))
+    l.word.push(pass(me, false))
+    if q.any.len() > 0 { return }
+    let (all_in, none_in) = (quote { $tags.live == 1024 }, quote { $tags.live == 0 })
+    let is_out = q.kind == Kind.Without
+    l.full = .Some(join(mut b, l.full, if is_out { none_in } else { all_in }, false))
+    l.empty = .Some(join(mut b, l.empty, if is_out { all_in } else { none_in }, true))
+    let kept = if is_out { quote { $bits ^ 18446744073709551615 } } else { bits }
+    l.mask = .Some(if l.mask is .Some(x) { quote { $x & $kept } } else { kept })
+}
+
+priv fn marker_of(s: std.meta.Schema, mut b: std.meta.Builder, q: Param) -> std.meta.Expr {
+    std.meta.push_expr(
+        mut b,
+        match std.meta.ty_node(s, q.whole) {
+            std.meta.TyNode.Named { def, args } => std.meta.ExprNode.StructInit { ty: def, type_args: args.clone(), fields: [] }
+            _ => std.meta.ExprNode.Unit
+        },
+    )
+}
+
+priv fn join_groups(mut b: std.meta.Builder, mut l: Loops) fails { std.meta.Refused } {
+    for g in l.groups {
+        if g.count < 2 { fail refuse(g.name, "`any` needs at least two parameters with the same name") }
+        let (set, all_in, none_in) = (g.set, g.all_in, g.none_in)
+        l.full = .Some(join(mut b, l.full, all_in, false))
+        l.empty = .Some(join(mut b, l.empty, none_in, true))
+        l.mask = .Some(if l.mask is .Some(x) { quote { $x & $set } } else { set })
+    }
+}
+
+@derive(Copy) priv struct When { full: std.meta.Expr, empty: std.meta.Expr, mask: std.meta.Expr }
+
+fn count_up(mut b: std.meta.Builder, name: str, end: std.meta.Expr, body: std.meta.Expr) -> std.meta.Expr {
+    let at = std.meta.local(mut b, name)
+    std.meta.let_expr(
+        mut b,
+        name,
+        std.meta.u64_ty(mut b),
+        quote { 0 },
+        quote {
+            while $at < $end {
+                $body
+                $at = $at + 1
+            }
+        },
+    )
+}
+
+priv fn packed_bodies(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    mut l: Loops,
+    at: Setup,
+    when: When,
+    count: u64,
+) -> (std.meta.Expr, std.meta.Expr) {
+    let (w, m) = (at.names.w, at.names.m)
+    let (run_def, u) = (std.meta.emitted_def(0), at.u)
+    let (is_empty, both) = (when.empty, when.mask)
+    let mark_word = std.meta.block_stmts(mut b, l.marks_word)
+    let call_one = std.meta.fn_call(mut b, s.target, l.one)
+    l.runs.push(sign("w", u, false))
+    l.runs.push(sign("bits", u, false))
+    let (word_at, set) = (std.meta.param(mut b, count.to_u32()), std.meta.param(mut b, count.to_u32() + 1))
+    let one_row = std.meta.let_expr(mut b, "i", u, quote { $word_at * 64 + std.u64.trailing_zeros($m) }, call_one)
+    let inner = std.meta.let_expr(
+        mut b,
+        "m",
+        u,
+        set,
+        quote {
+            while $m != 0 {
+                $one_row
+                $m = $m & ($m - 1)
+            }
+        },
+    )
+    l.bitwise.push(pass(w, false))
+    l.bitwise.push(pass(m, false))
+    let call_bits = std.meta.fn_call(mut b, run_def, l.bitwise)
+    let by_word = std.meta.let_expr(
+        mut b,
+        "m",
+        u,
+        both,
+        quote {
+            if $m != 0 {
+                $mark_word
+                $call_bits
+            }
+        },
+    )
+    let words = count_up(mut b, "w", quote { 16 }, by_word)
+    (inner, quote { if $is_empty { () } else { $words } })
+}
+
+priv fn dense_bodies(s: std.meta.Schema, mut b: std.meta.Builder, mut l: Loops, at: Setup, when: When) -> (std.meta.Expr, std.meta.Expr) {
+    let (i, n, w, m) = (at.names.i, at.names.n, at.names.w, at.names.m)
+    let (run_def, u) = (std.meta.emitted_def(0), at.u)
+    let (is_full, is_empty, both) = (when.full, when.empty, when.mask)
+    let (mark_word, mark_all) = (std.meta.block_stmts(mut b, l.marks_word), std.meta.block_stmts(mut b, l.marks_all))
+    let call_one = std.meta.fn_call(mut b, s.target, l.one)
+    l.runs.push(sign("base", u, false))
+    l.whole.push(pass(quote { 0u64 }, false))
+    l.word.push(pass(quote { $w * 64 }, false))
+    let first = std.meta.param(mut b, at.top.to_u32())
+    let call_step = std.meta.fn_call(mut b, s.target, l.step)
+    let inner = count_up(mut b, "i", n, call_step)
+    for c in l.cuts { inner = std.meta.let_expr(mut b, c.0, c.1, c.2, inner) }
+    inner = std.meta.let_expr(mut b, "n", u, quote { $first.len }, inner)
+    let (call_whole, call_word) = (std.meta.fn_call(mut b, run_def, l.whole), std.meta.fn_call(mut b, run_def, l.word))
+    let one_row = std.meta.let_expr(mut b, "i", u, quote { $w * 64 + std.u64.trailing_zeros($m) }, call_one)
+    let by_bit = quote {
+        while $m != 0 {
+            $one_row
+            $m = $m & ($m - 1)
+        }
+    }
+    let by_word = std.meta.let_expr(
+        mut b,
+        "m",
+        u,
+        both,
+        quote {
+            if $m != 0 {
+                $mark_word
+                if $m == 18446744073709551615 { $call_word } else { $by_bit }
+            }
+        },
+    )
+    let words = count_up(mut b, "w", quote { 16 }, by_word)
+    (
+        inner,
+        quote {
+            if $is_full {
+                $mark_all
+                $call_whole
+            } else {
+                if $is_empty { () } else { $words }
+            }
+        },
+    )
+}
+
+priv fn each_body(mut b: std.meta.Builder, l: Loops, at: Setup, count: std.meta.Expr) -> std.meta.Expr {
+    let (n, default, u) = (at.names.n, at.default, at.u)
+    let page_def = std.meta.emitted_def(1)
+    let call_page = std.meta.fn_call(mut b, page_def, l.go)
+    let page_steps: Vec<std.meta.Expr> = [call_page]
+    for x in l.gathers { page_steps.push(x) }
+    let turn_page = std.meta.block_stmts(mut b, page_steps)
+    for x in l.parts {
+        let ty = x.1
+        turn_page = std.meta.let_expr(mut b, x.0, ty, quote { $default.default::<$(ty)>() }, turn_page)
+    }
+    let each_loop = count_up(mut b, "p", n, turn_page)
+    std.meta.let_expr(mut b, "n", u, count, each_loop)
+}
+
+priv fn emitted_type(mut b: std.meta.Builder, at: u64) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.emitted_def(at), args: [] })
+}
+priv fn jobs_type(s: std.meta.Schema, mut b: std.meta.Builder) -> std.meta.Ty fails { std.meta.Refused } {
+    let packet_ty = wrap(mut b, std.meta.declared_use(s, "bitey.Packet")?, emitted_type(mut b, 3))
+    wrap(mut b, std.meta.declared_use(s, "std.Vec")?, packet_ty)
+}
+
+priv fn par_body(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    mut l: Loops,
+    at: Setup,
+    count: std.meta.Expr,
+    rows: std.meta.Expr,
+    cost: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let (n, p, u) = (at.names.n, at.names.p, at.u)
+    let (jobs, crew) = (std.meta.local(mut b, "jobs"), std.meta.local(mut b, "crew"))
+    let (each_def, job_def, crew_def) = (std.meta.emitted_def(2), std.meta.emitted_def(3), std.meta.emitted_def(4))
+    let (job_ty, crew_ty) = (emitted_type(mut b, 3), emitted_type(mut b, 4))
+    let jobs_ty = jobs_type(s, mut b)?
+    let slots_ty = wrap(mut b, std.meta.declared_use(s, "bitey.Slots")?, job_ty)
+    let made = std.meta.quote_record(mut b, job_def, l.job_inits)
+    let fill = count_up(mut b, "p", n, quote { bitey.Slots.put::<$(job_ty)>(mut $jobs, $p, move $made) })
+    l.crew_fields.push(std.meta.StructField { name: "crew_jobs", ty: wrap(mut b, std.meta.declared_use(s, "bitey.LentSlots")?, job_ty) })
+    l.crew_inits.push(std.meta.FieldInit { name: "crew_jobs", value: quote { bitey.Slots.lend::<$(job_ty)>($jobs) } })
+    let all_puts = std.meta.block_stmts(mut b, l.puts)
+    let put_all = count_up(mut b, "p", n, all_puts)
+    let back = std.meta.let_expr(mut b, "back_jobs", jobs_ty, quote { bitey.Slots.close::<$(job_ty)>(move $jobs) }, put_all)
+    let chunk = std.meta.local(mut b, "chunk")
+    let share = quote { bitey.Derived.share_out::<$(crew_ty)>($crew, $n, $chunk) }
+    let made_crew = std.meta.quote_record(mut b, crew_def, l.crew_inits)
+    let with_crew = std.meta.let_expr(mut b, "crew", crew_ty, made_crew, share)
+    let threads = std.meta.let_expr(
+        mut b,
+        "jobs",
+        slots_ty,
+        quote { bitey.Slots.new::<$(job_ty)>() },
+        std.meta.block_stmts(mut b, [fill, with_crew, back]),
+    )
+    let call_each = std.meta.fn_call(mut b, each_def, l.plain)
+    let choose = std.meta.let_expr(
+        mut b,
+        "chunk",
+        u,
+        quote { bitey.Derived.chunk_pages($n, $rows, $cost) },
+        quote { if $chunk == 0 { $call_each } else { $threads } },
+    )
+    std.meta.let_expr(mut b, "n", u, count, choose)
+}
+
+priv fn work_body(s: std.meta.Schema, mut b: std.meta.Builder, l: Loops, at: Setup) -> std.meta.Expr fails { std.meta.Refused } {
+    let (held, crew_me, crew_p) = (at.names.held, at.names.crew_me, at.names.crew_p)
+    let page_def = std.meta.emitted_def(1)
+    let job_ty = emitted_type(mut b, 3)
+    let jobs_ty = jobs_type(s, mut b)?
+    let call_job = std.meta.fn_call(mut b, page_def, l.work)
+    let give = quote { bitey.LentSlots.give::<$(job_ty)>($crew_me.crew_jobs, $crew_p, move $held) }
+    std.meta.let_expr(
+        mut b,
+        "held",
+        jobs_ty,
+        quote { bitey.LentSlots.hold::<$(job_ty)>($crew_me.crew_jobs, $crew_p) },
+        std.meta.block_stmts(mut b, [call_job, give]),
+    )
+}
+
+priv fn read_setup(s: std.meta.Schema, mut b: std.meta.Builder, params: Vec<Param>) -> Setup fails { std.meta.Refused } {
+    let top = for k in 0..params.len() {
+        if params[k].kind == Kind.Lead { break k }
+    } else {
+        fail std.meta.Refused { field: "", reason: "at least one parameter must be a required component" }
+    }
+    Setup {
+        makers: Makers {
+            page: std.meta.declared_use(s, "bitey.Page")?
+            column: std.meta.declared_use(s, "bitey.Column")?
+            packed: std.meta.declared_use(s, "bitey.Packed")?
+            sparse: std.meta.declared_use(s, "bitey.Sparse")?
+            tree: std.meta.declared_use(s, "bitey.Tree")?
+            links: std.meta.declared_use(s, "bitey.Links")?
+            part: std.meta.declared_use(s, "bitey.Part")?
+            entities: std.meta.declared_use(s, "bitey.Entities")?
+            events: std.meta.declared_use(s, "bitey.Events")?
+        }
+        names: Names {
+            i: std.meta.local(mut b, "i")
+            n: std.meta.local(mut b, "n")
+            w: std.meta.local(mut b, "w")
+            m: std.meta.local(mut b, "m")
+            p: std.meta.local(mut b, "p")
+            held: std.meta.local(mut b, "held")
+            back_jobs: std.meta.local(mut b, "back_jobs")
+            crew_me: std.meta.param(mut b, 0)
+            crew_p: std.meta.param(mut b, 1)
+            base: std.meta.param(mut b, params.len().to_u32())
+        }
+        u: std.meta.u64_ty(mut b)
+        gather: std.meta.declared_use(s, "bitey.Gather")?
+        default: std.meta.declared_use(s, "std.Default")?
+        writes: std.meta.declared_use(s, "bitey.Mut")?
+        reads: std.meta.declared_use(s, "bitey.See")?
+        top
+        packed_lead: params.any({ q => q.kind == Kind.Lead && q.from == Source.Sparse })
+    }
+}
+
+priv fn each_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Fn { sig: head, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "write a function over one row, without type parameters" }
+    }
+    if head.fails.len() > 0 {
+        fail std.meta.Refused { field: "", reason: "a row function can't fail; report through an output, `@bitey.Each(is: .Out)`" }
+    }
+    if head.needs.len() > 0 { fail std.meta.Refused { field: "", reason: "a row function can't use services; use a column system" } }
+    let cost: u64 = 2
+    for p in head.params {
+        let cost_set = std.meta.attr_int(p.attrs, "cost", 0)?
+        if cost_set > 0 { cost = cost_set.to_u64() }
+    }
+    let params = read_params(s, head.params)?
+    let b = std.meta.builder(s)
+    let at = read_setup(s, mut b, params)?
+    let l = Loops {}
+    for k in 0..params.len() {
+        let me = std.meta.param(mut b, k.to_u32())
+        if params[k].kind == Kind.Row {
+            row_number(mut b, mut l, at, params[k], me)
+        } else {
+            column_param(s, mut b, mut l, at, params[k], k, me)
+        }
+    }
+    join_groups(mut b, mut l)?
+    let (.Some(full), .Some(empty), .Some(mask), .Some(count), .Some(rows)) = (l.full, l.empty, l.mask, l.total, l.rows) else {
+        fail std.meta.Refused { field: "", reason: "no components" }
+    }
+    let when = When { full, empty, mask }
+    let (run_body, page_body) = if at.packed_lead {
+        packed_bodies(s, mut b, mut l, at, when, params.len())
+    } else {
+        dense_bodies(s, mut b, mut l, at, when)
+    }
+    let each = each_body(mut b, l, at, count)
+    let par = par_body(s, mut b, mut l, at, count, rows, cost)?
+    let work = work_body(s, mut b, l, at)?
+    let unit = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    let t = info.name.clone()
+    std.meta.items(b, [
+        std.meta.Item.Fn { name: t.concat(".run"), params: l.runs, return_type: unit, needs: [], overflow: .Default, body: run_body },
+        std.meta.Item.Fn { name: t.concat(".page"), params: l.pages, return_type: unit, needs: [], overflow: .Default, body: page_body },
+        std.meta.Item.Fn {
+            name: t.concat(".each")
+            params: l.columns.clone()
+            return_type: unit
+            needs: []
+            overflow: .Default
+            body: each
+        },
+        std.meta.Item.Struct { name: t.concat(".Job"), fields: l.job_fields },
+        std.meta.Item.Struct { name: t.concat(".Crew"), fields: l.crew_fields },
+        std.meta.Item.Impl {
+            trait_def: std.meta.declared_use(s, "bitey.Crew")?
+            self_type: emitted_type(mut b, 4)
+            fns: [std.meta.ImplFn { name: "work", overflow: .Default, body: work }]
+        },
+        std.meta.Item.Fn { name: t.concat(".par"), params: l.columns, return_type: unit, needs: [], overflow: .Default, body: par },
+        std.meta.Item.Struct { name: t.concat(".Inputs"), fields: l.inputs },
+    ])
+}

@@ -1,0 +1,265 @@
+namespace bitey.text
+
+pub struct SystemFont { pub path: str = "", pub about: FontAbout = FontAbout {}, pub bytes: u64 = 0, priv map: Option<Vec<u8>> = .None }
+
+@derive(Default) pub struct SystemFonts {
+    pub faces: Vec<SystemFont> = []
+    priv loaded: Map<str, Font> = Map.new()
+    priv given: Vec<Font> = []
+    priv lost: Set<u32> = Set.new()
+    priv plain_order: Vec<u64> = []
+    priv emoji_order: Vec<u64> = []
+}
+
+priv const SYSTEM_TABLES: [str; 9] = ["name", "OS/2", "head", "post", "fvar", "COLR", "CBDT", "sbix", "SVG "]
+
+priv fn system_names(kind: FontKind) -> str {
+    match kind {
+        .Other => ""
+        .Sans => "Noto Sans,DejaVu Sans,Liberation Sans,Segoe UI,Helvetica Neue,Helvetica,Arial,Roboto,FreeSans"
+        .Serif => "Noto Serif,DejaVu Serif,Liberation Serif,Georgia,Times New Roman,Times,FreeSerif"
+        .Mono => "DejaVu Sans Mono,Noto Sans Mono,Liberation Mono,Menlo,Consolas,Courier New,FreeMono"
+        .Handwriting => "Comic Neue,Comic Sans MS,Apple Chancery,Segoe Script,Brush Script MT,TeX Gyre Chorus,Dancing Script"
+        .Fancy => "Impact,Papyrus,Copperplate,Luminari,Lobster"
+        .Emoji => "Noto Color Emoji,Apple Color Emoji,Segoe UI Emoji,Twitter Color Emoji,Noto Emoji"
+        .Math => "STIX Two Math,Cambria Math,Latin Modern Math,TeX Gyre Termes Math,DejaVu Math TeX Gyre,Noto Sans Math"
+        .Interface => "Cantarell,Adwaita Sans,SF Pro,.AppleSystemUIFont,Segoe UI,Ubuntu,Roboto,Noto Sans,DejaVu Sans"
+    }
+}
+
+priv fn system_folders() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = ["/System/Library/Fonts", "/Library/Fonts", "/system/fonts", "/usr/X11R6/lib/X11/fonts"]
+    let shared = std.sys.Env.var("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share:/run/current-system/sw/share"
+    if std.sys.Env.var("HOME") is .Some(home) {
+        out.push("$home/.fonts")
+        out.push("$home/Library/Fonts")
+        shared.push(":")
+        shared.push(std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share")
+    }
+    for folder in shared.split(":") {
+        if folder.is_empty() { continue }
+        out.push("$folder/fonts")
+        out.push("$folder/X11/fonts")
+    }
+    if std.sys.Env.var("WINDIR") is .Some(windows) { out.push("$windows/Fonts") }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) { out.push("$local/Microsoft/Windows/Fonts") }
+    let settings: Vec<str> = ["/etc/fonts/fonts.conf"]
+    for entry in std.sys.Fs.list("/etc/fonts/conf.d") ?? [] { settings.push("/etc/fonts/conf.d/${entry.name}") }
+    for path in settings {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        for part in text.split("<dir>") {
+            let end = part.find("</dir>") ?? 0
+            if end > 0 && part.starts_with("/") { out.push(part[0..end].clone()) }
+        }
+    }
+    out
+}
+
+priv fn system_read(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read_exact_at(fd, at, size) ?? [] }
+
+priv fn system_tables(fd: std.os.Fd, base: u64, wanted: [str]) -> Vec<u8> needs { std.sys.Fs } {
+    let start = system_read(fd, base, 12)
+    let count = font_u16(start, 4)
+    if count == 0 || count > 256 { return [] }
+    let flavor = font_u32(start, 0)
+    if flavor != TAG_TRUETYPE && flavor != TAG_APPLE && flavor != TAG_OPENTYPE { return [] }
+    let head = system_read(fd, base + 12, count * 16)
+    let parts: Vec<FontPart> = []
+    for name in wanted {
+        let tag = font_tag(name)
+        for k in 0..head.len() / 16 {
+            if font_u32(head, k * 16) != tag.to_u64() { continue }
+            let size = font_u32(head, k * 16 + 12)
+            if name == "COLR" || name == "CBDT" || name == "sbix" || name == "SVG " {
+                if size > 14 { parts.push(FontPart { tag, bytes: Vec.zeroed_u8(16) }) }
+                continue
+            }
+            if size > 16_777_216 { continue }
+            parts.push(FontPart { tag, bytes: system_read(fd, font_u32(head, k * 16 + 8), size) })
+        }
+    }
+    font_assemble(flavor, parts)
+}
+
+priv fn system_starts(fd: std.os.Fd) -> Vec<u64> needs { std.sys.Fs } {
+    let head = system_read(fd, 0, 12)
+    if font_u32(head, 0) != TAG_COLLECTION { return [0] }
+    let list = system_read(fd, 12, std.num.min(font_u32(head, 8), FONT_MOST_FACES) * 4)
+    [font_u32(list, i * 4) for i in 0..list.len() / 4]
+}
+
+priv fn system_look(path: str, mut out: Vec<SystemFont>) needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bases = system_starts(fd)
+    let bytes = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+    for i in 0..bases.len() {
+        let d = system_tables(fd, bases[i], SYSTEM_TABLES)
+        if d.is_empty() { continue }
+        let .Some(about) = (try font_about(d, 0, i.to_u32())).ok() else { continue }
+        if about.family.is_empty() || about.family.starts_with(".") && about.family != ".AppleSystemUIFont" { continue }
+        let own = ""
+        own.push(path)
+        out.push(SystemFont { path: own, about: move about, bytes })
+    }
+}
+
+priv fn system_order(f: SystemFont) -> str {
+    "${f.about.family}/${(f.about.stretch * 10.0).to_u32() + 10000}/${f.about.weight + 1000}/${f.about.italic}/${f.about.style}"
+}
+
+pub fn SystemFonts.find() -> SystemFonts needs { std.sys.Env, std.sys.Fs } {
+    let all: Vec<SystemFont> = []
+    let seen: Set<str> = Set.new()
+    let left: Vec<(str, u32)> = [(f.clone(), 0) for f in system_folders()]
+    while left.try_pop() is .Some((folder, depth)) {
+        if !seen.insert(folder.clone()) { continue }
+        for entry in std.sys.Fs.list(folder) ?? [] {
+            let path = std.path.join(folder, entry.name)
+            let name = std.text.ascii_lower_str(entry.name)
+            if name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc") || name.ends_with(".otc") {
+                system_look(path, mut all)
+            } else if depth < 6 && !name.contains(".") {
+                left.push((path, depth + 1))
+            }
+        }
+    }
+    let known: Set<str> = Set.new()
+    let out = SystemFonts {}
+    all.sort_by { a, b => std.Ord.cmp(system_order(a), system_order(b)) }
+    for f in all { if known.insert(system_order(f)) { out.faces.push(f.clone()) } }
+    out
+}
+
+pub fn SystemFonts.families(s: SystemFonts) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in s.faces { if out.is_empty() || out[out.len() - 1] != f.about.family { out.push(f.about.family.clone()) } }
+    out
+}
+
+pub fn SystemFonts.generic(s: SystemFonts, kind: FontKind) -> Option<str> {
+    for name in system_names(kind).split(",") { for f in s.faces { if f.about.family == name { return .Some(name.clone()) } } }
+    for f in s.faces { if f.about.kind == kind { return .Some(f.about.family.clone()) } }
+    .None
+}
+
+pub fn SystemFonts.load(mut s: SystemFonts, mut fonts: Fonts, i: u64) -> Option<Font> needs { std.sys.Fs } {
+    let path = s.faces[i].path.clone()
+    let index = s.faces[i].about.index
+    let key = "$path#$index"
+    if s.loaded.lookup(key) is .Some(font) { return .Some(font) }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let font = try { fonts.add_face(move bytes, index)? } catch { Error.Broken { .. } | Error.Unsupported { .. } => return .None }
+    s.loaded.insert(key, font)
+    .Some(font)
+}
+
+pub fn SystemFonts.add_family(mut s: SystemFonts, mut fonts: Fonts, name: str) -> Option<Font> needs { std.sys.Fs } {
+    if fonts.find_family(name) is .Some(f) { return .Some(f) }
+    let normal = false
+    for f in s.faces { if f.about.family == name && f.about.stretch == 100.0 { normal = true } }
+    let members: Vec<Font> = []
+    for i in 0..s.faces.len() {
+        if s.faces[i].about.family != name || normal && s.faces[i].about.stretch != 100.0 { continue }
+        if s.load(mut fonts, i) is .Some(font) { members.push(font) }
+    }
+    if members.is_empty() { .None } else { .Some(fonts.family(name, members)) }
+}
+
+pub fn SystemFonts.add_kind(mut s: SystemFonts, mut fonts: Fonts, kind: FontKind) -> Option<Font> needs { std.sys.Fs } {
+    let name = s.generic(kind)
+    match name {
+        .Some(n) => s.add_family(mut fonts, n)
+        .None => .None
+    }
+}
+
+priv fn system_map(path: str, index: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return [] }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bases = system_starts(fd)
+    if index >= bases.len() { return [] }
+    system_tables(fd, bases[index], ["cmap"])
+}
+
+pub fn SystemFonts.has_letter(mut s: SystemFonts, i: u64, code: u32) -> bool needs { std.sys.Fs } {
+    if s.faces[i].map is .None {
+        let path = s.faces[i].path.clone()
+        let read = system_map(path, s.faces[i].about.index.to_u64())
+        s.faces[i].map = .Some(move read)
+    }
+    let none: Vec<u8> = []
+    let d: Vec<u8> = std.mem.replace(mut s.faces[i].map, .None) ?? none
+    let table = (try font_table(d, 0, "cmap")).ok() ?? FontTable {}
+    let found = if table.size == 0 { false } else {
+        let map = (try cmap_choose(d, table)).ok() ?? CharMap {}
+        map.at != 0 && map.find(d, code) != 0
+    }
+    s.faces[i].map = .Some(move d)
+    found
+}
+
+priv fn system_fit(f: SystemFont, emoji: bool) -> u32 {
+    let miss: u32 = 0
+    if f.about.colored != emoji { miss += 1000 }
+    if f.about.family.starts_with("Noto") { miss += 0 } else { miss += 20 }
+    miss += match f.about.kind {
+        .Sans | .Emoji => 0
+        .Interface | .Other => 30
+        .Serif => 40
+        .Mono => 60
+        _ => 200
+    }
+    if f.about.italic { miss += 100 }
+    if f.about.stretch != 100.0 { miss += 100 }
+    miss + (if f.about.weight > 400 { f.about.weight - 400 } else { 400 - f.about.weight }) / 10
+}
+
+priv fn system_sorted(faces: Vec<SystemFont>, emoji: bool) -> Vec<u64> {
+    let order: Vec<(u32, u64)> = []
+    for i in 0..faces.len() { order.push((system_fit(faces[i], emoji), i)) }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<u64> = []
+    for (_, i) in order { out.push(i) }
+    out
+}
+
+pub fn SystemFonts.font_for(mut s: SystemFonts, code: u32) -> Option<u64> needs { std.sys.Fs } {
+    let emoji = emoji_shown(code)
+    if s.plain_order.len() != s.faces.len() {
+        s.plain_order = system_sorted(s.faces, false)
+        s.emoji_order = system_sorted(s.faces, true)
+    }
+    for k in 0..s.faces.len() {
+        let i = if emoji { s.emoji_order[k] } else { s.plain_order[k] }
+        if s.has_letter(i, code) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SystemFonts.cover(mut s: SystemFonts, mut fonts: Fonts, texts: [str]) -> Vec<str> needs { std.sys.Fs } {
+    for text in texts { let _ = fonts.lay(text, Style {}, .None) }
+    s.supply(mut fonts)
+}
+
+pub fn SystemFonts.supply(mut s: SystemFonts, mut fonts: Fonts) -> Vec<str> needs { std.sys.Fs } {
+    let added: Vec<str> = []
+    for code in fonts.take_missing() {
+        let covered = false
+        for font in s.given { if fonts.covers_letter(font, code) { covered = true } }
+        if covered || s.lost.contains(code) { continue }
+        let .Some(i) = s.font_for(code) else {
+            let _ = s.lost.insert(code)
+            continue
+        }
+        let name = s.faces[i].about.family.clone()
+        let .Some(font) = s.add_family(mut fonts, name) else {
+            let _ = s.lost.insert(code)
+            continue
+        }
+        fonts.add_fallback(font)
+        s.given.push(font)
+        added.push(name)
+    }
+    added
+}

@@ -1,0 +1,77 @@
+namespace bitey.render
+
+layer Narrow: bitey.gpu.Gpu needs { bitey.gpu.Gpu } {
+    fn limits() -> bitey.gpu.Limits {
+        bitey.gpu.Limits {
+            textures: 0
+            bindless: false
+            indirect_count: false
+            first_instance: false
+            bc: false
+            storage_buffers: 8
+            storage_textures: 4
+            layers: 256
+            ..bitey.gpu.Gpu.limits()
+        }
+    }
+    ..
+}
+
+test "every shader module assembles for both builds" {
+    let modules = shader_modules()
+    for bound in [false, true] {
+        let flags: Set<str> = Set.new()
+        if bound { let _ = flags.insert("BOUND") }
+        for name in modules.keys_view() {
+            let built: Result<str, bitey.shader.Error> = try bitey.shader.build(name, modules, flags)
+            match built {
+                .Ok(text) => { assert !bound || !text.contains("binding_array") }
+                .Err(e) => { assert e.message() == "" }
+            }
+        }
+    }
+}
+
+test "a slot counts in the stages that see it" {
+    let groups: Vec<Vec<bitey.gpu.Slot>> = [
+        [.UniformAt, .Read { stages: bitey.gpu.Stages.VERTEX }, .Storage { writable: true }]
+        [.Storage { writable: false }, .Texture { shape: .D2, depth: false, filterable: true }, .Sampler { compare: false }]
+    ]
+    let b = pass_budget("a", "b", groups)
+    assert b.vertex.storage == 2
+    assert b.fragment.storage == 2
+    assert b.compute.storage == 2
+    assert b.vertex.textures == 1 && b.fragment.samplers == 1 && b.compute.uniforms == 1
+    assert b.excess(WEB_STAGE).is_none()
+    assert b.excess(StageUse { storage: 1, ..WEB_STAGE }).is_some()
+}
+
+test "a scene stays within the limits of browsers" {
+    provide { bitey.gpu.Gpu.Record, Narrow } {
+        let r = Renderer.new(.Bgra8Srgb)
+        let b = bench(.Smaa)
+        let material = b.assets.materials.add(bitey.content.Material {})
+        let clear = b.assets.materials.add(
+            bitey.content.Material { surface: .Alpha, color: bitey.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.5 } },
+        )
+        let mesh = b.assets.meshes.add(bitey.content.Mesh.cube(1.0))
+        for m in [material, clear] {
+            let i = b.engine.entities.spawn()
+            b.engine.transforms.insert(i, bitey.Transform {})
+            b.scene.meshes.insert(i, MeshInstance { mesh, material: m })
+        }
+        let light = b.engine.entities.spawn()
+        b.engine.transforms.insert(light, bitey.Transform.new(0.0, 3.0, 0.0))
+        b.scene.lights.insert(light, Light { kind: .Point, intensity: 10.0, range: 8.0 })
+        let sprite = b.engine.entities.spawn()
+        b.engine.transforms.insert(sprite, bitey.Transform {})
+        b.scene.sprites.insert(sprite, Sprite {})
+        b.scene.settings.look.bloom.strength = 0.2
+        b.scene.settings.look.occlusion.strength = 1.0
+        for _ in 0..3 { let _ = frame(mut r, mut b) }
+        assert r.core.binds_pictures
+        assert r.core.problems.is_empty()
+        assert r.core.budgets.len() > 10
+        for budget in r.core.budgets { assert budget.excess(WEB_STAGE).is_none() }
+    }
+}

@@ -1,0 +1,85 @@
+namespace bitey.content
+
+@derive(Default) pub struct Imported { pub prepared: u64 = 0, pub plain: u64 = 0, pub size: u64 = 0, pub problems: Vec<str> = [] }
+
+priv fn import_kind(path: str) -> Option<Kind> {
+    let ending = std.text.lower(std.path.extension_in(.Posix, path) ?? "")
+    match ending {
+        "png" | "jpg" | "jpeg" | "jfif" | "jpe" | "ktx2" | "hdr" | "exr" | "dds" | "bmp" | "tga" | "qoi" | "gif" | "webp" => .Some(.Image)
+        "tif" | "tiff" | "ico" | "cur" | "ff" | "pbm" | "pgm" | "ppm" | "pnm" | "pam" | "pfm" | "basis" => .Some(.Image)
+        "gltf" | "glb" | "obj" => .Some(.Model)
+        "wav" | "flac" | "ogg" | "mp3" | "m4a" | "aac" => .Some(.Sound)
+        _ => .None
+    }
+}
+
+pub fn import_folder(
+    folder: str,
+    pack: str,
+    how: ImagePack = .Plain,
+    reads: ImageReads = ImageReads {},
+) -> Imported needs { std.sys.Fs } fails { Packing.Error } {
+    let report = Imported {}
+    let from = World.new(folder)
+    let names = try {
+        from.files("", "")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .File { path: folder.clone(), text: kind.message() }
+    }
+    let out = Packing.new(pack)?
+    let parts: Set<str> = Set.new()
+    let raw: Vec<str> = []
+    for name in names {
+        if name.ends_with(IMPORT_ENDING) || name.ends_with(PACK_ENDING) || std.path.join(folder, name) == pack { continue }
+        let kind = import_kind(name)
+        if kind is .Some(k) && import_file(mut out, folder, name, k, how, reads, mut parts, mut report)? { continue }
+        raw.push(name.clone())
+    }
+    for name in raw {
+        if parts.contains(name) && name.ends_with(".bin") { continue }
+        let bytes = try {
+            std.sys.Fs.read(std.path.join(folder, name))?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .File { path: name.clone(), text: kind.message() }
+        }
+        out.add(name, bytes)?
+        report.plain += 1
+    }
+    report.size = out.size()
+    (move out).finish()?
+    report
+}
+priv fn import_file(
+    mut out: Packing,
+    folder: str,
+    name: str,
+    kind: Kind,
+    how: ImagePack,
+    reads: ImageReads,
+    mut parts: Set<str>,
+    mut report: Imported,
+) -> bool needs { std.sys.Fs } fails { Packing.Error } {
+    let j = Job {
+        request: Request { kind, slot: 0, generation: 0, path: name.clone(), sequence: 0, folders: [folder.clone()], reads, pack: how }
+    }
+    let _ = job_find(mut j, "$name$IMPORT_ENDING", .Text, true)
+    let settings = import_of(mut j)
+    j.notes.clear()
+    if settings.plain ?? false { return false }
+    let read = job_step(mut j)
+    let .Some(reply) = move read else { return false }
+    for n in reply.notes { report.problems.push(n.clone()) }
+    if reply.landed is .Failed(why) {
+        report.problems.push("$name: $why")
+        return false
+    }
+    if reply.landed is .Model(_) { for f in j.found { if f.there { let _ = parts.insert(inside_of(f.path)) } } }
+    let body = asset_pack(reply.landed)
+    if body.bytes.len() == 0 { return false }
+    let head = Packer {}
+    head.u32(PREPARED_LAYOUT)
+    head.bytes.push_bytes(body.bytes)
+    out.add(prepared_name(kind, name), head.bytes)?
+    report.prepared += 1
+    true
+}

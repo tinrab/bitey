@@ -1,0 +1,363 @@
+namespace bitey.text
+
+const DRAWN_EM: f32 = 20.0
+
+@derive(Copy, std.Eq, Default) priv enum DrawnKind { @std.Default(default) Curve, Flat, Dot, Fill }
+
+@derive(Copy) priv struct DrawnStroke { line: Edge = Edge {}, radius: f32 = 0.0, kind: DrawnKind = .Curve }
+
+@derive(Copy) priv struct DrawnGlyph {
+    code: u32 = 0
+    advance: f32 = 0.0
+    first: u32 = 0
+    count: u32 = 0
+    mark: u32 = 0
+    at: f32 = 0.0
+    lift: f32 = 0.0
+}
+
+@derive(Default) pub struct DrawnFont {
+    priv fixed: bool = false
+    priv glyphs: Vec<DrawnGlyph> = []
+    priv strokes: Vec<DrawnStroke> = []
+    priv index: Map<u32, u32> = Map.new()
+    priv ascii: Vec<u32> = []
+    priv joined: Map<u64, u32> = Map.new()
+}
+
+priv const DRAWN_MARK: u32 = 0x0300_0000
+
+priv fn drawn_number(text: str, mut at: u64) -> f32 {
+    while at < text.len() && text.byte(at) == ' ' { at += 1 }
+    (bitey.scan_number(text, mut at) ?? 0.0).to_f32()
+}
+
+priv fn drawn_point(text: str, mut at: u64) -> bitey.Vec2 {
+    let x = drawn_number(text, mut at)
+    let y = drawn_number(text, mut at)
+    bitey.Vec2 { x, y }
+}
+
+priv fn drawn_round(v: f32) -> f32 { std.f32.copysign(std.f32.pow(v.abs(), 0.9), v) }
+
+priv fn DrawnFont.parse(mut font: DrawnFont, code: u32, text: str) {
+    let at: u64 = 0
+    let first = font.strokes.len()
+    let advance = drawn_number(text, mut at)
+    let pen = bitey.Vec2 {}
+    let start = bitey.Vec2 {}
+    let command: u8 = ' '
+    let filling = false
+    loop {
+        while at < text.len() && text.byte(at) == ' ' { at += 1 }
+        if at >= text.len() { break }
+        if text.byte(at) >= 'A' && text.byte(at) <= 'Z' {
+            command = text.byte(at)
+            at += 1
+        }
+        let from = at
+        let p = drawn_point(text, mut at)
+        if at == from { break }
+        match command {
+            'M' | 'F' => {
+                if filling { font.strokes.push(DrawnStroke { line: Edge { a: pen, b: start }, kind: .Fill }) }
+                filling = command == 'F'
+                start = p
+                pen = p
+            }
+            'L' => {
+                let kind: DrawnKind = if filling { .Fill } else if pen.y == p.y { .Flat } else { .Curve }
+                font.strokes.push(DrawnStroke { line: Edge { a: pen, b: p }, kind })
+                pen = p
+            }
+            'D' => {
+                let radius: f32 = 0.0
+                let next = at
+                while next < text.len() && text.byte(next) == ' ' { next += 1 }
+                if next < text.len() && text.byte(next) >= '0' && text.byte(next) <= '9' { radius = drawn_number(text, mut at) }
+                font.strokes.push(DrawnStroke { line: Edge { a: p, b: p }, radius, kind: .Dot })
+            }
+            'C' => {
+                let near = drawn_point(text, mut at)
+                let to = drawn_point(text, mut at)
+                let last = pen
+                for i in 1u32..=10 {
+                    let next = cubic_at(pen, p, near, to, i.to_f32() / 10.0)
+                    font.strokes.push(DrawnStroke { line: Edge { a: last, b: next } })
+                    last = next
+                }
+                pen = to
+            }
+            'O' | 'A' | 'B' => {
+                let radius = drawn_point(text, mut at)
+                let turn = if command == 'O' { bitey.Vec2 { y: 360.0 } } else { drawn_point(text, mut at) }
+                for i in 0u32..=40 {
+                    let (sine, cosine) = std.f32.sin_cos(bitey.radians(turn.x + (turn.y - turn.x) * i.to_f32() / 40.0))
+                    let next = bitey.Vec2 { x: p.x + radius.x * drawn_round(cosine), y: p.y + radius.y * drawn_round(sine) }
+                    if i > 0 || command == 'B' { font.strokes.push(DrawnStroke { line: Edge { a: pen, b: next } }) }
+                    pen = next
+                }
+            }
+            _ => { break }
+        }
+    }
+    if filling { font.strokes.push(DrawnStroke { line: Edge { a: pen, b: start }, kind: .Fill }) }
+    if font.fixed && advance > 0.0 && advance != 11.0 {
+        let squeeze = std.f32.min(11.0 / advance, 1.1)
+        for i in first..font.strokes.len() {
+            font.strokes[i].line.a.x = (font.strokes[i].line.a.x - advance * 0.5) * squeeze + 5.5
+            font.strokes[i].line.b.x = (font.strokes[i].line.b.x - advance * 0.5) * squeeze + 5.5
+        }
+        advance = 11.0
+    }
+    font.place(DrawnGlyph { code, advance, first: first.to_u32(), count: (font.strokes.len() - first).to_u32() })
+}
+
+priv fn DrawnFont.place(mut font: DrawnFont, glyph: DrawnGlyph) {
+    if font.index.contains(glyph.code) { return }
+    font.index.insert(glyph.code, font.glyphs.len().to_u32())
+    font.glyphs.push(glyph)
+}
+
+priv fn DrawnFont.parse_all(mut font: DrawnFont, shapes: str, tag: u32) {
+    for line in shapes.lines() {
+        if line.len() < 2 { continue }
+        let c = std.text.decode_char(line, 0)
+        let code: u32 = c.c
+        font.parse(tag + code, line[c.len..])
+    }
+}
+
+fn DrawnFont.new(fixed: bool) -> DrawnFont {
+    let font = DrawnFont { fixed }
+    font.parse(0, DRAWN_MISSING)
+    if fixed { font.parse_all(DRAWN_FIXED, 0) }
+    font.parse_all(DRAWN_SHAPES, 0)
+    font.parse_all(DRAWN_MARKS, DRAWN_MARK)
+    let at: u64 = 0
+    while at < DRAWN_COMPOSED.len() {
+        let whole = std.text.decode_char(DRAWN_COMPOSED, at)
+        let base = std.text.decode_char(DRAWN_COMPOSED, at + whole.len)
+        let mark = std.text.decode_char(DRAWN_COMPOSED, at + whole.len + base.len)
+        at += whole.len + base.len + mark.len
+        font.compose(whole.c, base.c, mark.c)
+    }
+    font.ascii = Vec.filled(128, 0)
+    for c in 0u32..128 { font.ascii[c] = font.index.lookup(c) ?? 0 }
+    font
+}
+
+priv fn DrawnFont.compose(mut font: DrawnFont, whole: u32, base: u32, mark: u32) {
+    let .Some(under) = font.index.lookup(base) else { return }
+    let .Some(over) = font.index.lookup(DRAWN_MARK + mark) else { return }
+    let glyph = font.glyphs[under]
+    glyph.code = whole
+    glyph.mark = over
+    glyph.at = glyph.advance * 0.5
+    glyph.lift = drawn_lift(base, mark)
+    if mark == '|' {
+        glyph.at = if font.fixed { 9.6 } else if base == 'L' { 6.4 } else { glyph.advance }
+        glyph.lift = 0.0
+        if !font.fixed && base != 'L' { glyph.advance += 1.4 }
+    }
+    font.place(glyph)
+    let over_code = drawn_combining_of(mark)
+    if over_code == 0 { return }
+    let plain: u32 = if base == 0x131 { 'i' } else if base == 0x237 { 'j' } else { base }
+    font.joined.insert(plain.to_u64() * 4294967296 + over_code.to_u64(), whole)
+}
+
+fn DrawnFont.join(font: DrawnFont, base: u32, mark: u32) -> u32 {
+    font.joined.lookup(base.to_u64() * 4294967296 + mark.to_u64()) ?? 0
+}
+
+priv fn drawn_combining_of(mark: u32) -> u32 {
+    for code in 0x300u32..0x329 { if drawn_combining(code) == mark { return code } }
+    if mark == '|' { 0x30C } else { 0 }
+}
+
+priv fn drawn_lift(base: u32, mark: u32) -> f32 {
+    let below = mark == ',' || mark == 'k' || mark == 'c'
+    let tall = base >= 'A' && base <= 'Z'
+        || base == 'b'
+        || base == 'd'
+        || base == 'h'
+        || base == 'k'
+        || base == 'l'
+        || base == 'i'
+        || base == 'j'
+    if !below && tall { 3.4 } else { 0.0 }
+}
+
+priv fn drawn_combining(code: u32) -> u32 {
+    match code {
+        0x300 => '`'
+        0x301 => '\''
+        0x302 => '^'
+        0x303 => '~'
+        0x304 => '-'
+        0x306 => 'u'
+        0x307 => '.'
+        0x308 => ':'
+        0x30A => 'o'
+        0x30B => '"'
+        0x30C => 'v'
+        0x326 => 'c'
+        0x327 => ','
+        0x328 => 'k'
+        _ => 0
+    }
+}
+
+fn DrawnFont.glyph(font: DrawnFont, code: u32) -> u32 {
+    if code < 128 { return font.ascii[code] }
+    let known: u32 = match code {
+        0xA0 | 0x2002 | 0x2009 | 0x202F | 0x2007 => ' '
+        0x2010 | 0x2011 | 0xAD => '-'
+        0x2219 | 0x22C5 => 0xB7
+        0x25B8 | 0x25BA => 0x25B6
+        0x25BE => 0x25BC
+        0x25B4 => 0x25B2
+        0x25C2 | 0x25C4 => 0x25C0
+        0x23CE => 0x21B5
+        0x2715 | 0x2716 | 0x2718 => 0x2715
+        _ => code
+    }
+    let mark = drawn_combining(code)
+    font.index.lookup(if mark != 0 { DRAWN_MARK + mark } else { known }) ?? 0
+}
+
+fn DrawnFont.advance(font: DrawnFont, glyph: u32) -> f32 { font.glyphs[glyph].advance }
+
+fn DrawnFont.kerning(font: DrawnFont, left: u32, right: u32) -> f32 {
+    if font.fixed { return 0.0 }
+    let a = font.glyphs[left].code
+    let b = font.glyphs[right].code
+    let low = b == 'a' || b == 'c' || b == 'e' || b == 'o' || b == 's' || b == 'g' || b == 'q' || b == 'd'
+    let stop = b == '.' || b == ','
+    let slanted = b == 'T' || b == 'V' || b == 'W' || b == 'Y'
+    match a {
+        'A' | 'L' => if slanted { -1.4 } else { 0.0 }
+        'T' | 'Y' => if low || b == 'A' || stop { -1.6 } else { 0.0 }
+        'V' | 'W' => if b == 'A' || stop { -1.4 } else if low { -0.8 } else { 0.0 }
+        'F' | 'P' => if stop { -1.8 } else if b == 'A' { -1.0 } else { 0.0 }
+        'r' | 'v' | 'w' | 'y' => if stop { -1.2 } else { 0.0 }
+        _ => 0.0
+    }
+}
+
+@derive(Copy) priv struct DrawnZones { bold: bool, scale: f32, half: f32, middle: f32, cap: f32, below: f32 }
+
+priv fn DrawnZones.y(z: DrawnZones, v: f32) -> f32 {
+    let low = z.half - z.below
+    let base = z.half
+    let mid = z.middle - z.half
+    let cap = z.cap - z.half
+    if v < -4.0 {
+        low + (v + 4.0) * z.scale
+    } else if v < 0.0 {
+        low + (base - low) * (v + 4.0) * 0.25
+    } else if v < 10.0 {
+        base + (mid - base) * v * 0.1
+    } else if v < 14.0 {
+        mid + (cap - mid) * (v - 10.0) * 0.25
+    } else {
+        cap + (v - 14.0) * z.scale
+    }
+}
+
+priv fn drawn_seam(v: f32) -> bool { v == 0.0 || v == 10.0 || v == 14.0 || v == -4.0 }
+
+fn DrawnFont.raster(font: DrawnFont, glyph: u32, size: f32, shift: f32, bold: bool) -> Option<Bitmap> {
+    let g = font.glyphs[glyph]
+    let scale = size / DRAWN_EM
+    let half = std.f32.max((if bold { 1.2 } else { 0.82 }) * scale, 0.5)
+    let zones = DrawnZones {
+        bold
+        scale
+        half
+        middle: std.f32.max(std.f32.round(10.0 * scale), 3.0)
+        cap: std.f32.max(std.f32.round(14.0 * scale), 4.0)
+        below: std.f32.max(std.f32.round(4.0 * scale), 1.0)
+    }
+    let all: Vec<DrawnStroke> = []
+    font.gather(g.first, g.count, bitey.Vec2 {}, shift, zones, mut all)
+    if g.mark != 0 {
+        let m = font.glyphs[g.mark]
+        font.gather(m.first, m.count, bitey.Vec2 { x: g.at, y: g.lift }, shift, zones, mut all)
+    }
+    drawn_paint(all)
+}
+
+priv fn DrawnFont.gather(
+    font: DrawnFont,
+    first: u32,
+    count: u32,
+    by: bitey.Vec2,
+    shift: f32,
+    zones: DrawnZones,
+    mut all: Vec<DrawnStroke>,
+) {
+    for i in first.to_u64()..(first + count).to_u64() {
+        let s = font.strokes[i]
+        let x0 = (s.line.a.x + by.x) * zones.scale + shift
+        let x1 = (s.line.b.x + by.x) * zones.scale + shift
+        let y0 = zones.y(s.line.a.y) + by.y * zones.scale
+        let y1 = zones.y(s.line.b.y) + by.y * zones.scale
+        let radius = zones.half
+        if s.kind == .Flat && !drawn_seam(s.line.a.y) {
+            y0 = std.f32.round(y0 - zones.half) + zones.half
+            y1 = y0
+        }
+        if s.kind == .Dot {
+            radius = if s.radius > 0.0 { s.radius * zones.scale } else { zones.half * (if zones.bold { 1.08 } else { 1.25 }) }
+        }
+        all.push(DrawnStroke { line: Edge { a: bitey.Vec2 { x: x0, y: -y0 }, b: bitey.Vec2 { x: x1, y: -y1 } }, radius, kind: s.kind })
+    }
+}
+
+priv fn drawn_paint(all: Vec<DrawnStroke>) -> Option<Bitmap> {
+    if all.is_empty() { return .Some(Bitmap {}) }
+    let area = bitey.Rect { min: all[0].line.a, max: all[0].line.a }
+    let filled: Vec<Edge> = []
+    for s in all {
+        let own = edge_bounds([s.line]).grown(s.radius + 0.5)
+        area = bitey.Rect { min: area.min.min(own.min), max: area.max.max(own.max) }
+        if s.kind == .Fill { filled.push(s.line) }
+    }
+    let .Some(box) = raster_box(area) else { return .None }
+    let bytes = Vec.zeroed_u8(box.width * box.height)
+    for s in all { drawn_stroke(s, box, mut bytes) }
+    let out = raster_bitmap(box, move bytes)
+    if filled.is_empty() { return .Some(move out) }
+    let .Some(fill) = text_fill(filled) else { return .None }
+    .Some(out.join(fill))
+}
+
+priv fn drawn_stroke(s: DrawnStroke, box: RasterBox, mut bytes: Vec<u8>) {
+    let reach = s.radius + 0.5
+    let x0 = s.line.a.x - box.left
+    let y0 = s.line.a.y - box.top
+    let dx = s.line.b.x - s.line.a.x
+    let dy = s.line.b.y - s.line.a.y
+    let length = dx * dx + dy * dy
+    let inverse = if length > 0.0 { 1.0 / length } else { 0.0 }
+    let from_x = (std.f32.min(x0, x0 + dx) - reach).to_u64()
+    let from_y = (std.f32.min(y0, y0 + dy) - reach).to_u64()
+    let to_x = std.num.min((std.f32.max(x0, x0 + dx) + reach).to_u64() + 1, box.width)
+    let to_y = std.num.min((std.f32.max(y0, y0 + dy) + reach).to_u64() + 1, box.height)
+    for y in from_y..to_y {
+        let py = y.to_f32() + 0.5 - y0
+        for x in from_x..to_x {
+            let px = x.to_f32() + 0.5 - x0
+            let t = std.f32.clamp((px * dx + py * dy) * inverse, 0.0, 1.0)
+            let ex = px - dx * t
+            let ey = py - dy * t
+            let near = reach - (ex * ex + ey * ey).sqrt()
+            if near <= 0.0 { continue }
+            let v = (std.f32.min(near, 1.0) * 255.0 + 0.5).to_u8()
+            let at = y * box.width + x
+            if v > bytes[at] { bytes[at] = v }
+        }
+    }
+}

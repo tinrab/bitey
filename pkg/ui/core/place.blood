@@ -1,0 +1,110 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub enum Spread { None, Between, Around, Evenly, Grow }
+@derive(Copy, std.Eq, std.Show) pub enum ClipTo { Inner, Content, Outer }
+
+@derive(Copy) pub struct Place {
+    pub x: Option<bitey.text.Align> = .None
+    pub y: Option<bitey.text.Align> = .None
+    pub margin: bitey.render.Sides = bitey.render.Sides {}
+    pub shrink: f32 = 0.0
+    pub baseline: bool = false
+    pub stick: bool = false
+    pub stick_x: bool = false
+    pub column: Option<u32> = .None
+    pub row: Option<u32> = .None
+    pub columns: u32 = 1
+    pub rows: u32 = 1
+    pub area: Option<u64> = .None
+}
+
+pub fn Place.in_area(name: str) -> Place { Place { area: .Some(key(name)) } }
+
+pub fn Place.over(columns: u32, rows: u32) -> Place { Place { columns, rows } }
+
+priv fn place_is_own(p: Place) -> bool {
+    if p.x is .Some(_) || p.y is .Some(_) || p.shrink != 0.0 || p.baseline || p.stick || p.stick_x { return true }
+    p.margin.left != 0.0 || p.margin.top != 0.0 || p.margin.right != 0.0 || p.margin.bottom != 0.0
+}
+
+priv fn ui_own(mut u: Ui, flags: u32, place: Option<Place>) -> u32 {
+    let .Some(o) = place else { return 0 }
+    if flags & FLOAT != 0 || u.work.open.len() == 0 || !place_is_own(o) { return 0 }
+    let up = u.work.open[u.work.open.len() - 1].node
+    u.tree.nodes[up].flags |= NODE_TIGHT
+    u.tree.nodes[up].more |= MORE_OWNS
+    if o.baseline { u.tree.nodes[up].more |= MORE_BASE }
+    if o.stick || o.stick_x { u.tree.nodes[up].more |= MORE_ORDERED }
+    u.tree.owns.push(o)
+    u.tree.owns.len().to_u32()
+}
+
+@inline priv fn own_of(u: Ui, m: Node) -> Place { if m.own == 0 { Place {} } else { u.tree.owns[m.own - 1] } }
+
+@inline priv fn own_room(u: Ui, m: Node) -> bitey.Vec2 {
+    if m.own == 0 { return bitey.Vec2 {} }
+    let s = u.tree.owns[m.own - 1].margin
+    bitey.Vec2 { x: s.left + s.right, y: s.top + s.bottom }
+}
+
+@inline priv fn turned(on: bool, at: f32, size: f32, low: f32, room: f32) -> f32 { if on { low * 2.0 + room - at - size } else { at } }
+
+priv fn spread_by(s: Spread, free: f32, count: u32) -> (f32, f32) {
+    if free <= 0.0 || count == 0 { return (0.0, 0.0) }
+    match s {
+        .Between => if count < 2 { (0.0, 0.0) } else { (0.0, free / (count - 1).to_f32()) }
+        .Around => {
+            let each = free / count.to_f32()
+            (each * 0.5, each)
+        }
+        .Evenly => {
+            let each = free / (count + 1).to_f32()
+            (each, each)
+        }
+        _ => (0.0, 0.0)
+    }
+}
+
+priv fn own_count(u: Ui, i: u64, n: Node) -> u32 {
+    let count: u32 = 0
+    let c = i + 1
+    while c < n.end.to_u64() {
+        if u.tree.nodes[c].flags & FLOAT == 0 { count += 1 }
+        c = u.tree.nodes[c].end.to_u64()
+    }
+    count
+}
+
+priv fn ui_cut(u: Ui, i: u64, n: Node, room: f32, over: f32) -> f32 {
+    if over <= 0.0 || n.more & MORE_OWNS == 0 { return 0.0 }
+    let row = n.flow is .Row
+    let cut: f32 = 0.0
+    for _ in 0..4u32 {
+        let weight: f32 = 0.0
+        let held: f32 = 0.0
+        let c = i + 1
+        while c < n.end.to_u64() {
+            let m = u.tree.nodes[c].clone()
+            c = m.end.to_u64()
+            if m.flags & FLOAT != 0 || m.own == 0 { continue }
+            let k = u.tree.owns[m.own - 1].shrink
+            if k <= 0.0 || (if row { m.wl } else { m.hl }) is .Fill(_) { continue }
+            let least = if row { m.min_w } else { m.min_h }
+            let size = if row {
+                between(len_in(m.wl, m.w, room), m.min_w, m.max_w)
+            } else {
+                between(len_in(m.hl, m.h, room), m.min_h, m.max_h)
+            }
+            if size * (1.0 - k * cut) < least { held += size - least } else { weight += size * k }
+        }
+        if weight <= 0.0 { break }
+        let next = std.f32.max(over - held, 0.0) / weight
+        if next == cut { break }
+        cut = next
+    }
+    cut
+}
+
+@inline priv fn cut_by(size: f32, shrink: f32, cut: f32, least: f32) -> f32 {
+    if cut <= 0.0 || shrink <= 0.0 { size } else { std.f32.max(size * std.f32.max(1.0 - shrink * cut, 0.0), std.f32.min(least, size)) }
+}

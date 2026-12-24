@@ -1,0 +1,212 @@
+namespace bitey.ui
+
+pub fn Ui.tree(mut u: Ui, key: u64, mut t: TreeView, b: Box = Box {}, body: (mut Ui, mut TreeView) -> ()) {
+    tree_begin(mut u, key, mut t, b)
+    body(mut u, mut t)
+    if t.skipped > 0.0 { u.gap(t.skipped) }
+    t.skipped = 0.0
+    u.end()
+    u.end()
+}
+
+priv fn tree_begin(mut u: Ui, key: u64, mut t: TreeView, b: Box) {
+    let body = tool_outer(mut u, key, b)
+    std.mem.swap(mut t.items, mut t.before)
+    t.items.clear()
+    t.body = body
+    t.depth = 0
+    t.skipped = 0.0
+    t.entered = .None
+    t.dropped = .None
+    let focused = u.is_focused(body)
+    let seen = u.scrolled(body)
+    if focused { tree_keys(mut u, mut t, seen.view.y) }
+    let touch = u.open(
+        TOOL_BODY,
+        .Col,
+        Box { w: .Fill(1.0), h: .Fill(1.0) },
+        Flags { bits: CLIP | SCROLL | SCROLL_X | BLOCK | SENSE | FOCUS | GRAB },
+    )
+    tool_keep_focus(mut u, body)
+    u.claim(body, Claims { bits: CLAIM_ARROWS | CLAIM_JUMPS | CLAIM_ENTER })
+    let (cursor, many) = (t.selection.cursor, t.selection.limit is .Many)
+    let active = if cursor is .Some(id) { u.id(id).bits } else { 0 }
+    if many { u.claim_key(body, bitey.Key.SPACE) }
+    u.describe_as(bitey.AccessNode { id: body.bits, role: .Tree, state: bitey.AccessState { many }, active })
+    tree_pointer(mut u, mut t, touch, seen.at)
+    if t.reveal && t.cursor_place() is .Some(i) {
+        t.reveal = false
+        let whole = bitey.Vec2 { x: seen.content.x, y: t.before.len().to_f32() * t.row_height }
+        tool_reveal(
+            mut u,
+            body,
+            bitey.Rect.sized(bitey.Vec2.new(seen.at.x, i.to_f32() * t.row_height), bitey.Vec2.new(0.0, t.row_height)),
+            whole,
+        )
+    }
+    let tall = if seen.view.y > 0.0 { seen.view.y } else { u.size.y }
+    let next = u.scroll_ahead(body).at.y
+    t.from = next - t.row_height * 2.0
+    t.to = next + tall + t.row_height * 2.0
+}
+
+priv fn tree_keys(mut u: Ui, mut t: TreeView, tall: f32) {
+    let page = std.num.max((tall / t.row_height).to_i64() - 1, 1)
+    let (back, ahead) = (u.key_back(), u.key_ahead())
+    for i in 0..u.keys.len() {
+        let k = u.keys[i]
+        if k.used { continue }
+        if k.key == ahead {
+            t.go_in()
+        } else if k.key == back {
+            t.go_out()
+        } else if k.key == bitey.Key.ESCAPE && t.dragged is .Some(_) {
+            t.dragged = .None
+            t.aim = .None
+        } else if !tree_pick_key(mut t, k, page) { continue }
+        u.keys[i].used = true
+        u.ring = true
+    }
+}
+
+priv fn tree_pick_key(mut t: TreeView, k: KeyPress, page: i64) -> bool {
+    let s = std.mem.take(mut t.selection)
+    let did = pick_key(mut s, k, page, t.before.len()) { i => t.before[i].id }
+    t.selection = move s
+    if did is .Step { t.reveal = true }
+    if did is .Enter && t.cursor_place() is .Some(_) { t.entered = t.selection.cursor }
+    !(did is .Nothing)
+}
+
+priv fn tree_pointer(mut u: Ui, mut t: TreeView, touch: Touch, scroll: bitey.Vec2) {
+    if tool_press(u, t.body) is .Some(p) {
+        let at = tool_local(u, t.body, p.at)
+        let line = std.f32.max(at.y + scroll.y, 0.0) / t.row_height
+        if line.to_u64() < t.before.len() {
+            let item = t.before[line.to_u64()]
+            let edge = item.depth.to_f32() * t.indent + 4.0 - scroll.x
+            if item.branch && at.x >= edge - 2.0 && at.x < edge + 14.0 {
+                t.set_open(item.id, !item.open)
+            } else {
+                t.pick(item.id, pick_how(p.mods))
+                if p.count == 2 {
+                    t.entered = .Some(item.id)
+                    if item.branch { t.set_open(item.id, !item.open) }
+                }
+                if t.movable { t.dragged = .Some(item.id) }
+            }
+        } else if p.mods == bitey.Mods.NONE {
+            t.selection.clear()
+        }
+    }
+    if tool_right_press(u, t.body) is .Some(p) {
+        let line = (std.f32.max(tool_local(u, t.body, p.at).y + scroll.y, 0.0) / t.row_height).to_u64()
+        if line < t.before.len() {
+            let id = t.before[line].id
+            if !t.is_picked(id) { t.pick(id, .Only) }
+        }
+    }
+    let .Some(dragged) = t.dragged else { return }
+    t.aim = .None
+    if touch.dragging {
+        u.shape = .Move
+        let inside = touch.at.x >= 0.0 && touch.at.x < touch.rect.width() && touch.at.y >= -8.0 && touch.at.y < touch.rect.height() + 8.0
+        if inside { t.aim = t.drop_at(dragged, std.f32.max(touch.at.y + scroll.y, 0.0)) }
+        let push: f32 = if touch.at.y < 12.0 { -240.0 } else if touch.at.y > touch.rect.height() - 12.0 { 240.0 } else { 0.0 }
+        if push != 0.0 && inside {
+            let to = bitey.Vec2 { x: scroll.x, y: scroll.y + push * u.dt }
+            u.scroll_to(t.body, to)
+            u.moving = true
+        }
+    }
+    if touch.released {
+        t.dropped = t.aim
+        t.aim = .None
+    }
+    if !touch.held {
+        t.dragged = .None
+        t.aim = .None
+    }
+}
+
+pub fn Ui.tree_row(mut u: Ui, mut t: TreeView, id: u64, branch: bool, body: (mut Ui) -> ()) {
+    if !tree_row_open(mut u, mut t, id, branch) { return }
+    body(mut u)
+    u.end()
+}
+
+priv fn tree_row_open(mut u: Ui, mut t: TreeView, id: u64, branch: bool) -> bool {
+    let y = t.items.len().to_f32() * t.row_height
+    let open = branch && t.opened.contains(id)
+    t.items.push(TreeItem { id, depth: t.depth, branch, open })
+    t.shown = y + t.row_height >= t.from && y <= t.to
+    if !t.shown {
+        t.skipped += t.row_height
+        return false
+    }
+    if t.skipped > 0.0 {
+        u.gap(t.skipped)
+        t.skipped = 0.0
+    }
+    let touch = u.touch(t.body)
+    let scroll = u.scrolled(t.body).at
+    let hovered = touch.over && t.dragged is .None && touch.at.y + scroll.y >= y && touch.at.y + scroll.y < y + t.row_height
+    let fill = if t.is_picked(id) {
+        if u.is_focused(t.body) { u.theme.skin.row_on } else { u.theme.skin.row_dim }
+    } else if hovered { u.theme.skin.row_hot } else { Look.NONE }
+    let left = t.depth.to_f32() * t.indent + 4.0
+    let least = u.scrolled(t.body).view.x
+    let _ = ui_open(
+        mut u,
+        id,
+        .Row,
+        Box { min_w: least, h: .Fixed(t.row_height), left: left + 16.0, right: 6.0, gap: 5.0, align: .Center, look: fill },
+        0,
+    )
+    let me = u.current()
+    u.describe_as(
+        bitey.AccessNode {
+            id: me.bits
+            role: .TreeItem
+            state: bitey.AccessState { chosen: t.is_picked(id), open: if branch { .Some(open) } else { .None } }
+            level: t.depth + 1
+        },
+    )
+    if t.guides && t.depth > 0 {
+        let line = u.theme.skin.line
+        for i in 0..t.depth {
+            u.rect_at(bitey.Rect.sized(bitey.Vec2.new(i.to_f32() * t.indent + 9.0, 0.0), bitey.Vec2.new(1.0, t.row_height)), line)
+        }
+    }
+    if branch {
+        u.mark_at(
+            bitey.Vec2 { x: left - 2.0, y: (t.row_height - 14.0) * 0.5 },
+            if open { .Down } else { .Right },
+            14.0,
+            u.theme.skin.mark_faint,
+        )
+    }
+    if t.aim is .Some(aim) && aim.onto == id {
+        let accent = u.theme.skin.accent_line
+        let wide = std.f32.max(least - left, 40.0)
+        match aim.place {
+            .Before => u.rect_at(bitey.Rect.sized(bitey.Vec2.new(left, 0.0), bitey.Vec2.new(wide, 2.0)), accent)
+            .After => u.rect_at(bitey.Rect.sized(bitey.Vec2.new(left, t.row_height - 2.0), bitey.Vec2.new(wide, 2.0)), accent)
+            .Inside => {
+                let ring = u.look(bitey.render.QuadLook { border: u.theme.palette.accent, width: 1.5, radius: 3.0 })
+                u.rect_at(bitey.Rect.sized(bitey.Vec2.new(left, 0.0), bitey.Vec2.new(wide, t.row_height)), ring)
+            }
+        }
+    }
+    true
+}
+
+pub fn Ui.tree_leaf(mut u: Ui, mut t: TreeView, id: u64, text: str) { u.tree_row(mut t, id, false) { v => v.text(text, v.theme.tool()) } }
+
+pub fn Ui.tree_branch(mut u: Ui, mut t: TreeView, id: u64, text: str, body: (mut Ui, mut TreeView) -> ()) {
+    u.tree_row(mut t, id, true) { v => v.text(text, v.theme.tool()) }
+    if !t.opened.contains(id) { return }
+    t.depth += 1
+    body(mut u, mut t)
+    t.depth -= 1
+}

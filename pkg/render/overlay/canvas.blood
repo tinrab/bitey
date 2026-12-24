@@ -1,0 +1,121 @@
+namespace bitey.render
+
+pub struct Canvas {
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub clear: bitey.Color = bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    pub overlay: Overlay = Overlay {}
+    pub draw: OverlayDraw = OverlayDraw {}
+    pub fresh: bool = true
+    pub used: bool = true
+    pub made: bool = false
+    pub generation: u32 = 1
+    pub texture: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub binds: u64 = 0
+    pub glyph_bytes: Vec<u8> = []
+    pub glyph_mark: u64 = 0
+}
+
+pub fn canvas_image(width: u32, height: u32) -> bitey.content.Image {
+    bitey.content.Image { width, height, format: .Rgba8Srgb, bytes: std.Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4) }
+}
+
+pub fn Renderer.add_canvas(mut r: Renderer, image: bitey.Handle<bitey.content.Image>, clear: bitey.Color) -> CanvasId {
+    for i in 0..r.canvases.len() {
+        if r.canvases[i].used || r.canvases[i].made { continue }
+        let generation = r.canvases[i].generation.wrapping_add(1)
+        r.canvases[i] = Canvas { image, clear, generation }
+        return CanvasId { index: i.to_u32(), generation }
+    }
+    r.canvases.push(Canvas { image, clear })
+    CanvasId { index: (r.canvases.len() - 1).to_u32(), generation: 1 }
+}
+
+priv fn Renderer.has_canvas(mut r: Renderer, id: CanvasId) -> bool {
+    if id.index.to_u64() < r.canvases.len() && r.canvases[id.index].used && r.canvases[id.index].generation == id.generation { return true }
+    r.core.problem("the canvas ${id.index} isn't there; it was never added, or it was dropped")
+    false
+}
+
+pub fn Renderer.set_canvas(mut r: Renderer, id: CanvasId, overlay: Overlay) {
+    if !r.has_canvas(id) { return }
+    let waiting = std.mem.take(mut r.canvases[id.index].overlay.glyphs)
+    let first = glyphs_new(overlay.glyphs, r.canvases[id.index].glyph_mark)
+    for k in first..overlay.glyphs.len() { waiting.push(overlay.glyphs[k].clone()) }
+    if waiting.len() > 0 {
+        glyphs_keep(mut r.canvases[id.index].glyph_bytes, waiting)
+        r.canvases[id.index].glyph_mark = waiting[waiting.len() - 1].mark
+    }
+    let next = overlay.without_glyphs()
+    next.glyphs = move waiting
+    r.canvases[id.index].overlay = move next
+    r.canvases[id.index].fresh = true
+}
+
+pub fn Renderer.drop_canvas(mut r: Renderer, id: CanvasId) {
+    if !r.has_canvas(id) { return }
+    r.canvases[id.index].used = false
+    r.canvases[id.index].overlay = Overlay {}
+    r.canvases[id.index].glyph_bytes.clear()
+}
+
+pub fn Renderer.prepare_canvases(mut r: Renderer, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    let images: Vec<u32> = []
+    for c in mut r.canvases {
+        if c.made && !c.used {
+            c.draw.release()
+            c.draw = OverlayDraw {}
+            c.made = false
+        }
+        if c.used && !c.made {
+            c.draw = OverlayDraw.new(mut r.core)
+            c.made = true
+        }
+        let shown = c.used && assets.images.has(c.image)
+        images.push(if shown { c.image.index + 1 } else { 0 })
+        if !shown { continue }
+        let .Some(id) = r.core.load_image(assets, c.image.index, true) else { continue }
+        if c.texture != id {
+            c.texture = id
+            c.fresh = true
+        }
+        if !c.fresh && c.draw.epoch == r.core.pipelines.epoch { continue }
+        c.fresh = true
+        let info = r.core.images[c.image.index]
+        let overlay = std.mem.take(mut c.overlay)
+        overlay_glyphs(c.draw.glyphs, overlay.glyphs)
+        c.draw.fill(mut r.core, overlay, info.width, info.height, info.format)
+        overlay.glyphs.clear()
+        c.overlay = move overlay
+    }
+    if images != r.core.pictures.canvas_images {
+        r.core.pictures.canvas_images = move images
+        r.core.stale = true
+    }
+}
+
+pub fn Renderer.record_canvases(mut r: Renderer) {
+    if r.core.views.len() == 0 { return }
+    for i in 0..r.canvases.len() {
+        if !r.canvases[i].used || i >= r.core.pictures.canvas_images.len() || r.core.pictures.canvas_images[i] == 0 { continue }
+        if r.canvases[i].binds != r.core.pictures.binds {
+            r.canvases[i].binds = r.core.pictures.binds
+            r.canvases[i].fresh = true
+        }
+        if !r.canvases[i].fresh || r.canvases[i].texture.is_none() { continue }
+        r.canvases[i].fresh = false
+        let info = r.core.images[r.canvases[i].image.index]
+        let target = bitey.gpu.Target { texture: r.canvases[i].texture, clear: .Some(r.canvases[i].clear) }
+        r.canvases[i].draw.record_onto(r.core, 0, r.core.pictures.canvas_images[i], target, info.width, info.height, mut r.commands)
+    }
+}
+
+pub fn Renderer.rebuild_canvases(mut r: Renderer) needs { bitey.gpu.Gpu } {
+    for c in mut r.canvases {
+        if !c.used || !c.made { continue }
+        c.draw = OverlayDraw.new(mut r.core)
+        c.fresh = true
+        c.texture = bitey.gpu.TextureId {}
+        c.binds = 0
+        rewrite_glyphs(c.draw, c.glyph_bytes)
+    }
+}

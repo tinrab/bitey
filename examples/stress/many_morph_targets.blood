@@ -1,0 +1,93 @@
+namespace stress.many_morph_targets
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub count: u64 = 1
+}
+
+fn moved(mesh: bitey.content.Mesh, name: str, by: |bitey.Vec3| -> bitey.Vec3) -> bitey.content.Morph {
+    let own = ""
+    own.push(name)
+    let changed = mesh.clone()
+    for i in 0..mesh.vertex_count() { changed.set_position(i, by(mesh.position(i))) }
+    changed.compute_normals()
+    let morph = bitey.content.Morph { name: own }
+    for i in 0..mesh.vertex_count() {
+        morph.positions.push(changed.position(i).sub(mesh.position(i)))
+        morph.normals.push(changed.normal(i).sub(mesh.normal(i)))
+    }
+    morph
+}
+
+fn blob_mesh() -> bitey.content.Mesh {
+    let m = bitey.content.Mesh.sphere(0.42, 20, 28)
+    m.morphs = [
+        moved(m, "tall") { p => bitey.Vec3 { x: p.x * 0.6, y: p.y * 1.7, z: p.z * 0.6 } }
+        moved(m, "star") { p =>
+            p.scaled(1.0 + 0.45 * (bitey.Vec2 { x: p.x, y: p.z }.angle() * 5.0).cos() * bitey.saturate(1.0 - p.y.abs() * 2.4))
+        }
+        moved(m, "twist") { p => bitey.Quat.from_rotation_y(p.y * 5.0).rotate(bitey.Vec3 { x: p.x * 1.5, y: p.y, z: p.z * 0.5 }) }
+    ]
+    m
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let mesh = s.assets.meshes.add(blob_mesh())
+        let track = bitey.content.Track { node: 0, channel: .Weights }
+        for (time, weights) in [
+            (0.0f32, [0.0f32, 0.0, 0.0]),
+            (0.7, [1.0, 0.0, 0.0]),
+            (1.4, [0.0, 1.0, 0.0]),
+            (2.1, [0.0, 0.0, 1.0]),
+            (2.8, [0.0, 0.0, 0.0]),
+        ] {
+            track.times.push(time)
+            for v in weights { track.values.push(v) }
+        }
+        let clip = s.assets.clips.add(bitey.content.Clip { name: "shapes", length: 2.8, tracks: [move track] })
+        let models: Vec<bitey.Handle<bitey.content.Model>> = []
+        for k in 0..12 {
+            let paint = s.assets.materials.add(
+                bitey.content.Material { color: bitey.Color.oklch(0.72, 0.15, k.to_f32() * 30.0), roughness: 0.35 },
+            )
+            models.push(
+                s.assets.models.add(
+                    bitey.content.Model {
+                        nodes: [bitey.content.ModelNode { name: "blob", parts: [bitey.content.ModelPart { mesh, material: paint }] }]
+                        clips: [clip]
+                    },
+                ),
+            )
+        }
+        let side = stress.kit.side_of(w.count)
+        let half = (side - 1).to_f32() * 0.5
+        for k in 0..w.count {
+            let (x, y) = (k % side, k / side)
+            let .Some(i) = bitey.render.spawn_model(
+                mut w.engine,
+                mut w.scene,
+                s.assets,
+                models[(x + y) % 12],
+                bitey.Transform.new((x.to_f32() - half) * 1.3, 0.0, (y.to_f32() - half) * 1.3),
+            ) else {
+                continue
+            }
+            let player = bitey.render.Player.of(clip)
+            player.seek((x.to_f32() * 0.06 + y.to_f32() * 0.045) % 1.0)
+            w.scene.players.insert(i, player)
+        }
+        let far = side.to_f32() * 0.9 + 1.0
+        w.engine.transforms.insert(s.eye, bitey.Transform.new(0.0, far, far).looking_at(bitey.Vec3 {}, bitey.Vec3.UP))
+        w.scene.settings.cascades.distance = far * 2.5
+    }
+    fn frame(mut w: World, mut s: show.Stage) { s.note("${w.count} meshes with 3 morph targets each") }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.play(
+        World { count: std.num.max(stress.kit.count(400), 1), ..World.default() },
+        stress.kit.every_frame(show.solid("Many morph targets")),
+    )
+}

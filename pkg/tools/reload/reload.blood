@@ -1,0 +1,231 @@
+namespace bitey.tools
+
+@derive(Copy, std.Eq, std.Show) pub enum Ask { Check, Start, Tick, Frame, Save, Load, Stop }
+@derive(std.Eq, std.Show) pub enum Answer { Silent, Done, Changed, Refused { reason: str } }
+
+pub struct Call<H> {
+    pub ask: Ask = .Check
+    pub answer: Answer = .Silent
+    pub host: H
+    pub game: u64 = 0
+    pub text: str = ""
+}
+
+priv fn reload_fits<T: std.Storable>(handle: u64) -> bool { std.hot.try_with_box<T, bool>(handle) { _ => true } ?? false }
+
+priv fn reload_text<G: bitey.World + bitey.Saved>(mut game: G) -> str {
+    let lent = false
+    bitey.with_entities(mut game) { mut entities => lent = entities.slots() == 0 }
+    let text = bitey.save_unchecked(game)
+    if !lent { return text }
+    let homes: Vec<str> = [l.path.clone() for l in bitey.leaves<G>() if l.kind is .Entities]
+    let out = std.json.Writer.new()
+    try {
+        let from = std.json.Pull.new(text)
+        from.enter_object()?
+        out.begin_object()
+        while from.next_field_key()? is .Some(name) {
+            let key = std.json.key_str(name)?
+            if key != "leaves" {
+                out.field_raw(key, std.text.from_utf8_slice(from.read_raw()?)?)?
+                continue
+            }
+            out.key("leaves")
+            out.begin_object()
+            from.enter_object()?
+            while from.next_field_key()? is .Some(raw) {
+                let path = std.json.key_str(raw)?
+                let data = std.text.from_utf8_slice(from.read_raw()?)?
+                if !homes.contains(path) { out.field_raw(path, data)? }
+            }
+            out.end_object()
+        }
+        out.end_object()
+    } catch {
+        std.json.Bad { .. } => return text
+        std.Malformed { .. } => return text
+    }
+    (move out).finish()
+}
+
+pub fn serve_reload<H: std.Storable, G: bitey.World + bitey.Saved + std.Clone + std.Storable + Default>(
+    handle: u64,
+    run: (Ask, mut H, mut G) -> (),
+) {
+    if !reload_fits<Call<H>>(handle) { return }
+    let call = std.hot.box_take<Call<H>>(handle)
+    call.answer = .Done
+    match call.ask {
+        .Start => {
+            let game: G = Default.default()
+            run(.Start, mut call.host, mut game)
+            call.game = std.hot.box_new<G>(move game)
+        }
+        .Load => {
+            let game: G = Default.default()
+            match (try bitey.load(mut game, call.text)) {
+                .Ok(unknown) => {
+                    call.text = std.text.join(unknown, ", ")
+                    run(.Load, mut call.host, mut game)
+                    call.game = std.hot.box_new<G>(move game)
+                }
+                .Err(e) => { call.answer = .Refused { reason: e.message() } }
+            }
+        }
+        .Save => {
+            if reload_fits<G>(call.game) {
+                let game = std.hot.box_take<G>(call.game)
+                call.text = reload_text(mut game)
+                std.hot.box_put<G>(call.game, move game)
+            } else {
+                call.answer = .Changed
+            }
+        }
+        .Check => {
+            if !reload_fits<G>(call.game) { call.answer = .Changed }
+        }
+        .Stop => {
+            if std.hot.try_box_drop<G>(call.game) { call.game = 0 } else { call.answer = .Changed }
+        }
+        .Tick | .Frame => {
+            if reload_fits<G>(call.game) {
+                let game = std.hot.box_take<G>(call.game)
+                run(call.ask, mut call.host, mut game)
+                std.hot.box_put<G>(call.game, move game)
+            } else {
+                call.answer = .Changed
+            }
+        }
+    }
+    std.hot.box_put<Call<H>>(handle, move call)
+}
+
+pub struct Reload<H> {
+    pub entry: str
+    pub folder: str = ""
+    pub library: Option<u32> = .None
+    pub loaded: str = ""
+    pub generation: u32 = 0
+    pub note: str = ""
+    pub dropped: str = ""
+    pub stale: bool = false
+    priv call: u64 = 0
+    priv game: u64 = 0
+}
+
+pub fn live_folder() -> str needs { std.sys.Env } { std.sys.Env.var("BITEY_LIVE") ?? "" }
+
+pub fn Reload.new<H>(entry: str, folder: str) -> Reload<H> { Reload<H> { entry: entry.clone(), folder: folder.clone() } }
+
+priv fn reload_ask<H: std.Storable + Default>(
+    mut r: Reload<H>,
+    ask: Ask,
+    text: str,
+    mut host: H,
+    inside: (u64) -> (),
+) -> (Answer, str) needs { bitey.Libraries } {
+    if r.call == 0 { r.call = std.hot.box_new<Call<H>>(Call<H> { host: Default.default() }) }
+    let call = std.hot.box_take<Call<H>>(r.call)
+    call.ask = ask
+    call.answer = .Silent
+    call.game = r.game
+    call.text = text.clone()
+    std.mem.swap(mut call.host, mut host)
+    std.hot.box_put<Call<H>>(r.call, move call)
+    if r.library is .Some(library) {
+        bitey.Libraries.call(library, r.call)
+    } else {
+        inside(r.call)
+    }
+    let back = std.hot.box_take<Call<H>>(r.call)
+    std.mem.swap(mut back.host, mut host)
+    if back.answer == .Done { r.game = back.game }
+    let said = (back.answer.clone(), std.mem.take(mut back.text))
+    std.hot.box_put<Call<H>>(r.call, move back)
+    said
+}
+
+pub fn Reload.run<H: std.Storable + Default>(
+    mut r: Reload<H>,
+    ask: Ask,
+    mut host: H,
+    inside: (u64) -> (),
+) -> bool needs { bitey.Libraries } {
+    let (answer, _) = reload_ask(mut r, ask, "", mut host) { c => inside(c) }
+    answer == .Done
+}
+
+pub fn Reload.poll<H: std.Storable + Default>(
+    mut r: Reload<H>,
+    mut host: H,
+    inside: (u64) -> (),
+) -> bool needs { bitey.Libraries, std.sys.Fs } {
+    if r.folder.len() == 0 { return false }
+    let newest = std.sys.Fs.read_text(std.path.join(r.folder, "current")) ?? ""
+    let name = newest.trim().clone()
+    if name.len() == 0 || name == r.loaded { return false }
+    r.loaded = name.clone()
+    r.dropped = ""
+    r.stale = false
+    r.note = reload_switch(mut r, std.path.join(r.folder, name), mut host) { c => inside(c) }
+    if r.stale { std.sys.write_text(std.path.join(r.folder, "again"), name) catch { std.sys.IoError { .. } => r.stale = false } }
+    r.note.len() == 0
+}
+
+pub fn Reload.follow<H: std.Storable + Default>(
+    mut r: Reload<H>,
+    mut host: H,
+    inside: (u64) -> (),
+) needs { bitey.Libraries, std.sys.Fs, std.sys.Stdio } {
+    let changed = r.poll(mut host) { c => inside(c) }
+    if changed { std.sys.Stdio.eprintln("running ${r.loaded}") }
+    if changed && r.dropped.len() > 0 { std.sys.Stdio.eprintln("the new world has no place for ${r.dropped}") }
+    if r.note.len() > 0 { std.sys.Stdio.eprintln(std.mem.take(mut r.note)) }
+}
+
+priv fn reload_switch<H: std.Storable + Default>(
+    mut r: Reload<H>,
+    path: str,
+    mut host: H,
+    inside: (u64) -> (),
+) -> str needs { bitey.Libraries } {
+    let next = try { bitey.Libraries.open(path, r.entry)? } catch { e => return e.message() }
+    let before = r.library
+    r.library = .Some(next)
+    let (answer, _) = reload_ask(mut r, .Check, "", mut host) { c => inside(c) }
+    let refused = match answer {
+        .Done => ""
+        .Silent => {
+            r.stale = true
+            "the worlds of the engine or of the host changed; the program has to start again"
+        }
+        .Refused { reason } => reason
+        .Changed => reload_carry(mut r, before, next, mut host) { c => inside(c) }
+    }
+    if refused.len() > 0 { r.library = before } else { r.generation += 1 }
+    refused
+}
+
+priv fn reload_carry<H: std.Storable + Default>(
+    mut r: Reload<H>,
+    before: Option<u32>,
+    next: u32,
+    mut host: H,
+    inside: (u64) -> (),
+) -> str needs { bitey.Libraries } {
+    let old = r.game
+    r.library = before
+    let (saved, text) = reload_ask(mut r, .Save, "", mut host) { c => inside(c) }
+    if saved != .Done { return "the old code couldn't save its world" }
+    r.library = .Some(next)
+    let (loaded, dropped) = reload_ask(mut r, .Load, text, mut host) { c => inside(c) }
+    if loaded != .Done { return match loaded { .Refused { reason } => reason, _ => "the new code couldn't load the world" } }
+    let fresh = r.game
+    r.game = old
+    r.library = before
+    let _ = reload_ask(mut r, .Stop, "", mut host) { c => inside(c) }
+    r.game = fresh
+    r.library = .Some(next)
+    r.dropped = dropped
+    ""
+}

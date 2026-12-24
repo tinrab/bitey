@@ -1,0 +1,215 @@
+namespace bitey.content
+
+pub const PACK_ENDING: str = ".pack"
+priv const PACK_MAGIC: u32 = 0x4B50_4C42
+priv const PACK_LAYOUT: u32 = 1
+priv const PACK_HEAD: u64 = 64
+priv const PACK_SLOT: u64 = 64
+priv const PACK_LOOK: u64 = 8
+priv const PACK_SPARE: u64 = 64
+priv const PACK_SEED: u64 = 0x5061_636B
+priv const PACK_OTHER_SEED: u64 = 0x426C_6F6F
+priv const PACK_MOST: u64 = 4_294_967_296
+
+@derive(Copy) priv struct PackSlot {
+    a: u64 = 0
+    b: u64 = 0
+    at: u64 = 0
+    stored: u64 = 0
+    size: u64 = 0
+    sum: u64 = 0
+    squeezed: bool = false
+}
+@derive(std.Eq, std.Show) pub enum Packing.Error {
+    File { path: str, text: str }
+    Damaged { path: str }
+    Repeated { name: str }
+}
+pub fn Packing.Error.message(e: Packing.Error) -> str {
+    match e {
+        .File { path, text } => "$path: $text"
+        .Damaged { path } => "$path is not a whole pack of assets"
+        .Repeated { name } => "'$name' is in the pack twice"
+    }
+}
+pub fn is_pack(folder: str) -> bool { folder.ends_with(PACK_ENDING) && !is_far(folder) }
+
+pub struct Packing {
+    priv path: str
+    priv at: u64
+    priv slots: Vec<PackSlot>
+    priv names: Vec<str>
+    priv known: Set<str>
+    priv waiting: std.bytes.Bytes
+}
+
+pub fn Packing.new(path: str) -> Packing needs { std.sys.Fs } fails { Packing.Error } {
+    let p = Packing { path: path.clone(), at: PACK_HEAD, slots: [], names: [], known: Set.new(), waiting: std.bytes.Bytes.new() }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write("$path.part", Vec.filled(PACK_HEAD, 0))?
+    } catch { std.sys.IoError { kind, .. } => fail .File { path: path.clone(), text: kind.message() } }
+    p
+}
+pub fn Packing.len(p: Packing) -> u64 { p.names.len() }
+pub fn Packing.size(p: Packing) -> u64 { p.at }
+pub fn Packing.has(p: Packing, name: str) -> bool { p.known.contains(name) }
+
+pub fn Packing.add(mut p: Packing, name: str, bytes: [u8]) needs { std.sys.Fs } fails { Packing.Error } {
+    if !p.known.insert(name.clone()) { fail .Repeated { name: name.clone() } }
+    let text = std.bytes.of_str(name)
+    let slot = PackSlot {
+        a: std.hash.xxh64(text, PACK_SEED)
+        b: std.hash.xxh64(text, PACK_OTHER_SEED)
+        at: p.at
+        stored: bytes.len()
+        size: bytes.len()
+        sum: std.hash.xxh64(bytes, PACK_SEED)
+    }
+    let small = if bytes.len() > 128 { std.compress.zstd.compress(bytes) } else { Vec<u8>.new() }
+    if small.len() > 0 && small.len() < bytes.len() / 10 * 9 {
+        slot.stored = small.len()
+        slot.squeezed = true
+        p.waiting.push_bytes(small)
+    } else { p.waiting.push_bytes(bytes) }
+    p.at += slot.stored
+    p.slots.push(slot)
+    p.names.push(name.clone())
+    if p.waiting.len() > 1 << 24 { pack_flush(mut p)? }
+}
+priv fn pack_flush(mut p: Packing) needs { std.sys.Fs } fails { Packing.Error } {
+    let bytes = std.mem.replace(mut p.waiting, std.bytes.Bytes.new())
+    try {
+        let fd = std.sys.Fs.open("${p.path}.part", .Append)?
+        let wrote = try std.sys.Fs.write_all(fd, bytes)
+        std.sys.Fs.close(move fd)?
+        if wrote is .Err(e) { fail e.clone() }
+    } catch { std.sys.IoError { kind, .. } => fail .File { path: p.path.clone(), text: kind.message() } }
+}
+
+priv fn pack_table(slots: Vec<PackSlot>) -> (u64, Vec<PackSlot>) {
+    let count: u64 = 16
+    while count < slots.len() * 2 { count *= 2 }
+    loop {
+        let out: Vec<PackSlot> = Vec.filled(count + PACK_SPARE, PackSlot {})
+        let fits = for s in slots {
+            let k = s.a % count
+            while k < out.len() && out[k].at != 0 { k += 1 }
+            if k + PACK_LOOK >= out.len() { break false }
+            out[k] = s
+        } else { true }
+        if fits { return (count, move out) }
+        count *= 2
+    }
+}
+
+pub fn Packing.finish(move p: Packing) needs { std.sys.Fs } fails { Packing.Error } {
+    let q = move p
+    let (count, table) = pack_table(q.slots)
+    let table_at = q.at
+    for s in table {
+        for x in [s.a, s.b, s.at, s.stored, s.size, s.sum, if s.squeezed { 1u64 } else { 0u64 }, 0u64] { q.waiting.push_u64_le(x) }
+    }
+    let names_at = table_at + table.len() * PACK_SLOT
+    let names = Packer {}
+    names.u64(q.names.len())
+    for n in q.names { names.text(n) }
+    q.waiting.push_bytes(names.bytes)
+    pack_flush(mut q)?
+    let head = Packer {}
+    head.u32(PACK_MAGIC)
+    head.u32(PACK_LAYOUT)
+    for x in [count, table_at, names_at, names.bytes.len(), std.hash.xxh64(names.bytes, PACK_SEED)] { head.u64(x) }
+    try {
+        let fd = std.sys.Fs.open("${q.path}.part", .ReadWrite)?
+        let wrote = try std.sys.Fs.write_at(fd, 0, head.bytes)
+        std.sys.Fs.close(move fd)?
+        if wrote is .Err(e) { fail e.clone() }
+        std.sys.Fs.rename("${q.path}.part", q.path)?
+    } catch { std.sys.IoError { kind, .. } => fail .File { path: q.path.clone(), text: kind.message() } }
+}
+
+priv fn pack_part(fd: std.os.Fd, at: u64, len: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < len {
+        let got = try {
+            std.sys.Fs.read_at(fd, at + out.len(), len - out.len(), mut out)?
+        } catch {
+            std.sys.IoError { .. } => { return .None }
+        }
+        if got == 0 { return .None }
+    }
+    .Some(move out)
+}
+priv fn pack_head(fd: std.os.Fd) -> Option<Unpacker> needs { std.sys.Fs } {
+    let .Some(head) = pack_part(fd, 0, PACK_HEAD) else { return .None }
+    let p = Unpacker.new(std.bytes.Bytes.into_vec(head.clone()))
+    if p.u32() != PACK_MAGIC || p.u32() != PACK_LAYOUT { return .None }
+    .Some(move p)
+}
+priv fn pack_find(fd: std.os.Fd, name: str) -> Option<PackSlot> needs { std.sys.Fs } {
+    let .Some(found) = pack_head(fd) else { return .None }
+    let head = found.clone()
+    let count = head.u64()
+    let table = head.u64()
+    if count == 0 { return .None }
+    let text = std.bytes.of_str(name)
+    let (a, b) = (std.hash.xxh64(text, PACK_SEED), std.hash.xxh64(text, PACK_OTHER_SEED))
+    let k = a % count
+    while k + PACK_LOOK <= count + PACK_SPARE {
+        let .Some(row) = pack_part(fd, table + k * PACK_SLOT, PACK_LOOK * PACK_SLOT) else { return .None }
+        let r = Unpacker.new(std.bytes.Bytes.into_vec(row.clone()))
+        for _ in 0..PACK_LOOK {
+            let s = PackSlot { a: r.u64(), b: r.u64(), at: r.u64(), stored: r.u64(), size: r.u64(), sum: r.u64(), squeezed: r.u64() == 1 }
+            let _ = r.u64()
+            if s.at == 0 { return .None }
+            if s.a == a && s.b == b { return .Some(s) }
+        }
+        k += PACK_LOOK
+    }
+    .None
+}
+priv fn pack_read(file: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(file, .Read)? } catch { std.sys.IoError { .. } => { return .None } }
+    let slot = pack_find(fd, name)
+    let stored: Option<std.bytes.Bytes> = if slot is .Some(s) && s.stored <= PACK_MOST && s.size <= PACK_MOST {
+        pack_part(fd, s.at, s.stored)
+    } else {
+        .None
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(s) = slot else { return .None }
+    let .Some(raw) = stored else { return .None }
+    let bytes: Vec<u8> = if s.squeezed {
+        let opened = try std.compress.zstd.decompress(raw.view_of(), s.size)
+        (move opened).ok() ?? []
+    } else { raw.view_of().to_vec() }
+    if bytes.len() != s.size || std.hash.xxh64(bytes, PACK_SEED) != s.sum { return .None }
+    .Some(move bytes)
+}
+priv fn pack_names(file: str) -> Vec<str> needs { std.sys.Fs } fails { Packing.Error } {
+    let fd = try {
+        std.sys.Fs.open(file, .Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .File { path: file.clone(), text: kind.message() }
+    }
+    let found = pack_head(fd)
+    let names: Option<std.bytes.Bytes> = .None
+    let sum: u64 = 0
+    if found is .Some(h) {
+        let head = h.clone()
+        let _ = head.u64()
+        let _ = head.u64()
+        let at = head.u64()
+        let len = head.u64()
+        sum = head.u64()
+        if len <= PACK_MOST { names = pack_part(fd, at, len) }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(raw) = names else { fail .Damaged { path: file.clone() } }
+    if std.hash.xxh64(raw.view_of(), PACK_SEED) != sum { fail .Damaged { path: file.clone() } }
+    let p = Unpacker.new(raw.view_of().to_vec())
+    let out: Vec<str> = []
+    for _ in 0..p.count(8) { out.push(p.text()) }
+    out
+}

@@ -1,0 +1,74 @@
+namespace bitey.content
+
+@derive(Default) priv struct XmlNode {
+    tag: str = ""
+    names: Vec<str> = []
+    values: Vec<str> = []
+    kids: Vec<u64> = []
+    text: str = ""
+    up: u64 = 0
+}
+priv struct XmlTree { nodes: Vec<XmlNode> = [] }
+priv struct XmlLimits { nodes: u64 = std.u64.MAX, depth: u64 = 100, text_in: str = "" }
+@derive(Copy) priv enum XmlFault { Broken { at: u64 }, TooMany, TooDeep }
+
+priv fn xml_text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn xml_nodes(bytes: [u8], limits: XmlLimits) -> Vec<XmlNode> fails { XmlFault } {
+    let nodes: Vec<XmlNode> = [XmlNode {}]
+    let open: Vec<u64> = [0]
+    let s = xml.Scanner.new()
+    s.push(bytes)
+    s.finish()
+    loop {
+        let step = try { s.next()? } catch { _ => fail .Broken { at: s.offset() } }
+        let .Token { token } = step else { break }
+        let buffer = s.buffer()
+        let top = open[open.len() - 1]
+        let keeps = limits.text_in.len() == 0 || nodes[top].tag == limits.text_in
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if nodes.len() >= limits.nodes { fail .TooMany }
+                let n = XmlNode { tag: xml_text(token.local(buffer)), up: top }
+                let attributes = token.attrs(buffer)
+                while attributes.next(buffer) is .Some(a) {
+                    n.names.push(xml_text(a.local(buffer)))
+                    n.values.push(a.value(buffer))
+                }
+                let index = nodes.len()
+                nodes.push(move n)
+                nodes[top].kids.push(index)
+                if token.kind is .StartTag {
+                    if open.len() > limits.depth { fail .TooDeep }
+                    open.push(index)
+                }
+            }
+            .EndTag => if open.len() > 1 { let _ = open.pop() ?? 0 }
+            .Text => if keeps { nodes[top].text.push(xml.decode(token.content(buffer))) }
+            .Cdata => if keeps { nodes[top].text.push(xml_text(token.content(buffer))) }
+            _ => {}
+        }
+    }
+    nodes
+}
+priv fn xml_tree(bytes: [u8]) -> XmlTree fails { FormatError } {
+    let nodes = try { xml_nodes(bytes, XmlLimits {})? } catch {
+        XmlFault.Broken { .. } => fail FormatError { text: "its xml is broken" }
+        XmlFault.TooMany | XmlFault.TooDeep => fail FormatError { text: "its xml is nested too deeply" }
+    }
+    XmlTree { nodes: move nodes }
+}
+
+priv fn xml_attr(t: XmlTree, k: u64, name: str) -> Option<str> {
+    for i in 0..t.nodes[k].names.len() { if t.nodes[k].names[i] == name { return .Some(t.nodes[k].values[i].clone()) } }
+    .None
+}
+priv fn xml_child(t: XmlTree, k: u64, name: str) -> Option<u64> {
+    for c in t.nodes[k].kids { if t.nodes[c].tag == name { return .Some(c) } }
+    .None
+}
+priv fn xml_all(t: XmlTree, k: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in t.nodes[k].kids { if t.nodes[c].tag == name { out.push(c) } }
+    out
+}

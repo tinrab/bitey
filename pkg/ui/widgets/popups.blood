@@ -1,0 +1,234 @@
+namespace bitey.ui
+
+priv struct Opening {
+    id: Id = Id {}
+    base: u64 = 0
+    seen: u64 = 0
+    opened: u64 = 0
+    back: Id = Id {}
+    at: bitey.Vec2 = bitey.Vec2 {}
+    items: Vec<Id> = []
+    names: Vec<str> = []
+    aim: Id = Id {}
+    bar: Id = Id {}
+    columns: u32 = 1
+}
+
+priv fn opening_find(u: Ui, id: Id) -> Option<u64> {
+    for i in 0..u.keep.openings.len() {
+        if u.keep.openings[i].id == id { return if u.keep.openings[i].seen + 1 >= u.frame { .Some(i) } else { .None } }
+    }
+    .None
+}
+
+pub fn Ui.popup_is_open(u: Ui, id: Id) -> bool { opening_find(u, id) is .Some(_) }
+
+pub fn Ui.open_popup(mut u: Ui, id: Id) {
+    let at = u.pointer
+    opening_add(mut u, id, at, false)
+}
+
+pub fn Ui.close_popups(mut u: Ui) { u.keep.openings.clear() }
+
+priv fn popup_shut(mut u: Ui) {
+    if u.keep.depth == 0 { return }
+    let level = u.keep.depth - 1
+    if level < u.keep.openings.len() { u.keep.shut = .Some(u.keep.openings[level].base) }
+}
+
+priv fn opening_add(mut u: Ui, id: Id, at: bitey.Vec2, nested: bool) {
+    let level = u.keep.depth
+    if level > u.keep.openings.len() { return }
+    u.keep.openings.truncate(level)
+    let base = if nested && level > 0 { u.keep.openings[level - 1].base } else { level }
+    u.keep.openings.push(Opening { id, base, at, seen: u.frame, opened: u.frame, back: u.focus })
+    u.moving = true
+}
+
+priv fn opening_drop(mut u: Ui, level: u64) {
+    if level >= u.keep.openings.len() { return }
+    let back = u.keep.openings[level].back
+    u.focusing.saved = Id.NONE
+    u.keep.openings.truncate(level)
+    if u.ring && back != Id.NONE { u.set_focus(back) }
+    u.moving = true
+}
+
+priv fn popup_begin(mut u: Ui, id: Id, anchor: Anchor, b: Box, nested: bool) -> bool {
+    let .Some(level) = opening_find(u, id) else { return false }
+    if level != u.keep.depth { return false }
+    let fresh = u.keep.openings[level].opened == u.frame
+    let layer_key = part_of(id, .Popup).bits
+    let layer = u.id(layer_key)
+    if !fresh && u.dismissed(layer) {
+        opening_drop(mut u, level)
+        return false
+    }
+    if fresh { start_over(mut u, part_of(id, .Fade)) }
+    u.keep.openings[level].seen = u.frame
+    u.keep.openings[level].items.clear()
+    u.keep.openings[level].names.clear()
+    u.keep.openings[level].columns = 1
+    let look = u.theme.skin.popup
+    let _ = ui_layer(
+        mut u,
+        layer_key,
+        anchor,
+        .Col,
+        Box { look, ..b },
+        if nested { BLOCK | CLIP | SCROLL } else { BLOCK | SHIELD | CLIP | SCROLL },
+    )
+    u.keep.depth = level + 1
+    u.keep.frames.push(.Popup)
+    true
+}
+
+priv fn popup_end(mut u: Ui) {
+    if u.keep.depth == 0 { return }
+    let _ = u.keep.frames.try_pop()
+    let level = u.keep.depth - 1
+    let opened = level < u.keep.openings.len() && u.keep.openings[level].opened == u.frame
+    if opened && u.work.open.len() > 0 {
+        let first = u.work.open[u.work.open.len() - 1].stops.to_u64()
+        let aim = u.keep.openings[level].aim
+        u.focusing.reveal_jumps = true
+        if u.ring || u.nav {
+            let to = if aim != Id.NONE { aim } else if first < u.tree.stops.len() { u.tree.stops[first].id } else { Id.NONE }
+            if to != Id.NONE {
+                u.set_focus(to)
+                u.ring = true
+            }
+        } else if aim != Id.NONE {
+            u.focusing.reveal = aim
+        }
+    }
+    u.end()
+    u.keep.depth = level
+    if u.keep.shut is .Some(to) && to == level {
+        u.keep.shut = .None
+        u.focusing.trap = .None
+        opening_drop(mut u, level)
+    }
+}
+
+pub fn Ui.popup_at(mut u: Ui, id: Id, hang: Hang, body: (mut Ui) -> ()) {
+    let b = u.theme.panel()
+    if !popup_begin(mut u, id, .Beside(hang), b, false) { return }
+    body(mut u)
+    popup_end(mut u)
+}
+
+@derive(Copy) pub struct PopoverOptions { pub w: Len = .Fit, pub hang: Hang = Hang { gap: LAYER_GAP }, pub key: Option<u64> = .None }
+
+pub fn Ui.popover(mut u: Ui, text: str, o: PopoverOptions = PopoverOptions {}, body: (mut Ui) -> ()) {
+    let own = label_key(mut u, text, o.key)
+    if !popover_begin(mut u, own, text, o.w, o.hang) { return }
+    body(mut u)
+    popup_end(mut u)
+}
+
+priv fn popover_begin(mut u: Ui, key: u64, text: str, w: Len, hang: Hang) -> bool {
+    let theme = u.theme
+    let id = u.id(key)
+    let t = press_open(mut u, key, .Row, Box { w, ..theme.button(.Plain) }, Flags.FOCUS)
+    let open = u.popup_is_open(id) || t.clicked
+    u.describe_as(bitey.AccessNode { id: id.bits, role: .Button, state: bitey.AccessState { open: .Some(open), menu: true } })
+    if w is .Fit { u.text(text, theme.title()) } else { u.text(text, theme.title().cut(), FILL) }
+    u.mark(.Down, 14.0 * theme.grow, theme.skin.mark_faint)
+    u.end()
+    if t.clicked { opening_add(mut u, id, t.at, false) }
+    if !popup_begin(mut u, id, .Beside(Hang { id, ..hang }), theme.panel(), false) { return false }
+    let layer = u.current()
+    u.describe(layer, .Popup, text, "")
+    true
+}
+
+priv fn item_add(mut u: Ui, id: Id, name: str) {
+    if u.keep.depth == 0 { return }
+    let level = u.keep.depth - 1
+    if level >= u.keep.openings.len() { return }
+    u.keep.openings[level].items.push(id)
+    u.claim(id, Claims { bits: CLAIM_ARROWS | CLAIM_JUMPS })
+    u.keep.openings[level].names.push(name.clone())
+}
+
+priv fn item_below(i: u64, count: u64, across: u64) -> u64 {
+    if across <= 1 { return (i + 1) % count }
+    if i + across < count { i + across } else if i / across < (count - 1) / across { count - 1 } else { i % across }
+}
+
+priv fn item_above(i: u64, count: u64, across: u64) -> u64 {
+    if across <= 1 { return (i + count - 1) % count }
+    if i >= across { return i - across }
+    let last = (count - 1) / across * across + i
+    if last < count { last } else { count - 1 }
+}
+
+priv fn item_keys(mut u: Ui) {
+    if u.keep.depth == 0 { return }
+    let level = u.keep.depth - 1
+    if level >= u.keep.openings.len() || u.keep.openings[level].items.len() == 0 { return }
+    let count = u.keep.openings[level].items.len()
+    let at: Option<u64> = .None
+    for i in 0..count {
+        if u.keep.openings[level].items[i] == u.focus { at = .Some(i) }
+    }
+    if at is .None && level + 1 < u.keep.openings.len() { return }
+    if at is .None && u.focus != Id.NONE { return }
+    let next = at
+    let across = u.keep.openings[level].columns.to_u64()
+    for _ in 0..take_any(mut u, bitey.Key.DOWN) { next = .Some(if next is .Some(i) { item_below(i, count, across) } else { 0 }) }
+    for _ in 0..take_any(mut u, bitey.Key.UP) { next = .Some(if next is .Some(i) { item_above(i, count, across) } else { count - 1 }) }
+    if across > 1 {
+        let (back, ahead) = (u.key_back(), u.key_ahead())
+        for _ in 0..take_any(mut u, ahead) { next = .Some(if next is .Some(i) { (i + 1) % count } else { 0 }) }
+        for _ in 0..take_any(mut u, back) { next = .Some(if next is .Some(i) { (i + count - 1) % count } else { count - 1 }) }
+    }
+    if take_any(mut u, bitey.Key.HOME) > 0 || take_any(mut u, bitey.Key.PAGE_UP) > 0 { next = .Some(0) }
+    if take_any(mut u, bitey.Key.END) > 0 || take_any(mut u, bitey.Key.PAGE_DOWN) > 0 { next = .Some(count - 1) }
+    if prefix_typed(mut u) {
+        let from = next ?? 0
+        let skip: u64 = if u.keep.prefix.len() > 1 || next is .None { 0 } else { 1 }
+        for k in 0..count {
+            let i = (from + skip + k) % count
+            if name_starts(u.keep.openings[level].names[i], u.keep.prefix) {
+                next = .Some(i)
+                break
+            }
+        }
+    }
+    if next != at && next is .Some(i) {
+        let id = u.keep.openings[level].items[i]
+        u.set_focus(id)
+        u.ring = true
+    }
+}
+
+priv fn key_letter(key: bitey.Key) -> Option<u32> {
+    if key == bitey.Key.DIGIT_0 { return .Some('0') }
+    let code = key.code.to_u32()
+    let (first, one) = (bitey.Key.A.code.to_u32(), bitey.Key.DIGIT_1.code.to_u32())
+    if key.code >= bitey.Key.A.code && key.code <= bitey.Key.Z.code { return .Some('a' + code - first) }
+    if key.code >= bitey.Key.DIGIT_1.code && key.code <= bitey.Key.DIGIT_9.code { return .Some('1' + code - one) }
+    .None
+}
+
+priv fn prefix_typed(mut u: Ui) -> bool {
+    let any = false
+    for i in 0..u.keys.len() {
+        let k = u.keys[i]
+        if k.used || k.mods.command() || k.mods.alt { continue }
+        let .Some(letter) = key_letter(k.key) else { continue }
+        u.keys[i].used = true
+        if u.now - u.keep.prefix_at > 0.9 { u.keep.prefix = "" }
+        u.keep.prefix_at = u.now
+        let text = std.text.from_scalar(letter)
+        if u.keep.prefix != text { u.keep.prefix.push(text) }
+        any = true
+    }
+    any
+}
+
+priv fn name_starts(name: str, prefix: str) -> bool {
+    name.len() >= prefix.len() && name.is_char_boundary(prefix.len()) && std.text.eq_ignore_ascii_case(name[0..prefix.len()], prefix)
+}

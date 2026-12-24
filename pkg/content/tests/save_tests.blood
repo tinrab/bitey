@@ -1,0 +1,134 @@
+namespace bitey.content.tests
+
+@derive(Copy, Default, std.Json) pub struct Speed { pub x: f32 = 0.0, pub z: f32 = 0.0 }
+@derive(Copy, Default, std.Json) pub struct Life { pub left: u32 = 40, pub hits: u32 = 0 }
+@derive(Default, std.Json) pub struct Hunter { pub prey: Option<bitey.Entity> = .None, pub past: Vec<bitey.Entity> = [] }
+@derive(Copy, Default, std.Json) pub struct Score { pub born: u64 = 0, pub gone: u64 = 0 }
+@derive(Copy, std.Json) pub struct Fallen { pub who: bitey.Entity }
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub speeds: bitey.Column<Speed>
+    pub lives: bitey.Column<Life>
+    pub hunters: bitey.Sparse<Hunter>
+    pub fallen: bitey.Events<Fallen>
+    pub score: Score
+}
+
+fn born(mut w: World, parent: Option<u64>) -> u64 {
+    let i = w.engine.entities.spawn_in(if parent is .Some(_) { 1 } else { 0 })
+    w.engine.transforms.insert(
+        i,
+        bitey.Transform { translation: bitey.Vec3 { x: w.engine.random.range(-9.0, 9.0), y: 0.5, z: w.engine.random.range(-9.0, 9.0) } },
+    )
+    w.speeds.insert(i, Speed { x: w.engine.random.range(-1.0, 1.0), z: w.engine.random.f32() })
+    w.lives.insert(i, Life { left: 5 + w.engine.random.below(60).to_u32() })
+    if w.engine.random.chance(0.3) { w.hunters.insert(i, Hunter {}) }
+    if parent is .Some(p) { w.engine.children.attach(i, p) }
+    w.score.born += 1
+    i
+}
+
+fn tick(mut w: World) {
+    let grown: Vec<u64> = []
+    for i in w.speeds.rows() {
+        let s = w.speeds.get(i) ?? Speed {}
+        let at_t = w.engine.transforms.on(i)
+        for t in mut at_t {
+            t.translation.x += s.x / 60.0
+            t.translation.z += s.z / 60.0
+        }
+        if w.engine.random.chance(0.02) { grown.push(i) }
+    }
+    for i in w.lives.rows() {
+        let over = false
+        let at_l = w.lives.on(i)
+        for l in mut at_l {
+            l.left -= 1
+            over = l.left == 0
+        }
+        if over {
+            w.fallen.send(Fallen { who: w.engine.entities.at(i) })
+            w.engine.entities.despawn(i)
+        }
+    }
+    for i in grown { if w.engine.entities.is_alive(i) { let _ = born(mut w, .Some(i)) } }
+    while w.engine.entities.count() < 60 { let _ = born(mut w, .None) }
+    let rows: Vec<u64> = [i for i in w.lives.rows()]
+    for i in w.hunters.rows() {
+        let who = w.engine.entities.at(rows[w.engine.random.pick_index(rows.len()) ?? 0])
+        let at_h = w.hunters.on(i)
+        for h in mut at_h {
+            if h.prey is .Some(old) { h.past.push(old) }
+            if h.past.len() > 3 { let _ = try h.past.remove(0) }
+            h.prey = .Some(who)
+        }
+        let prey = who.index.to_u64()
+        let at_l = w.lives.on(prey)
+        for l in mut at_l { l.hits += 1 }
+    }
+    w.score.gone += w.fallen.now.len()
+    bitey.reap(mut w)
+}
+
+test "a saved game loads and continues to the same digest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for packed in [false, true] {
+            let first = World.default()
+            for _ in 0..150 { tick(mut first) }
+            let assets = bitey.content.World.new("assets")
+            let file = bitey.content.SaveFile.new("trial", 1, "halfway")
+            assert file.save_world("world", first, assets)? == []
+            let saves = bitey.content.Saves { folder: "/data/saves", game: "trial", packed }
+            saves.write("one", file)?
+
+            let read = saves.read("one")?
+            let second = World.default()
+            tick(mut second)
+            assert read.load_world("world", mut second, mut assets)? == []
+            assert bitey.digest(second) == bitey.digest(first)
+            let start = bitey.digest(first)
+
+            for _ in 0..150 {
+                tick(mut first)
+                tick(mut second)
+            }
+            assert first.score.gone > 20
+            assert bitey.digest(first) != start
+            assert bitey.digest(second) == bitey.digest(first)
+        }
+    }
+}
+
+test "a failed rolling save keeps every older one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let saves = bitey.content.Saves { folder: "/data/saves", game: "trial", packed: false }
+        for title in ["one", "two", "three"] {
+            saves.write_rolling("auto", 3, bitey.content.SaveFile.new("trial", 1, title))?
+        }
+        let bad = bitey.content.SaveFile.new("trial", 1, "bad")
+        bad.refuse("world", "nan")
+        for _ in 0..3 {
+            let wrote = try saves.write_rolling("auto", 3, bad)
+            assert wrote is .Err(_)
+        }
+        for k in 0..3 {
+            let read = saves.read("auto-${k + 1}")?
+            assert read.header.title == ["three", "two", "one"][k]
+        }
+    }
+}
+
+test "a captured scene keeps groups and names outside ascii" {
+    let w = World.default()
+    let top = w.engine.entities.spawn_in(5)
+    let kid = w.engine.entities.spawn()
+    assert w.engine.children.try_attach(kid, top)
+    w.engine.names.insert(kid, bitey.Name { text: "Müller Straße" })
+    let problems: Vec<str> = []
+    let text = bitey.content.capture_scene(mut w, [top], bitey.content.World.new("assets"), mut problems)
+    assert problems == []
+    let next = World.default()
+    let made = bitey.content.spawn_scene_bare(mut next, bitey.content.decode_scene(text, "s", bitey.content.Prefabs.new())?)
+    assert [next.engine.entities.group(e.index.to_u64()) for e in made.entities] == [5, 0]
+}

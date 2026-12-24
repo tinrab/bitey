@@ -1,0 +1,125 @@
+namespace bitey.content
+
+priv const CUBE_MAX_SAMPLES: u32 = 8
+
+priv fn cube_direction(face: u32, u: f32, v: f32) -> bitey.Vec3 {
+    let s = u * 2.0 - 1.0
+    let t = v * 2.0 - 1.0
+    let (x, y, z) = match face {
+        0 => (1.0f32, -t, -s),
+        1 => (-1.0f32, -t, s),
+        2 => (s, 1.0f32, t),
+        3 => (s, -1.0f32, -t),
+        4 => (s, -t, 1.0f32),
+        _ => (-s, -t, -1.0f32),
+    }
+    let length = (x * x + y * y + z * z).sqrt()
+    bitey.Vec3 { x: x / length, y: y / length, z: -z / length }
+}
+
+priv fn equirect_uv(direction: bitey.Vec3) -> bitey.Vec2 {
+    let y = std.num.clamp<f32>(direction.y, -1.0, 1.0)
+    let turn = if direction.x == 0.0 && direction.z == 0.0 { 0.0f32 } else { std.f32.atan2(direction.x, -direction.z) }
+    bitey.Vec2 { x: 0.5 + turn / std.f32.TAU, y: std.f32.acos(y) / std.f32.PI }
+}
+
+pub fn Image.cube_from_equirect(i: Image, size: u32) -> Image fails { Image.Error } {
+    if i.format.is_compressed() { fail image_unsupported("", "a block compressed panorama can't become a cube map") }
+    image_check(i)?
+    let side = if size == 0 { std.num.max<u32>(i.width / 4, 1) } else { size }
+    image_check_size("", .Rgba16Float, side, side, 6, 1)?
+    let width = i.width.to_u64()
+    let height = i.height.to_u64()
+    let format = i.format
+    let row_bytes = format.row_bytes(i.width)
+    let decode = image_decode_table(format)
+    let source: Vec<f32> = Vec.filled(width * height * 4, 0.0)
+    for y in 0..height {
+        image_load_row(
+            i.bytes.view_of()[y * row_bytes..(y + 1) * row_bytes],
+            format,
+            decode.view_of(),
+            width,
+            mut source.slice_mut(y * width * 4, (y + 1) * width * 4),
+        )
+    }
+    let samples = std.num.clamp<u32>((i.width + side * 4 - 1) / (side * 4), 1, CUBE_MAX_SAMPLES)
+    let parts = (side * samples).to_f32()
+    let share = 1.0f32 / (samples * samples).to_f32()
+    let to_row = ImageFormat.Rgba16Float.row_bytes(side)
+    let out = Image {
+        width: side
+        height: side
+        layers: 6
+        format: .Rgba16Float
+        cube: true
+        bytes: std.Vec.zeroed_u8(to_row * side.to_u64() * 6)
+    }
+    let line: Vec<f32> = Vec.filled(side.to_u64() * 4, 0.0)
+    for face in 0..6u32 {
+        for y in 0..side {
+            for x in 0..side {
+                let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                for b in 0..samples {
+                    for a in 0..samples {
+                        let direction = cube_direction(
+                            face,
+                            ((x * samples + a).to_f32() + 0.5) / parts,
+                            ((y * samples + b).to_f32() + 0.5) / parts,
+                        )
+                        let uv = equirect_uv(direction)
+                        let texel = cube_sample(source.view_of(), width, height, uv)
+                        for c in 0..4u64 { sum[c] += texel[c] * share }
+                    }
+                }
+                for c in 0..4u64 { line[x.to_u64() * 4 + c] = sum[c] }
+            }
+            let at = (face * side + y).to_u64() * to_row
+            image_store_row(line.view_of(), .Rgba16Float, [], side.to_u64(), mut out.bytes.slice_mut(at, at + to_row))
+        }
+    }
+    out
+}
+
+priv fn cube_sample(source: [f32], width: u64, height: u64, uv: bitey.Vec2) -> [f32; 4] {
+    let x = std.num.clamp<f32>(uv.x, 0.0, 1.0) * width.to_f32() + width.to_f32() - 0.5
+    let y = std.num.clamp<f32>(uv.y * height.to_f32() - 0.5, 0.0, (height - 1).to_f32())
+    let left = x.floor()
+    let top = y.floor()
+    let fx = x - left
+    let fy = y - top
+    let x0 = left.to_u64() % width
+    let x1 = (x0 + 1) % width
+    let y0 = std.num.min<u64>(top.to_u64(), height - 1)
+    let y1 = std.num.min<u64>(y0 + 1, height - 1)
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for c in 0..4u64 {
+        let upper = source[(y0 * width + x0) * 4 + c] * (1.0 - fx) + source[(y0 * width + x1) * 4 + c] * fx
+        let lower = source[(y1 * width + x0) * 4 + c] * (1.0 - fx) + source[(y1 * width + x1) * 4 + c] * fx
+        out[c] = upper * (1.0 - fy) + lower * fy
+    }
+    out
+}
+
+pub fn Image.cube_from_faces(faces: [Image]) -> Image fails { Image.Error } {
+    if faces.len() != 6 { fail image_unsupported("", "a cube map needs six faces, not ${faces.len()}") }
+    if faces[0].width != faces[0].height { fail image_unsupported("", "the faces of a cube map must be square") }
+    let cube = Image.from_layers(faces)?
+    if cube.layers != 6 { fail image_unsupported("", "each face of a cube map must be a single image") }
+    cube.cube = true
+    cube
+}
+
+pub fn Image.cube_from_strip(move i: Image) -> Image fails { Image.Error } {
+    if i.layers != 1
+        || i.mips != 1
+        || i.width.to_u64() * 6 != i.height.to_u64()
+        || !i.is_valid()
+        || (i.format.is_compressed() && i.width % 4 != 0) {
+        fail image_unsupported("", "a cube map strip is one image, six squares high")
+    }
+    i.height = i.width
+    i.layers = 6
+    i.cube = true
+    i
+}

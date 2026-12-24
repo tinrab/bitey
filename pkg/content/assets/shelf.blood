@@ -1,0 +1,107 @@
+namespace bitey.content
+
+@deriver(bitey.content.derive_shelf, uses: [bitey.content.Assets])
+pub trait Shelf {
+    fn tend(mut s: Self, mut c: Chore)
+    fn ask(s: Self, mut c: Chore)
+    fn cached(which: u32) -> str
+    fn decode(mut into: Self, which: u32, mut from: Reader) fails { FormatError }
+    fn pack(from: Self, which: u32, mut to: Packer)
+    fn unpack(mut into: Self, which: u32, mut from: Unpacker) -> bool
+    fn land(mut s: Self, which: u32, slot: u32, mut from: Self, files: Vec<Stamp>)
+}
+
+@derive(Default) pub struct NoFormats {}
+impl Shelf for NoFormats {
+    fn tend(mut _s: NoFormats, mut _c: Chore) {}
+    fn ask(_s: NoFormats, mut _c: Chore) {}
+    fn cached(_which: u32) -> str { "" }
+    fn decode(mut _into: NoFormats, _which: u32, mut _from: Reader) fails { FormatError } {
+        fail FormatError { text: "no format of the game was given" }
+    }
+    fn pack(_from: NoFormats, _which: u32, mut _to: Packer) {}
+    fn unpack(mut _into: NoFormats, _which: u32, mut _from: Unpacker) -> bool { false }
+    fn land(mut _s: NoFormats, _which: u32, _slot: u32, mut _from: NoFormats, _files: Vec<Stamp>) {}
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_shelf(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { shelf_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+priv fn shelf_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let (p0, p1, p2, p3, p4) = (
+        std.meta.param(mut b, 0),
+        std.meta.param(mut b, 1),
+        std.meta.param(mut b, 2),
+        std.meta.param(mut b, 3),
+        std.meta.param(mut b, 4),
+    )
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let bool_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.Bool })
+    let (text, yes) = (std.meta.local(mut b, "text"), std.meta.local(mut b, "yes"))
+    let tends: Vec<std.meta.Expr> = []
+    let asks: Vec<std.meta.Expr> = []
+    let names: Vec<std.meta.Expr> = []
+    let decodes: Vec<std.meta.Expr> = []
+    let packs: Vec<std.meta.Expr> = []
+    let unpacks: Vec<std.meta.Expr> = []
+    let lands: Vec<std.meta.Expr> = []
+    for f in store_fields(s, mut b, "a shelf")? {
+        let (name, item, k) = (f.name.clone(), f.item, f.number)
+        tends.push(quote { bitey.content.shelf_tend::<$(item)>(mut $p0.$(name), $k, mut $p1) })
+        asks.push(quote { bitey.content.shelf_ask::<$(item)>($p0.$(name), $k, mut $p1) })
+        names.push(quote { if $p0 == $k { $text = bitey.content.shelf_cached::<$(item)>() } })
+        decodes.push(quote { if $p1 == $k { bitey.content.shelf_decode::<$(item)>(mut $p0.$(name), mut $p2)? } })
+        packs.push(quote { if $p1 == $k { bitey.content.shelf_pack::<$(item)>($p0.$(name), mut $p2) } })
+        unpacks.push(quote { if $p1 == $k { $yes = bitey.content.shelf_unpack::<$(item)>(mut $p0.$(name), mut $p2) } })
+        lands.push(quote { if $p1 == $k { bitey.content.shelf_land::<$(item)>(mut $p0.$(name), $p2, mut $p3.$(name), $p4) } })
+    }
+    let nothing = std.meta.str_lit(mut b, "")
+    let name_body = std.meta.block_tail(mut b, names, text)
+    let unpack_body = std.meta.block_tail(mut b, unpacks, yes)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "tend", overflow: .Default, body: std.meta.block_stmts(mut b, tends) },
+        std.meta.ImplFn { name: "ask", overflow: .Default, body: std.meta.block_stmts(mut b, asks) },
+        std.meta.ImplFn {
+            name: "cached"
+            overflow: .Default
+            body: std.meta.let_expr(mut b, "text", str_ty, quote { $nothing }, name_body)
+        },
+        std.meta.ImplFn { name: "decode", overflow: .Default, body: std.meta.block_stmts(mut b, decodes) },
+        std.meta.ImplFn { name: "pack", overflow: .Default, body: std.meta.block_stmts(mut b, packs) },
+        std.meta.ImplFn {
+            name: "unpack"
+            overflow: .Default
+            body: std.meta.let_expr(mut b, "yes", bool_ty, quote { false }, unpack_body)
+        },
+        std.meta.ImplFn { name: "land", overflow: .Default, body: std.meta.block_stmts(mut b, lands) },
+    ])
+}
+
+pub fn shelf_cached<T: Format>() -> str { Format.cached<T>() }
+pub fn shelf_decode<T: Format>(mut a: Assets<T>, mut from: Reader) fails { FormatError } {
+    let value = Format.decode<T>(mut from)?
+    a.items.clear()
+    a.items.push(Item<T> { used: true, state: .Ready, value: .Some(move value) })
+}
+pub fn shelf_pack<T: Format>(a: Assets<T>, mut to: Packer) { if a.at(0) is .Some(value) { Format.pack<T>(value, mut to) } }
+pub fn shelf_unpack<T: Format>(mut a: Assets<T>, mut from: Unpacker) -> bool {
+    let found = Format.unpack<T>(mut from)
+    if from.broken || from.left() != 0 { return false }
+    match move found {
+        .Some(value) => {
+            a.items.clear()
+            a.items.push(Item<T> { used: true, state: .Ready, value: .Some(move value) })
+            true
+        }
+        .None => false
+    }
+}
+pub fn shelf_land<T: std.Storable>(mut a: Assets<T>, slot: u32, mut from: Assets<T>, files: Vec<Stamp>) {
+    if from.items.len() == 0 { return }
+    let value = std.mem.take(mut from.items[0].value)
+    a.items[slot].files = files.clone()
+    let h = a.handle_at(slot.to_u64())
+    match move value { .Some(v) => { let _ = a.set(h, move v) }, .None => {} }
+}

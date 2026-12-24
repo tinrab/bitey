@@ -1,0 +1,60 @@
+namespace bitey.content
+
+priv fn image_decode_ico(bytes: [u8], path: str) -> Image fails { Image.Error, ImageBroken } {
+    let count = file_u16(bytes, 4)?
+    let (best, most, deepest) = (0u64, 0u32, 0u32)
+    for k in 0..count.to_u64() {
+        let at = 6 + k * 16
+        let wide = file_u8(bytes, at)?
+        let high = file_u8(bytes, at + 1)?
+        let size = (if wide == 0 { 256 } else { wide }) * (if high == 0 { 256 } else { high })
+        let bits: u32 = if bytes[2] == 2 { 0 } else { file_u16(bytes, at + 6)? }
+        if size > most || size == most && bits > deepest {
+            best = at
+            most = size
+            deepest = bits
+        }
+    }
+    if most == 0 { fail ImageBroken {} }
+    let data = file_part(bytes, file_u32(bytes, best + 12)?.to_u64(), file_u32(bytes, best + 8)?.to_u64())?
+    if data.starts_with(b"\x89PNG") { return image_decode_common(data, path)? }
+    let head = file_u32(data, 0)?.to_u64()
+    let width = file_u32(data, 4)?
+    let height = file_u32(data, 8)? / 2
+    let bits = file_u16(data, 14)?
+    if head < 40 || file_u32(data, 16)? != 0 && bits != 16 && bits != 32 || !(bits is (1 | 4 | 8 | 16 | 24 | 32)) { fail ImageBroken {} }
+    image_check_size(path, .Rgba8Srgb, width, height, 1, 1)?
+    let used = file_u32(data, 32)?
+    let colors: u64 = if bits > 8 { 0 } else if used > 0 && used <= 256 { used.to_u64() } else { 1u64 << bits }
+    let map = file_part(data, head, colors * 4)?
+    let line = (width.to_u64() * bits.to_u64() + 31) / 32 * 4
+    let from = head + colors * 4
+    let pixels = file_part(data, from, line * height.to_u64())?
+    let mask_line = (width.to_u64() + 31) / 32 * 4
+    let mask = file_part(data, from + pixels.len(), mask_line * height.to_u64()) catch { ImageBroken { .. } => [] }
+    let out = std.Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4)
+    let clear = bits == 32
+    if clear {
+        for y in 0..height.to_u64() {
+            for x in 0..width.to_u64() { if pixels[y * line + x * 4 + 3] != 0 { clear = false } }
+        }
+    }
+    for y in 0..height.to_u64() {
+        let row = (height.to_u64() - 1 - y) * width.to_u64()
+        for x in 0..width.to_u64() {
+            let color: [u8; 4] = [0; 4]
+            if bits <= 8 {
+                let shift = 8 - bits - (x * bits.to_u64() % 8).to_u32()
+                let index = (pixels[y * line + x * bits.to_u64() / 8].to_u32() >> shift & (1u32 << bits) - 1).to_u64()
+                if index >= colors { fail ImageBroken {} }
+                color = [map[index * 4 + 2], map[index * 4 + 1], map[index * 4], 255]
+            } else {
+                let size = (bits / 8).to_u64()
+                color = tga_color(pixels[y * line + x * size..(y * line + x * size) + size], if bits == 16 { 15 } else { bits }, false)
+            }
+            if (bits != 32 || clear) && mask.len() > 0 { color[3] = if file_dot(mask, y * mask_line * 8 + x) { 0 } else { 255 } }
+            for c in 0..4u64 { out[(row + x) * 4 + c] = color[c] }
+        }
+    }
+    Image { width, height, bytes: move out }
+}

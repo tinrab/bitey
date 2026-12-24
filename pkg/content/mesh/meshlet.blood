@@ -1,0 +1,487 @@
+namespace bitey.content
+
+pub const MESHLET_VERTICES: u64 = 64
+pub const MESHLET_TRIANGLES: u64 = 124
+priv const MESHLET_ROW_WORDS: u64 = 12
+priv const MESHLET_GROUP: u64 = 8
+priv const MESHLET_ROUNDS: u32 = 24
+priv const MESHLET_NEVER: f32 = 1.0e30
+
+@derive(Default, bitey.content.Packed) pub struct Meshlets {
+    pub words: Vec<u32> = []
+    pub count: u32 = 0
+    pub nodes: u32 = 0
+    pub depth: u32 = 0
+    pub levels: u32 = 0
+    pub triangles: u64 = 0
+    pub coarsest: u64 = 0
+}
+
+@derive(Default) priv struct MeshletPiece {
+    indices: Vec<u32> = []
+    around: bitey.Sphere = bitey.Sphere { radius: 0.0 }
+    reach: bitey.Sphere = bitey.Sphere { radius: 0.0 }
+    error: f32 = 0.0
+    level: u32 = 0
+}
+@derive(Copy) priv struct MeshletLeaf {
+    first: u32 = 0
+    count: u32 = 0
+    around: bitey.Sphere = bitey.Sphere { radius: 0.0 }
+    reach: bitey.Sphere = bitey.Sphere { radius: 0.0 }
+    error: f32 = 0.0
+    level: u32 = 0
+}
+priv struct MeshletBranch {
+    around: bitey.Sphere
+    reach: bitey.Sphere
+    error: f32
+    leaf: bool
+    first: u32 = 0
+    count: u32 = 0
+    children: Vec<u32> = []
+    height: u32 = 1
+}
+@derive(Copy) priv struct MeshletLink { to: u32, weight: u32 }
+
+priv fn spread(x: u32) -> u64 {
+    let v = x.to_u64() & 0x3FF
+    v = (v | (v << 16)) & 0x30000FF
+    v = (v | (v << 8)) & 0x300F00F
+    v = (v | (v << 4)) & 0x30C30C3
+    (v | (v << 2)) & 0x9249249
+}
+
+priv fn curve_key(p: bitey.Vec3, box: bitey.Aabb) -> u64 {
+    let size = std.f32.max(box.size().max_element(), 1.0e-20)
+    let at = p.sub(box.min).scaled(1023.0 / size)
+    spread(std.f32.clamp(at.x, 0.0, 1023.0).to_u32()) | (spread(std.f32.clamp(at.y, 0.0, 1023.0).to_u32()) << 1) | (
+        spread(std.f32.clamp(at.z, 0.0, 1023.0).to_u32()) << 2
+    )
+}
+
+priv fn curve_order(centers: Vec<bitey.Vec3>) -> Vec<u32> {
+    let box = bitey.Aabb.EMPTY
+    for c in centers { box = box.with_point(c) }
+    let keys: Vec<u64> = [(curve_key(centers[i], box) << 32) | i for i in 0..centers.len()]
+    keys.sort()
+    [(k & 0xFFFF_FFFF).to_u32() for k in keys]
+}
+
+priv fn sphere_around(m: Mesh, indices: [u32]) -> bitey.Sphere {
+    let box = bitey.Aabb.EMPTY
+    for i in indices { box = box.with_point(m.position(i.to_u64())) }
+    let center = box.center()
+    let far: f32 = 0.0
+    for i in indices { far = std.f32.max(far, m.position(i.to_u64()).distance_squared(center)) }
+    bitey.Sphere { center, radius: std.f32.sqrt(far) * 1.00001 }
+}
+
+priv fn sphere_joined(a: bitey.Sphere, b: bitey.Sphere) -> bitey.Sphere {
+    let u = a.union(b)
+    bitey.Sphere { center: u.center, radius: u.radius * 1.00001 }
+}
+
+priv struct MeshletSplitter {
+    welded: Vec<u32> = []
+    local: Vec<u32> = []
+    place: Vec<u32> = []
+}
+
+priv fn MeshletSplitter.split(mut s: MeshletSplitter, m: Mesh, indices: [u32]) -> Vec<Vec<u32>> {
+    let triangles = indices.len() / 3
+    let homes: Vec<u32> = []
+    let corners: Vec<u32> = Vec.with_capacity(indices.len())
+    for index in indices {
+        let home = s.welded[index]
+        if s.place[home] == std.u32.MAX {
+            s.place[home] = homes.len().to_u32()
+            homes.push(home)
+        }
+        corners.push(s.place[home])
+    }
+    let starts: Vec<u32> = Vec.filled(homes.len() + 1, 0u32)
+    for c in corners { starts[c.to_u64() + 1] += 1 }
+    for i in 0..homes.len() { starts[i + 1] += starts[i] }
+    for home in homes { s.place[home] = std.u32.MAX }
+    let next = starts.clone()
+    let fans: Vec<u32> = Vec.filled(corners.len(), 0u32)
+    for k in 0..corners.len() {
+        fans[next[corners[k]]] = (k / 3).to_u32()
+        next[corners[k]] += 1
+    }
+    let centers: Vec<bitey.Vec3> = Vec.with_capacity(triangles)
+    let facings: Vec<bitey.Vec3> = Vec.with_capacity(triangles)
+    for t in 0..triangles {
+        let a = m.position(indices[t * 3].to_u64())
+        let b = m.position(indices[t * 3 + 1].to_u64())
+        let c = m.position(indices[t * 3 + 2].to_u64())
+        centers.push(a.add(b).add(c).scaled(1.0 / 3.0))
+        facings.push(b.sub(a).cross(c.sub(a)).normalized())
+    }
+    let order = curve_order(centers)
+    let used: Vec<bool> = Vec.filled(triangles, false)
+    let waiting: Vec<bool> = Vec.filled(triangles, false)
+    let near: Vec<u32> = []
+    let out: Vec<Vec<u32>> = []
+    let now: Vec<u32> = []
+    let inside: Vec<u32> = []
+    let sum = bitey.Vec3 {}
+    let facing = bitey.Vec3 {}
+    let at: u64 = 0
+    let done: u64 = 0
+    while done < triangles {
+        let best: Option<u64> = .None
+        let lowest: f32 = 1.0e30
+        let center = sum.scaled(1.0 / std.num.max(now.len(), 3).to_f32() * 3.0)
+        let toward = facing.normalized()
+        let reach = std.f32.max(m.bounds.half().length(), 1.0e-20)
+        for k in 0..near.len() {
+            let t = near[k].to_u64()
+            let fresh: f32 = 0.0
+            for c in 0..3u64 { if s.local[indices[t * 3 + c]] == std.u32.MAX { fresh += 1.0 } }
+            let score = fresh + centers[t].distance(center) / reach + (1.0 - facings[t].dot(toward)) * 0.5
+            if score < lowest {
+                lowest = score
+                best = .Some(k)
+            }
+        }
+        let chosen: u64 = 0
+        if best is .Some(k) {
+            chosen = near[k].to_u64()
+            let _ = near.swap_remove(k) ?? 0
+        } else {
+            while used[order[at]] { at += 1 }
+            chosen = order[at].to_u64()
+        }
+        let fresh: u64 = 0
+        for c in 0..3u64 { if s.local[indices[chosen * 3 + c]] == std.u32.MAX { fresh += 1 } }
+        if inside.len() + fresh > MESHLET_VERTICES || now.len() / 3 + 1 > MESHLET_TRIANGLES {
+            for v in inside { s.local[v] = std.u32.MAX }
+            inside.clear()
+            out.push(std.mem.take(mut now))
+            sum = bitey.Vec3 {}
+            facing = bitey.Vec3 {}
+            for t in near { waiting[t] = false }
+            near.clear()
+        }
+        used[chosen] = true
+        done += 1
+        sum = sum.add(centers[chosen])
+        facing = facing.add(facings[chosen])
+        for c in 0..3u64 {
+            let v = indices[chosen * 3 + c]
+            now.push(v)
+            if s.local[v] == std.u32.MAX {
+                s.local[v] = 0
+                inside.push(v)
+            }
+            let corner = corners[chosen * 3 + c]
+            for f in starts[corner]..starts[corner.to_u64() + 1] {
+                let t = fans[f]
+                if used[t] || waiting[t] { continue }
+                waiting[t] = true
+                near.push(t)
+            }
+        }
+    }
+    for v in inside { s.local[v] = std.u32.MAX }
+    if now.len() > 0 { out.push(move now) }
+    out
+}
+
+priv fn piece_links(welded: Vec<u32>, pieces: Vec<MeshletPiece>) -> Vec<Vec<MeshletLink>> {
+    let links: Vec<Vec<MeshletLink>> = []
+    let owners: Map<u64, u32> = Map.new()
+    for p in 0..pieces.len() {
+        links.push([])
+        let mine = p.to_u32()
+        for t in 0..pieces[p].indices.len() / 3 {
+            for k in 0..3u64 {
+                let a = welded[pieces[p].indices[t * 3 + k]]
+                let b = welded[pieces[p].indices[t * 3 + (k + 1) % 3]]
+                let key = if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() }
+                if owners.lookup(key) is .Some(other) {
+                    if other != mine {
+                        add_link(mut links[p], other)
+                        add_link(mut links[other], mine)
+                    }
+                } else {
+                    owners.insert(key, mine)
+                }
+            }
+        }
+    }
+    links
+}
+
+priv fn add_link(mut links: Vec<MeshletLink>, to: u32) {
+    for k in 0..links.len() {
+        if links[k].to == to {
+            links[k].weight += 1
+            return
+        }
+    }
+    links.push(MeshletLink { to, weight: 1 })
+}
+
+priv fn group_pieces(welded: Vec<u32>, pieces: Vec<MeshletPiece>) -> Vec<Vec<u32>> {
+    let links = piece_links(welded, pieces)
+    let order = curve_order([p.around.center for p in pieces])
+    let taken: Vec<bool> = Vec.filled(pieces.len(), false)
+    let out: Vec<Vec<u32>> = []
+    let at: u64 = 0
+    loop {
+        while at < order.len() && taken[order[at]] { at += 1 }
+        if at >= order.len() { break }
+        let group: Vec<u32> = [order[at]]
+        taken[order[at]] = true
+        while group.len() < MESHLET_GROUP {
+            let best = std.u32.MAX
+            let most: u32 = 0
+            for member in group {
+                for link in links[member] {
+                    if taken[link.to] { continue }
+                    let weight: u32 = 0
+                    for other in links[link.to] { if group.contains(other.to) { weight += other.weight } }
+                    if weight > most {
+                        most = weight
+                        best = link.to
+                    }
+                }
+            }
+            if best == std.u32.MAX {
+                let ahead = at
+                while ahead < order.len() && taken[order[ahead]] { ahead += 1 }
+                if ahead >= order.len() { break }
+                best = order[ahead]
+            }
+            taken[best] = true
+            group.push(best)
+        }
+        out.push(move group)
+    }
+    out
+}
+
+priv fn mesh_meshlets(m: Mesh) -> Meshlets {
+    if m.shape != .Triangles { return Meshlets {} }
+    let whole: Vec<u32> = m.indices.view_of()[0..(m.indices.len() / 3 * 3)].to_vec()
+    if whole.is_empty() { return Meshlets {} }
+    let simplifier = Simplifier.new(m)
+    let count = m.vertex_count()
+    let splitter = MeshletSplitter { welded: m.weld_points(), local: Vec.filled(count, std.u32.MAX), place: Vec.filled(count, std.u32.MAX) }
+    let pieces: Vec<MeshletPiece> = []
+    for indices in splitter.split(m, whole) {
+        let around = sphere_around(m, indices)
+        pieces.push(MeshletPiece { indices: indices.clone(), around, reach: around })
+    }
+    let done: Vec<MeshletPiece> = []
+    let leaves: Vec<MeshletLeaf> = []
+    let level: u32 = 0
+    while level < MESHLET_ROUNDS && pieces.len() > 1 {
+        let groups = group_pieces(splitter.welded, pieces)
+        let held = shared_places(splitter.welded, pieces, groups, count)
+        let next: Vec<MeshletPiece> = []
+        let progress = false
+        for group in groups {
+            let merged: Vec<u32> = []
+            let reach = pieces[group[0]].reach
+            let error: f32 = 0.0
+            for one in group {
+                merged.append_copy(pieces[one].indices)
+                reach = sphere_joined(reach, pieces[one].reach)
+                error = std.f32.max(error, pieces[one].error)
+            }
+            let before = merged.len() / 3
+            let found = simplifier.run(m, merged, held, Simplify { triangles: before / 2, normals: 1.0 })
+            let after = found.indices.len() / 3
+            if after == 0 || after.to_f32() > before.to_f32() * 0.8 {
+                for one in group { next.push(std.mem.take(mut pieces[one])) }
+                continue
+            }
+            progress = true
+            error += std.f32.max(found.error, 1.0e-9)
+            let first = done.len().to_u32()
+            let around = pieces[group[0]].around
+            for one in group {
+                around = sphere_joined(around, pieces[one].around)
+                done.push(std.mem.take(mut pieces[one]))
+            }
+            leaves.push(MeshletLeaf { first, count: group.len().to_u32(), around, reach, error, level })
+            for indices in splitter.split(m, found.indices) {
+                next.push(MeshletPiece { indices: indices.clone(), around: sphere_around(m, indices), reach, error, level: level + 1 })
+            }
+        }
+        pieces = move next
+        if !progress { break }
+        level += 1
+    }
+    let coarsest: u64 = 0
+    let at: u64 = 0
+    while at < pieces.len() {
+        let until = std.num.min(at + MESHLET_GROUP, pieces.len())
+        let first = done.len().to_u32()
+        let around = pieces[at].around
+        let reach = pieces[at].reach
+        for k in at..until {
+            around = sphere_joined(around, pieces[k].around)
+            reach = sphere_joined(reach, pieces[k].reach)
+            coarsest += pieces[k].indices.len() / 3
+            done.push(std.mem.take(mut pieces[k]))
+        }
+        leaves.push(MeshletLeaf { first, count: (until - at).to_u32(), around, reach, error: MESHLET_NEVER, level })
+        at = until
+    }
+    let out = pack_meshlets(done, meshlet_tree(leaves))
+    out.levels = level + 1
+    out.triangles = whole.len() / 3
+    out.coarsest = coarsest
+    out
+}
+
+priv fn shared_places(welded: Vec<u32>, pieces: Vec<MeshletPiece>, groups: Vec<Vec<u32>>, count: u64) -> Vec<bool> {
+    let owner: Vec<u32> = Vec.filled(count, std.u32.MAX)
+    let held: Vec<bool> = Vec.filled(count, false)
+    for g in 0..groups.len() {
+        let mine = g.to_u32()
+        for one in groups[g] {
+            for index in pieces[one].indices {
+                let home = welded[index]
+                if owner[home] == std.u32.MAX { owner[home] = mine } else if owner[home] != mine { held[home] = true }
+            }
+        }
+    }
+    held
+}
+
+priv fn meshlet_tree(leaves: Vec<MeshletLeaf>) -> Vec<MeshletBranch> {
+    let all: Vec<MeshletBranch> = []
+    let tops: Vec<u32> = []
+    let order = curve_order([l.around.center for l in leaves])
+    let most: u32 = 0
+    for l in leaves { most = std.num.max(most, l.level) }
+    for level in 0..=most {
+        let row: Vec<u32> = []
+        for k in order {
+            let l: view MeshletLeaf = leaves[k]
+            if l.level != level { continue }
+            row.push(all.len().to_u32())
+            all.push(MeshletBranch { around: l.around, reach: l.reach, error: l.error, leaf: true, first: l.first, count: l.count })
+        }
+        tops.append_copy(join_branches(mut all, row))
+    }
+    while tops.len() > 1 { tops = join_row(mut all, tops) }
+    all.push(all[tops[0]].clone())
+    all
+}
+
+priv fn join_branches(mut all: Vec<MeshletBranch>, row: Vec<u32>) -> Vec<u32> {
+    let now = row.clone()
+    while now.len() > 1 { now = join_row(mut all, now) }
+    now
+}
+
+priv fn join_row(mut all: Vec<MeshletBranch>, row: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < row.len() {
+        let until = std.num.min(at + 8, row.len())
+        if until - at == 1 {
+            out.push(row[at])
+            break
+        }
+        let around = all[row[at]].around
+        let reach = all[row[at]].reach
+        let error: f32 = 0.0
+        let height: u32 = 0
+        let children: Vec<u32> = []
+        for k in at..until {
+            let child = row[k]
+            around = sphere_joined(around, all[child].around)
+            reach = sphere_joined(reach, all[child].reach)
+            error = std.f32.max(error, all[child].error)
+            height = std.num.max(height, all[child].height)
+            children.push(child)
+        }
+        out.push(all.len().to_u32())
+        all.push(
+            MeshletBranch {
+                around
+                reach
+                error
+                leaf: false
+                count: children.len().to_u32()
+                children: move children
+                height: height + 1
+            },
+        )
+        at = until
+    }
+    out
+}
+
+priv fn push_sphere(mut out: Vec<u32>, s: bitey.Sphere) {
+    out.push(s.center.x.to_bits())
+    out.push(s.center.y.to_bits())
+    out.push(s.center.z.to_bits())
+    out.push(s.radius.to_bits())
+}
+
+priv fn pack_meshlets(pieces: Vec<MeshletPiece>, tree: Vec<MeshletBranch>) -> Meshlets {
+    let queue: Vec<u32> = [(tree.len() - 1).to_u32()]
+    let children: Vec<u32> = []
+    let at: u64 = 0
+    while at < queue.len() {
+        let b: view MeshletBranch = tree[queue[at]]
+        children.push(queue.len().to_u32())
+        for child in b.children { queue.push(child) }
+        at += 1
+    }
+    let nodes = queue.len()
+    let words: Vec<u32> = []
+    for i in 0..nodes {
+        let b: view MeshletBranch = tree[queue[i]]
+        push_sphere(mut words, b.around)
+        push_sphere(mut words, b.reach)
+        words.push(b.error.to_bits())
+        let target = if b.leaf { nodes + b.first.to_u64() } else { children[i].to_u64() }
+        words.push(((target - i) * MESHLET_ROW_WORDS).to_u32())
+        words.push(b.count)
+        words.push(if b.leaf { 1 } else { 0 })
+    }
+    let data: Vec<u32> = []
+    let base = (nodes + pieces.len()) * MESHLET_ROW_WORDS
+    for p in 0..pieces.len() {
+        let piece: view MeshletPiece = pieces[p]
+        let row = (nodes + p) * MESHLET_ROW_WORDS
+        let refs: Vec<u32> = []
+        let corners: Vec<u32> = []
+        for index in piece.indices {
+            let found = refs.len()
+            for k in 0..refs.len() {
+                if refs[k] == index {
+                    found = k
+                    break
+                }
+            }
+            if found == refs.len() { refs.push(index) }
+            corners.push(found.to_u32())
+        }
+        let triangles = corners.len() / 3
+        push_sphere(mut words, piece.around)
+        push_sphere(mut words, piece.reach)
+        words.push(piece.error.to_bits())
+        words.push((base + data.len() - row).to_u32())
+        data.append_copy(refs)
+        words.push((base + data.len() - row).to_u32())
+        for t in 0..triangles { data.push(corners[t * 3] | (corners[t * 3 + 1] << 8) | (corners[t * 3 + 2] << 16)) }
+        words.push(refs.len().to_u32() | (triangles.to_u32() << 8) | (piece.level << 16))
+    }
+    words.append_copy(data)
+    Meshlets { words: move words, count: pieces.len().to_u32(), nodes: nodes.to_u32(), depth: tree[tree.len() - 1].height }
+}
+
+pub fn Mesh.build_meshlets(mut m: Mesh) {
+    m.meshlets = mesh_meshlets(m)
+}

@@ -1,0 +1,180 @@
+namespace bitey.content
+
+@derive(Copy) priv struct DdsMasks { masks: [u32; 4] = [0; 4], bits: u32 = 32, gray: bool = false }
+@derive(Copy) priv struct DdsPair { from: u32, to: u32 }
+
+priv const DDS_MODERN: [DdsPair; 30] = [
+    DdsPair { from: 2, to: 109 }
+    DdsPair { from: 6, to: 106 }
+    DdsPair { from: 10, to: 97 }
+    DdsPair { from: 11, to: 91 }
+    DdsPair { from: 16, to: 103 }
+    DdsPair { from: 26, to: 122 }
+    DdsPair { from: 28, to: 37 }
+    DdsPair { from: 29, to: 43 }
+    DdsPair { from: 34, to: 83 }
+    DdsPair { from: 35, to: 77 }
+    DdsPair { from: 41, to: 100 }
+    DdsPair { from: 49, to: 16 }
+    DdsPair { from: 54, to: 76 }
+    DdsPair { from: 56, to: 70 }
+    DdsPair { from: 61, to: 9 }
+    DdsPair { from: 67, to: 123 }
+    DdsPair { from: 71, to: 133 }
+    DdsPair { from: 72, to: 134 }
+    DdsPair { from: 74, to: 135 }
+    DdsPair { from: 75, to: 136 }
+    DdsPair { from: 77, to: 137 }
+    DdsPair { from: 78, to: 138 }
+    DdsPair { from: 80, to: 139 }
+    DdsPair { from: 81, to: 140 }
+    DdsPair { from: 83, to: 141 }
+    DdsPair { from: 84, to: 142 }
+    DdsPair { from: 87, to: 44 }
+    DdsPair { from: 91, to: 50 }
+    DdsPair { from: 95, to: 143 }
+    DdsPair { from: 96, to: 144 }
+]
+priv const DDS_NAMED: [DdsPair; 17] = [
+    DdsPair { from: 0x3154_5844, to: 134 }
+    DdsPair { from: 0x3254_5844, to: 136 }
+    DdsPair { from: 0x3354_5844, to: 136 }
+    DdsPair { from: 0x3454_5844, to: 138 }
+    DdsPair { from: 0x3554_5844, to: 138 }
+    DdsPair { from: 0x3149_5441, to: 139 }
+    DdsPair { from: 0x5534_4342, to: 139 }
+    DdsPair { from: 0x5334_4342, to: 140 }
+    DdsPair { from: 0x3249_5441, to: 141 }
+    DdsPair { from: 0x5535_4342, to: 141 }
+    DdsPair { from: 0x5335_4342, to: 142 }
+    DdsPair { from: 36, to: 91 }
+    DdsPair { from: 111, to: 76 }
+    DdsPair { from: 112, to: 83 }
+    DdsPair { from: 113, to: 97 }
+    DdsPair { from: 114, to: 100 }
+    DdsPair { from: 116, to: 109 }
+]
+
+priv fn dds_typed(code: u32) -> u32 {
+    match code {
+        1 => 2
+        9 => 10
+        23 => 24
+        27 => 29
+        33 => 34
+        39 => 41
+        48 => 49
+        53 => 56
+        60 => 61
+        70 => 72
+        73 => 75
+        76 => 78
+        79 => 80
+        82 => 83
+        90 => 91
+        92 => 93
+        94 => 95
+        97 => 99
+        _ => code
+    }
+}
+
+priv fn dds_packed(code: u32) -> Option<DdsMasks> {
+    match code {
+        24 => .Some(DdsMasks { masks: [0x3FF, 0xF_FC00, 0x3FF0_0000, 0xC000_0000] })
+        65 => .Some(DdsMasks { masks: [0, 0, 0, 0xFF], bits: 8 })
+        85 => .Some(DdsMasks { masks: [0xF800, 0x07E0, 0x001F, 0], bits: 16 })
+        86 => .Some(DdsMasks { masks: [0x7C00, 0x03E0, 0x001F, 0x8000], bits: 16 })
+        88 | 93 => .Some(DdsMasks { masks: [0xFF_0000, 0xFF00, 0xFF, 0] })
+        115 => .Some(DdsMasks { masks: [0x0F00, 0x00F0, 0x000F, 0xF000], bits: 16 })
+        _ => .None
+    }
+}
+
+priv fn dds_part(word: u32, mask: u32, missing: u8) -> u8 {
+    if mask == 0 { return missing }
+    ((word & mask).to_u64() * 255 / mask.to_u64()).to_u8()
+}
+
+priv fn image_decode_dds(bytes: [u8], path: str) -> Image fails { Image.Error, ImageBroken } {
+    if file_u32(bytes, 4)? != 124 { fail ImageBroken {} }
+    let height = file_u32(bytes, 12)?
+    let width = file_u32(bytes, 16)?
+    let mips = std.num.max<u32>(file_u32(bytes, 28)?, 1)
+    let flags = file_u32(bytes, 80)?
+    let name = file_u32(bytes, 84)?
+    let more = file_u32(bytes, 112)?
+    let depth = if more & 0x20_0000 != 0 { std.num.max<u32>(file_u32(bytes, 24)?, 1) } else { 1 }
+    let cube = more & 0x200 != 0
+    let layers: u32 = if cube { 6 } else { 1 }
+    if cube && more & 0xFC00 != 0xFC00 { fail image_unsupported(path, "a dds cube map must have all six faces") }
+    let code: u32 = 0
+    let at: u64 = 128
+    let packed: Option<DdsMasks> = .None
+    if flags & 4 != 0 && name == 0x3031_5844 {
+        let modern = dds_typed(file_u32(bytes, 128)?)
+        if file_u32(bytes, 132)? == 4 { depth = std.num.max<u32>(file_u32(bytes, 24)?, 1) }
+        cube = file_u32(bytes, 136)? & 4 != 0
+        let count = std.num.max<u32>(file_u32(bytes, 140)?, 1)
+        if count > IMAGE_MAX_LAYERS { fail image_unsupported(path, "an image can have at most $IMAGE_MAX_LAYERS layers, not $count") }
+        layers = if cube { count * 6 } else { count }
+        for pair in DDS_MODERN { if pair.from == modern { code = pair.to } }
+        if modern == 98 { code = 145 }
+        if modern == 99 { code = 146 }
+        if code == 0 { packed = dds_packed(modern) }
+        if code == 0 && packed is .None { fail image_unsupported(path, "the dds pixel format $modern isn't supported") }
+        at = 148
+    } else if flags & 4 != 0 {
+        for pair in DDS_NAMED { if pair.from == name { code = pair.to } }
+        if code == 0 { fail image_unsupported(path, "the dds pixel format $name isn't supported") }
+    } else if flags & 0x2_0042 != 0 {
+        let found = DdsMasks { bits: file_u32(bytes, 88)?, gray: flags & 0x2_0000 != 0 }
+        for c in 0..3u64 { if flags & 0x2_0040 != 0 { found.masks[c] = file_u32(bytes, 92 + c * 4)? } }
+        if flags & 3 != 0 { found.masks[3] = file_u32(bytes, 104)? }
+        if !(found.bits is (8 | 16 | 24 | 32)) { fail ImageBroken {} }
+        packed = .Some(found)
+    } else {
+        fail image_unsupported(path, "the dds pixel format isn't supported")
+    }
+    let layout = KtxLayout { format: .Rgba8Srgb, bytes: 4 }
+    if code != 0 {
+        let .Some(found) = ktx_layout(code) else { fail image_unsupported(path, "the dds pixel format $code isn't supported") }
+        layout = found
+    }
+    if packed is .Some(masks) { layout.bytes = (masks.bits / 8).to_u64() }
+    if cube && width != height { fail image_malformed(path, "the faces of a cube map must be square") }
+    image_check_size(path, layout.format, width, height, layers, mips, depth)?
+    let starts: Vec<u64> = []
+    let size: u64 = 0
+    for mip in 0..mips {
+        starts.push(size)
+        size += dds_layer(layout, width, height, mip) * image_slices(1, depth, mip)
+    }
+    let data = file_part(bytes, at, size * layers.to_u64())?
+    let out: Vec<u8> = Vec.with_capacity(image_total_bytes(layout.format, width, height, layers, mips, depth))
+    for mip in 0..mips {
+        let len = dds_layer(layout, width, height, mip) * image_slices(1, depth, mip)
+        for layer in 0..layers.to_u64() {
+            let from = layer * size + starts[mip.to_u64()]
+            let part = data[from..from + len]
+            let .Some(masks) = packed else {
+                ktx_convert(part, layout, mut out)
+                continue
+            }
+            for i in 0..len / layout.bytes {
+                let word: u32 = 0
+                for k in 0..layout.bytes { word = word | part[i * layout.bytes + k].to_u32() << (k * 8).to_u32() }
+                let red = dds_part(word, masks.masks[0], 0)
+                out.push(red)
+                out.push(if masks.gray { red } else { dds_part(word, masks.masks[1], 0) })
+                out.push(if masks.gray { red } else { dds_part(word, masks.masks[2], 0) })
+                out.push(dds_part(word, masks.masks[3], 255))
+            }
+        }
+    }
+    blocks_odd(Image { width, height, layers, depth, mips, cube, format: layout.format, bytes: move out }, layout.kind)?
+}
+
+priv fn dds_layer(layout: KtxLayout, width: u32, height: u32, mip: u32) -> u64 {
+    layout.format.layer_size(image_mip_side(width, mip), image_mip_side(height, mip)) / layout.format.block_bytes() * layout.bytes
+}

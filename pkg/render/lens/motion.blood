@@ -1,0 +1,163 @@
+namespace bitey.render
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct MotionBlur {
+    pub shutter: f32 = 0.5
+    pub samples: u32 = 12
+    pub objects: bool = true
+}
+
+const VELOCITY: bitey.gpu.Format = .Rg16Float
+
+@derive(Copy, bitey.gpu.Row) pub struct MotionRow {
+    pub last_from_now: bitey.Mat4
+    pub last_world_to_clip: bitey.Mat4
+    pub shutter: f32
+    pub most: f32
+    pub samples: u32
+    pub tiles: u32
+}
+@derive(Copy, std.Eq) pub struct MotionKey { pub target: EffectView, pub uniforms: bitey.gpu.BufferId, pub source: bitey.gpu.TextureId }
+@derive(Copy, Default) pub struct MotionMade {
+    pub velocity: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub tiles: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub wide_tiles: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub before: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub from_scene: bool = false
+    pub runs: bool = false
+}
+@derive(Copy, Default) pub struct MotionPipelines {
+    pub camera: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub scene: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub tile: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub wide: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub blur: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+pub struct Streaks {
+    pub rows: bitey.gpu.Arena = bitey.gpu.Arena.new("motion", bitey.gpu.BufferUsage.UNIFORM)
+    pub views: Vec<ViewKept<MotionKey, MotionMade>> = []
+    pub pipelines: MotionPipelines = MotionPipelines {}
+}
+
+fn Streaks.new(mut core: Core) -> Streaks { Streaks {} }
+
+priv fn motion_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.DEPTH,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.SAMPLER,
+    ]
+}
+
+priv fn motion_made(
+    core: Core,
+    rows: bitey.gpu.Arena,
+    index: u64,
+    target: EffectView,
+    mut parts: ViewParts,
+) -> MotionMade needs { bitey.gpu.Gpu } {
+    let (across, down) = ((target.width + 31) / 32, (target.height + 31) / 32)
+    let made = MotionMade {
+        velocity: parts.image(lens_image("velocity", target.width, target.height, VELOCITY))
+        tiles: parts.image(lens_image("velocity tiles", across, down, VELOCITY))
+        wide_tiles: parts.image(lens_image("velocity wide tiles", across, down, VELOCITY))
+        before: parts.image(lens_image("before motion blur", target.width, target.height, HDR))
+    }
+    let sources: Vec<[bitey.gpu.TextureId; 3]> = [
+        [core.targets[index].motion, core.black, core.black]
+        [made.velocity, core.black, core.black]
+        [made.tiles, core.black, core.black]
+        [made.before, made.velocity, made.wide_tiles]
+    ]
+    for source in sources {
+        let _ = parts.group(bitey.gpu.GroupDesc {
+            label: "motion"
+            slots: motion_slots()
+            bindings: [
+                core.effects.uniform(target)
+                rows.row<MotionRow>(index)
+                bitey.gpu.Binding.texture(target.depth)
+                bitey.gpu.Binding.texture(source[0])
+                bitey.gpu.Binding.texture(source[1])
+                bitey.gpu.Binding.texture(source[2])
+                bitey.gpu.Binding.sampler(core.clamp)
+            ]
+        })
+    }
+    made
+}
+
+fn Streaks.fetch(mut m: Streaks, mut core: Core) needs { bitey.gpu.Gpu } {
+    m.pipelines = MotionPipelines {
+        camera: core.screen("bitey::motion", "motion_camera", motion_slots(), VELOCITY, .Opaque)
+        tile: core.screen("bitey::motion", "motion_tile", motion_slots(), VELOCITY, .Opaque)
+        wide: core.screen("bitey::motion", "motion_wide", motion_slots(), VELOCITY, .Opaque)
+        blur: core.screen("bitey::motion", "motion_blur", motion_slots(), HDR, .Opaque)
+        scene: core.screen("bitey::motion", "motion_scene", motion_slots(), VELOCITY, .Opaque)
+    }
+}
+
+priv fn MotionPipelines.ready(p: MotionPipelines) -> bool {
+    for id in [p.camera, p.scene, p.tile, p.wide, p.blur] { if id.is_none() { return false } }
+    true
+}
+
+priv fn motion_row(view: View, last: bitey.Mat4, blur: MotionBlur) -> MotionRow {
+    let most = view.height.to_f32() * 0.08
+    MotionRow {
+        last_from_now: last.mul(view.clip_to_world)
+        last_world_to_clip: last
+        shutter: std.num.clamp(blur.shutter, 0.0, 8.0)
+        most
+        samples: std.num.clamp(blur.samples, 2, 64)
+        tiles: (most * 0.5 / 32.0).ceil().to_u32() + 1
+    }
+}
+
+fn Streaks.prepare(mut m: Streaks, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.views[v].motion_blur.is_some() { any = true } }
+    fit_views(mut m.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    let lasts: Vec<bitey.Mat4> = []
+    m.rows.clear()
+    for v in 0..core.cameras {
+        let view = core.views[v]
+        let last = shifted_clip(view.previous_world_to_clip, view.jitter.sub(view.previous_jitter))
+        lasts.push(last)
+        let _ = m.rows.push_row(motion_row(view, last, view.motion_blur ?? MotionBlur { shutter: 0.0 }))
+    }
+    let _ = m.rows.upload()
+    for v in 0..core.cameras {
+        let .Some(blur) = core.views[v].motion_blur else {
+            m.views[v].release()
+            continue
+        }
+        let from_scene = blur.objects && core.targets[v].wants.motion
+        let runs = blur.shutter > 0.0 && core.targets[v].finishes && (from_scene || lasts[v] != core.views[v].world_to_clip)
+        if runs {
+            let target = core.blurred(v)
+            let key = MotionKey { target, uniforms: m.rows.id(), source: core.targets[v].motion }
+            if m.views[v].renews(key) { m.views[v].made = motion_made(core, m.rows, v, target, mut m.views[v].parts) }
+        }
+        m.views[v].made.from_scene = from_scene
+        m.views[v].made.runs = runs
+    }
+    m.fetch(mut core)
+}
+
+fn Streaks.record(m: Streaks, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= m.views.len() || !m.views[view].made.runs || !m.pipelines.ready() { return }
+    let made = m.views[view].made
+    let run = m.pipelines
+    let target = core.blurred(view)
+    let lengths = if made.from_scene { run.scene } else { run.camera }
+    effect_pass(mut out, "motion lengths", bitey.gpu.Target { texture: made.velocity }, lengths, m.views[view].parts.groups[0])
+    effect_pass(mut out, "motion tiles", bitey.gpu.Target { texture: made.tiles }, run.tile, m.views[view].parts.groups[1])
+    effect_pass(mut out, "motion wide tiles", bitey.gpu.Target { texture: made.wide_tiles }, run.wide, m.views[view].parts.groups[2])
+    out.push(.CopyTexture { from: target.color, to: made.before, width: target.width, height: target.height })
+    effect_pass(mut out, "motion blur", bitey.gpu.Target { texture: target.color }, run.blur, m.views[view].parts.groups[3])
+}

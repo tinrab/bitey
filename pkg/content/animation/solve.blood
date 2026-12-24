@@ -1,0 +1,117 @@
+namespace bitey.content
+
+@derive(Copy, Default) pub struct Bend {
+    pub upper: u32 = 0
+    pub lower: u32 = 0
+    pub end: u32 = 0
+    pub target: bitey.Vec3 = bitey.Vec3 {}
+    pub pole: Option<bitey.Vec3> = .None
+    pub turn: Option<bitey.Quat> = .None
+    pub hold: bool = true
+    pub weight: f32 = 1.0
+}
+@derive(Copy, Default) pub struct Gaze {
+    pub node: u32 = 0
+    pub target: bitey.Vec3 = bitey.Vec3 {}
+    pub forward: bitey.Vec3 = bitey.Vec3 { z: 1.0 }
+    pub limit: f32 = 1.2
+    pub links: u32 = 1
+    pub weight: f32 = 1.0
+}
+
+priv fn solve_frame(along: bitey.Vec3, normal: bitey.Vec3) -> bitey.Quat {
+    bitey.Quat.from_axes(along, normal, along.cross(normal)).normalized()
+}
+priv fn solve_side(along: bitey.Vec3, side: bitey.Vec3) -> Option<bitey.Vec3> {
+    let flat = side.sub(along.scaled(along.dot(side)))
+    if flat.length_squared() > side.length_squared() * 1.0e-6f32 && flat.length_squared() > 1.0e-14f32 {
+        .Some(flat.normalized())
+    } else {
+        .None
+    }
+}
+
+pub fn Pose.bend(mut pose: Pose, model: Model, how: Bend) -> bool {
+    let (upper, lower, end) = (how.upper.to_u64(), how.lower.to_u64(), how.end.to_u64())
+    let n = pose.locals.len()
+    let weight = bitey.saturate(how.weight)
+    if upper >= n || lower >= n || end >= n || upper == lower || lower == end || !(weight > 0.0) || !how.target.is_finite() { return false }
+    let (a, b, c) = (pose.space(model, upper).at, pose.space(model, lower).at, pose.space(model, end).at)
+    let (ab, bc) = (b.sub(a), c.sub(b))
+    let (long, short) = (ab.length(), bc.length())
+    if !(long > 1.0e-7f32) || !(short > 1.0e-7f32) { return false }
+    let old = c.sub(a).normalized_or(ab.normalized())
+    let to = c.lerp(how.target, weight).sub(a)
+    let room = long + short
+    let far = std.f32.clamp(to.length(), (long - short).abs() + room * 1.0e-4f32, room * 0.9999)
+    let new = to.normalized_or(old)
+    let bend = solve_side(old, ab) ?? (solve_side(old, bitey.Vec3 { z: 1.0 }) ?? old.any_perpendicular())
+    let carried = bitey.Quat.from_rotation_arc(old, new).rotate(bend)
+    let side = carried
+    if how.pole is .Some(pole) {
+        if solve_side(new, pole.sub(a)) is .Some(wanted) { side = solve_side(new, carried.lerp(wanted, weight)) ?? wanted }
+    }
+    let cos = std.f32.clamp((long * long + far * far - short * short) / (2.0 * long * far), -1.0, 1.0)
+    let sin = std.f32.sqrt(1.0 - cos * cos)
+    let knee = new.scaled(cos * long).add(side.scaled(sin * long))
+    let foot = new.scaled(far)
+    let (flat_old, flat_new) = (bend.cross(old).normalized(), side.cross(new).normalized())
+    let first = solve_frame(knee.normalized(), flat_new).mul(solve_frame(ab.normalized(), flat_old).inverse())
+    let second = solve_frame(foot.sub(knee).normalized(), flat_new).mul(solve_frame(bc.normalized(), flat_old).inverse())
+    let lower_turn = pose.turn_above(model, lower).mul(pose.locals[lower].rotation)
+    let end_turn = pose.turn_above(model, end).mul(pose.locals[end].rotation)
+    let above = pose.turn_above(model, upper)
+    pose.locals[upper].rotation = above.inverse().mul(first).mul(above).mul(pose.locals[upper].rotation).normalized()
+    pose.locals[lower].rotation = pose.turn_above(model, lower).inverse().mul(second).mul(lower_turn).normalized()
+    if how.turn is .Some(turn) {
+        pose.locals[end].rotation = pose.turn_above(model, end).inverse().mul(end_turn.slerp(turn, weight)).normalized()
+    } else if how.hold {
+        pose.locals[end].rotation = pose.turn_above(model, end).inverse().mul(end_turn).normalized()
+    }
+    true
+}
+
+pub fn Pose.gaze(mut pose: Pose, model: Model, how: Gaze) -> bool {
+    let weight = bitey.saturate(how.weight)
+    let end = how.node.to_u64()
+    if end >= pose.locals.len() || !(weight > 0.0) || !how.target.is_finite() { return false }
+    let rest = bitey.Quat {}
+    let chain: Vec<u64> = []
+    let at = end
+    for step in 0..model.nodes.len() {
+        if step < std.num.max(how.links, 1).to_u64() { chain.push(at) }
+        rest = model.nodes[at].transform.rotation.mul(rest)
+        let .Some(up) = model.nodes[at].parent else { break }
+        if up.to_u64() >= model.nodes.len() { break }
+        at = up.to_u64()
+    }
+    let own = rest.normalized().inverse().rotate(how.forward.normalized_or(bitey.Vec3 { z: 1.0 }))
+    let from_first = pose.turn_above(model, end).mul(pose.locals[end].rotation).rotate(own).normalized()
+    for k in 0..chain.len() {
+        let node = chain[chain.len() - 1 - k]
+        let eye = pose.space(model, end).at
+        let way = how.target.sub(eye)
+        if !(way.length() > 1.0e-6f32) { return false }
+        let now = pose.turn_above(model, end).mul(pose.locals[end].rotation).rotate(own).normalized()
+        let wanted = way.normalized()
+        let most = std.f32.max(how.limit, 0.0)
+        let angle = from_first.angle_to(wanted)
+        if angle > most { wanted = solve_swing(from_first, wanted, most / angle) }
+        let share = weight / (weight * (chain.len() - 1 - k).to_f32() + 1.0)
+        let swing = solve_look(now, wanted)
+        let part = bitey.Quat {}.slerp(swing, share)
+        let above = pose.turn_above(model, node)
+        pose.locals[node].rotation = above.inverse().mul(part).mul(above).mul(pose.locals[node].rotation).normalized()
+    }
+    true
+}
+
+priv fn solve_swing(a: bitey.Vec3, b: bitey.Vec3, part: f32) -> bitey.Vec3 {
+    let turn = bitey.Quat.from_rotation_arc(a, b)
+    bitey.Quat {}.slerp(turn, part).rotate(a).normalized()
+}
+priv fn solve_look(now: bitey.Vec3, wanted: bitey.Vec3) -> bitey.Quat {
+    let up = bitey.Vec3 { y: 1.0 }
+    if now.dot(up).abs() > 0.97 || wanted.dot(up).abs() > 0.97 { return bitey.Quat.from_rotation_arc(now, wanted) }
+    solve_frame(wanted, wanted.cross(up).normalized()).mul(solve_frame(now, now.cross(up).normalized()).inverse()).normalized()
+}

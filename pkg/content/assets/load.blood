@@ -1,0 +1,183 @@
+namespace bitey.content
+@derive(Copy, std.Eq) priv enum Claim { Fresh, Joined, Known }
+priv struct Claimed<T> { handle: bitey.Handle<T>, claim: Claim }
+
+priv fn asset_ask<T>(mut a: Assets<T>, i: u64, kind: Kind, priority: f32, mut wanted: Vec<Request>, mut sequence: u64) {
+    sequence += 1
+    a.items[i].asked = sequence
+    a.items[i].unsettled = false
+    wanted.push(Request { kind, slot: i.to_u32(), generation: a.items[i].generation, path: a.items[i].path.clone(), sequence, priority })
+}
+priv fn asset_claim<T>(mut a: Assets<T>, path: str, mut troubles: Vec<str>) -> Claimed<T> {
+    let group = a.index.group
+    let groups: Vec<Group> = [group]
+    let clean = clean_path(path)
+    let name = if clean is .Some(c) { c.clone() } else { path.clone() }
+    if a.find(name) is .Some(handle) {
+        let joined = group_join(mut a.items[handle.index].groups, group)
+        return Claimed<T> { handle, claim: if joined { .Joined } else { .Known } }
+    }
+    let handle = asset_reserve(mut a, name, groups)
+    if clean is .Some(_) { return Claimed<T> { handle, claim: .Fresh } }
+    asset_fail(mut a, handle.index.to_u64(), "a path must stay inside the asset folder")
+    troubles.push("cannot load '$path': a path must stay inside the asset folder")
+    Claimed<T> { handle, claim: .Known }
+}
+priv fn asset_want<T>(
+    mut a: Assets<T>,
+    path: str,
+    kind: Kind,
+    priority: f32,
+    mut work: Loading,
+    mut troubles: Vec<str>,
+) -> bitey.Handle<T> {
+    let c = asset_claim(mut a, path, mut troubles)
+    if c.claim == Claim.Fresh { asset_ask(mut a, c.handle.index.to_u64(), kind, priority, mut work.wanted, mut work.sequence) }
+    c.handle
+}
+priv fn asset_fail<T>(mut a: Assets<T>, i: u64, why: str) {
+    a.items[i].error = why.clone()
+    if a.items[i].state == State.Ready { return }
+    a.items[i].state = .Failed
+    asset_mark(mut a, i)
+}
+
+pub fn World.load_image(mut w: World, path: str, options: ImageOptions = ImageOptions {}) -> bitey.Handle<Image> {
+    let plain = options == (ImageOptions { priority: options.priority })
+    let chosen = if plain { ImageOptions { priority: options.priority, ..w.defaults.image } } else { options }
+    image_want(mut w, path, chosen)
+}
+priv fn image_want(mut w: World, path: str, options: ImageOptions) -> bitey.Handle<Image> {
+    let full = image_with_options(path, options)
+    let c = asset_claim(mut w.images, full, mut w.troubles)
+    if c.claim != Claim.Fresh { return c.handle }
+    let i = c.handle.index.to_u64()
+    w.images.items[i].keep = options.keep
+    if label_of(full).starts_with("image/") {
+        asset_follow(mut w, full)
+    } else {
+        asset_ask(mut w.images, i, .Image, options.priority, mut w.work.wanted, mut w.work.sequence)
+    }
+    c.handle
+}
+priv fn asset_scene(mut w: World, path: str, options: ModelOptions) -> bitey.Handle<Model> {
+    let c = asset_claim(mut w.models, path, mut w.troubles)
+    if c.claim != Claim.Fresh { return c.handle }
+    let file = file_of(w.models.path(c.handle))
+    let main = w.load_model(file, options)
+    if w.models.state(main) == State.Loading { return c.handle }
+    let scenes: Vec<ModelScene> = []
+    if w.models.get(main) is .Some(m) { scenes = m.scenes.clone() }
+    model_name_scenes(mut w, file, scenes)
+    asset_fail_parts(mut w, file)
+    c.handle
+}
+priv fn model_shaping(o: ModelOptions) -> ModelOptions {
+    let out = o.clone()
+    out.keep = true
+    out.priority = 0.0
+    out
+}
+pub fn World.load_model(mut w: World, path: str, options: ModelOptions = ModelOptions {}) -> bitey.Handle<Model> {
+    if label_of(path).starts_with("scene/") { return asset_scene(mut w, path, options) }
+    let file = file_of(path)
+    let clean = clean_path(file) ?? file
+    let before = w.work.options_of.lookup(clean) ?? w.defaults.model.clone()
+    let shape = model_shaping(options)
+    let own = shape != (ModelOptions {})
+    let chosen = if own { options.clone() } else { before.clone() }
+    if own {
+        w.work.options_of.insert(clean.clone(), options.clone())
+        if model_shaping(before) != shape && w.models.find(clean) is .Some(_) { let _ = w.reload(clean) }
+    }
+    let c = asset_claim(mut w.models, file, mut w.troubles)
+    let i = c.handle.index.to_u64()
+    if c.claim == Claim.Fresh {
+        w.models.items[i].keep = options.keep && chosen.keep
+        asset_ask(mut w.models, i, .Model, options.priority, mut w.work.wanted, mut w.work.sequence)
+    }
+    if c.claim == Claim.Joined { model_join(mut w, "${w.models.path(c.handle)}#") }
+    c.handle
+}
+priv fn model_join(mut w: World, prefix: str) {
+    let group = w.work.group
+    asset_join_parts(mut w.images, prefix, group)
+    asset_join_parts(mut w.meshes, prefix, group)
+    asset_join_parts(mut w.materials, prefix, group)
+    asset_join_parts(mut w.clips, prefix, group)
+    asset_join_parts(mut w.models, prefix, group)
+    for i in 0..w.materials.items.len() {
+        if !w.materials.items[i].path.starts_with(prefix) { continue }
+        let .Some(m) = w.materials.at(i) else { continue }
+        for role in TEXTURE_ROLES {
+            let image = m.image(role)
+            if w.images.has(image) { let _ = group_join(mut w.images.items[image.index].groups, group) }
+        }
+    }
+}
+pub fn World.load_mesh(mut w: World, path: str) -> bitey.Handle<Mesh> {
+    if path.starts_with(SHAPE) { return w.shape(path) }
+    let full = asset_with_label(path, "mesh/0")
+    let c = asset_claim(mut w.meshes, full, mut w.troubles)
+    if c.claim == Claim.Fresh { asset_follow(mut w, full) }
+    c.handle
+}
+pub fn World.load_material(mut w: World, path: str) -> bitey.Handle<Material> {
+    let full = asset_with_label(path, "material/0")
+    let c = asset_claim(mut w.materials, full, mut w.troubles)
+    if c.claim == Claim.Fresh || (c.claim == Claim.Joined && w.models.find(file_of(full)).is_some()) { asset_follow(mut w, full) }
+    c.handle
+}
+pub fn World.load_clip(mut w: World, path: str) -> bitey.Handle<Clip> {
+    let full = asset_with_label(path, "clip/0")
+    let c = asset_claim(mut w.clips, full, mut w.troubles)
+    if c.claim == Claim.Fresh { asset_follow(mut w, full) }
+    c.handle
+}
+pub fn World.load_font(mut w: World, path: str, options: LoadOptions = LoadOptions {}) -> bitey.Handle<Font> {
+    asset_want(mut w.fonts, path, .Font, options.priority, mut w.work, mut w.troubles)
+}
+pub fn World.load_sound(mut w: World, path: str, options: LoadOptions = LoadOptions {}) -> bitey.Handle<bitey.audio.Sound> {
+    asset_want(mut w.sounds, path, .Sound, options.priority, mut w.work, mut w.troubles)
+}
+pub fn World.load_text(mut w: World, path: str, options: LoadOptions = LoadOptions {}) -> bitey.Handle<Text> {
+    asset_want(mut w.texts, path, .Text, options.priority, mut w.work, mut w.troubles)
+}
+pub fn World.load_custom<T: Format>(
+    mut w: World,
+    mut store: Assets<T>,
+    path: str,
+    options: LoadOptions = LoadOptions {},
+) -> bitey.Handle<T> {
+    store.index.group = w.work.group
+    asset_want(mut store, path, .Custom, options.priority, mut w.work, mut w.troubles)
+}
+
+priv fn asset_follow(mut w: World, part: str) {
+    let h = w.load_model(file_of(part))
+    if w.models.state(h) != State.Loading { asset_fail_parts(mut w, file_of(w.models.path(h))) }
+}
+priv fn asset_join_parts<T>(mut a: Assets<T>, prefix: str, group: Group) {
+    for i in 0..a.items.len() { if a.items[i].path.starts_with(prefix) { let _ = group_join(mut a.items[i].groups, group) } }
+}
+priv fn asset_fail_waiting<T>(mut a: Assets<T>, prefix: str, mut missing: Vec<str>) {
+    for i in 0..a.items.len() {
+        if a.items[i].state != State.Loading || !a.items[i].path.starts_with(prefix) { continue }
+        missing.push(a.items[i].path.clone())
+        asset_fail(mut a, i, "its model has no such part, or failed to load")
+    }
+}
+priv fn asset_fail_parts(mut w: World, file: str) {
+    let missing: Vec<str> = []
+    let prefix = "$file#"
+    asset_fail_waiting(mut w.meshes, prefix, mut missing)
+    asset_fail_waiting(mut w.materials, prefix, mut missing)
+    asset_fail_waiting(mut w.clips, prefix, mut missing)
+    asset_fail_waiting(mut w.images, "${prefix}image/", mut missing)
+    asset_fail_waiting(mut w.models, prefix, mut missing)
+    for path in missing {
+        w.troubles.push("cannot load '$path': its model has no such part, or failed to load")
+        if w.meshes.find(path) is .Some(h) { w.meshes.items[h.index].value = .Some(Mesh.cube(1.0)) }
+        if w.models.find(path) is .Some(h) { w.models.items[h.index].value = .Some(asset_stand_in(mut w)) }
+    }
+}

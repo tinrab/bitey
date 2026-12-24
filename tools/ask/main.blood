@@ -1,0 +1,90 @@
+namespace ask
+
+@derive(std.Eq, std.Show) pub enum Error { Line { error: bitey.remote.Line.Error }, Output { reason: str } }
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Line { error } => error.message()
+        .Output { reason } => "can't write to the standard output: $reason"
+    }
+}
+
+priv const USAGE: str = """
+    usage: ask PORT [REQUEST...]
+    A request is JSON such as {"do":"state"}, or one word such as `help`, `state`, `entities`, `systems`, `numbers`, or `log`.
+    Without a request, every line of the input is one.
+    `watch PATH` or `watch JSON` prints a value whenever it changes.
+    """
+
+priv fn request_from(text: str) -> str {
+    let plain = text.trim().clone()
+    if plain.starts_with("{") { plain } else { "{\"do\":${std.json.encode<str>(plain)}}" }
+}
+priv fn watch_from(text: str) -> str {
+    let request = if text.starts_with("{") { text.clone() } else { bitey.remote.Request.Read { who: .None, path: text.clone() }.text() }
+    "{\"do\":\"watch\",\"ask\":$request,\"every\":1}"
+}
+priv fn show_value(value: std.json.Value) needs { std.sys.Stdio } fails { Error } {
+    let text = value.encode()
+    std.sys.Stdio.write_out("${std.json.format_pretty(text) ?? text}\n") catch {
+        std.sys.IoError { kind, .. } => fail .Output { reason: kind.message() }
+    }
+}
+priv fn ask_one(mut line: bitey.remote.Line, request: str) needs { std.sys.Host } fails { Error } {
+    let value = line.ask_text(request) catch { e => fail .Line { error: e } }
+    show_value(value)?
+}
+
+priv fn watch(mut line: bitey.remote.Line, what: str) needs { std.sys.Host } fails { Error } {
+    let _ = line.ask_text(watch_from(what)) catch { e => fail .Line { error: e } }
+    while true {
+        let news = line.wait_news() catch { e => fail .Line { error: e } }
+        match news.value {
+            .Ok(value) => show_value(value)?
+            .Err(reason) => std.sys.Stdio.eprintln(reason)
+        }
+    }
+}
+priv fn converse(mut line: bitey.remote.Line, requests: Vec<str>) needs { std.sys.Host } fails { Error } {
+    if requests.len() == 2 && requests[0] == "watch" {
+        watch(mut line, requests[1])?
+        return
+    }
+    if requests.len() > 0 {
+        for request in requests { ask_one(mut line, request_from(request))? }
+        return
+    }
+    let input = std.bytes.Bytes.new()
+    loop {
+        let count = std.sys.Stdio.read_in(mut input) catch { std.sys.IoError { .. } => 0 }
+        if count == 0 { break }
+    }
+    let text = input.to_str() catch { std.Malformed { .. } => fail .Line { error: .Broken { reason: "the input isn't text" } } }
+    for one in text.lines() {
+        if one.trim().len() == 0 { continue }
+        ask_one(mut line, request_from(one))?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+        if port == 0 || port > 65535 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let line = bitey.remote.Line.open(port.to_u16(), std.sys.Env.var("BITEY_TOKEN") ?? "") catch { e => {
+            std.sys.Stdio.eprintln(e.message())
+            return 1
+        } }
+        let result: u8 = try {
+            converse(mut line, args.slice(1, args.len()))?
+            0
+        } catch { e => {
+            std.sys.Stdio.eprintln(e.message())
+            1
+        } }
+        (move line).close()
+        result
+    }
+}

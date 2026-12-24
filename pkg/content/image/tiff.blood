@@ -1,0 +1,470 @@
+namespace bitey.content
+
+@derive(Copy) priv struct TiffTag { id: u32 = 0, kind: u32 = 0, count: u64 = 0, at: u64 = 0 }
+priv struct TiffFacts {
+    ends: ByteOrder = .Little
+    width: u32 = 0
+    height: u32 = 0
+    bits: u32 = 1
+    samples: u32 = 1
+    packing: u32 = 1
+    ink: u32 = 1
+    predictor: u32 = 1
+    planar: bool = false
+    number: u32 = 1
+    order: u32 = 1
+    fax: u32 = 0
+    alpha: u32 = 0
+    turn: u32 = 1
+    across: u32 = 0
+    down: u32 = 0
+    tiled: bool = false
+    spread_x: u32 = 2
+    spread_y: u32 = 2
+    offsets: Vec<u64> = []
+    counts: Vec<u64> = []
+    map: Vec<u64> = []
+    tables: Vec<u8> = []
+}
+
+priv fn tiff_values(bytes: [u8], tag: TiffTag, ends: ByteOrder) -> Vec<u64> fails { ImageBroken } {
+    let size: u64 = match tag.kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 13 => 4, 16 | 17 | 18 => 8, _ => 0 }
+    if size == 0 || tag.count > bytes.len() { fail ImageBroken {} }
+    let _ = file_part(bytes, tag.at, tag.count * size)?
+    let out: Vec<u64> = Vec.with_capacity(tag.count)
+    for i in 0..tag.count {
+        out.push(match size {
+            1 => bytes[tag.at + i].to_u64()
+            2 => file_u16(bytes, tag.at + i * 2, ends)?.to_u64()
+            4 => file_u32(bytes, tag.at + i * 4, ends)?.to_u64()
+            _ => file_u64(bytes, tag.at + i * 8, ends)?
+        })
+    }
+    out
+}
+
+priv fn tiff_facts(bytes: [u8], path: str) -> TiffFacts fails { Image.Error, ImageBroken } {
+    let ends: ByteOrder = if bytes[0] == 'M' { .Big } else { .Little }
+    let long = file_u16(bytes, 2, ends)? == 43
+    let at = if long { file_u64(bytes, 8, ends)? } else { file_u32(bytes, 4, ends)?.to_u64() }
+    if at > bytes.len() { fail ImageBroken {} }
+    let count = if long { file_u64(bytes, at, ends)? } else { file_u16(bytes, at, ends)?.to_u64() }
+    if count > 65536 { fail ImageBroken {} }
+    let out = TiffFacts { ends }
+    let first = at + (if long { 8 } else { 2 })
+    let step: u64 = if long { 20 } else { 12 }
+    for k in 0..count {
+        let from = first + k * step
+        let tag = TiffTag {
+            id: file_u16(bytes, from, ends)?
+            kind: file_u16(bytes, from + 2, ends)?
+            count: if long { file_u64(bytes, from + 4, ends)? } else { file_u32(bytes, from + 4, ends)?.to_u64() }
+            at: from + (if long { 12 } else { 8 })
+        }
+        if !(
+            tag.id is (
+                256 | 257 | 258 | 259 | 262 | 266 | 273 | 274 | 277 | 278 | 279 | 284 | 292 | 317 | 320 | 322 | 323 | 324 | 325 | 338 | 339 | 347 | 530
+            )
+        ) {
+            continue
+        }
+        let size: u64 = match tag.kind { 1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 13 => 4, _ => 8 }
+        if tag.count > bytes.len() { fail ImageBroken {} }
+        if tag.count * size > (if long { 8 } else { 4 }) {
+            tag.at = if long { file_u64(bytes, tag.at, ends)? } else { file_u32(bytes, tag.at, ends)?.to_u64() }
+        }
+        let values = tiff_values(bytes, tag, ends)?
+        if values.is_empty() { continue }
+        let one = std.num.min<u64>(values[0], 0xFFFF_FFFF).to_u32()
+        match tag.id {
+            256 => out.width = one
+            257 => out.height = one
+            258 => {
+                for v in values { if v != values[0] { fail image_unsupported(path, "the parts of a tiff pixel must have the same size") } }
+                out.bits = one
+            }
+            259 => out.packing = one
+            262 => out.ink = one
+            266 => out.order = one
+            273 | 324 => out.offsets = move values
+            274 => out.turn = one
+            277 => out.samples = one
+            278 => { if !out.tiled { out.down = one } }
+            279 | 325 => out.counts = move values
+            284 => out.planar = one == 2
+            292 => out.fax = one
+            317 => out.predictor = one
+            320 => out.map = move values
+            322 => {
+                out.across = one
+                out.tiled = true
+            }
+            323 => {
+                out.down = one
+                out.tiled = true
+            }
+            338 => out.alpha = one
+            339 => out.number = one
+            347 => { for v in values { out.tables.push((v & 255).to_u8()) } }
+            530 => {
+                out.spread_x = one
+                out.spread_y = std.num.min<u64>(values[values.len() - 1], 4).to_u32()
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn tiff_lzw(data: [u8], wanted: u64) -> Vec<u8> fails { ImageBroken } {
+    let out: Vec<u8> = Vec.with_capacity(std.num.min<u64>(wanted, data.len() * 1400))
+    let places: Vec<u32> = Vec.filled(4097, 0)
+    let lengths: Vec<u32> = Vec.filled(4097, 0)
+    let next: u32 = 258
+    let bits: u32 = 9
+    let at: u64 = 0
+    let last: Option<(u64, u64)> = .None
+    while out.len() < wanted {
+        if at + bits.to_u64() > data.len() * 8 { break }
+        let code = (bitey.high_word(data, at) >> (64 - bits)).to_u32()
+        at += bits.to_u64()
+        if code == 257 { break }
+        if code == 256 {
+            next = 258
+            bits = 9
+            last = .None
+            continue
+        }
+        let from = out.len()
+        if code < 256 {
+            out.push(code.to_u8())
+        } else if code < next {
+            for k in 0..lengths[code.to_u64()].to_u64() { out.push(out[places[code.to_u64()].to_u64() + k]) }
+        } else {
+            let .Some(old) = last else { fail ImageBroken {} }
+            if code != next { fail ImageBroken {} }
+            for k in 0..old.1 { out.push(out[old.0 + k]) }
+            out.push(out[old.0])
+        }
+        if last is .Some(old) && next < 4096 {
+            places[next.to_u64()] = old.0.to_u32()
+            lengths[next.to_u64()] = old.1.to_u32() + 1
+            next += 1
+            if next >= 2047 { bits = 12 } else if next >= 1023 { bits = 11 } else if next >= 511 { bits = 10 }
+        }
+        last = .Some((from, out.len() - from))
+    }
+    out
+}
+
+priv fn tiff_packbits(data: [u8], wanted: u64) -> Vec<u8> fails { ImageBroken } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while out.len() < wanted {
+        let code = file_u8(data, at)?
+        at += 1
+        if code < 128 {
+            out.push_bytes(file_part(data, at, code.to_u64() + 1)?)
+            at += code.to_u64() + 1
+        } else if code > 128 {
+            let value = file_u8(data, at)?.to_u8()
+            for _ in 0..257 - code { out.push(value) }
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn tiff_picture(t: TiffFacts, data: [u8], width: u32, height: u32, parts: u32) -> Vec<u8> fails { ImageBroken } {
+    let whole: Vec<u8> = []
+    if t.packing == 7 {
+        if data.len() < 2 { fail ImageBroken {} }
+        whole.push_bytes([0xFF, 0xD8])
+        if t.ink != 6 && parts > 1 { whole.push_bytes([0xFF, 0xEE, 0, 14, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0]) }
+        if t.tables.len() > 4 { whole.push_bytes(t.tables.view_of()[2..t.tables.len() - 2]) }
+        whole.push_bytes(data[2..data.len()])
+    } else {
+        whole.push_bytes(data)
+    }
+    let found = try {
+        image.decode(whole, image.Caps { max_pixels: IMAGE_MAX_PIXELS, max_chunks: IMAGE_MAX_CHUNKS })?
+    } catch {
+        _ => fail ImageBroken {}
+    }
+    if found.w < width || found.h < height { fail ImageBroken {} }
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * parts.to_u64())
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            for c in 0..parts.to_u64() { out.push(found.pixels[(y * found.w.to_u64() + x) * 4 + std.num.min<u64>(c, 3)]) }
+        }
+    }
+    out
+}
+
+priv fn tiff_spread(t: TiffFacts, data: [u8], width: u32, height: u32) -> Vec<u8> fails { ImageBroken } {
+    let (wide, high) = (t.spread_x.to_u64(), t.spread_y.to_u64())
+    if !(t.spread_x is (1 | 2 | 4)) || !(t.spread_y is (1 | 2 | 4)) { fail ImageBroken {} }
+    let columns = (width.to_u64() + wide - 1) / wide
+    let rows = (height.to_u64() + high - 1) / high
+    let size = wide * high + 2
+    if data.len() < columns * rows * size { fail ImageBroken {} }
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 3)
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            let at = (y / high * columns + x / wide) * size
+            out.push(data[at + y % high * wide + x % wide])
+            out.push(data[at + size - 2])
+            out.push(data[at + size - 1])
+        }
+    }
+    out
+}
+
+priv fn tiff_unpack(
+    t: TiffFacts,
+    source: [u8],
+    width: u32,
+    height: u32,
+    parts: u32,
+    path: str,
+    codes: Option<FaxCodes>,
+) -> Vec<f32> fails { Image.Error, ImageBroken } {
+    let turned: Vec<u8> = []
+    if t.order == 2 { for b in source { turned.push(b.reverse_bits()) } }
+    let data: [u8] = if t.order == 2 { turned } else { source }
+    let line = (width.to_u64() * parts.to_u64() * t.bits.to_u64() + 7) / 8
+    let spread = t.ink == 6 && t.packing != 7 && t.packing != 50001 && !t.planar && (t.spread_x > 1 || t.spread_y > 1)
+    let wanted = if spread { ((width + 3) / 4 * 4).to_u64() * ((height + 3) / 4 * 4).to_u64() * 3 } else { line * height.to_u64() }
+    let raw: Vec<u8> = match t.packing {
+        1 => {
+            let kept: Vec<u8> = []
+            kept.push_bytes(data[0..std.num.min<u64>(data.len(), wanted)])
+            kept
+        }
+        2 | 3 | 4 => {
+            let .Some(table) = codes else { fail ImageBroken {} }
+            let dots = fax_decode(data, width, height, t.packing, t.fax, table)?
+            let bits = std.Vec.zeroed_u8(line * height.to_u64())
+            for y in 0..height.to_u64() {
+                for x in 0..width.to_u64() {
+                    if dots[y * width.to_u64() + x] == 1 { bits[y * line + x / 8] = bits[y * line + x / 8] | (128u8 >> (x % 8).to_u8()) }
+                }
+            }
+            bits
+        }
+        5 => tiff_lzw(data, wanted)?
+        7 | 50001 => tiff_picture(t, data, width, height, parts)?
+        8 | 32946 => file_inflate(data, wanted)?
+        32773 => tiff_packbits(data, wanted)?
+        50000 => try { std.compress.zstd.decompress(data, wanted)? } catch { _ => fail ImageBroken {} }
+        _ => fail image_unsupported(path, "the tiff compression ${t.packing} isn't supported")
+    }
+    if spread { raw = tiff_spread(t, raw, width, height)? }
+    if raw.len() < line * height.to_u64() { fail ImageBroken {} }
+    let size = (t.bits / 8).to_u64()
+    let step = size * parts.to_u64()
+    if t.predictor == 3 && t.number == 3 {
+        let kept = std.Vec.zeroed_u8(line)
+        for y in 0..height.to_u64() {
+            for x in parts.to_u64()..line { raw[y * line + x] = raw[y * line + x].wrapping_add(raw[y * line + x - parts.to_u64()]) }
+            kept.copy_from_slice(0, raw.view_of(), y * line, line)
+            let count = line / size
+            for i in 0..count {
+                for k in 0..size { raw[y * line + i * size + (if t.ends is .Big { k } else { size - 1 - k })] = kept[k * count + i] }
+            }
+        }
+    } else if t.predictor == 2 && !spread {
+        if !(t.bits is (8 | 16 | 32)) { fail image_unsupported(path, "the tiff predictor needs whole bytes") }
+        for y in 0..height.to_u64() {
+            let row = y * line
+            let x = step
+            while x < line {
+                if size == 1 {
+                    raw[row + x] = raw[row + x].wrapping_add(raw[row + x - step])
+                } else if size == 2 {
+                    let sum = file_u16(raw, row + x, t.ends)? + file_u16(raw, row + x - step, t.ends)? & 0xFFFF
+                    raw[row + x] = (if t.ends is .Big { sum >> 8 } else { sum & 255 }).to_u8()
+                    raw[row + x + 1] = (if t.ends is .Big { sum & 255 } else { sum >> 8 }).to_u8()
+                } else {
+                    let sum = file_u32(raw, row + x, t.ends)?.wrapping_add(file_u32(raw, row + x - step, t.ends)?)
+                    for k in 0..4u32 {
+                        raw[row + x + k.to_u64()] = (sum >> (if t.ends is .Big { 24 - k * 8 } else { k * 8 }) & 255).to_u8()
+                    }
+                }
+                x += size
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(width.to_u64() * height.to_u64() * parts.to_u64())
+    let whole = if t.number == 3 || t.ink == 3 { 1.0f32 } else if t.bits == 32 { 4294967296.0 } else { ((1u32 << t.bits) - 1).to_f32() }
+    for y in 0..height.to_u64() {
+        for i in 0..width.to_u64() * parts.to_u64() {
+            let value: u32 = match t.bits {
+                8 => raw[y * line + i].to_u32()
+                16 => file_u16(raw, y * line + i * 2, t.ends)?
+                32 => file_u32(raw, y * line + i * 4, t.ends)?
+                _ => {
+                    let part: u32 = 0
+                    for k in 0..t.bits.to_u64() {
+                        let at = i * t.bits.to_u64() + k
+                        part = part << 1 | (if file_dot(raw, y * line * 8 + at) { 1 } else { 0 })
+                    }
+                    part
+                }
+            }
+            if t.number == 3 {
+                out.push(if t.bits == 16 { image_from_half(value.to_u16()) } else { std.f32.from_bits(value) })
+            } else if t.number == 2 {
+                let half = 1u32 << (t.bits - 1)
+                out.push((value ^ half).to_f32() / whole)
+            } else {
+                out.push(value.to_f32() / whole)
+            }
+        }
+    }
+    out
+}
+
+priv fn image_decode_tiff(bytes: [u8], path: str, linear: bool) -> Image fails { Image.Error, ImageBroken } {
+    let t = tiff_facts(bytes, path)?
+    if t.samples == 0 || t.samples > 16 { fail ImageBroken {} }
+    image_check_size(path, .Rgba16Float, t.width, t.height, 1, 1)?
+    let good = if t.number == 3 { t.bits == 16 || t.bits == 32 } else { t.bits >= 1 && t.bits <= 16 || t.bits == 32 }
+    if !good || t.number == 0 || t.number > 3 { fail image_unsupported(path, "tiff pixels of ${t.bits} bits aren't supported") }
+    let needed: u32 = match t.ink { 0 | 1 | 3 | 4 => 1, 2 | 6 | 8 => 3, 5 => 4, _ => 0 }
+    if needed == 0 { fail image_unsupported(path, "the tiff color model ${t.ink} isn't supported") }
+    if t.samples < needed { fail ImageBroken {} }
+    if t.packing is (2 | 3 | 4) && (t.bits != 1 || t.samples != 1) { fail ImageBroken {} }
+    if t.packing is (7 | 50001) && (t.bits != 8 || t.samples > 4) {
+        fail image_unsupported(path, "a tiff picture part must have 8 bits a color")
+    }
+    if !t.tiled {
+        t.across = t.width
+        t.down = if t.down == 0 { t.height } else { std.num.min<u32>(t.down, t.height) }
+    }
+    if t.across == 0 || t.down == 0 || t.across > IMAGE_MAX_SIDE * 2 || t.down > IMAGE_MAX_SIDE * 2 { fail ImageBroken {} }
+    let columns = (t.width + t.across - 1) / t.across
+    let rows = (t.height + t.down - 1) / t.down
+    let planes: u32 = if t.planar { t.samples } else { 1 }
+    let parts: u32 = if t.planar { 1 } else { t.samples }
+    let pieces = columns.to_u64() * rows.to_u64() * planes.to_u64()
+    if t.offsets.len() < pieces { fail ImageBroken {} }
+    if t.counts.is_empty() && pieces == 1 && t.offsets[0] < bytes.len() { t.counts.push(bytes.len() - t.offsets[0]) }
+    if t.counts.len() < pieces { fail ImageBroken {} }
+    if (t.across.to_u64() * t.down.to_u64()) * parts.to_u64() > IMAGE_MAX_PIXELS * 4 {
+        fail image_too_large(path, t.across.to_u64(), t.down.to_u64())
+    }
+    let count = t.width.to_u64() * t.height.to_u64()
+    let kept = std.num.min<u32>(t.samples, needed + 1)
+    let values: Vec<f32> = Vec.filled(count * kept.to_u64(), 0.0)
+    let codes: Option<FaxCodes> = if t.packing is (2 | 3 | 4) { .Some(fax_codes()) } else { .None }
+    for plane in 0..std.num.min<u32>(planes, kept) {
+        for row in 0..rows {
+            for column in 0..columns {
+                let k = (plane.to_u64() * rows.to_u64() + row.to_u64()) * columns.to_u64() + column.to_u64()
+                let data = file_part(bytes, t.offsets[k], t.counts[k])?
+                let high = if t.tiled { t.down } else { std.num.min<u32>(t.down, t.height - row * t.down) }
+                let part = tiff_unpack(t, data, t.across, high, parts, path, codes)?
+                for y in 0..std.num.min<u32>(high, t.height - row * t.down).to_u64() {
+                    for x in 0..std.num.min<u32>(t.across, t.width - column * t.across).to_u64() {
+                        let from = (y * t.across.to_u64() + x) * parts.to_u64()
+                        let to = (((row * t.down).to_u64() + y) * t.width.to_u64() + (column * t.across).to_u64() + x) * kept.to_u64()
+                        if t.planar { values[to + plane.to_u64()] = part[from] } else {
+                            for c in 0..kept.to_u64() { values[to + c] = part[from + c] }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tiff_finish(t, path, values, needed, kept, linear)?
+}
+
+priv fn tiff_finish(
+    t: TiffFacts,
+    path: str,
+    values: [f32],
+    needed: u32,
+    kept: u32,
+    linear: bool,
+) -> Image fails { Image.Error, ImageBroken } {
+    let gray = needed == 1 && t.ink != 3
+    let step = kept.to_u64()
+    let count = t.width.to_u64() * t.height.to_u64()
+    let clear = kept > needed && t.alpha != 0
+    let float = t.number == 3
+    let deep = t.bits > 8 && t.ink != 3
+    let (width, height) = if t.turn >= 5 && t.turn <= 8 { (t.height, t.width) } else { (t.width, t.height) }
+    let out: Vec<f32> = Vec.filled(count * 4, 1.0)
+    let colors = t.map.len() / 3
+    for y in 0..t.height.to_u64() {
+        for x in 0..t.width.to_u64() {
+            let from = (y * t.width.to_u64() + x) * step
+            let v: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+            if t.ink == 3 {
+                if !(values[from] >= 0.0 && values[from] < colors.to_f32()) { fail ImageBroken {} }
+                let index = values[from].to_u64()
+                for c in 0..3u64 { v[c] = t.map[c * colors + index].to_f32() / 65535.0 }
+            } else if gray {
+                let value = if t.ink == 0 && !float { 1.0 - values[from] } else { values[from] }
+                v = [value, value, value, 1.0]
+            } else if t.ink == 5 {
+                for c in 0..3u64 { v[c] = (1.0 - values[from + c]) * (1.0 - values[from + 3]) }
+            } else if t.ink == 6 && t.packing != 7 && t.packing != 50001 {
+                let (light, blue, red) = (values[from], values[from + 1] - 0.50196, values[from + 2] - 0.50196)
+                v = [light + 1.402 * red, light - 0.344136 * blue - 0.714136 * red, light + 1.772 * blue, 1.0]
+            } else if t.ink == 8 {
+                v = tiff_lab(values[from], values[from + 1], values[from + 2], t.number == 2)
+            } else {
+                for c in 0..3u64 { v[c] = values[from + c] }
+            }
+            if clear {
+                v[3] = values[from + needed.to_u64()]
+                if t.alpha == 1 && v[3] > 0.0 { for c in 0..3u64 { v[c] = v[c] / v[3] } }
+            }
+            let (w, h) = (t.width.to_u64(), t.height.to_u64())
+            let (to_x, to_y) = match t.turn {
+                2 => (w - 1 - x, y)
+                3 => (w - 1 - x, h - 1 - y)
+                4 => (x, h - 1 - y)
+                5 => (y, x)
+                6 => (h - 1 - y, x)
+                7 => (h - 1 - y, w - 1 - x)
+                8 => (y, w - 1 - x)
+                _ => (x, y)
+            }
+            let to = (to_y * width.to_u64() + to_x) * 4
+            for c in 0..4u64 { out[to + c] = v[c] }
+        }
+    }
+    if float {
+        if gray && !clear {
+            let small: Vec<f32> = Vec.from_fn(count) { i => out[i * 4] }
+            return image_of_floats(path, width, height, 1, small)?
+        }
+        return image_of_floats(path, width, height, 4, out)?
+    }
+    if deep {
+        let wide: Vec<u16> = Vec.from_fn(count * (if gray && !clear { 1 } else { 4 })) { i =>
+            image_unorm16(out[if gray && !clear { i * 4 } else { i }])
+        }
+        return image_of_wide(path, width, height, if gray && !clear { 1 } else { 4 }, wide, linear)?
+    }
+    Image { width, height, bytes: Vec.from_fn(count * 4) { i => image_unorm8(out[i]) } }
+}
+
+priv fn tiff_lab(light: f32, a: f32, b: f32, shifted: bool) -> [f32; 4] {
+    let green = if shifted { a * 255.0 - 128.0 } else { (if a >= 0.5 { a * 255.0 - 256.0 } else { a * 255.0 }) }
+    let blue = if shifted { b * 255.0 - 128.0 } else { (if b >= 0.5 { b * 255.0 - 256.0 } else { b * 255.0 }) }
+    let fy = (light * 100.0 + 16.0) / 116.0
+    let parts: [f32; 3] = [fy + green / 500.0, fy, fy - blue / 200.0]
+    let white: [f32; 3] = [0.9642, 1.0, 0.8249]
+    let xyz: [f32; 3] = [0.0; 3]
+    for c in 0..3u32 {
+        xyz[c] = white[c] * (if parts[c] > 0.206897 { parts[c] * parts[c] * parts[c] } else { (parts[c] - 0.137931) * 0.128419 })
+    }
+    let r = 3.1338561 * xyz[0] - 1.6168667 * xyz[1] - 0.4906146 * xyz[2]
+    let g = -0.9787684 * xyz[0] + 1.9161415 * xyz[1] + 0.033454 * xyz[2]
+    let d = 0.0719453 * xyz[0] - 0.2289914 * xyz[1] + 1.4052427 * xyz[2]
+    [bitey.linear_to_srgb(r), bitey.linear_to_srgb(g), bitey.linear_to_srgb(d), 1.0]
+}

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "$0")/../shared"
+
+if [ $# -lt 1 ]; then
+	echo "usage: live NAME [ARGS...]" >&2
+	exit 2
+fi
+name=$1
+shift
+out=${BITEY_BUILD:-build}/live/$name
+rm -rf "$out"
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+
+sources() {
+	find . \( -name '.*' ! -name . -o -path "./${BITEY_BUILD:-build}" -o -name wip \) -prune -o -name '*.blood' "$@" -print
+}
+
+build() {
+	touch "$out/stamp"
+	rm -f "$out/current" "$out/again"
+	echo "building $name; the first time takes a minute or more" >&2
+	$blood build "$name.main" --dev --export-rt -o "$out/$name"
+}
+start() {
+	BITEY_LIVE=$out "$out/$name" "$@" &
+	game=$!
+	echo "$name runs; an edit of its code or assets shows up here" >&2
+}
+
+game=
+trap 'if [ -n "$game" ]; then kill "$game" 2>/dev/null || true; fi' EXIT
+build
+start "$@"
+
+generation=0
+while kill -0 "$game" 2>/dev/null; do
+	if [ -e "$out/again" ]; then
+		echo "the host changed; starting $name again" >&2
+		if build; then
+			kill "$game" 2>/dev/null || true
+			wait "$game" || true
+			start "$@"
+		else
+			echo "$name keeps running as it was" >&2
+		fi
+	elif [ -n "$(sources -newer "$out/stamp" | head -n 1)" ]; then
+		generation=$((generation + 1))
+		library=$name-$generation.so
+		touch "$out/stamp"
+		echo "building the change" >&2
+		if $blood build "$name.live" --dev --emit dylib --state-type "$name.World" -o "$out/$library"; then
+			echo "$library" >"$out/next"
+			mv "$out/next" "$out/current"
+		else
+			echo "$name keeps running as it was" >&2
+		fi
+	fi
+	sleep 0.2
+done
+last=$game
+game=
+wait "$last"

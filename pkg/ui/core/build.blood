@@ -1,0 +1,438 @@
+namespace bitey.ui
+
+priv fn ui_add(mut u: Ui, w: f32, h: f32, wl: Len, hl: Len, around: bitey.Vec2) {
+    let top = u.work.open.len()
+    if top == 0 { return }
+    let flow = u.tree.nodes[u.work.open[top - 1].node].flow
+    ui_gather(flow, mut u.work.open[top - 1], w, h, wl, hl, around)
+}
+
+priv fn ui_gather(flow: Flow, mut o: Opened, inner_w: f32, inner_h: f32, wl: Len, hl: Len, around: bitey.Vec2) {
+    let w = inner_w + around.x
+    let h = inner_h + around.y
+    match flow {
+        .Row => {
+            let k = len_weight(wl)
+            if k > 0.0 {
+                o.fill += k
+                o.main += around.x
+            } else { o.main += w }
+            o.cross = std.f32.max(o.cross, h)
+        }
+        .Col => {
+            let k = len_weight(hl)
+            if k > 0.0 {
+                o.fill += k
+                o.main += around.y
+            } else { o.main += h }
+            o.cross = std.f32.max(o.cross, w)
+        }
+        .Wrap => {
+            o.main += w
+            o.cross = std.f32.max(o.cross, h)
+        }
+        .WrapDown => {
+            o.main += h
+            o.cross = std.f32.max(o.cross, w)
+        }
+        .Grid(cols) => {
+            if o.count % cols == 0 {
+                o.main += o.line
+                o.line = 0.0
+            }
+            o.line = std.f32.max(o.line, h)
+            o.cross = std.f32.max(o.cross, w)
+        }
+        _ => {
+            o.main = std.f32.max(o.main, h)
+            o.cross = std.f32.max(o.cross, w)
+        }
+    }
+    o.count += 1
+}
+
+priv fn ui_open(mut u: Ui, key: u64, flow: Flow, b: Box, wanted: u32) -> Id {
+    let flags = wanted
+    let id = u.id(key)
+    if u.mirrored { flags |= NODE_MIRROR }
+    if b.min_w > 0.0 || b.min_h > 0.0 || b.max_w < NO_LIMIT || b.max_h < NO_LIMIT || b.w is .Of(_, _) || b.h is .Of(_, _) {
+        flags |= NODE_LIMITS
+    }
+    if flow is .WrapDown && !(b.h is .Fixed(_)) { flags |= TRACK }
+    if b.ratio > 0.0 || flow is .Wrap | .WrapDown | .Table(_) {
+        flags |= NODE_WRAPS
+        u.work.wraps = true
+    }
+    let cell = ui_cell(mut u, flags, b.place)
+    let own = ui_own(mut u, flags, b.place)
+    let stuck = own != 0 && (u.tree.owns[own - 1].stick || u.tree.owns[own - 1].stick_x)
+    let area = if u.work.open.len() > 0 { u.work.open[u.work.open.len() - 1].area } else { 0 }
+    let node = u.tree.nodes.len().to_u32()
+    let first = u.tree.stops.len().to_u32()
+    if flags & (FOCUS | GRAB | TYPING) != 0 {
+        u.tree.stops.push(Stop { id, flags, node, area, group: u.focusing.tab_place, order: u.focusing.order })
+    }
+    if flags & OVER != 0 { area = 0 }
+    if flags & (SCROLL | SCROLL_X) != 0 {
+        u.tree.areas.push(Area { node, up: area })
+        area = u.tree.areas.len().to_u32()
+    }
+    u.work.open.push(Opened { node, stops: first, area })
+    let alpha = u.alpha
+    u.tree.nodes.push(Node {
+        id, flags, flow, alpha, look: b.look.rest, hot: b.look.hot, held: b.look.held, align: b.align, justify: b.justify, wl: b.w, hl: b.h
+        left: b.left, top: b.top, right: b.right, bottom: b.bottom, gap: b.gap
+        min_w: b.min_w, min_h: b.min_h, max_w: b.max_w, max_h: b.max_h
+        cell, line_gap: b.line_gap, ratio: b.ratio, margin: b.clip_margin
+        own, order: if stuck { 1.0 } else { 0.0 }, clip_to: b.clip_to, baseline: b.baseline, more: if b.baseline { MORE_BASE } else { 0 }
+        spread: b.spread, lines: b.lines, line_spread: b.line_spread, reversed: b.reversed, upward: b.upward
+    })
+    if flags & (SENSE | SCROLL | SCROLL_X | WHEEL) != 0 {
+        let s = ui_slot(mut u, id)
+        if u.table[s].built == u.frame { u.clash = id }
+        u.table[s].built = u.frame
+    }
+    id
+}
+
+pub fn Ui.open(mut u: Ui, key: u64, flow: Flow, b: Box, flags: Flags = Flags {}) -> Touch {
+    let id = ui_open(mut u, key, flow, b, flags.bits)
+    u.touch(id)
+}
+
+pub fn Ui.open_at(mut u: Ui, key: u64, at: bitey.Rect, flow: Flow, b: Box, flags: Flags = Flags {}) -> Touch {
+    let id = ui_float(mut u, key, at.min, flow, b.sized(.Fixed(at.width()), .Fixed(at.height())), flags.bits)
+    u.touch(id)
+}
+
+pub fn Ui.open_pin(mut u: Ui, key: u64, part: bitey.Vec2, by: bitey.Vec2, flow: Flow, b: Box) { ui_pin(mut u, key, part, by, flow, b) }
+
+pub fn Ui.row(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, .Row, b, 0)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.col(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, .Col, b, 0)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.stack(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, .Stack, b, 0)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.wrap(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, .Wrap, b, 0)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.grid(mut u: Ui, key: u64, plan: GridPlan, b: Box = Box {}, body: (mut Ui) -> ()) {
+    ui_grid(mut u, key, plan, b)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.panel(mut u: Ui, key: u64, flow: Flow, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, flow, b, BLOCK)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.clip(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, .Stack, b, CLIP)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.scroll(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, .Col, b, CLIP | SCROLL | BLOCK)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.scroll_row(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, .Row, b, CLIP | SCROLL_X | BLOCK)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.scroll_both(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, .Col, b, CLIP | SCROLL | SCROLL_X | BLOCK)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.scroll_log(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_open(mut u, key, .Col, b, CLIP | SCROLL | BLOCK | STICK)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.pressable(mut u: Ui, key: u64, flow: Flow, b: Box = Box {}, body: (mut Ui) -> ()) -> bool {
+    let id = ui_open(mut u, key, flow, b, SENSE | FOCUS)
+    let hit = u.clicked(id)
+    body(mut u)
+    u.end()
+    hit
+}
+
+pub fn Ui.float(mut u: Ui, key: u64, at: bitey.Vec2, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_float(mut u, key, at, .Row, b, 0)
+    body(mut u)
+    u.end()
+}
+
+priv fn ui_float(mut u: Ui, key: u64, at: bitey.Vec2, flow: Flow, b: Box, flags: u32) -> Id {
+    let id = ui_open(mut u, key, flow, b, FLOAT | flags)
+    let i = u.tree.nodes.len() - 1
+    u.tree.nodes[i].x = at.x
+    u.tree.nodes[i].y = at.y
+    id
+}
+
+pub fn Ui.pin(mut u: Ui, key: u64, part: bitey.Vec2, by: bitey.Vec2, flow: Flow, b: Box = Box {}, body: (mut Ui) -> ()) {
+    ui_pin(mut u, key, part, by, flow, b)
+    body(mut u)
+    u.end()
+}
+
+priv fn ui_pin(mut u: Ui, key: u64, part: bitey.Vec2, by: bitey.Vec2, flow: Flow, b: Box) {
+    let _ = ui_open(mut u, key, flow, b, FLOAT | NODE_PIN)
+    let i = u.tree.nodes.len() - 1
+    u.tree.nodes[i].x = by.x
+    u.tree.nodes[i].y = by.y
+    u.tree.nodes[i].run = u.tree.anchors.len().to_u32()
+    u.tree.anchors.push(.At(part))
+}
+
+pub fn Ui.layer(mut u: Ui, key: u64, anchor: Anchor, flow: Flow, b: Box, flags: Flags = Flags {}, body: (mut Ui) -> ()) {
+    let _ = ui_layer(mut u, key, anchor, flow, b, flags.bits)
+    body(mut u)
+    u.end()
+}
+
+priv fn ui_layer(mut u: Ui, key: u64, anchor: Anchor, flow: Flow, b: Box, flags: u32) -> Id {
+    let id = ui_open(mut u, key, flow, b, FLOAT | OVER | flags)
+    let i = u.tree.nodes.len() - 1
+    u.tree.nodes[i].run = u.tree.anchors.len().to_u32()
+    u.tree.anchors.push(anchor)
+    id
+}
+
+pub fn Ui.popup(mut u: Ui, key: u64, anchor: Anchor, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_layer(mut u, key, anchor, .Col, b, BLOCK)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.menu_layer(mut u: Ui, key: u64, anchor: Anchor, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_layer(mut u, key, anchor, .Col, b, BLOCK | SHIELD)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.modal_layer(mut u: Ui, key: u64, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_layer(mut u, key, .Center, .Col, b, BLOCK | SHIELD | TRAP)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.hint_layer(mut u: Ui, key: u64, anchor: Anchor, b: Box = Box {}, body: (mut Ui) -> ()) {
+    let _ = ui_layer(mut u, key, anchor, .Col, b, 0)
+    body(mut u)
+    u.end()
+}
+
+pub fn Ui.end(mut u: Ui) {
+    if u.work.open.len() <= 1 { return }
+    ui_close(mut u)
+}
+
+priv fn ui_close(mut u: Ui) {
+    let top = u.work.open.len() - 1
+    let wanted = u.tree.nodes[u.work.open[top].node].flags
+    if wanted & (SCROLL | SCROLL_X) != 0 && wanted & NO_BARS == 0 { ui_bars(mut u) }
+    let o = u.work.open[top]
+    u.work.open.truncate(top)
+    let i = o.node.to_u64()
+    u.tree.nodes[i].end = u.tree.nodes.len().to_u32()
+    let n = u.tree.nodes[i].clone()
+    let (w, h) = if n.flow is .Table(t) {
+        ui_table_natural(mut u, i, t, mut n)
+    } else if n.flow is .WrapDown {
+        ui_shelves(mut u, i, mut n)
+    } else {
+        ui_extent(mut n, o)
+    }
+    if n.more & MORE_BASE != 0 && n.flow is .Row | .Wrap {
+        ui_seat_on_base(u, i, mut n)
+        h = if n.flow is .Row { n.cross } else { n.main }
+    }
+    n.fill = o.fill
+    if n.flags & SCROLL != 0 && n.flags & NO_BARS == 0 && n.wl is .Fit && ui_overflowed(u, n.id) {
+        w += std.f32.max(BAR_ROOM - n.right, 0.0)
+    }
+    h += ui_bar_under(u, n)
+    n.w = between(len_fits(n.wl, w + n.left + n.right), n.min_w, n.max_w)
+    n.h = between(len_fits(n.hl, h + n.top + n.bottom), n.min_h, n.max_h)
+    n.end = u.tree.nodes.len().to_u32()
+    n.flags |= o.flags
+    if u.tree.stops.len() > o.stops.to_u64() { n.more |= MORE_STOPS }
+    if n.ratio > 0.0 && n.hl is .Fit { n.h = between(n.w / n.ratio, n.min_h, n.max_h) }
+    u.tree.nodes[i] = n.clone()
+    if u.parts.now.len() > 0 { part_close(mut u, i) }
+    if n.flags & (TRAP | SHIELD) != 0 {
+        let inner = if u.focusing.trap is .Some(t) { t.0 >= o.stops } else { false }
+        if !inner { u.focusing.trap = .Some((o.stops, u.tree.stops.len().to_u32())) }
+    }
+    if top == 0 { return }
+    let up = n.flags & (NODE_WRAPS | NODE_LAYERS)
+    if n.flags & NODE_LIMITS != 0 || (n.flags & SCROLL != 0 && n.hl is .Fit) { up |= NODE_TIGHT }
+    if n.flags & OVER != 0 {
+        up |= NODE_LAYERS
+    } else if n.flags & FLOAT != 0 || n.outline != 0 || n.margin > 0.0 || n.flags & (NODE_HOLDS | CLIP) == NODE_HOLDS {
+        up |= NODE_HOLDS
+    }
+    u.work.open[top - 1].flags |= up
+    if n.flags & FLOAT == 0 {
+        let around = own_room(u, n)
+        ui_add(mut u, n.w, n.h, n.wl, n.hl, around)
+    }
+}
+
+priv fn ui_extent(mut n: Node, o: Opened) -> (f32, f32) {
+    let gaps = if o.count > 0 { n.gap * (o.count - 1).to_f32() } else { 0.0 }
+    match n.flow {
+        .Row => {
+            n.main = o.main + gaps
+            n.cross = o.cross
+            (n.main, n.cross)
+        }
+        .Wrap => {
+            n.main = o.cross
+            n.cross = o.main + gaps
+            (n.cross, n.main)
+        }
+        .Grid(cols) => {
+            let lines = (o.count + cols - 1) / cols
+            n.main = o.main + o.line + if lines > 0 { n.gap * (lines - 1).to_f32() } else { 0.0 }
+            n.cross = o.cross * cols.to_f32() + n.gap * (cols - 1).to_f32()
+            (n.cross, n.main)
+        }
+        .Col => {
+            n.main = o.main + gaps
+            n.cross = o.cross
+            (n.cross, n.main)
+        }
+        _ => {
+            n.main = o.main
+            n.cross = o.cross
+            (n.cross, n.main)
+        }
+    }
+}
+
+priv fn ui_leaf(mut u: Ui, n: Node) {
+    let end = (u.tree.nodes.len() + 1).to_u32()
+    let alpha = u.alpha
+    let cell = ui_cell(mut u, n.flags, .None)
+    u.tree.nodes.push(Node { end, alpha, cell, ..n })
+    let top = u.work.open.len()
+    if top == 0 { return }
+    if n.flags & FLOAT != 0 {
+        if n.flags & NODE_BAR == 0 { u.work.open[top - 1].flags |= NODE_HOLDS }
+        return
+    }
+    if n.flags & NODE_WRAPS != 0 { u.work.open[top - 1].flags |= NODE_WRAPS }
+    if n.wl is .Of(_, _) || n.hl is .Of(_, _) { u.work.open[top - 1].flags |= NODE_TIGHT }
+    ui_add(mut u, n.w, n.h, n.wl, n.hl, bitey.Vec2 {})
+}
+
+priv fn ui_bars(mut u: Ui) {
+    let owner = u.tree.nodes[u.work.open[u.work.open.len() - 1].node].clone()
+    let (look, hot, held) = (u.bar_look.rest, u.bar_look.hot, u.bar_look.held)
+    if owner.flags & SCROLL != 0 {
+        ui_leaf(mut u, Node { id: part_of(owner.id, .BarY), flags: FLOAT | NODE_BAR | SENSE, look, hot, held, image: 1 })
+    }
+    if owner.flags & SCROLL_X != 0 {
+        ui_leaf(mut u, Node { id: part_of(owner.id, .BarX), flags: FLOAT | NODE_BAR | SENSE, look, hot, held, image: 0 })
+    }
+}
+
+pub fn Ui.space(mut u: Ui) { u.space_of(1.0) }
+
+pub fn Ui.space_of(mut u: Ui, weight: f32) {
+    match ui_flow(u) {
+        .Row => ui_leaf(mut u, Node { wl: .Fill(weight) })
+        .Col => ui_leaf(mut u, Node { hl: .Fill(weight) })
+        _ => ui_leaf(mut u, Node { wl: .Fill(weight), hl: .Fill(weight) })
+    }
+}
+
+pub fn Ui.gap(mut u: Ui, size: f32) {
+    match ui_flow(u) {
+        .Row => ui_leaf(mut u, Node { wl: .Fixed(size), w: size })
+        .Col => ui_leaf(mut u, Node { hl: .Fixed(size), h: size })
+        _ => ui_leaf(mut u, Node { wl: .Fixed(size), hl: .Fixed(size), w: size, h: size })
+    }
+}
+
+priv fn ui_flow(u: Ui) -> Flow { if u.work.open.len() > 0 { u.tree.nodes[u.work.open[u.work.open.len() - 1].node].flow } else { .Leaf } }
+
+pub fn Ui.rect(mut u: Ui, w: Len, h: Len, look: Look) {
+    ui_leaf(mut u, Node { wl: w, hl: h, w: len_fits(w, 0.0), h: len_fits(h, 0.0), look: look.rest })
+}
+
+pub fn Ui.rect_at(mut u: Ui, at: bitey.Rect, look: Look) {
+    ui_leaf(mut u, Node { look: look.rest, ..floating(at) })
+}
+
+pub fn Ui.picture(mut u: Ui, w: Len = .Fit, h: Len = .Fit, p: Picture = Picture {}) {
+    if !(p.fit is .Stretch) || p.crisp || w is .Fit || h is .Fit {
+        ui_fitted(mut u, w, h, p)
+        return
+    }
+    let run = u.tree.uvs.len().to_u32()
+    u.tree.uvs.push(p.uv)
+    ui_leaf(
+        mut u,
+        Node {
+            flags: NODE_IMAGE
+            wl: w
+            hl: h
+            w: len_fits(w, 0.0)
+            h: len_fits(h, 0.0)
+            image: p.slot
+            color: p.color
+            look: p.look.rest
+            run
+        },
+    )
+}
+
+pub fn Ui.picture_at(mut u: Ui, at: bitey.Rect, p: Picture = Picture {}) {
+    if !(p.fit is .Stretch) || p.crisp {
+        u.tree.fits.push(p)
+        let fit = u.tree.fits.len().to_u32()
+        ui_leaf(mut u, Node { fit, look: p.look.rest, ..floating(at) })
+        return
+    }
+    let run = u.tree.uvs.len().to_u32()
+    u.tree.uvs.push(p.uv)
+    ui_leaf(mut u, Node { flags: NODE_IMAGE | FLOAT, image: p.slot, color: p.color, look: p.look.rest, run, ..floating(at) })
+}
+
+pub fn Ui.color(mut u: Ui, w: Len, h: Len, color: u32) {
+    let look = u.plain
+    ui_leaf(mut u, Node { wl: w, hl: h, w: len_fits(w, 0.0), h: len_fits(h, 0.0), look, color })
+}
+
+pub fn Ui.color_at(mut u: Ui, at: bitey.Rect, color: u32) {
+    let look = u.plain
+    ui_leaf(mut u, Node { look, color, ..floating(at) })
+}

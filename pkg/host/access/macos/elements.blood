@@ -1,0 +1,209 @@
+namespace bitey.host
+
+priv const AX_LINE: u16 = 10
+
+@derive(Copy) @repr(C) pub struct AxPoint { x: f64 = 0.0, y: f64 = 0.0 }
+@derive(Copy) @repr(C) pub struct AxBox { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+@derive(Copy) @repr(C) pub struct AxRange { from: u64 = 0, size: u64 = 0 }
+
+priv fn ax_desk() -> bool needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return false }
+    NativeAccess.find_class(c"NSAccessibilityElement") != 0
+}
+
+priv fn ax_is_reading() -> bool needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return false }
+    if !ax_desk() { return false }
+    let space = ax_get(NativeAccess.find_class(c"NSWorkspace"), c"sharedWorkspace")
+    if space == 0 { return false }
+    ax_is(space, c"isVoiceOverEnabled") || ax_is(space, c"isSwitchControlEnabled")
+}
+
+priv fn ax_get(object: u64, name: std.ffi.CStr) -> u64 needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    if object == 0 { return 0 }
+    NativeAccess.send(object, NativeAccess.selector(name))
+}
+priv fn ax_get_one(object: u64, name: std.ffi.CStr, a: u64) -> u64 needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    if object == 0 { return 0 }
+    NativeAccess.send_one(object, NativeAccess.selector(name), a)
+}
+priv fn ax_get_two(object: u64, name: std.ffi.CStr, a: u64, b: u64) -> u64 needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    if object == 0 { return 0 }
+    NativeAccess.send_two(object, NativeAccess.selector(name), a, b)
+}
+priv fn ax_is(object: u64, name: std.ffi.CStr) -> bool needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return false }
+    if object == 0 { return false }
+    NativeAccess.ask_flag(object, NativeAccess.selector(name))
+}
+priv fn ax_class(name: std.ffi.CStr) -> u64 needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    NativeAccess.find_class(name)
+}
+priv fn ax_named(called: u64, name: std.ffi.CStr) -> bool needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return false }
+    called == NativeAccess.selector(name)
+}
+
+priv fn ax_words(text: str) -> u64 needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let units = std.utf16.utf8_to_utf16(text)
+    let size = units.len()
+    units.push(0)
+    NativeAccess.send_text(NativeAccess.find_class(c"NSString"), NativeAccess.selector(c"stringWithCharacters:length:"), units, size)
+}
+priv fn ax_units(at: u64, size: u64) -> u64 needs { NativeAccess } {
+    ax_get_two(ax_class(c"NSString"), c"stringWithCharacters:length:", at, size)
+}
+priv fn ax_whole(v: u64) -> u64 needs { NativeAccess } { ax_get_one(ax_class(c"NSNumber"), c"numberWithUnsignedLongLong:", v) }
+priv fn ax_real(v: f64) -> u64 needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    NativeAccess.send_real(NativeAccess.find_class(c"NSNumber"), NativeAccess.selector(c"numberWithDouble:"), v)
+}
+priv fn ax_list() -> u64 needs { NativeAccess } { ax_get(ax_class(c"NSMutableArray"), c"array") }
+
+priv fn ax_field(object: u64, name: std.ffi.CStr) -> u64 needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    if object == 0 { return 0 }
+    let field = NativeAccess.find_field(NativeAccess.class_of(object), name)
+    if field == 0 { 0 } else { object + NativeAccess.field_at(field).to_u64() }
+}
+priv fn ax_pane(object: u64) -> u64 needs { NativeAccess, bitey.host.c.C } {
+    let at = ax_field(object, c"biteyPane")
+    if at == 0 { 0 } else { bitey.host.c.word(at) }
+}
+priv fn ax_mark(object: u64) -> u64 needs { NativeAccess, bitey.host.c.C } {
+    let at = ax_field(object, c"biteyMark")
+    if at == 0 { 0 } else { bitey.host.c.word(at) }
+}
+priv fn ax_row(object: u64) -> Option<NodeRow> needs { NativeAccess, bitey.host.c.C } {
+    let pane = ax_pane(object)
+    if pane == 0 { return .None }
+    tree_find(bitey.host.c.word(pane + PANE_TREE), ax_mark(object))
+}
+priv fn ax_view_pane(view_at: u64) -> u64 needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    ax_get(NativeAccess.tied(view_at, NativeAccess.selector(c"biteyPane")), c"unsignedLongLongValue")
+}
+
+priv fn ax_role(n: NodeRow) -> str {
+    match n.role() {
+        .Text | .Heading | .Notice => "AXStaticText"
+        .Button => if n.has(CAN_OPEN) { "AXPopUpButton" } else { "AXButton" }
+        .Header => "AXButton"
+        .Link => "AXLink"
+        .Checkbox | .Toggle => "AXCheckBox"
+        .Radio | .Tab => "AXRadioButton"
+        .Field => "AXTextField"
+        .Area => "AXTextArea"
+        .Number => "AXIncrementor"
+        .Slider => "AXSlider"
+        .Progress => "AXProgressIndicator"
+        .Dropdown => "AXPopUpButton"
+        .Picture | .Chart => "AXImage"
+        .Tabs => "AXTabGroup"
+        .Menu => "AXMenu"
+        .MenuItem | .MenuCheck => "AXMenuItem"
+        .List => "AXList"
+        .Tree => "AXOutline"
+        .Table => "AXTable"
+        .ListItem | .TreeItem | .Row => "AXRow"
+        .Cell => "AXCell"
+        .Splitter => "AXSplitter"
+        .Scroll => "AXScrollArea"
+        _ => "AXGroup"
+    }
+}
+
+priv fn ax_subrole(n: NodeRow) -> str {
+    match n.role() {
+        .Toggle => "AXToggle"
+        .Tab => "AXTabButton"
+        .Dialog => "AXDialog"
+        .TreeItem => "AXOutlineRow"
+        .Row | .ListItem => "AXTableRow"
+        .Field => if n.has(IS_SECRET) { "AXSecureTextField" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn ax_can_slide(n: NodeRow) -> bool { n.has(HAS_RANGE) && !(n.role() is .Progress) }
+priv fn ax_can_write(n: NodeRow) -> bool { n.edits() && !n.has(IS_FIXED | IS_OFF) }
+priv fn ax_is_words(n: NodeRow) -> bool { n.role() is .Text | .Heading | .Notice }
+priv fn ax_stands_alone(n: NodeRow) -> bool { !(n.role() is .Group | .Window) }
+
+priv fn ax_high(sight: u64) -> f64 needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0.0 }
+    let held = ax_get_one(sight, c"valueForKey:", ax_words("bounds"))
+    if held == 0 { return 0.0 }
+    let box = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    NativeAccess.send_out(held, NativeAccess.selector(c"getValue:size:"), mut box, 32)
+    box[3]
+}
+
+priv fn ax_out(sight: u64, window: u64, x: f64, y: f64) -> AxPoint needs { NativeAccess } {
+    if !(std.os.target() is .MacOs) { return AxPoint {} }
+    let inside = NativeAccess.ask_point_of(sight, NativeAccess.selector(c"convertPoint:toView:"), move AxPoint { x, y }, 0)
+    NativeAccess.ask_point(window, NativeAccess.selector(c"convertPointToScreen:"), move inside)
+}
+
+priv fn ax_box(pane: u64, n: NodeRow) -> AxBox needs { NativeAccess, bitey.host.c.C } {
+    let sight = bitey.host.c.word(pane + PANE_WINDOW)
+    let window = ax_get(sight, c"window")
+    if window == 0 { return AxBox {} }
+    let k = tree_units(n.tree)
+    let top = n.y() * k
+    let low = (n.y() + n.high()) * k
+    if !ax_is(sight, c"isFlipped") {
+        let high = ax_high(sight)
+        top = high - top
+        low = high - low
+    }
+    let a = ax_out(sight, window, n.x() * k, top)
+    let b = ax_out(sight, window, (n.x() + n.wide()) * k, low)
+    AxBox { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), w: (b.x - a.x).abs(), h: (b.y - a.y).abs() }
+}
+
+priv fn ax_put(
+    object: u64,
+    act: u64,
+    number: f64,
+    first: u64,
+    last: u64,
+    text: u64,
+    size: u64,
+) needs { NativeAccess, sdl.Api, sdl.Memory, bitey.host.c.C } {
+    let pane = ax_pane(object)
+    if pane != 0 { pane_ask(pane, [act, ax_mark(object), number.to_bits(), first, last, text, size]) }
+}
+
+priv fn ax_nudge(object: u64, n: NodeRow, way: f64) -> bool needs { NativeAccess, sdl.Api, sdl.Memory, bitey.host.c.C } {
+    if !ax_can_slide(n) || n.has(IS_OFF) { return false }
+    let step = if n.step() > 0.0 { n.step() } else { (n.most() - n.least()) / 100.0 }
+    ax_put(object, ACT_SET, n.now() + step * way, 0, 0, 0, 0)
+    true
+}
+
+priv fn ax_children(tree: u64, place: u64) -> u64 needs { NativeAccess, bitey.host.c.C } {
+    let out = ax_list()
+    let .Some(n) = tree_row(tree, place) else { return out }
+    if n.last() == 0 { return out }
+    let k = place + 2
+    while k > 0 {
+        let .Some(m) = tree_row(tree, k - 1) else { return out }
+        if m.object() != 0 { let _ = ax_get_one(out, c"addObject:", m.object()) }
+        k = m.next()
+    }
+    out
+}
+
+priv fn ax_lines(units: [u16], before: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..std.num.min(before, units.len()) { if units[i] == AX_LINE { out += 1 } }
+    out
+}
+
+priv fn ax_bytes(units: [u16], count: u64) -> u64 { std.utf16.utf16_to_utf8_lossy(units[0..std.num.min(count, units.len())]).len() }

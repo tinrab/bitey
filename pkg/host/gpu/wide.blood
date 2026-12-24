@@ -1,0 +1,88 @@
+namespace bitey.host
+
+@derive(Copy) pub struct Wide {
+    on: bool = false
+    white: f32 = 1.0
+    color: bitey.ScreenColor = .Standard
+    told: [u32; 4] = [0; 4]
+    width: u32 = 0
+    height: u32 = 0
+    texture: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    level: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+
+fn Rig.drop_wide(mut r: Rig) needs { webgpu.Live } {
+    let w = r.screen.wide
+    r.screen.wide = Wide { on: w.on, white: w.white, color: w.color }
+    if w.group.is_some() { r.release_group(w.group) }
+    if w.texture.is_some() { r.release_texture(w.texture) }
+    if w.level.is_some() { r.release_buffer(w.level) }
+}
+
+fn Rig.fit_wide(mut r: Rig) needs { webgpu.Live } {
+    let (width, height) = (r.screen.width, r.screen.height)
+    if r.screen.wide.texture.is_some() && r.screen.wide.width == width && r.screen.wide.height == height { return }
+    r.drop_wide()
+    let texture = r.create_texture(
+        bitey.gpu.TextureDesc {
+            label: "wide picture"
+            width
+            height
+            format: .Rgba16Float
+            usage: bitey.gpu.TextureUsage { sampled: true, target: true, copied: true }
+        },
+    )
+    let level = r.create_buffer(bitey.gpu.BufferDesc { label: "white level", size: 16, usage: bitey.gpu.BufferUsage.UNIFORM })
+    let group = r.create_group(
+        bitey.gpu.GroupDesc {
+            label: "wide picture"
+            slots: bitey.gpu.screen_slots()
+            bindings: [bitey.gpu.Binding.buffer(level, 16), bitey.gpu.Binding.texture(texture)]
+        },
+    )
+    r.screen.wide.texture = texture
+    r.screen.wide.level = level
+    r.screen.wide.group = group
+    r.screen.wide.width = width
+    r.screen.wide.height = height
+}
+
+fn Rig.show_wide(mut r: Rig) needs { webgpu.Live } {
+    let k: u64 = if r.screen.format == .Rgb10a2Unorm { 1 } else { 0 }
+    if r.widen[k].is_none() {
+        let made = r.create_render(
+            bitey.gpu.RenderDesc {
+                label: "widen"
+                source: bitey.gpu.SCREEN_ENCODER
+                groups: [bitey.gpu.screen_slots()]
+                colors: [bitey.gpu.ColorDesc { format: r.screen.format }]
+                cull: .None
+            },
+        )
+        match made {
+            .Ok(id) => { r.widen[k] = id }
+            .Err(_) => {
+                r.note("the pass for bright displays was refused")
+                return
+            }
+        }
+    }
+    let w = r.screen.wide
+    let words = bitey.gpu.screen_words(w.color, w.white)
+    if w.told != words {
+        r.write_buffer(w.level, 0, words)
+        r.screen.wide.told = words
+    }
+    r.submit([
+        .BeginRender {
+            label: "widen"
+            colors: [bitey.gpu.Target { texture: r.screen.id, clear: .Some(bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) }]
+            depth: .None
+        }
+        .SetPipeline { id: r.widen[k] }
+        .SetGroup { index: 0, id: w.group }
+        .Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 }
+        .EndRender
+    ])
+}

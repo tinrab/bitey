@@ -1,0 +1,67 @@
+namespace ecs.side_by_side.weather
+
+@derive(Copy, std.Eq, Default) pub struct Sky { pub rain: u64 = 1, pub wind: u64 = 7 }
+@derive(bitey.World, Default) pub struct World { pub sky: Sky }
+@derive(bitey.System) pub fn change(mut sky: Sky) {
+    sky.rain = ecs.side_by_side.churn(sky.rain, 200_000)
+    sky.wind = ecs.side_by_side.churn(sky.wind, 200_000)
+}
+
+@derive(bitey.Systems)
+pub service Systems {
+    fn world(mut weather: World)
+    @bitey.add(call: change, cost: 400000) fn change(p: change.Inputs)
+}
+
+namespace ecs.side_by_side
+
+@derive(Copy, std.Eq, Default) pub struct Market { pub price: u64 = 5 }
+@derive(Copy, std.Eq, Default) pub struct Forest { pub trees: u64 = 9 }
+@derive(Copy, std.Eq, Default) pub struct Story { pub mood: u64 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub weather: ecs.side_by_side.weather.World
+    pub market: Market
+    pub forest: Forest
+    pub story: Story
+}
+
+pub fn churn(seed: u64, rounds: u64) -> u64 {
+    let x = seed
+    for k in 0..rounds { x = (x ^ k).wrapping_mul(0x9E3779B97F4A7C15) ^ (x >> 29) }
+    x
+}
+@derive(bitey.System) pub fn trade(mut market: Market) { market.price = churn(market.price, 400000) }
+@derive(bitey.System) pub fn grow(mut forest: Forest) { forest.trees = churn(forest.trees, 400000) }
+@derive(bitey.System) pub fn tell(mut story: Story, sky: ecs.side_by_side.weather.Sky, market: Market, forest: Forest) {
+    story.mood = churn(story.mood ^ sky.rain ^ market.price ^ forest.trees, 10)
+}
+
+@derive(bitey.Waves)
+pub service Day {
+    fn world(mut w: World)
+    @bitey.include(
+        run: ecs.side_by_side.weather.Systems.run,
+        plan: ecs.side_by_side.weather.Systems.plan,
+        lent: ecs.side_by_side.weather.Systems.lent,
+    )
+    fn weather(mut weather: ecs.side_by_side.weather.World)
+    @bitey.add(call: trade, cost: 400000) fn trade(p: trade.Inputs)
+    @bitey.add(call: grow, cost: 400000) fn grow(p: grow.Inputs)
+    @bitey.add(call: tell) fn tell(p: tell.Inputs)
+}
+
+pub fn run() needs { std.sys.Stdio, std.tasks.Tasks } {
+    let entries = Day.entries()
+    let waves = bitey.waves(entries)
+    for k in 0..waves.len() { show.print("wave ${k + 1}: ${std.text.join([entries[i].name.clone() for i in waves[k]], ", ")}") }
+    for c in bitey.conflicts(entries) { show.print("  ${c.text()}") }
+    let (one, many) = (World.default(), World.default())
+    let plan = Day.waves()
+    for _ in 0..50 {
+        for e in entries { Day.wave_run(e.id, mut one) }
+        Day.step(mut many, mut plan)
+    }
+    let same = one.story == many.story && one.market == many.market && one.forest == many.forest && one.weather.sky == many.weather.sky
+    show.print("after 50 days, side by side and one after another give ${if same { "the same world" } else { "different worlds" }}")
+}

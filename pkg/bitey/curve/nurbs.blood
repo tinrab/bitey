@@ -1,0 +1,163 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Show) pub enum Nurbs.Error {
+    Degree { degree: u64 }
+    Points { needed: u64, found: u64 }
+    Knots { needed: u64, found: u64 }
+    Weights { needed: u64, found: u64 }
+    Knot { at: u64 }
+    Weight { at: u64 }
+    Range { from: u64, to: u64 }
+}
+pub fn Nurbs.Error.message(e: Nurbs.Error) -> str {
+    match e {
+        .Degree { degree } => "the degree $degree isn't between 1 and 7"
+        .Points { needed, found } => "$needed points are needed, not $found"
+        .Knots { needed, found } => "$needed knots are needed, not $found"
+        .Weights { needed, found } => "$needed weights are needed, not $found"
+        .Knot { at } => "knot $at is smaller than the one before it"
+        .Weight { at } => "weight $at isn't above zero"
+        .Range { from, to } => "knot $to isn't larger than knot $from, so the curve has no length"
+    }
+}
+
+@derive(std.Eq, std.Json) pub struct Nurbs<T> {
+    pub points: Vec<T> = []
+    pub weights: Vec<f32> = []
+    pub knots: Vec<f32> = []
+    pub degree: u64 = 3
+}
+
+pub fn Nurbs.new<T: std.Clone>(points: [T], weights: [f32], knots: [f32], degree: u64) -> Nurbs<T> fails { Nurbs.Error } {
+    if degree == 0 || degree > 7 { fail .Degree { degree } }
+    if points.len() <= degree { fail .Points { needed: degree + 1, found: points.len() } }
+    if weights.len() != points.len() { fail .Weights { needed: points.len(), found: weights.len() } }
+    if knots.len() != points.len() + degree + 1 { fail .Knots { needed: points.len() + degree + 1, found: knots.len() } }
+    for i in 1..knots.len() { if !(knots[i] >= knots[i - 1]) { fail .Knot { at: i } } }
+    for i in 0..weights.len() { if !(weights[i] > 0.0) { fail .Weight { at: i } } }
+    if !(knots[points.len()] > knots[degree]) { fail .Range { from: degree, to: points.len() } }
+    Nurbs<T> { points: points.to_vec(), weights: weights.to_vec(), knots: knots.to_vec(), degree }
+}
+
+pub fn Nurbs.clamped<T: std.Clone>(points: [T], weights: [f32], degree: u64) -> Nurbs<T> fails { Nurbs.Error } {
+    let knots: Vec<f32> = []
+    let n = points.len()
+    for i in 0..n + degree + 1 {
+        knots.push(
+            if i <= degree { 0.0 } else if i >= n { std.num.max(n, degree + 1).to_f32() - degree.to_f32() } else { (i - degree).to_f32() },
+        )
+    }
+    Nurbs.new(points, weights, knots, degree)?
+}
+
+pub fn Nurbs.floating<T: std.Clone>(points: [T], weights: [f32], degree: u64) -> Nurbs<T> fails { Nurbs.Error } {
+    let knots: Vec<f32> = [i.to_f32() for i in 0..points.len() + degree + 1]
+    Nurbs.new(points, weights, knots, degree)?
+}
+
+pub fn Nurbs.circle(center: Vec2, radius: f32) -> Nurbs<Vec2> {
+    let (points, weights): (Vec<Vec2>, Vec<f32>) = ([], [])
+    for k in 0u32..9 {
+        let corner = k % 2 == 1
+        let away = if corner { radius * 1.41421356f32 } else { radius }
+        points.push(center.add_scaled(Vec2.from_angle(k.to_f32() * std.f32.HALF_PI * 0.5), away))
+        weights.push(if corner { 0.70710678f32 } else { 1.0 })
+    }
+    Nurbs<Vec2> { points, weights, knots: [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0], degree: 2 }
+}
+
+pub fn Nurbs.start<T>(n: Nurbs<T>) -> f32 { n.knots[n.degree] }
+pub fn Nurbs.end<T>(n: Nurbs<T>) -> f32 { n.knots[n.points.len()] }
+
+priv fn nurbs_ratio(a: f32, b: f32) -> f32 { if b == 0.0 { 0.0 } else { a / b } }
+
+priv fn Nurbs.basis<T>(n: Nurbs<T>, span: u64, u: f32, degree: u64, order: u64) -> [f32; 8] {
+    let out: [f32; 8] = [0.0; 8]
+    if order > degree { return out }
+    let low = degree - order
+    out[0] = 1.0
+    for d in 1..low + 1 {
+        let held: f32 = 0.0
+        for j in 0..d {
+            let (right, left) = (n.knots[span + 1 + j], n.knots[span + 1 + j - d])
+            let part = nurbs_ratio(out[j], right - left)
+            out[j] = held + (right - u) * part
+            held = (u - left) * part
+        }
+        out[d] = held
+    }
+    for d in low + 1..degree + 1 {
+        let held: f32 = 0.0
+        for j in 0..d {
+            let part = d.to_f32() * nurbs_ratio(out[j], n.knots[span + 1 + j] - n.knots[span + 1 + j - d])
+            out[j] = held - part
+            held = part
+        }
+        out[d] = held
+    }
+    out
+}
+
+pub fn Nurbs.span<T>(n: Nurbs<T>, u: f32) -> u64 {
+    let (lo, hi) = (n.degree, n.points.len())
+    while hi - lo > 1 {
+        let middle = (lo + hi) / 2
+        if n.knots[middle] <= u { lo = middle } else { hi = middle }
+    }
+    lo
+}
+
+priv fn Nurbs.sum<T: Weighted + std.Copy>(n: Nurbs<T>, span: u64, b: [f32; 8]) -> (T, f32) {
+    let first = span - n.degree
+    let p = n.points[first]
+    let total: f32 = 0.0
+    let out = Weighted.weigh([p, p, p, p], Vec4 {})
+    let i: u64 = 0
+    while i <= n.degree {
+        let here = Vec4 { x: 1.0 }
+        let at = [out, p, p, p]
+        for k in 0u64..3 {
+            if i + k > n.degree { continue }
+            let w = b[i + k] * n.weights[first + i + k]
+            total += w
+            at[k + 1] = n.points[first + i + k]
+            if k == 0 { here.y = w }
+            if k == 1 { here.z = w }
+            if k == 2 { here.w = w }
+        }
+        out = Weighted.weigh(at, here)
+        i += 3
+    }
+    (out, total)
+}
+
+pub fn Nurbs.at<T: Weighted + std.Copy>(n: Nurbs<T>, u: f32) -> T {
+    let x = math_clamp(u, n.start(), n.end())
+    let span = n.span(x)
+    let (sum, w) = n.sum(span, n.basis(span, x, n.degree, 0))
+    Weighted.weigh([sum, sum, sum, sum], Vec4 { x: 1.0 / w })
+}
+
+pub fn Nurbs.velocity<T: Weighted + std.Copy>(n: Nurbs<T>, u: f32) -> T {
+    let x = math_clamp(u, n.start(), n.end())
+    let span = n.span(x)
+    let (a, w) = n.sum(span, n.basis(span, x, n.degree, 0))
+    let (b, v) = n.sum(span, n.basis(span, x, n.degree, 1))
+    Weighted.weigh([b, a, a, a], Vec4 { x: 1.0 / w, y: -v / (w * w) })
+}
+
+pub fn Nurbs.acceleration<T: Weighted + std.Copy>(n: Nurbs<T>, u: f32) -> T {
+    let x = math_clamp(u, n.start(), n.end())
+    let span = n.span(x)
+    let (a, w) = n.sum(span, n.basis(span, x, n.degree, 0))
+    let (b, v) = n.sum(span, n.basis(span, x, n.degree, 1))
+    let (c, s) = n.sum(span, n.basis(span, x, n.degree, 2))
+    Weighted.weigh([c, b, a, a], Vec4 { x: 1.0 / w, y: -2.0 * v / (w * w), z: (2.0 * v * v / w - s) / (w * w) })
+}
+
+pub fn Nurbs.samples<T: Weighted + std.Copy>(n: Nurbs<T>, count: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(count)
+    let last = if count > 1 { (count - 1).to_f32() } else { 1.0f32 }
+    for i in 0..count { out.push(n.at(lerp(n.start(), n.end(), i.to_f32() / last))) }
+    out
+}

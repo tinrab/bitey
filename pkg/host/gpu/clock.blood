@@ -1,0 +1,106 @@
+namespace bitey.host
+
+pub struct GpuReading { mapping: webgpu.Mapping, buffer: webgpu.Buffer, places: Vec<u32> }
+pub struct GpuClock {
+    set: webgpu.QuerySet = webgpu.QuerySet.null()
+    resolved: webgpu.Buffer = webgpu.Buffer.null()
+    period: f64 = 1.0
+    inside: bool = false
+    places: Vec<u32> = []
+    copied: webgpu.Buffer = webgpu.Buffer.null()
+    readings: Vec<GpuReading> = []
+    values: Vec<u64> = []
+}
+priv const CLOCK_BYTES: u64 = 2048
+priv const CLOCK_READINGS: u64 = 8
+
+fn Rig.start_clock(mut r: Rig, inside: bool) -> GpuClock needs { webgpu.Live } {
+    if !r.limits.timestamps { return GpuClock {} }
+    let set = webgpu.Api.device_create_query_set(
+        r.device,
+        webgpu.QuerySetDescriptor { type_: webgpu.QueryType.Timestamp, count: bitey.gpu.TIMESTAMPS },
+    )
+    let usage = webgpu.BufferUsage { bits: webgpu.BufferUsage.QueryResolve.bits | webgpu.BufferUsage.CopySrc.bits }
+    let resolved = webgpu.Api.device_create_buffer(r.device, webgpu.BufferDescriptor { usage, size: CLOCK_BYTES })
+    GpuClock {
+        set: set ?? webgpu.QuerySet.null()
+        resolved: resolved ?? webgpu.Buffer.null()
+        period: webgpu.Api.queue_get_timestamp_period(r.queue).to_f64()
+        inside
+    }
+}
+
+fn GpuClock.stop(mut c: GpuClock, device: webgpu.Device) needs { webgpu.Live } {
+    for reading in c.readings {
+        if !reading.mapping.done() { let _ = webgpu.Api.device_poll(device, 1, .None) }
+        if reading.mapping.done() { let _ = reading.mapping.finish() }
+        webgpu.Api.buffer_release(reading.buffer)
+    }
+    if !c.set.is_null() { webgpu.Api.query_set_release(c.set) }
+    if !c.resolved.is_null() { webgpu.Api.buffer_release(c.resolved) }
+    c.set = webgpu.QuerySet.null()
+    c.resolved = webgpu.Buffer.null()
+    c.places.clear()
+    c.readings.clear()
+    c.values.clear()
+}
+
+fn Rig.stamp(mut r: Rig, p: Replay, index: u32) needs { webgpu.Live } {
+    if r.clock.set.is_null() { return }
+    let query = r.clock.places.len().to_u32()
+    if index >= bitey.gpu.TIMESTAMPS || query >= bitey.gpu.TIMESTAMPS {
+        r.note("timestamp $index is one more than ${bitey.gpu.TIMESTAMPS}")
+        return
+    }
+    if !(p.render.is_none() && p.compute.is_none()) && !r.clock.inside { return }
+    if p.render is .Some(pass) { webgpu.Api.render_pass_encoder_write_timestamp(pass, r.clock.set, query) }
+    if p.compute is .Some(pass) { webgpu.Api.compute_pass_encoder_write_timestamp(pass, r.clock.set, query) }
+    if p.render.is_none() && p.compute.is_none() { webgpu.Api.command_encoder_write_timestamp(p.encoder, r.clock.set, query) }
+    r.clock.places.push(index)
+}
+
+fn Rig.resolve_clock(mut r: Rig, encoder: webgpu.CommandEncoder) needs { webgpu.Live } {
+    let count = r.clock.places.len()
+    if count == 0 { return }
+    let usage = webgpu.BufferUsage { bits: webgpu.BufferUsage.MapRead.bits | webgpu.BufferUsage.CopyDst.bits }
+    let .Some(back) = webgpu.Api.device_create_buffer(r.device, webgpu.BufferDescriptor { usage, size: CLOCK_BYTES }) else {
+        r.clock.places.clear()
+        return
+    }
+    webgpu.Api.command_encoder_resolve_query_set(encoder, r.clock.set, 0, count.to_u32(), r.clock.resolved, 0)
+    webgpu.Api.command_encoder_copy_buffer_to_buffer(encoder, r.clock.resolved, 0, back, 0, count * 8)
+    r.clock.copied = back
+}
+
+fn Rig.read_clock(mut r: Rig) needs { webgpu.Live } {
+    if r.clock.places.len() == 0 { return }
+    let buffer = r.clock.copied
+    let places = std.mem.take(mut r.clock.places)
+    if r.clock.readings.len() >= CLOCK_READINGS {
+        webgpu.Api.buffer_release(buffer)
+        return
+    }
+    let mapping = webgpu.map_start(buffer, CLOCK_BYTES)
+    r.clock.readings.push(GpuReading { mapping, buffer, places })
+}
+
+fn Rig.timestamps(mut r: Rig) -> Vec<u64> needs { webgpu.Live } {
+    if !r.open || r.clock.readings.len() == 0 { return r.clock.values.clone() }
+    let _ = webgpu.Api.device_poll(r.device, 0, .None)
+    let waiting = std.mem.take(mut r.clock.readings)
+    for reading in waiting {
+        if !reading.mapping.done() {
+            r.clock.readings.push(reading.clone())
+            continue
+        }
+        let bytes = reading.mapping.finish()
+        webgpu.Api.buffer_release(reading.buffer)
+        if bytes.len() < CLOCK_BYTES { continue }
+        for i in 0..reading.places.len() {
+            let place = reading.places[i].to_u64()
+            if r.clock.values.len() <= place { r.clock.values.append_move(Vec.filled(place + 1 - r.clock.values.len(), 0u64)) }
+            r.clock.values[place] = (std.bytes.load_u64_le(bytes, i * 8).to_f64() * r.clock.period).to_u64()
+        }
+    }
+    r.clock.values.clone()
+}

@@ -1,0 +1,187 @@
+namespace bitey.ui
+
+const HOLD_TIME: f64 = 0.5
+const PAN_FAR: f32 = 8.0
+const GLIDE_LEAST: f32 = 40.0
+const GLIDE_FADE: f32 = 3.0
+const MOUSE_FINGER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const LEFT_BIT: u32 = 2
+
+@derive(Copy, std.Eq) pub enum FingerMode { Up, Pressing, Panning, Dragging, Game }
+@derive(Copy) priv struct Finger {
+    id: u64 = 0
+    mode: FingerMode = .Up
+    from: bitey.Vec2 = bitey.Vec2 {}
+    at: bitey.Vec2 = bitey.Vec2 {}
+    since: f64 = 0.0
+    last: f64 = 0.0
+    area: Id = Id {}
+    speed: bitey.Vec2 = bitey.Vec2 {}
+    leaves: bool = false
+}
+@derive(Copy) priv struct Glide { id: Id = Id {}, speed: bitey.Vec2 = bitey.Vec2 {} }
+
+priv fn ui_touch(mut u: Ui, id: u64, phase: bitey.TouchPhase, at: bitey.Vec2) -> bool {
+    let p = ui_units(u, at)
+    let busy = !(u.input.finger.mode is .Up)
+    if phase is .Down {
+        if busy && u.input.finger.id != id { return ui_covers(u, p) }
+        u.input.glide = Glide {}
+        let _ = ui_pointer(mut u, at)
+        let mine = u.input.ui_buttons & LEFT_BIT != 0
+        if !mine && u.input.game_buttons & LEFT_BIT == 0 { mine = ui_press(mut u, bitey.Button.LEFT) }
+        u.input.finger = Finger { id, mode: if mine { .Pressing } else { .Game }, from: p, at: p, since: u.now, last: u.now }
+        u.moving = true
+        return mine
+    }
+    if !busy || u.input.finger.id != id { return ui_covers(u, p) }
+    if phase is .Moved {
+        ui_finger_moves(mut u, at, p)
+        return !(u.input.finger.mode is .Game)
+    }
+    ui_finger_lifts(mut u, at, phase is .Cancelled)
+}
+
+priv fn ui_covers(u: Ui, p: bitey.Vec2) -> bool {
+    for h in u.work.hits { if h.flags & (SENSE | BLOCK) != 0 && ui_under(u, h, p) { return true } }
+    false
+}
+
+priv fn ui_finger_moves(mut u: Ui, at: bitey.Vec2, p: bitey.Vec2) {
+    let by = bitey.Vec2 { x: p.x - u.input.finger.at.x, y: p.y - u.input.finger.at.y }
+    u.input.finger.at = p
+    if u.input.finger.mode is .Pressing {
+        let way = bitey.Vec2 { x: p.x - u.input.finger.from.x, y: p.y - u.input.finger.from.y }
+        if std.f32.max(std.f32.abs(way.x), std.f32.abs(way.y)) > PAN_FAR {
+            if ui_pan_area(u, way) is .Some(area) {
+                u.input.finger.mode = .Panning
+                u.input.finger.area = area
+                by = way
+                ui_drop_press(mut u)
+            } else {
+                u.input.finger.mode = .Dragging
+            }
+        }
+    }
+    let _ = ui_pointer(mut u, at)
+    if !(u.input.finger.mode is .Panning) { return }
+    u.input.hot = Id.NONE
+    let gap = std.f32.max((u.now - u.input.finger.last).to_f32(), 0.004)
+    if u.now > u.input.finger.last {
+        let keep = std.f32.exp(-gap * 20.0)
+        u.input.finger.speed = bitey.Vec2 {
+            x: u.input.finger.speed.x * keep + by.x / gap * (1.0 - keep)
+            y: u.input.finger.speed.y * keep + by.y / gap * (1.0 - keep)
+        }
+        u.input.finger.last = u.now
+    } else {
+        u.input.finger.speed = bitey.Vec2 { x: u.input.finger.speed.x + by.x * 20.0, y: u.input.finger.speed.y + by.y * 20.0 }
+    }
+    let area = u.input.finger.area
+    ui_shove(mut u, area, by)
+}
+
+priv fn ui_shove(mut u: Ui, area: Id, by: bitey.Vec2) {
+    let .Some(s) = ui_find(u, area) else { return }
+    let t = u.table[s].clone()
+    let turned = ui_turn_back(u, t.place, by)
+    if t.mirrored { turned.x = -turned.x }
+    let to = bitey.Vec2 {
+        x: std.f32.clamp(t.scroll.x - turned.x, 0.0, std.f32.max(t.content.x - t.view.x, 0.0))
+        y: std.f32.clamp(t.scroll.y - turned.y, 0.0, std.f32.max(t.content.y - t.view.y, 0.0))
+    }
+    u.table[s].scroll = to
+    u.table[s].goal = to
+    u.moving = true
+}
+
+priv fn ui_finger_lifts(mut u: Ui, at: bitey.Vec2, cancelled: bool) -> bool {
+    let f = u.input.finger
+    let mine = !(f.mode is .Game)
+    if cancelled { ui_drop_press(mut u) }
+    let _ = ui_pointer(mut u, at)
+    if (u.input.ui_buttons | u.input.game_buttons) & LEFT_BIT != 0 { let _ = ui_release(mut u, bitey.Button.LEFT) }
+    let fast = std.f32.max(std.f32.abs(f.speed.x), std.f32.abs(f.speed.y)) > GLIDE_LEAST
+    if f.mode is .Panning && !cancelled && fast && u.motion && u.now - f.last < 0.1 { u.input.glide = Glide { id: f.area, speed: f.speed } }
+    u.input.finger = Finger { id: f.id, leaves: mine && f.id != MOUSE_FINGER }
+    u.moving = true
+    mine
+}
+
+priv fn ui_drop_press(mut u: Ui) {
+    let id = u.input.down_on[1]
+    u.input.down_on[1] = Id.NONE
+    u.carried = .None
+    u.input.press_far = false
+    u.input.presses.retain { p => p.id != id }
+}
+
+priv fn ui_owns_drag(u: Ui, id: Id, across: bool) -> bool {
+    if id == Id.NONE { return false }
+    let claimed: u32 = 0
+    for c in u.input.claims { if c.id == id { claimed |= c.keys | if c.key != 0 { CLAIM_KEYS } else { 0 } } }
+    if claimed & (if across { CLAIM_DRAG_X } else { CLAIM_DRAG_Y }) != 0 { return true }
+    for h in u.work.hits {
+        if h.id != id { continue }
+        if h.flags & NODE_BAR != 0 { return true }
+        return h.flags & GRAB != 0 && h.flags & (SCROLL | SCROLL_X) == 0 && claimed == 0
+    }
+    false
+}
+
+priv fn ui_pan_area(u: Ui, way: bitey.Vec2) -> Option<Id> {
+    let across = std.f32.abs(way.x) > std.f32.abs(way.y)
+    if ui_owns_drag(u, u.input.down_on[1], across) { return .None }
+    let top: Option<Hit> = .None
+    for h in u.work.hits { if h.flags & (SENSE | BLOCK) != 0 && ui_under(u, h, u.input.finger.from) { top = .Some(h) } }
+    let .Some(t) = top else { return .None }
+    let i = u.work.hits.len()
+    while i > 0 {
+        i -= 1
+        let h = u.work.hits[i]
+        if h.layer != t.layer || h.node > t.node || h.end <= t.node { continue }
+        if h.flags & (if across { SCROLL_X } else { SCROLL }) != 0 && ui_has_room(u, h.id, across) { return .Some(h.id) }
+    }
+    .None
+}
+
+priv fn ui_has_room(u: Ui, id: Id, across: bool) -> bool {
+    let .Some(s) = ui_find(u, id) else { return false }
+    if across { u.table[s].content.x > u.table[s].view.x + 0.5 } else { u.table[s].content.y > u.table[s].view.y + 0.5 }
+}
+
+priv fn ui_finger_frame(mut u: Ui) {
+    if u.input.finger.mode is .Pressing {
+        u.moving = true
+        if u.now - u.input.finger.since >= HOLD_TIME {
+            let id = u.input.down_on[1]
+            if ui_has_menu(u, id) {
+                ui_drop_press(mut u)
+                let press = Press { id, button: bitey.Button.RIGHT, at: u.pointer, mods: u.mods }
+                u.input.presses.push(press)
+                u.input.clicks.push(press)
+            }
+            u.input.finger.mode = .Dragging
+        }
+    }
+    if u.input.finger.mode is .Panning { u.moving = true }
+    if u.input.glide.id == Id.NONE { return }
+    let speed = u.input.glide.speed
+    let area = u.input.glide.id
+    let .Some(s) = ui_find(u, area) else {
+        u.input.glide = Glide {}
+        return
+    }
+    let before = u.table[s].scroll
+    ui_shove(mut u, area, bitey.Vec2 { x: speed.x * u.dt, y: speed.y * u.dt })
+    let fade = std.f32.exp(-u.dt * GLIDE_FADE)
+    u.input.glide.speed = bitey.Vec2 { x: speed.x * fade, y: speed.y * fade }
+    let slow = std.f32.max(std.f32.abs(u.input.glide.speed.x), std.f32.abs(u.input.glide.speed.y)) < GLIDE_LEAST
+    if slow || !u.motion || (u.dt > 0.0 && u.table[s].scroll == before) { u.input.glide = Glide {} }
+}
+
+priv fn ui_has_menu(u: Ui, id: Id) -> bool {
+    if id == Id.NONE { return false }
+    for c in u.input.claims { if c.id == id && c.key == bitey.Key.MENU.code { return true } }
+    false
+}

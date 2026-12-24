@@ -1,0 +1,160 @@
+namespace bitey.shader
+
+pub enum Error {
+    Missing { module: str, from: str, line: u64 }
+    Unclosed { module: str, line: u64 }
+    Unopened { module: str, line: u64 }
+    Condition { module: str, line: u64, text: str }
+    Directive { module: str, line: u64, text: str }
+}
+
+pub struct Part { pub module: str, pub line: u64, pub start: u64, pub count: u64 }
+pub struct Place { pub module: str, pub line: u64 }
+@derive(Default) pub struct Built { pub text: str = "", pub parts: Vec<Part> = [] }
+
+@derive(Copy) priv struct Branch { line: u64, outer: bool, live: bool, taken: bool, last: bool }
+@derive(Default) priv struct Assembly {
+    body: str = ""
+    lines: u64 = 0
+    parts: Vec<Part> = []
+    head: Vec<str> = []
+    head_parts: Vec<Part> = []
+    seen: Set<str> = Set.new()
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Missing { module, from, line } => if from.is_empty() { "no shader module is named $module" } else {
+            "$from:$line: no shader module is named $module"
+        }
+        .Unclosed { module, line } => "$module:$line: #if has no #endif"
+        .Unopened { module, line } => "$module:$line: #else or #endif without an open #if"
+        .Condition { module, line, text } => "$module:$line: can't read the condition '$text'"
+        .Directive { module, line, text } => "$module:$line: unknown directive '$text'"
+    }
+}
+
+pub fn build(name: str, modules: Map<str, str>, flags: Set<str>) -> str fails { Error } {
+    let built = build_mapped(name, modules, flags)?
+    built.text
+}
+
+pub fn build_mapped(name: str, modules: Map<str, str>, flags: Set<str>) -> Built fails { Error } {
+    let work = Assembly {}
+    add_module(mut work, name, "", 0, modules, flags)?
+    let shift = work.head.len()
+    let text = ""
+    for line in work.head {
+        text.push(line)
+        text.push("\n")
+    }
+    text.push(work.body)
+    let parts: Vec<Part> = []
+    for p in work.head_parts { parts.push(p.clone()) }
+    for p in work.parts { parts.push(Part { module: p.module.clone(), line: p.line, start: p.start + shift, count: p.count }) }
+    Built { text, parts }
+}
+
+priv fn add_module(mut work: Assembly, name: str, from: str, from_line: u64, modules: Map<str, str>, flags: Set<str>) fails { Error } {
+    if work.seen.contains(name) { return }
+    let .Some(source) = modules.get_view(name) else { fail .Missing { module: name.clone(), from: from.clone(), line: from_line } }
+    work.seen.insert(name.clone())
+    let own = ""
+    let branches: Vec<Branch> = []
+    let live = true
+    let depth: u64 = 0
+    let number: u64 = 0
+    let at: u64 = 0
+    while at < source.len() {
+        let end = line_end(source, at)
+        let line = source[at..end]
+        at = end + 1
+        number += 1
+        let trimmed = line.trim()
+        if depth == 0 && trimmed.starts_with("#") {
+            own.push("\n")
+            let cut = trimmed.find("//") ?? trimmed.len()
+            let text = trimmed[0..cut].trim()
+            let space = text.find(" ") ?? text.len()
+            let word = text[0..space].clone()
+            let rest = text[space..text.len()].trim()
+            if word == "#if" {
+                let on = condition(rest, flags) catch {
+                    BadCondition => fail .Condition { module: name.clone(), line: number, text: rest.clone() }
+                }
+                branches.push(Branch { line: number, outer: live, live: live && on, taken: on, last: false })
+                live = live && on
+            } else if word == "#else" {
+                if branches.is_empty() || branches[branches.len() - 1].last { fail .Unopened { module: name.clone(), line: number } }
+                let top = branches.len() - 1
+                let on = true
+                if rest.starts_with("if ") {
+                    let query = rest[3..rest.len()].trim()
+                    on = condition(query, flags) catch {
+                        BadCondition => fail .Condition { module: name.clone(), line: number, text: query.clone() }
+                    }
+                } else if rest.is_empty() {
+                    branches[top].last = true
+                } else {
+                    fail .Directive { module: name.clone(), line: number, text: text.clone() }
+                }
+                live = branches[top].outer && !branches[top].taken && on
+                branches[top].live = live
+                branches[top].taken = branches[top].taken || on
+            } else if word == "#endif" && rest.is_empty() {
+                if branches.is_empty() { fail .Unopened { module: name.clone(), line: number } }
+                live = branches[branches.len() - 1].outer
+                branches.truncate(branches.len() - 1)
+            } else if word == "#import" && !rest.is_empty() && !rest.contains(" ") {
+                if live { add_module(mut work, rest, name, number, modules, flags)? }
+            } else {
+                fail .Directive { module: name.clone(), line: number, text: text.clone() }
+            }
+            continue
+        }
+        depth = comment_depth(line, depth)
+        if live && depth == 0 && is_header(trimmed) {
+            if !work.head.contains(trimmed) {
+                work.head_parts.push(Part { module: name.clone(), line: number, start: work.head.len() + 1, count: 1 })
+                work.head.push(trimmed.clone())
+            }
+        } else if live {
+            own.push(line)
+        }
+        own.push("\n")
+    }
+    if !branches.is_empty() { fail .Unclosed { module: name.clone(), line: branches[branches.len() - 1].line } }
+    work.parts.push(Part { module: name.clone(), line: 1, start: work.lines + 1, count: number })
+    work.lines += number
+    work.body.push(own)
+}
+
+priv fn line_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+priv fn is_header(line: str) -> bool {
+    line.starts_with("enable ") || line.starts_with("requires ") || line.starts_with("diagnostic(")
+}
+
+priv fn comment_depth(line: str, before: u64) -> u64 {
+    let depth = before
+    let i: u64 = 0
+    while i + 1 < line.len() {
+        let a = line.byte(i)
+        let b = line.byte(i + 1)
+        if a == '/' && b == '/' && depth == 0 { return 0 }
+        if a == '/' && b == '*' {
+            depth += 1
+            i += 2
+        } else if a == '*' && b == '/' && depth > 0 {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    depth
+}

@@ -1,0 +1,475 @@
+namespace bitey.text
+
+priv fn bitmap_cropped(b: Bitmap) -> Bitmap {
+    let width = b.width.to_u64()
+    let x0 = width
+    let x1: u64 = 0
+    let y0 = b.height.to_u64()
+    let y1: u64 = 0
+    for y in 0..b.height.to_u64() {
+        for x in 0..width {
+            if b.bytes[(y * width + x) * 4 + 3] == 0 { continue }
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x + 1)
+            y0 = std.num.min(y0, y)
+            y1 = std.num.max(y1, y + 1)
+        }
+    }
+    if x1 <= x0 || y1 <= y0 { return Bitmap { colored: true } }
+    let row = (x1 - x0) * 4
+    let bytes = Vec.zeroed_u8(row * (y1 - y0))
+    for y in y0..y1 { bytes.copy_from_slice((y - y0) * row, b.bytes, (y * width + x0) * 4, row) }
+    Bitmap {
+        colored: true
+        left: b.left + x0.to_i32()
+        top: b.top + y0.to_i32()
+        width: (x1 - x0).to_u32()
+        height: (y1 - y0).to_u32()
+        bytes: move bytes
+    }
+}
+
+priv const TAG_DUPE: u64 = 0x64757065
+priv const TAG_PNG: u64 = 0x706E6720
+priv const TAG_JPG: u64 = 0x6A706720
+priv const COLOR_MOST_STEPS: u32 = 4096
+
+priv struct ColorLetter { face: FaceView, store: u64 = 0, map: u64 = 0, palette: Vec<bitey.Vec4> = [], width: u64 = 0, height: u64 = 0 }
+
+priv fn color_palette(d: [u8], cpal: FontTable) -> Vec<bitey.Vec4> {
+    let out: Vec<bitey.Vec4> = []
+    if cpal.size < 14 { return out }
+    let count = font_u16(d, cpal.at + 2)
+    let first = font_u16(d, cpal.at + 12)
+    let at = cpal.at + font_u32(d, cpal.at + 8) + first * 4
+    for i in 0..count {
+        let a = font_u8(d, at + i * 4 + 3).to_f32() / 255.0
+        out.push(bitey.Vec4 {
+            x: font_u8(d, at + i * 4 + 2).to_f32() / 255.0 * a
+            y: font_u8(d, at + i * 4 + 1).to_f32() / 255.0 * a
+            z: font_u8(d, at + i * 4).to_f32() / 255.0 * a
+            w: a
+        })
+    }
+    out
+}
+
+priv fn color_find(d: [u8], list: u64, count: u64, size: u64, glyph: u64) -> u64 {
+    let at = font_search(d, list, count, size, glyph)
+    if at < count && font_u16(d, list + at * size) == glyph { list + at * size } else { 0 }
+}
+
+priv fn color_room(face: FaceView, glyph: u32, size: f32) -> RasterBox {
+    let k = size / face.font.em
+    let pad = std.f32.ceil(size * 0.4) + 1.0
+    let wide = std.f32.ceil(std.f32.max(face.advance(glyph), face.font.em) * k) + pad * 2.0
+    let tall = std.f32.ceil((face.font.ascent + face.font.descent) * k) + pad * 2.0
+    RasterBox {
+        left: -pad
+        top: -std.f32.ceil(face.font.ascent * k) - pad
+        width: std.f32.clamp(wide, 1.0, TEXT_LARGEST).to_u64()
+        height: std.f32.clamp(tall, 1.0, TEXT_LARGEST).to_u64()
+    }
+}
+
+priv fn color_layers(face: FaceView, glyph: u32, size: f32) -> Option<Bitmap> {
+    let t = face.font.colr.at
+    let k = size / face.font.em
+    let g = glyph.to_u64()
+    let letter = ColorLetter { face, palette: color_palette(face.bytes, face.font.cpal) }
+    let paint: u64 = 0
+    if font_u16(face.bytes, t) >= 1 && face.font.colr.size >= 34 {
+        let list = font_u32(face.bytes, t + 14)
+        if list != 0 {
+            let row = color_find(face.bytes, t + list + 4, font_u32(face.bytes, t + list), 6, g)
+            if row != 0 { paint = t + list + font_u32(face.bytes, row + 2) }
+        }
+        if font_u32(face.bytes, t + 26) != 0 { letter.map = t + font_u32(face.bytes, t + 26) }
+        if font_u32(face.bytes, t + 30) != 0 { letter.store = t + font_u32(face.bytes, t + 30) }
+    }
+    let row = if paint == 0 { color_find(face.bytes, t + font_u32(face.bytes, t + 4), font_u16(face.bytes, t + 2), 6, g) } else { 0 }
+    if paint == 0 && row == 0 { return .None }
+    let room = color_room(face, glyph, size)
+    letter.width = room.width
+    letter.height = room.height
+    let canvas = ColorCanvas.new(room.width, room.height)
+    let m = bitey.Affine2 { x: bitey.Vec2 { x: k }, y: bitey.Vec2 { y: -k }, at: bitey.Vec2 { x: -room.left, y: -room.top } }
+    if paint != 0 {
+        let steps_left = COLOR_MOST_STEPS
+        letter.paint(paint, m, mut canvas, 0, mut steps_left)
+    } else {
+        let first = font_u16(face.bytes, row + 2)
+        for i in 0..font_u16(face.bytes, row + 4) {
+            let layer = t + font_u32(face.bytes, t + 8) + (first + i) * 4
+            let ink = letter.color(font_u16(face.bytes, layer + 2), 1.0)
+            if letter.mask(font_u16(face.bytes, layer).to_u32(), m) is .Some(mask) { canvas.fill(ColorFill { ink }, .Some(mask), 1.0) }
+        }
+    }
+    .Some(canvas.bitmap(room))
+}
+
+priv fn ColorLetter.mask(l: ColorLetter, glyph: u32, m: bitey.Affine2) -> Option<Bitmap> {
+    let edges: Vec<Edge> = []
+    if !l.face.outline(glyph, m, mut edges) { return .None }
+    text_fill(edges)
+}
+
+priv fn ColorLetter.color(l: ColorLetter, index: u64, alpha: f32) -> bitey.Vec4 {
+    let base = if index < l.palette.len() { l.palette[index] } else { bitey.Vec4.splat(1.0f32) }
+    base.scaled(std.f32.clamp(alpha, 0.0, 1.0))
+}
+
+priv fn ColorLetter.change(l: ColorLetter, base: u64, i: u64) -> f32 {
+    if base == 0xFFFF_FFFF || l.store == 0 || l.face.font.coords.is_empty() { return 0.0 }
+    let at = if l.map != 0 {
+        vary_mapped(l.face.bytes, l.map, base + i)
+    } else {
+        VaryAt { outer: (base + i) >> 16, inner: (base + i) & 0xFFFF }
+    }
+    vary_delta(l.face.bytes, l.store, at, l.face.font.coords)
+}
+
+priv fn ColorLetter.fill(l: ColorLetter, at: u64, m: bitey.Affine2) -> Option<ColorFill> {
+    let form = font_u8(l.face.bytes, at)
+    let varied = form % 2 == 1
+    if form == 2 || form == 3 {
+        let alpha = font_f2(l.face.bytes, at + 3) + (if varied { l.change(font_u32(l.face.bytes, at + 5), 0) / 16384.0 } else { 0.0 })
+        return .Some(ColorFill { ink: l.color(font_u16(l.face.bytes, at + 1), alpha) })
+    }
+    if form < 4 || form > 9 { return .None }
+    let line = at + font_u24(l.face.bytes, at + 1)
+    let fields: u64 = if form < 8 { 6 } else { 4 }
+    let base = if varied { font_u32(l.face.bytes, at + 4 + fields * 2) } else { 0xFFFF_FFFF }
+    let v: Vec<f32> = []
+    for i in 0..fields { v.push(font_i16(l.face.bytes, at + 4 + i * 2) + l.change(base, i)) }
+    let f = ColorFill { spread: color_spread(font_u8(l.face.bytes, line)), back: m.inverse() }
+    let step: u64 = if varied { 10 } else { 6 }
+    for i in 0..font_u16(l.face.bytes, line + 1) {
+        let s = line + 3 + i * step
+        let own = if varied { font_u32(l.face.bytes, s + 6) } else { 0xFFFF_FFFF }
+        f.stops.push(
+            ColorStop {
+                at: font_f2(l.face.bytes, s) + l.change(own, 0) / 16384.0
+                ink: l.color(font_u16(l.face.bytes, s + 2), font_f2(l.face.bytes, s + 4) + l.change(own, 1) / 16384.0)
+            },
+        )
+    }
+    f.stops.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+    f.a = bitey.Vec2 { x: v[0], y: v[1] }
+    if form < 6 {
+        f.shape = .Line
+        let px = v[2] - v[0]
+        let py = v[3] - v[1]
+        let qx = v[5] - v[1]
+        let qy = v[0] - v[4]
+        let len = qx * qx + qy * qy
+        let along = if len > 0.0 { (px * qx + py * qy) / len } else { 0.0 }
+        f.b = if len > 0.0 { bitey.Vec2 { x: v[0] + qx * along, y: v[1] + qy * along } } else { bitey.Vec2 { x: v[2], y: v[3] } }
+    } else if form < 8 {
+        f.shape = .Rings
+        f.from = v[2]
+        f.b = bitey.Vec2 { x: v[3], y: v[4] }
+        f.to = v[5]
+    } else {
+        f.shape = .Sweep
+        f.from = (v[2] / 16384.0 + 1.0) * std.f32.PI
+        f.to = (v[3] / 16384.0 + 1.0) * std.f32.PI
+    }
+    .Some(f)
+}
+
+priv fn ColorLetter.matrix(l: ColorLetter, at: u64) -> Option<bitey.Affine2> {
+    let form = font_u8(l.face.bytes, at)
+    if form < 12 || form > 31 { return .None }
+    let varied = form % 2 == 1
+    if form < 14 {
+        let t = at + font_u24(l.face.bytes, at + 4)
+        let base = if varied { font_u32(l.face.bytes, t + 24) } else { 0xFFFF_FFFF }
+        let v: Vec<f32> = []
+        for i in 0..6u64 { v.push(font_fixed(l.face.bytes, t + i * 4) + l.change(base, i) / 65536.0) }
+        return .Some(
+            bitey.Affine2 {
+                x: bitey.Vec2 { x: v[0], y: v[1] }
+                y: bitey.Vec2 { x: v[2], y: v[3] }
+                at: bitey.Vec2 { x: v[4], y: v[5] }
+            },
+        )
+    }
+    let kind = form / 2 * 2
+    let fields: u64 = match kind {
+        14 | 16 | 28 => 2
+        18 | 30 => 4
+        20 | 24 => 1
+        _ => 3
+    }
+    let base = if varied { font_u32(l.face.bytes, at + 4 + fields * 2) } else { 0xFFFF_FFFF }
+    let v: Vec<f32> = []
+    for i in 0..fields { v.push(font_i16(l.face.bytes, at + 4 + i * 2) + l.change(base, i)) }
+    let u: f32 = 1.0 / 16384.0
+    let half: f32 = std.f32.PI
+    let turn = v[0] * u * half
+    let m: bitey.Affine2 = match kind {
+        14 => bitey.Affine2 { at: bitey.Vec2 { x: v[0], y: v[1] } }
+        16 | 18 => bitey.Affine2 { x: bitey.Vec2 { x: v[0] * u }, y: bitey.Vec2 { y: v[1] * u } }
+        20 | 22 => bitey.Affine2 { x: bitey.Vec2 { x: v[0] * u }, y: bitey.Vec2 { y: v[0] * u } }
+        24 | 26 => bitey.Affine2 { x: bitey.Vec2 { x: turn.cos(), y: turn.sin() }, y: bitey.Vec2 { x: -turn.sin(), y: turn.cos() } }
+        _ => bitey.Affine2 { x: bitey.Vec2 { x: 1.0, y: std.f32.tan(v[1] * u * half) }, y: bitey.Vec2 { x: -std.f32.tan(turn), y: 1.0 } }
+    }
+    let middle: bitey.Vec2 = match kind {
+        18 | 30 => bitey.Vec2 { x: v[2], y: v[3] }
+        22 | 26 => bitey.Vec2 { x: v[1], y: v[2] }
+        _ => bitey.Vec2 {}
+    }
+    if middle == (bitey.Vec2 {}) { return .Some(m) }
+    .Some(bitey.Affine2 { at: middle }.mul(m).mul(bitey.Affine2 { at: middle.neg() }))
+}
+
+priv fn color_spread(number: u64) -> bitey.content.Spread {
+    match number {
+        0 => .Hold
+        2 => .Mirror
+        _ => .Repeat
+    }
+}
+
+priv fn ColorLetter.paint(
+    l: ColorLetter,
+    from: u64,
+    whole: bitey.Affine2,
+    mut canvas: ColorCanvas,
+    depth: u32,
+    mut steps_left: u32,
+) {
+    if depth > 24 || steps_left == 0 || from >= l.face.bytes.len() { return }
+    steps_left -= 1
+    let at = from
+    let m = whole
+    let t = l.face.font.colr.at
+    let steps: u32 = 0
+    while l.matrix(at) is .Some(own) {
+        m = m.mul(own)
+        at += font_u24(l.face.bytes, at + 1)
+        steps += 1
+        if steps > 24 { return }
+    }
+    if l.fill(at, m) is .Some(f) {
+        canvas.fill(f, .None, 1.0)
+        return
+    }
+    match font_u8(l.face.bytes, at) {
+        1 => {
+            let list = t + font_u32(l.face.bytes, t + 18)
+            let first = font_u32(l.face.bytes, at + 2)
+            for i in 0..font_u8(l.face.bytes, at + 1) {
+                if first + i < font_u32(l.face.bytes, list) {
+                    l.paint(list + font_u32(l.face.bytes, list + 4 + (first + i) * 4), m, mut canvas, depth + 1, mut steps_left)
+                }
+            }
+        }
+        10 => {
+            let mask = l.mask(font_u16(l.face.bytes, at + 4).to_u32(), m)
+            if mask is .None { return }
+            let child = at + font_u24(l.face.bytes, at + 1)
+            let inner = m
+            let turns: u32 = 0
+            while l.matrix(child) is .Some(own) {
+                inner = inner.mul(own)
+                child += font_u24(l.face.bytes, child + 1)
+                turns += 1
+                if turns > 24 { return }
+            }
+            if l.fill(child, inner) is .Some(f) { canvas.fill(f, mask, 1.0) } else {
+                let part = ColorCanvas.new(l.width, l.height)
+                l.paint(child, inner, mut part, depth + 1, mut steps_left)
+                canvas.draw(part, mask, .Over)
+            }
+        }
+        11 => {
+            let list = font_u32(l.face.bytes, t + 14)
+            let row = color_find(l.face.bytes, t + list + 4, font_u32(l.face.bytes, t + list), 6, font_u16(l.face.bytes, at + 1))
+            if row != 0 { l.paint(t + list + font_u32(l.face.bytes, row + 2), m, mut canvas, depth + 1, mut steps_left) }
+        }
+        32 => {
+            let under = ColorCanvas.new(l.width, l.height)
+            l.paint(at + font_u24(l.face.bytes, at + 5), m, mut under, depth + 1, mut steps_left)
+            let over = ColorCanvas.new(l.width, l.height)
+            l.paint(at + font_u24(l.face.bytes, at + 1), m, mut over, depth + 1, mut steps_left)
+            under.draw(over, .None, layering_of(font_u8(l.face.bytes, at + 4)))
+            canvas.draw(under, .None, .Over)
+        }
+        _ => {}
+    }
+}
+
+priv fn color_bitmap(face: FaceView, glyph: u32, size: f32) -> Option<Bitmap> {
+    let table = face.font.cblc.at
+    let best: u64 = 0
+    let ppem: f32 = 0.0
+    for i in 0..font_u32(face.bytes, table + 4) {
+        let s = table + 8 + i * 48
+        if s + 48 > face.bytes.len() { break }
+        if glyph.to_u64() < font_u16(face.bytes, s + 40) || glyph.to_u64() > font_u16(face.bytes, s + 42) { continue }
+        let own = font_u8(face.bytes, s + 45).to_f32()
+        if ppem == 0.0 || own >= size && (own < ppem || ppem < size) || own > ppem && ppem < size {
+            best = s
+            ppem = own
+        }
+    }
+    if best == 0 || ppem <= 0.0 { return .None }
+    let list = table + font_u32(face.bytes, best)
+    let g = glyph.to_u64()
+    for i in 0..font_u32(face.bytes, best + 8) {
+        let row = list + i * 8
+        let first = font_u16(face.bytes, row)
+        if g < first || g > font_u16(face.bytes, row + 2) { continue }
+        let sub = list + font_u32(face.bytes, row + 4)
+        let form = font_u16(face.bytes, sub)
+        let kind = font_u16(face.bytes, sub + 2)
+        let data = face.font.cbdt.at + font_u32(face.bytes, sub + 4)
+        let k = g - first
+        let from: u64 = 0
+        let to: u64 = 0
+        let big = sub + 12
+        match form {
+            1 => {
+                from = font_u32(face.bytes, sub + 8 + k * 4)
+                to = font_u32(face.bytes, sub + 12 + k * 4)
+            }
+            2 => {
+                let each = font_u32(face.bytes, sub + 8)
+                from = k * each
+                to = from + each
+            }
+            3 => {
+                from = font_u16(face.bytes, sub + 8 + k * 2)
+                to = font_u16(face.bytes, sub + 10 + k * 2)
+            }
+            4 => {
+                let row = color_find(face.bytes, sub + 12, font_u32(face.bytes, sub + 8), 4, g)
+                if row == 0 { return .None }
+                from = font_u16(face.bytes, row + 2)
+                to = font_u16(face.bytes, row + 6)
+            }
+            5 => {
+                let each = font_u32(face.bytes, sub + 8)
+                let row = color_find(face.bytes, sub + 24, font_u32(face.bytes, sub + 20), 2, g)
+                if row == 0 { return .None }
+                from = (row - sub - 24) / 2 * each
+                to = from + each
+            }
+            _ => { return .None }
+        }
+        if to <= from { return .None }
+        let at = data + from
+        let metrics = if kind == 19 { big } else { at }
+        let start = match kind {
+            17 => at + 5
+            18 => at + 8
+            19 => at
+            _ => { return .None }
+        }
+        let len = font_u32(face.bytes, start)
+        let picture = color_decode(face.bytes, start + 4, len)
+        if picture is .None { return .None }
+        let scale = size / ppem
+        let left = font_i8(face.bytes, metrics + 2) * scale
+        let top = -font_i8(face.bytes, metrics + 3) * scale
+        return color_scaled(
+            picture,
+            left,
+            top,
+            font_u8(face.bytes, metrics + 1).to_f32() * scale,
+            font_u8(face.bytes, metrics).to_f32() * scale,
+        )
+    }
+    .None
+}
+
+priv fn color_strike(face: FaceView, glyph: u32, size: f32) -> Option<Bitmap> {
+    let table = face.font.sbix.at
+    let best: u64 = 0
+    let ppem: f32 = 0.0
+    for i in 0..font_u32(face.bytes, table + 4) {
+        let s = table + font_u32(face.bytes, table + 8 + i * 4)
+        let own = font_u16(face.bytes, s).to_f32()
+        if ppem == 0.0 || own >= size && (own < ppem || ppem < size) || own > ppem && ppem < size {
+            best = s
+            ppem = own
+        }
+    }
+    if best == 0 || ppem <= 0.0 { return .None }
+    let shown = glyph.to_u64()
+    let from = best + font_u32(face.bytes, best + 4 + shown * 4)
+    let to = best + font_u32(face.bytes, best + 8 + shown * 4)
+    if to <= from + 8 { return .None }
+    let kind = font_u32(face.bytes, from + 4)
+    if kind == TAG_DUPE {
+        shown = font_u16(face.bytes, from + 8)
+        let row = best + 4 + shown * 4
+        from = best + font_u32(face.bytes, row)
+        to = best + font_u32(face.bytes, row + 4)
+        if to <= from + 8 { return .None }
+        kind = font_u32(face.bytes, from + 4)
+    }
+    if kind != TAG_PNG && kind != TAG_JPG { return .None }
+    let picture = color_decode(face.bytes, from + 8, to - from - 8)
+    let .Some(p) = picture else { return .None }
+    let scale = size / ppem
+    let wide = p.width.to_f32() * scale
+    let tall = p.height.to_f32() * scale
+    let k = size / face.font.em
+    let low: f32 = 0.0
+    let left: f32 = 0.0
+    if face.font.glyf.size > 0 {
+        if face.bounds(shown.to_u32()) is .Some(r) {
+            low = r.min.y * k
+            left = r.min.x * k
+        }
+    }
+    color_scaled(.Some(p), left + font_i16(face.bytes, from) * scale, -tall - low - font_i16(face.bytes, from + 2) * scale, wide, tall)
+}
+
+priv fn color_decode(d: [u8], at: u64, len: u64) -> Option<bitey.content.Image> {
+    if at + len > d.len() || len == 0 { return .None }
+    let bytes: [u8] = d[at..at + len]
+    let .Some(i) = (try bitey.content.decode_image(bytes, "a letter")).ok() else { return .None }
+    if i.format != bitey.content.ImageFormat.Rgba8Srgb { return .None }
+    .Some(i)
+}
+
+priv fn color_scaled(picture: Option<bitey.content.Image>, left: f32, top: f32, wide: f32, tall: f32) -> Option<Bitmap> {
+    let .Some(p) = picture else { return .None }
+    let width = std.f32.clamp(std.f32.round(wide), 1.0, TEXT_LARGEST).to_u32()
+    let height = std.f32.clamp(std.f32.round(tall), 1.0, TEXT_LARGEST).to_u32()
+    let .Some(small) = (try p.resize(width, height)).ok() else { return .None }
+    .Some(
+        Bitmap {
+            colored: true
+            left: std.f32.round(left).to_i32()
+            top: std.f32.round(top).to_i32()
+            width
+            height
+            bytes: color_bytes(small)
+        },
+    )
+}
+
+priv fn color_bytes(i: bitey.content.Image) -> Vec<u8> {
+    let count = i.width.to_u64() * i.height.to_u64()
+    let out = Vec.zeroed_u8(count * 4)
+    for k in 0..count {
+        let a = i.bytes[k * 4 + 3].to_u32()
+        for c in 0u64..3 { out[k * 4 + c] = ((i.bytes[k * 4 + c].to_u32() * a + 127) / 255).to_u8() }
+        out[k * 4 + 3] = a.to_u8()
+    }
+    out
+}
+
+priv fn color_glyph(face: FaceView, glyph: u32, size: f32) -> Option<Bitmap> {
+    match face.font.paint {
+        .Layers => color_layers(face, glyph, size)
+        .Bitmaps => color_bitmap(face, glyph, size)
+        .Pictures => color_strike(face, glyph, size)
+        .Drawings | .Plain => .None
+    }
+}

@@ -1,0 +1,277 @@
+namespace bitey
+
+priv fn moving_item(s: std.meta.Schema, ty: std.meta.Ty, item: u64) -> bool {
+    let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, ty) else { return false }
+    def.id == item
+}
+priv fn moving_fields(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<str> fails { std.meta.Refused } {
+    let column = std.meta.declared_use(s, "bitey.Column")?
+    let tree = std.meta.declared_use(s, "bitey.Tree")?
+    let out: Vec<str> = []
+    for (holder, item) in [
+        (column.id, std.meta.declared_use(s, "bitey.Transform")?.id)
+        (column.id, std.meta.declared_use(s, "bitey.GlobalTransform")?.id)
+        (column.id, std.meta.declared_use(s, "bitey.PreviousTransform")?.id)
+        (tree.id, std.meta.declared_use(s, "bitey.ChildOf")?.id)
+        (column.id, std.meta.declared_use(s, "bitey.Place")?.id)
+        (std.meta.declared_use(s, "bitey.Origin")?.id, 0u64)
+        (std.meta.declared_use(s, "bitey.TransformMarks")?.id, 0u64)
+    ] {
+        for f in fields {
+            let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, f.ty) else { continue }
+            if def.id != holder { continue }
+            if args.len() == 1 && !moving_item(s, args[0], item) { continue }
+            out.push(f.name.clone())
+            break
+        }
+    }
+    out
+}
+
+@budget(max_steps: 50000000)
+pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { world_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+priv fn world_refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+priv fn guest_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let all = stores(s)?
+    let b = std.meta.builder(s)
+    let fields: Vec<std.meta.Field> = []
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { fields: own, .. } => { for f in own { fields.push(f.clone()) } }
+        std.meta.DefShape.Enum { variants, .. } => { for v in variants { for f in v.fields { fields.push(f.clone()) } } }
+        _ => fail world_refuse("", "a world is a struct of columns, resources and plugin worlds")
+    }
+    for f in fields {
+        let seen: Set<str> = Set.new()
+        if lost_store(s, mut b, all, f.ty, mut seen, 0) is .Some(held) {
+            fail world_refuse(
+                f.name,
+                "a struct that holds `".concat(held).concat("` is named `World`, so that lists can tell it from a resource"),
+            )
+        }
+    }
+    std.meta.emit(b, [])
+}
+priv fn is_holder(s: std.meta.Schema, ty: std.meta.Ty, holders: Vec<u64>) -> bool {
+    let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, ty) else { return false }
+    holders.contains(def.id) || args.len() > 0 && std.meta.def_info(s, def).name == "World"
+}
+priv struct WorldSteps {
+    wipes: Vec<std.meta.Expr> = []
+    sweeps: Vec<std.meta.Expr> = []
+    kids: Vec<std.meta.Expr> = []
+    turns: Vec<std.meta.Expr> = []
+    frames: Vec<std.meta.Expr> = []
+    trades: Vec<std.meta.Expr> = []
+    clears: Vec<std.meta.Expr> = []
+    twins: Vec<std.meta.Expr> = []
+    trails: Vec<std.meta.Expr> = []
+    retrails: Vec<std.meta.Expr> = []
+    insides: Vec<std.meta.Expr> = []
+    lends: Vec<std.meta.MatchArm> = []
+    swapped: Vec<str> = []
+}
+
+priv fn one_table(spots: Vec<Spot>) fails { std.meta.Refused } {
+    let tables: Vec<str> = [std.text.join(p.steps, ".") for p in spots if p.kind == Store.Entities]
+    if tables.len() > 1 {
+        fail world_refuse(
+            tables[1],
+            "a game has one table of entities, and both `".concat(tables[0]).concat("` and `").concat(tables[1]).concat(
+                "` are `bitey.Entities`; keep one and let plugins take it as a parameter",
+            ),
+        )
+    }
+}
+
+priv fn turn_events(mut b: std.meta.Builder, spots: Vec<Spot>, mut r: WorldSteps) {
+    let w = std.meta.param(mut b, 0)
+    for at in spots {
+        if at.kind != Store.Late && at.kind != Store.Framed { continue }
+        let inside = at.steps.len() > 1
+            && (for p in spots { if p.kind == Store.Events && p.key == at.key && p.steps[0] == at.steps[0] { break true } } else { false })
+        if inside { continue }
+        let sources: Vec<Spot> = [p.clone() for p in spots if p.kind == Store.Events && p.key == at.key]
+        if sources.len() == 0 { continue }
+        let item = at.item
+        let to = place_of(mut b, w, at.steps)
+        if at.kind == Store.Late {
+            let own = sources.len() == 1 && sources[0].steps.len() == 1 && at.steps.len() == 1 && !r.swapped.contains(sources[0].steps[0])
+            if own {
+                r.swapped.push(sources[0].steps[0].clone())
+                continue
+            }
+            r.turns.push(quote { bitey.Late.clear::<$(item)>(mut $to) })
+        }
+        for p in sources {
+            let from = place_of(mut b, w, p.steps)
+            r.turns.push(
+                if at.kind == Store.Late {
+                    quote { bitey.Events.delay::<$(item)>($from, mut $to) }
+                } else {
+                    quote { bitey.Events.relay::<$(item)>($from, mut $to) }
+                },
+            )
+        }
+    }
+}
+
+priv fn lend_field(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    f: std.meta.Field,
+    open: bool,
+    lo: u64,
+    hi: u64,
+    mut r: WorldSteps,
+) {
+    let (w, e, o, l) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 3))
+    let (me, name) = (s.trait_def, f.name.clone())
+            if open {
+        r.insides.push(quote { if $l >= $o + $lo && $l < $o + $hi { $me.lend::<$(f.ty)>(mut $w.$(name), mut $e.$(name), $o + $lo, $l) } })
+    } else {
+        let here = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: lo })
+        r.lends.push(std.meta.arm(mut b, here, quote { std.mem.swap::<$(f.ty)>(mut $w.$(name), mut $e.$(name)) }))
+    }
+}
+
+priv fn step_field(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    all: Stores,
+    spots: Vec<Spot>,
+    f: std.meta.Field,
+    known: bool,
+    mut r: WorldSteps,
+) fails { std.meta.Refused } {
+    let (w, e, o, l) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 3))
+    let (me, name) = (s.trait_def, f.name.clone())
+    let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, f.ty) else { return }
+    let kind = store_kind(all, def)
+    if !known && kind == Store.None {
+        let seen: Set<str> = Set.new()
+        if lost_store(s, mut b, all, f.ty, mut seen, 0) is .Some(held) {
+            fail world_refuse(
+                name,
+                "`".concat(name).concat("` holds `").concat(held).concat(
+                    "`, which only works as a field of a struct named `World` with `@derive(bitey.World)`: nothing would clean it up here",
+                ),
+            )
+        }
+        return
+    }
+    let shown = type_shown(s, b, if args.len() > 0 { args[0] } else { f.ty })
+    r.wipes.push(quote { $me.wipe::<$(f.ty)>(mut $w.$(name), $e) })
+    r.sweeps.push(quote { $me.sweep::<$(f.ty)>(mut $w.$(name), $e, $name, mut $l) })
+    r.kids.push(quote { $me.kids::<$(f.ty)>($w.$(name), $e, mut $o) })
+    r.frames.push(quote { $me.turn_frame::<$(f.ty)>(mut $w.$(name)) })
+    r.trades.push(quote { $me.trade::<$(f.ty)>(mut $w.$(name), mut $e) })
+    r.clears.push(quote { $me.clear::<$(f.ty)>(mut $w.$(name)) })
+    r.twins.push(quote { $me.twin::<$(f.ty)>(mut $w.$(name), mut $e, $shown) })
+    r.trails.push(quote { $me.trails::<$(f.ty)>($w.$(name), mut $e) })
+    r.retrails.push(quote { $me.retrail::<$(f.ty)>(mut $w.$(name), $e) })
+    if r.swapped.contains(name) {
+        let (item, key) = (args[0], type_key(b, args[0]))
+        for p in spots {
+            if p.kind != Store.Late || p.key != key || p.steps.len() != 1 { continue }
+            let late = p.steps[0].clone()
+            r.turns.push(quote { bitey.Events.turn::<$(item)>(mut $w.$(name), mut $w.$(late)) })
+            break
+        }
+    } else { r.turns.push(quote { $me.turn::<$(f.ty)>(mut $w.$(name)) }) }
+}
+
+priv fn trail_fields(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    fields: Vec<std.meta.Field>,
+    mut r: WorldSteps,
+) fails { std.meta.Refused } {
+    let (w, e) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let moving = moving_fields(s, fields)?
+    if moving.len() != 7 { return }
+    let (locals, globals, before, children, places, origin, marks) = (
+        moving[0].clone(),
+        moving[1].clone(),
+        moving[2].clone(),
+        moving[3].clone(),
+        moving[4].clone(),
+        moving[5].clone(),
+        moving[6].clone(),
+    )
+    r.trails.push(quote { bitey.Derived.trails_into($w.$(globals), $w.$(before), mut $e) })
+    r.retrails.push(
+        quote {
+            bitey.propagate(
+                bitey.Locals { transforms: $w.$(locals), children: $w.$(children), places: $w.$(places), origin: $w.$(origin) },
+                mut $w.$(globals),
+                mut $w.$(before),
+                mut $w.$(marks),
+            )
+        },
+    )
+    r.retrails.push(quote { bitey.Derived.lay_trails($w.$(globals), mut $w.$(before), $e) })
+}
+
+priv fn world_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    if std.meta.def_info(s, s.target).name != "World" { return guest_plan(s)? }
+    let holders: Vec<u64> = [
+        std.meta.declared_use(s, "bitey.Graph")?.id,
+        std.meta.declared_use(s, "bitey.Kept")?.id,
+        std.meta.declared_use(s, "bitey.Dated")?.id,
+    ]
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail world_refuse("", "a world is a struct of columns, resources and plugin worlds")
+    }
+    let all = stores(s)?
+    let b = std.meta.builder(s)
+    let spots: Vec<Spot> = []
+    find_spots(s, mut b, all, fields, [], mut spots)
+    one_table(spots)?
+    let r = WorldSteps {}
+    let (w, e) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let own_ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let whole = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: 0 })
+    r.lends.push(std.meta.arm(mut b, whole, quote { std.mem.swap::<$(own_ty)>(mut $w, mut $e) }))
+    turn_events(mut b, spots, mut r)
+    let slot: u64 = 1
+    for f in fields {
+        let name = f.name.clone()
+        let open = is_open(s, b, f.ty)
+        let known = std.meta.has_impl(s, f.ty) || is_holder(s, f.ty, holders)
+        if open && !known {
+            fail world_refuse(name, "a nested struct named `World` needs `@derive(bitey.World)`; give a resource another name")
+        }
+        let next = slot + world_nodes(s, mut b, f.ty)
+        lend_field(s, mut b, f, open, slot, next, mut r)
+        slot = next
+        step_field(s, mut b, all, spots, f, known, mut r)?
+    }
+    trail_fields(s, mut b, fields, mut r)?
+    let rest = std.meta.push_pat(mut b, std.meta.PatNode.Wildcard)
+    let nothing = std.meta.unit(mut b)
+    r.lends.push(std.meta.arm(mut b, rest, nothing))
+    let (l, o) = (std.meta.param(mut b, 3), std.meta.param(mut b, 2))
+    let which = quote { $l - $o }
+    r.insides.push(std.meta.match_expr(mut b, which, r.lends))
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "twin", overflow: .Default, body: std.meta.block_stmts(mut b, r.twins) },
+        std.meta.ImplFn { name: "trails", overflow: .Default, body: std.meta.block_stmts(mut b, r.trails) },
+        std.meta.ImplFn { name: "retrail", overflow: .Default, body: std.meta.block_stmts(mut b, r.retrails) },
+        std.meta.ImplFn { name: "lend", overflow: .Default, body: std.meta.block_stmts(mut b, r.insides) },
+        std.meta.ImplFn { name: "wipe", overflow: .Default, body: std.meta.block_stmts(mut b, r.wipes) },
+        std.meta.ImplFn { name: "sweep", overflow: .Default, body: std.meta.block_stmts(mut b, r.sweeps) },
+        std.meta.ImplFn { name: "kids", overflow: .Default, body: std.meta.block_stmts(mut b, r.kids) },
+        std.meta.ImplFn { name: "turn", overflow: .Default, body: std.meta.block_stmts(mut b, r.turns) },
+        std.meta.ImplFn { name: "turn_frame", overflow: .Default, body: std.meta.block_stmts(mut b, r.frames) },
+        std.meta.ImplFn { name: "trade", overflow: .Default, body: std.meta.block_stmts(mut b, r.trades) },
+        std.meta.ImplFn { name: "clear", overflow: .Default, body: std.meta.block_stmts(mut b, r.clears) },
+    ])
+}
+
+priv fn world_nodes(s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty) -> u64 {
+    let n: u64 = 1
+    for f in open_fields(s, mut b, ty) { n += world_nodes(s, mut b, f.ty) }
+    n
+}

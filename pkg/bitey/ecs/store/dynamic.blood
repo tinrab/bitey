@@ -1,0 +1,100 @@
+namespace bitey
+
+pub struct DynamicColumn { pub name: str, pub cells: bitey.Sparse<Value> = bitey.Sparse.new() }
+@derive(Default) pub struct Dynamic { pub columns: Vec<DynamicColumn> = [], priv by_name: Map<str, u64> = Map.new() }
+
+pub fn Dynamic.new() -> Dynamic { Dynamic {} }
+pub fn Dynamic.define(mut d: Dynamic, name: str) -> u64 {
+    if d.by_name.lookup(name) is .Some(k) { return k }
+    let k = d.columns.len()
+    d.by_name.insert(name.clone(), k)
+    d.columns.push(DynamicColumn { name: name.clone() })
+    k
+}
+pub fn Dynamic.find(d: Dynamic, name: str) -> Option<u64> { d.by_name.lookup(name) }
+pub fn Dynamic.names(d: Dynamic) -> Vec<str> { [c.name.clone() for c in d.columns] }
+pub fn Dynamic.set(mut d: Dynamic, i: u64, name: str, move value: Value) {
+    let k = d.define(name)
+    d.columns[k].cells.insert(i, move value)
+}
+pub fn Dynamic.set_number(mut d: Dynamic, i: u64, name: str, value: f64) { d.set(i, name, .Number(value)) }
+pub fn Dynamic.set_text(mut d: Dynamic, i: u64, name: str, value: str) { d.set(i, name, .Text(value.clone())) }
+pub fn Dynamic.set_flag(mut d: Dynamic, i: u64, name: str, value: bool) { d.set(i, name, .Flag(value)) }
+pub fn Dynamic.has(d: Dynamic, i: u64, name: str) -> bool { if d.find(name) is .Some(k) { d.columns[k].cells.has(i) } else { false } }
+pub fn Dynamic.get(d: Dynamic, i: u64, name: str) -> Option<view Value> {
+    match d.find(name) {
+        .Some(k) => d.columns[k].cells.get(i)
+        .None => .None
+    }
+}
+pub fn Dynamic.number(d: Dynamic, i: u64, name: str) -> Option<f64> { if d.get(i, name) is .Some(v) { v.number() } else { .None } }
+pub fn Dynamic.text(d: Dynamic, i: u64, name: str) -> Option<str> { if d.get(i, name) is .Some(v) { v.text() } else { .None } }
+pub fn Dynamic.flag(d: Dynamic, i: u64, name: str) -> Option<bool> { if d.get(i, name) is .Some(v) { v.flag() } else { .None } }
+pub fn Dynamic.add(mut d: Dynamic, i: u64, name: str, by: f64) -> f64 {
+    let next = (d.number(i, name) ?? 0.0) + by
+    d.set(i, name, .Number(next))
+    next
+}
+pub fn Dynamic.remove(mut d: Dynamic, i: u64, name: str) -> bool {
+    let .Some(k) = d.find(name) else { return false }
+    let had = d.columns[k].cells.has(i)
+    d.columns[k].cells.remove(i)
+    had
+}
+pub fn Dynamic.rows(d: Dynamic, names: [str]) -> bitey.Rows {
+    if names.len() == 0 { return bitey.Rows.of([], []) }
+    let .Some(first) = d.find(names[0]) else { return bitey.Rows.of([], []) }
+    let out = d.columns[first].cells.rows()
+    for n in 1..names.len() {
+        let .Some(k) = d.find(names[n]) else { return bitey.Rows.of([], []) }
+        let keep = d.columns[k].cells.rows()
+        out = (move out).meet(keep)
+    }
+    out
+}
+pub fn Dynamic.holds(d: Dynamic, i: u64) -> bool {
+    for c in d.columns { if c.cells.has(i) { return true } }
+    false
+}
+pub fn Dynamic.record(d: Dynamic, i: u64) -> Value {
+    let (names, values): (Vec<str>, Vec<Value>) = ([], [])
+    for c in d.columns {
+        if c.cells.get(i) is .Some(v) {
+            names.push(c.name.clone())
+            values.push(v.to_owned())
+        }
+    }
+    .Record { names, values }
+}
+pub fn Dynamic.set_record(mut d: Dynamic, i: u64, value: Value) -> bool {
+    let .Record { names, values } = value else { return false }
+    for c in mut d.columns { if !names.contains(c.name) { c.cells.remove(i) } }
+    for k in 0..names.len() { d.set(i, names[k], values[k].clone()) }
+    true
+}
+pub fn Dynamic.count(d: Dynamic, name: str) -> u64 { if d.find(name) is .Some(k) { d.columns[k].cells.count() } else { 0 } }
+pub fn Dynamic.clear(mut d: Dynamic) { for c in mut d.columns { c.cells.clear() } }
+pub fn Dynamic.clear_row(mut d: Dynamic, i: u64) { for c in mut d.columns { c.cells.remove(i) } }
+pub fn Dynamic.news_words<S>(d: Dynamic, name: str, mut seen: bitey.Seen<S>) -> Vec<u32> {
+    if d.find(name) is .Some(k) { d.columns[k].cells.news_words(mut seen) } else { [] }
+}
+pub fn Dynamic.fresh<S>(d: Dynamic, name: str, mut seen: bitey.Seen<S>) -> bitey.Rows {
+    if d.find(name) is .Some(k) { d.columns[k].cells.fresh(mut seen) } else { bitey.Rows.of([], []) }
+}
+impl bitey.World for Dynamic {
+    fn wipe(mut d: Self, dead: [u64]) { for c in mut d.columns { bitey.World.wipe(mut c.cells, dead) } }
+    fn sweep(mut d: Self, alive: [u64], name: str, mut out: Vec<bitey.Stray>) {
+        for c in mut d.columns {
+            let own = c.name.clone()
+            bitey.World.sweep(mut c.cells, alive, own, mut out)
+        }
+    }
+    fn turn(mut d: Self) { for c in mut d.columns { bitey.World.turn(mut c.cells) } }
+    fn clear(mut d: Self) { d.clear() }
+    fn twin(mut d: Self, mut all: bitey.Copies, component: str) {
+        for c in mut d.columns {
+            let own = c.name.clone()
+            bitey.World.twin(mut c.cells, mut all, own)
+        }
+    }
+}

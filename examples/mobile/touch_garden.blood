@@ -1,0 +1,140 @@
+namespace mobile.touch_garden
+
+const PETALS: [u32; 5] = [0xF25F5C, 0xFFE066, 0x70C1B3, 0xC3A6FF, 0xFF9F5A]
+const NOTES: [f32; 5] = [261.6, 293.7, 329.6, 392.0, 440.0]
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub turn: f32 = 0.6
+    pub lift: f32 = 0.55
+    pub away: f32 = 13.0
+    pub planted: Vec<f32> = []
+    pub flowers: Vec<u64> = []
+    pub ball: bitey.Handle<bitey.content.Mesh> = bitey.Handle<bitey.content.Mesh> {}
+    pub stem: bitey.Handle<bitey.content.Mesh> = bitey.Handle<bitey.content.Mesh> {}
+    pub green: bitey.Handle<bitey.content.Material> = bitey.Handle<bitey.content.Material> {}
+    pub sounds: Vec<bitey.Handle<bitey.audio.Sound>> = []
+    pub name: str = "garden"
+    pub naps: u32 = 0
+}
+
+fn World.plant(mut w: World, mut s: show.Stage) {
+    let k = w.planted.len()
+    let angle = k.to_f32() * bitey.GOLDEN_ANGLE
+    let far = 0.9 * std.f32.sqrt(k.to_f32() + 0.6)
+    let at = bitey.Vec3 { x: angle.cos() * far, y: 0.0, z: angle.sin() * far }
+    let _ = bitey.render.spawn_mesh(
+        mut w.engine,
+        mut w.scene,
+        w.stem,
+        w.green,
+        bitey.Transform.from_translation(at.add(bitey.Vec3 { x: 0.0, y: 0.5, z: 0.0 })),
+    )
+    let paint = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(PETALS[k % 5]), roughness: 0.6 })
+    let bloom = bitey.render.spawn_mesh(
+        mut w.engine,
+        mut w.scene,
+        w.ball,
+        paint,
+        bitey.Transform.from_translation(at.add(bitey.Vec3 { x: 0.0, y: 1.1, z: 0.0 })),
+    )
+    w.flowers.push(bloom)
+    w.planted.push(0.0)
+    show.Stage.play(mut s, w.sounds[k % 5], 0.5, 1.0)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.ball = s.assets.meshes.add(bitey.content.Mesh.sphere(0.34, 16, 24))
+        w.stem = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 0.08, y: 1.0, z: 0.08 }))
+        w.green = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x4E8F4A), roughness: 0.6 })
+        let lawn = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 11.0, y: 0.2, z: 11.0 }))
+        let _ = w.spawn_mesh(
+            lawn,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x86B86B), roughness: 0.6 }),
+            bitey.Transform.from_translation(bitey.Vec3 { x: 0.0, y: -0.1, z: 0.0 }),
+        )
+        for hertz in NOTES { w.sounds.push(s.assets.sounds.add(bitey.audio.Sound.tune([bitey.audio.Tone { hertz, seconds: 0.7 }]))) }
+        for _ in 0..7 { w.plant(mut s) }
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let from = bitey.Vec2 { x: 500.0, y: 380.0 }
+        match frame {
+            1 => [.SafeArea { insets: bitey.Insets { left: 70.0, top: 30.0, right: 70.0, bottom: 40.0 } }]
+            6 => [bitey.Event.touch(1, .Down, from)]
+            8 => [
+                .Touch {
+                    id: 1
+                    phase: .Moved
+                    at: from.add(bitey.Vec2 { x: 90.0, y: 0.0 })
+                    by: bitey.Vec2 { x: 90.0, y: 0.0 }
+                    force: 1.0
+                },
+            ]
+            10 => [bitey.Event.touch(1, .Up, from.add(bitey.Vec2 { x: 90.0, y: 0.0 }))]
+            14 => [.Asleep]
+            18 => [.Awake]
+            _ => []
+        }
+    }
+    fn hear(mut w: World, mut s: show.Stage, events: [bitey.Event]) {
+        for event in events {
+            if event is .Asleep {
+                s.mixer.pause_bus(bitey.audio.Bus.MASTER)
+                w.engine.time.paused = true
+                w.naps += 1
+            }
+            if event is .Awake {
+                s.mixer.resume_bus(bitey.audio.Bus.MASTER)
+                w.engine.time.paused = false
+            }
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let live: Vec<bitey.Touch> = []
+        for t in w.engine.input.touches { if t.down { live.push(t) } }
+        if !s.ui.wants_pointer() {
+            if live.len() == 1 {
+                w.turn -= live[0].by.x * 0.008
+                w.lift = std.f32.clamp(w.lift + live[0].by.y * 0.006, 0.15, 1.4)
+            }
+            if live.len() == 2 {
+                let now = live[0].at.sub(live[1].at).length()
+                let before = live[0].at.sub(live[0].by).sub(live[1].at.sub(live[1].by)).length()
+                if now > 1.0 && before > 1.0 { w.away = std.f32.clamp(w.away * before / now, 5.0, 30.0) }
+            }
+        }
+        for k in 0..w.planted.len() {
+            w.planted[k] = std.f32.min(w.planted[k] + w.engine.time.delta * 2.5, 1.0)
+            let size = 0.2 + 0.8 * w.planted[k] + 0.06 * (w.engine.time.elapsed.to_f32() * 2.0 + k.to_f32()).sin()
+            w.engine.transforms.edit(w.flowers[k]) { mut t => t.scale = bitey.Vec3 { x: size, y: size, z: size } }
+        }
+        let eye = bitey.Vec3 { x: w.turn.sin() * w.lift.cos(), y: w.lift.sin(), z: w.turn.cos() * w.lift.cos() }.scaled(w.away)
+        w.engine.transforms.insert(
+            s.eye,
+            bitey.Transform.from_translation(eye).looking_at(bitey.Vec3 { x: 0.0, y: 0.4, z: 0.0 }, bitey.Vec3.UP),
+        )
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let theme = s.ui.theme
+        let plants = false
+        s.ui.pin(
+            1,
+            bitey.Vec2 { x: 1.0, y: 1.0 },
+            bitey.Vec2 { x: -16.0, y: -16.0 },
+            .Col,
+            bitey.ui.Box { w: .Fixed(260.0), gap: 12.0, ..theme.panel() },
+        ) { u =>
+            u.heading("The ${w.name}")
+            u.text_field(2, mut w.name, hint: "a name")
+            if u.button("Plant a flower", tone: .Accent) { plants = true }
+            u.caption("${w.planted.len()} flowers, ${w.naps} naps")
+        }
+        if plants { w.plant(mut s) }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { help: "One finger turns, two zoom", ..show.solid("Touch garden") })
+}

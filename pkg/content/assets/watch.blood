@@ -1,0 +1,122 @@
+namespace bitey.content
+
+priv fn asset_probed<T>(mut a: Assets<T>, i: u64, kind: Kind, now: Vec<Stamp>, mut wanted: Vec<Request>, mut sequence: u64) {
+    let changed = false
+    for k in 0..std.num.min(now.len(), a.items[i].files.len()) {
+        if now[k].modified == a.items[i].files[k].modified && now[k].len == a.items[i].files[k].len { continue }
+        a.items[i].files[k] = now[k].clone()
+        changed = true
+    }
+    if changed {
+        a.items[i].unsettled = true
+    } else if a.items[i].unsettled {
+        asset_ask(mut a, i, kind, 0.0, mut wanted, mut sequence)
+    }
+}
+
+priv fn visits_look(mut c: Chore) needs { std.sys.Fs } {
+    for i in 0..c.visits.len() {
+        let now: Vec<Stamp> = [asset_stamp(s.file) for s in c.visits[i].files]
+        c.visits[i].files = move now
+    }
+    c.task = .Probed
+    c.base = 0
+}
+pub fn World.watch(mut w: World) needs { std.sys.Fs } {
+    let c = Chore { task: .Files, from: w.work.watched, left: w.watch_most }
+    Stock.ask(w, mut c)
+    w.work.watched = if c.from < c.base { c.from } else { 0 }
+    visits_look(mut c)
+    world_asks(mut w, mut c)
+}
+pub fn World.watch_with<S: Shelf>(mut w: World, mut formats: S) needs { std.sys.Fs } {
+    w.watch()
+    let c = Chore { task: .Files, from: w.work.watched_formats, left: w.watch_most }
+    Shelf.ask(formats, mut c)
+    w.work.watched_formats = if c.from < c.base { c.from } else { 0 }
+    visits_look(mut c)
+    shelf_asks(mut w, mut formats, mut c)
+}
+
+priv fn asset_walk(folder: str, inner: str, extension: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(std.path.join(folder, inner))? {
+        let path = if inner.len() == 0 { entry.name.clone() } else { "$inner/${entry.name}" }
+        match entry.kind {
+            .Dir => asset_walk(folder, path, extension, mut out)?
+            _ => { if path.ends_with(extension) { out.push(move path) } }
+        }
+    }
+}
+pub fn World.files(w: World, folder: str, extension: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = source_of(folder)
+    let inner = inside_of(folder)
+    let start = if inner.len() == 0 || inner.ends_with("/") { inner.clone() } else { "$inner/" }
+    let folders = w.folders_of(folder)
+    let all: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let missing: Option<std.sys.IoError> = .None
+    let read: u64 = 0
+    for place in folders {
+        if is_far(place) { continue }
+        let out: Vec<str> = []
+        if is_pack(place) {
+            for name in pack_names(place) catch { e => fail std.sys.IoError { kind: .Invalid, path: place.clone() } } {
+                let real = prepared_origin(name)
+                if real.starts_with(start) && real.ends_with(extension) { out.push(real) }
+            }
+        } else {
+            let walked = try asset_walk(place, inner, extension, mut out)
+            if walked is .Err(e) {
+                missing = .Some(e.clone())
+                continue
+            }
+        }
+        read += 1
+        for path in out {
+            let whole = in_source(source, path)
+            if seen.insert(whole.clone()) { all.push(whole) }
+        }
+    }
+    let held: u64 = 0
+    for h in w.held {
+        if source_of(h.path) != source { continue }
+        held += 1
+        if inside_of(h.path).starts_with(start) && h.path.ends_with(extension) && seen.insert(h.path.clone()) { all.push(h.path.clone()) }
+    }
+    if read == 0 && held == 0 && missing is .Some(e) { fail e.clone() }
+    all.sort()
+    all
+}
+priv fn prepared_origin(name: str) -> str {
+    if !name.starts_with("@") { return name.clone() }
+    let at = try { name.find("/")? } catch { NotFound { .. } => { return name.clone() } }
+    name[at + 1..].clone()
+}
+
+@derive(Default) pub struct Folder {
+    pub path: str = ""
+    pub ending: str = ""
+    pub files: Vec<str> = []
+    pub added: Vec<str> = []
+    pub gone: Vec<str> = []
+}
+pub fn Folder.look(mut f: Folder, w: World) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = w.files(f.path, f.ending)?
+    f.added.clear()
+    f.gone.clear()
+    let (a, b): (u64, u64) = (0, 0)
+    while a < f.files.len() || b < now.len() {
+        if b == now.len() || (a < f.files.len() && f.files[a].cmp(now[b]) == Ordering.Less) {
+            f.gone.push(f.files[a].clone())
+            a += 1
+        } else if a == f.files.len() || now[b].cmp(f.files[a]) == Ordering.Less {
+            f.added.push(now[b].clone())
+            b += 1
+        } else {
+            a += 1
+            b += 1
+        }
+    }
+    f.files = move now
+    f.added.len() + f.gone.len() > 0
+}

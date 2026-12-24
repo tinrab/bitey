@@ -1,0 +1,111 @@
+namespace bitey.tools
+
+@derive(Default) pub struct Picture { pub width: u32 = 0, pub height: u32 = 0, pub rgba: Vec<u8> = [], pub quality: u32 = 90 }
+@derive(std.Eq, std.Show) pub enum Picture.Error {
+    Empty
+    Kind { path: str }
+    Write { path: str, reason: str }
+}
+pub fn Picture.Error.message(e: Picture.Error) -> str {
+    match e {
+        .Empty => "the picture has no pixels"
+        .Kind { path } => "$path isn't the name of a picture: it ends with .png, .jpg, .jpeg, .webp, .bmp, or .qoi"
+        .Write { path, reason } => "can't write $path: $reason"
+    }
+}
+
+pub fn Picture.of(width: u32, height: u32, format: bitey.gpu.Format, move bytes: Vec<u8>) -> Picture {
+    let size = width.to_u64() * height.to_u64() * 4
+    if size == 0 || bytes.len() < size { return Picture {} }
+    if bytes.len() > size { bytes.truncate(size) }
+    if format is .Bgra8Unorm | .Bgra8Srgb {
+        let i: u64 = 0
+        while i + 4 <= size {
+            let blue = bytes[i]
+            bytes[i] = bytes[i + 2]
+            bytes[i + 2] = blue
+            i += 4
+        }
+    }
+    let k: u64 = 3
+    while k < size {
+        bytes[k] = 255
+        k += 4
+    }
+    Picture { width, height, rgba: move bytes }
+}
+pub fn Picture.is_empty(p: Picture) -> bool { p.rgba.len() == 0 }
+pub fn Picture.png(p: Picture) -> Vec<u8> { bitey.content.encode_png(p.width, p.height, p.rgba) }
+pub fn Picture.pixel(p: Picture, x: u32, y: u32) -> [u8; 4] {
+    if x >= p.width || y >= p.height { return [0, 0, 0, 0] }
+    let i = (y.to_u64() * p.width.to_u64() + x.to_u64()) * 4
+    [p.rgba[i], p.rgba[i + 1], p.rgba[i + 2], p.rgba[i + 3]]
+}
+fn screen_kind(path: str) -> Option<bitey.content.PictureKind> {
+    let .Some(kind) = bitey.content.PictureKind.of(path) else { return .None }
+    if kind.holds_screen() { .Some(kind) } else { .None }
+}
+pub fn Picture.save(p: Picture, path: str) needs { std.sys.Fs } fails { Picture.Error } {
+    if p.is_empty() { fail .Empty }
+    let .Some(kind) = screen_kind(path) else { fail .Kind { path: path.clone() } }
+    let how = if kind is .Jpeg { .. } { bitey.content.PictureKind.Jpeg { quality: p.quality } } else { kind }
+    let picture = bitey.content.Image.from_rgba(p.width, p.height, p.rgba.clone())
+    let bytes = try { picture.encode(how)? } catch { e => fail .Write { path: path.clone(), reason: e.message() } }
+    try {
+        let folder = std.path.parent(path) ?? ""
+        if folder.len() > 0 { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch { std.sys.IoError { kind, .. } => fail .Write { path: path.clone(), reason: kind.message() } }
+}
+
+pub fn read_picture(surface: bitey.gpu.Surface) -> Picture needs { bitey.gpu.Gpu } {
+    Picture.of(surface.width, surface.height, surface.format, bitey.gpu.Gpu.read_texture(surface.texture, 0, 0))
+}
+
+pub fn pictures_folder(game: str) -> str needs { std.sys.Env } {
+    let .Some(folders) = (try bitey.Folders.of(game)).ok() else { return "screenshots" }
+    std.path.join(folders.data, "screenshots")
+}
+pub struct PictureNames { pub folder: str = "screenshots", pub stem: str = "picture", pub kind: str = ".png", pub next: u64 = 1 }
+pub fn PictureNames.of(game: str) -> PictureNames needs { std.sys.Env } {
+    PictureNames { folder: pictures_folder(game), stem: game.clone() }
+}
+pub fn PictureNames.take(mut n: PictureNames) -> str needs { std.sys.Fs } {
+    for _ in 0u64..100_000 {
+        let digits = "${n.next}"
+        while digits.len() < 4 { digits = "0$digits" }
+        let path = std.path.join(n.folder, "${n.stem}-$digits${n.kind}")
+        n.next += 1
+        if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return path }
+    }
+    std.path.join(n.folder, "${n.stem}${n.kind}")
+}
+
+pub fn Remote.give_picture(mut r: Remote, picture: Picture) needs { std.sys.Env, std.sys.Fs } {
+    let folder = if r.options.pictures.len() > 0 { r.options.pictures.clone() } else { pictures_folder("bitey") }
+    r.desk.give_picture(picture, folder)
+}
+pub fn Desk.give_picture(mut d: Desk, picture: Picture, folder: str) needs { std.sys.Fs } {
+    let .Picture { peer, id, file, .. } = d.hold else { return }
+    let (to, tag, name) = (peer, id.clone(), file.clone())
+    d.hold = .Nothing
+    if picture.is_empty() {
+        d.refuse(to, tag, "the picture has no pixels")
+        return
+    }
+    let shot = bitey.remote.Shot { width: picture.width, height: picture.height }
+    if name.len() == 0 {
+        shot.png = std.enc.base64_str(picture.png(), .Standard)
+        d.done(to, tag, std.json.encode<bitey.remote.Shot>(shot))
+        return
+    }
+    let path = std.path.join(folder, name)
+    let saved = try picture.save(path)
+    match saved {
+        .Ok(_) => {
+            shot.path = path.clone()
+            d.done(to, tag, std.json.encode<bitey.remote.Shot>(shot))
+        }
+        .Err(e) => d.refuse(to, tag, e.message())
+    }
+}

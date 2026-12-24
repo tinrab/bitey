@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "$0")/shared"
+entry=$(phone_of)
+shopt -s nullglob
+
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+if [ -z "$sdk" ]; then
+	for place in "$HOME/Android/Sdk" "$HOME/Library/Android/sdk"; do if [ -d "$place" ]; then sdk=$place; fi; done
+fi
+newest() { printf '%s\n' "$@" | sort -V | tail -n 1; }
+build_tools=${ANDROID_BUILD_TOOLS:-$(newest "$sdk"/build-tools/*)}
+frame=${ANDROID_JAR:-$(newest "$sdk"/platforms/android-*/android.jar)}
+ndk=${ANDROID_NDK_HOME:-$(newest "$sdk"/ndk/*)}
+tool() {
+	local found=$build_tools/$1
+	if [ ! -x "$found" ]; then found=$(command -v "$1" || true); fi
+	if [ -z "$found" ]; then
+		echo "$1 is missing; install the build tools of the Android SDK and set ANDROID_HOME" >&2
+		return 1
+	fi
+	echo "$found"
+}
+if [ ! -e "$frame" ]; then
+	echo "android.jar is missing; install a platform of the Android SDK and set ANDROID_HOME" >&2
+	exit 1
+fi
+clang=$(newest "$ndk"/toolchains/llvm/prebuilt/*/bin/clang)
+if [ ! -x "$clang" ]; then
+	echo "the Android NDK is missing; install it and set ANDROID_NDK_HOME" >&2
+	exit 1
+fi
+aapt2=$(tool aapt2)
+d8=$(tool d8)
+zipalign=$(tool zipalign)
+apksigner=$(tool apksigner)
+
+libraries=$(libraries_of android-arm64)
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+mkdir -p "$work/bin" "$work/apk/lib/arm64-v8a" "$work/apk/assets" "$work/res/mipmap-xxhdpi"
+cp "$ship/android-clang" "$work/bin/clang"
+ln -s "$(dirname "$clang")/ld.lld" "$work/bin/ld.lld"
+ln -s "$(dirname "$(dirname "$clang")")/sysroot" "$work/sysroot"
+
+BITEY_CLANG=$clang BITEY_LIBRARIES=$libraries BLOOD_CC=$work/bin/clang \
+	$blood build "$entry" --release --emit cdylib --target android-arm64 -o "$work/apk/lib/arm64-v8a/libmain.so"
+rm -f "${work:?}"/apk/lib/arm64-v8a/*.json
+cp "$libraries"/lib*.so "$work/apk/lib/arm64-v8a/"
+hides_nothing "$work/apk/lib/arm64-v8a/libmain.so"
+copy_assets "$work/apk/assets/assets"
+if [ -d "$work/apk/assets/assets" ]; then pack list "$work/apk/assets/assets" "$work/apk/assets/assets.txt"; fi
+
+pack png "$icon" "$name" 192 "$work/res/mipmap-xxhdpi/icon.png"
+package=$(identifier_of | tr - _)
+fill "$ship/android.xml" "$work/AndroidManifest.xml" "LABEL=$(text_of "$(label_of)")" "IDENTIFIER=$package" "VERSION=$(version_of)" "CODE=${BITEY_VERSION_CODE:-1}"
+"$aapt2" compile --dir "$work/res" -o "$work/res.zip"
+"$aapt2" link -I "$frame" --manifest "$work/AndroidManifest.xml" -o "$work/base.apk" "$work/res.zip"
+"$d8" --release --min-api 28 --lib "$frame" --output "$work/apk" "$libraries/SDL3.jar"
+pack add "$work/base.apk" "$work/apk"
+"$zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
+
+key=${BITEY_KEYSTORE:-$HOME/.android/debug.keystore}
+if [ -z "${BITEY_KEYSTORE:-}" ] && [ ! -e "$key" ]; then
+	mkdir -p "$(dirname "$key")"
+	keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey \
+		-dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000 2>/dev/null
+fi
+if [ -n "${BITEY_KEYSTORE:-}" ]; then
+	"$apksigner" sign --ks "$key" --out "$out/$name.apk" "$work/aligned.apk"
+else
+	"$apksigner" sign --ks "$key" --ks-pass pass:android --out "$out/$name.apk" "$work/aligned.apk"
+fi
+echo "$out/$name.apk: $(du -h "$out/$name.apk" | cut -f 1)"
+echo "adb install -r '$out/$name.apk' && adb shell am start -n $package/org.libsdl.app.SDLActivity"

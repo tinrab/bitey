@@ -1,0 +1,97 @@
+namespace bitey.render
+
+pub struct PickTree {
+    pub tree: TreeNodes = TreeNodes {}
+    pub generation: u32 = 0
+    pub version: u32 = 0
+    pub asked: u32 = 0
+}
+
+fn PickTree.of(mesh: bitey.content.Mesh) -> PickTree {
+    let boxes: Vec<bitey.Aabb> = Vec.with_capacity(mesh.triangle_count())
+    let vertices = mesh.vertex_count()
+    for t in 0..mesh.triangle_count() {
+        let (i, j, k) = (mesh.indices[t * 3].to_u64(), mesh.indices[t * 3 + 1].to_u64(), mesh.indices[t * 3 + 2].to_u64())
+        let box = bitey.Aabb {}
+        if i < vertices && j < vertices && k < vertices {
+            let (a, b, c) = (mesh.position(i), mesh.position(j), mesh.position(k))
+            if a.is_finite() && b.is_finite() && c.is_finite() { box = bitey.Aabb { min: a.min(b).min(c), max: a.max(b).max(c) } }
+        }
+        boxes.push(box)
+    }
+    PickTree { tree: tree_build(boxes, TREE_LEAF) }
+}
+
+priv fn pick_box(words: [u32], node: u64) -> bitey.Aabb {
+    let at = node * TREE_NODE_WORDS
+    bitey.Aabb {
+        min: bitey.Vec3 { x: std.f32.from_bits(words[at]), y: std.f32.from_bits(words[at + 1]), z: std.f32.from_bits(words[at + 2]) }
+        max: bitey.Vec3 { x: std.f32.from_bits(words[at + 4]), y: std.f32.from_bits(words[at + 5]), z: std.f32.from_bits(words[at + 6]) }
+    }
+}
+
+fn PickTree.nearest(
+    tree: PickTree,
+    mesh: bitey.content.Mesh,
+    look: MeshLook,
+    images: bitey.content.Assets<bitey.content.Image>,
+    ray: bitey.Ray,
+) -> Option<bitey.Hit> {
+    let best = bitey.Hit { entity: 0, distance: std.f32.INFINITY }
+    if tree.tree.words.len() == 0 { return .None }
+    let stack: Vec<(u64, f32)> = [(0, 0.0)]
+    while stack.try_pop() is .Some(next) {
+        let (n, near) = next
+        if near >= best.distance { continue }
+        let first = tree.tree.words[n * TREE_NODE_WORDS + 3].to_u64()
+        let count = tree.tree.words[n * TREE_NODE_WORDS + 7].to_u64()
+        if count > 0 {
+            for k in first..first + count { mesh_triangle(mesh, [], look, images, ray, tree.tree.order[k].to_u64(), mut best) }
+            continue
+        }
+        let a = ray.aabb(pick_box(tree.tree.words, first)) ?? std.f32.INFINITY
+        let b = ray.aabb(pick_box(tree.tree.words, first + 1)) ?? std.f32.INFINITY
+        if a <= b {
+            if b < best.distance { stack.push((first + 1, b)) }
+            if a < best.distance { stack.push((first, a)) }
+        } else {
+            if a < best.distance { stack.push((first, a)) }
+            if b < best.distance { stack.push((first + 1, b)) }
+        }
+    }
+    if best.distance.is_finite() { .Some(best) } else { .None }
+}
+
+pub fn Picker.sweep(mut p: Picker, meshes: bitey.content.Assets<bitey.content.Mesh>) {
+    for k in 0..p.trees.len() {
+        if p.trees[k].asked == 0 { continue }
+        if k >= meshes.items.len() || meshes.items[k].generation != p.trees[k].generation || meshes.items[k].version != p.trees[k].version {
+            p.trees[k] = PickTree {}
+        }
+    }
+}
+
+pub fn Picker.wants_tree(
+    mut p: Picker,
+    meshes: bitey.content.Assets<bitey.content.Mesh>,
+    handle: bitey.Handle<bitey.content.Mesh>,
+    mesh: bitey.content.Mesh,
+) -> bool {
+    if mesh.triangle_count() < p.tree_from { return false }
+    let k = handle.index.to_u64()
+    while p.trees.len() <= k { p.trees.push(PickTree {}) }
+    let (generation, version) = (meshes.items[k].generation, meshes.items[k].version)
+    if p.trees[k].asked == 0 || p.trees[k].generation != generation || p.trees[k].version != version {
+        p.trees[k] = PickTree { generation, version }
+    }
+    if p.trees[k].asked < 2 { p.trees[k].asked += 1 }
+    if p.trees[k].asked < 2 { return false }
+    if p.trees[k].tree.words.len() == 0 {
+        let made = PickTree.of(mesh)
+        made.generation = generation
+        made.version = version
+        made.asked = 2
+        p.trees[k] = move made
+    }
+    true
+}

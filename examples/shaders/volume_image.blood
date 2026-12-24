@@ -1,0 +1,91 @@
+namespace shaders.volume_image
+
+const SIDE: u32 = 16
+
+const GRADE: str = """
+#import bitey::screen
+
+struct Grade {
+    split: f32,
+}
+
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var smooth_sampler: sampler;
+@group(0) @binding(2) var colors: texture_3d<f32>;
+@group(0) @binding(3) var<uniform> grade: Grade;
+
+@fragment
+fn fs(in: ScreenOut) -> @location(0) vec4f {
+    let plain = textureSampleLevel(picture, smooth_sampler, in.uv, 0.0);
+    let side = vec3f(textureDimensions(colors));
+    let place = (sqrt(saturate(plain.rgb)) * (side - 1.0) + 0.5) / side;
+    let graded = textureSampleLevel(colors, smooth_sampler, place, 0.0).rgb;
+    let line = smoothstep(0.001, 0.002, abs(in.uv.x - grade.split));
+    return vec4f(select(plain.rgb, graded, in.uv.x > grade.split) * line, plain.a);
+}
+"""
+
+@derive(Copy, bitey.gpu.Row) pub struct Grade { pub split: f32 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub evening_pass: bitey.render.PassOf<Grade>
+}
+
+fn evening() -> bitey.content.Image {
+    let cube = bitey.content.Image.volume(SIDE, SIDE, SIDE, .Rgba16Float)
+    let most = (SIDE - 1).to_f32()
+    for z in 0..SIDE { for y in 0..SIDE { for x in 0..SIDE {
+        let r = x.to_f32() / most
+        let g = y.to_f32() / most
+        let b = z.to_f32() / most
+        let light = r * 0.3 + g * 0.6 + b * 0.1
+        let warm = bitey.Color.linear(light * 1.15, light * 0.75, light * 0.5 + 0.12)
+        cube.set_voxel(
+            x,
+            y,
+            z,
+            bitey.Color.linear(
+                bitey.saturate(warm.r * 0.6 + r * r * 0.5),
+                bitey.saturate(warm.g * 0.6 + g * g * 0.35),
+                bitey.saturate(warm.b * 0.6 + b * b * 0.5),
+            ),
+        )
+    } } }
+    cube
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(0.45, 32, 48))
+        for k in 0..35u64 {
+            let (x, z) = ((k % 7).to_f32() - 3.0, (k / 7).to_f32() - 2.0)
+            let color = bitey.Color.hsv(k.to_f32() * 360.0 / 35.0, 0.75, 0.9)
+            let paint = s.assets.materials.add(bitey.content.Material { color, roughness: 0.4 })
+            let _ = w.spawn_mesh(ball, paint, bitey.Transform.new(x * 1.1, 0.0, z * 1.1))
+        }
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let image = s.assets.images.add(evening())
+        w.evening_pass = r.add_pass_of<Grade>(
+            bitey.render.GamePass {
+                shader: GRADE
+                binds: [.Picture, .Smooth, .Volume { image }, .Row]
+                ..bitey.render.GamePass.new("evening", .Ldr, .Screen)
+            },
+        )
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        r.set_pass_row(w.evening_pass, Grade { split: 0.5 + 0.3 * (w.engine.time.elapsed.to_f32() * 0.7).sin() })
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note("Right of the line, every color is looked up in an image with width, height, and depth")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options { view: .Solid { eye: bitey.Vec3 { y: 6.0, z: 6.0 }, target: bitey.Vec3 {} }, ..show.solid("An image with depth") },
+    )
+}

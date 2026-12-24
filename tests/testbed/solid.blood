@@ -1,0 +1,489 @@
+namespace testbed.solid
+
+const SCENES: [str; 14] = [
+    "lamps", "bloom", "model", "animation", "gizmos", "directions", "furnace_ambient", "furnace_sky", "layers",
+    "surfaces", "see_through", "normals", "air", "particles",
+]
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub turning: Vec<u64> = []
+    pub book: testbed.kit.Book
+}
+
+fn paint(mut s: show.Stage, m: bitey.content.Material) -> bitey.Handle<bitey.content.Material> { s.assets.materials.add(m.clone()) }
+fn put(
+    mut w: World,
+    mut s: show.Stage,
+    shape: bitey.content.Mesh,
+    material: bitey.Handle<bitey.content.Material>,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> u64 {
+    let mesh = s.assets.meshes.add(shape.clone())
+    w.spawn_mesh(mesh, material, bitey.Transform.new(x, y, z))
+}
+fn ball() -> bitey.content.Mesh { bitey.content.Mesh.sphere(0.8, 24, 36) }
+fn floor(mut w: World, mut s: show.Stage) {
+    let gray = paint(mut s, bitey.content.Material { color: bitey.Color.hex(0x8A929C), roughness: 0.8 })
+    let _ = put(mut w, mut s, bitey.content.Mesh.plane(14.0, 1), gray, 0.0, -0.8, 0.0)
+}
+fn sun(mut w: World, mut s: show.Stage) { s.sun = show.sunlight(mut w, bitey.Vec3 { x: 5.0, y: 9.0, z: 6.0 }) }
+
+fn lamps(mut w: World, mut s: show.Stage) {
+    floor(mut w, mut s)
+    let white = paint(mut s, bitey.content.Material { roughness: 0.4 })
+    for k in 0..3 {
+        let _ = put(
+            mut w,
+            mut s,
+            if k == 1 { bitey.content.Mesh.cube(1.4) } else { ball() },
+            white,
+            k.to_f32() * 3.0 - 3.0,
+            if k == 1 { -0.1 } else { 0.0 },
+            0.0,
+        )
+    }
+    let lights = [
+        bitey.render.Light { kind: .Point, color: bitey.Color.hex(0xFF7A3C), intensity: 1200.0, range: 12.0, shadows: true }
+        bitey.render.Light {
+            kind: .Spot
+            color: bitey.Color.hex(0x5CB8FF)
+            intensity: 3000.0
+            range: 14.0
+            inner: 0.3
+            outer: 0.45
+            shadows: true
+        }
+        bitey.render.Light { kind: .Directional, color: bitey.Color.hex(0xFFF1D0), intensity: 0.8, shadows: true }
+    ]
+    for k in 0..3 {
+        let from = [
+            bitey.Vec3 { x: -4.5, y: 2.5, z: 2.0 },
+            bitey.Vec3 { x: 5.0, y: 5.0, z: 3.0 },
+            bitey.Vec3 { x: -2.0, y: 8.0, z: -5.0 },
+        ][k]
+        let i = w.engine.entities.spawn_in(3)
+        w.engine.transforms.insert(
+            i,
+            bitey.Transform.from_translation(from).looking_at(bitey.Vec3 { x: k.to_f32() * 1.5 }, bitey.Vec3.UP),
+        )
+        w.scene.lights.insert(i, lights[k].clone())
+    }
+}
+
+fn bloom(mut w: World, mut s: show.Stage) {
+    w.scene.settings.look.bloom.strength = 0.3
+    floor(mut w, mut s)
+    for k in 0..15 {
+        let color = bitey.Color.hsv(k.to_f32() * 24.0, 0.8, 1.0)
+        let light = if k % 2 == 0 { (k + 1).to_f32() } else { 0.0 }
+        let glow = paint(
+            mut s,
+            bitey.content.Material { color, emissive: bitey.Vec3 { x: color.r, y: color.g, z: color.b }.scaled(light) },
+        )
+        let _ = put(
+            mut w,
+            mut s,
+            bitey.content.Mesh.ico_sphere(0.45, 3),
+            glow,
+            (k % 5).to_f32() * 1.5 - 3.0,
+            -0.3,
+            (k / 5).to_f32() * 1.5 - 1.5,
+        )
+    }
+}
+
+fn model(mut w: World, mut s: show.Stage) {
+    sun(mut w, mut s)
+    floor(mut w, mut s)
+    let red = paint(mut s, bitey.content.Material { color: bitey.Color.hex(0xD1495B) })
+    let dark = paint(mut s, bitey.content.Material { color: bitey.Color.hex(0x2B2F36) })
+    let hull = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 1.2, y: 0.5, z: 2.4 }))
+    let cabin = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 1.0, y: 0.5, z: 1.1 }))
+    let wheel = s.assets.meshes.add(bitey.content.Mesh.cylinder(0.35, 0.25, 20))
+    let nodes: Vec<bitey.content.ModelNode> = [
+        bitey.content.ModelNode { name: "hull", parts: [bitey.content.ModelPart { mesh: hull, material: red }] }
+        bitey.content.ModelNode {
+            name: "cabin"
+            parent: .Some(0)
+            transform: bitey.Transform.new(0.0, 0.5, 0.2)
+            parts: [bitey.content.ModelPart { mesh: cabin, material: dark }]
+        }
+    ]
+    for x in [-0.7f32, 0.7] {
+        for z in [-0.75f32, 0.75] {
+            nodes.push(
+                bitey.content.ModelNode {
+                    name: "wheel"
+                    parent: .Some(0)
+                    transform: bitey.Transform.new(x, -0.25, z).with_rotation(bitey.Quat.from_rotation_z(std.f32.HALF_PI))
+                    parts: [bitey.content.ModelPart { mesh: wheel, material: dark }]
+                },
+            )
+        }
+    }
+    let car = s.assets.models.add(bitey.content.Model { nodes: move nodes })
+    for k in 0..3 {
+        let scale = bitey.Vec3 { x: if k == 2 { -1.0 } else { 1.0 }, y: 1.0, z: 1.0 }
+        let .Some(i) = bitey.render.spawn_model(
+            mut w.engine,
+            mut w.scene,
+            s.assets,
+            car,
+            bitey.Transform.new(k.to_f32() * 2.8 - 2.8, -0.2, 0.0).with_scale(scale),
+        ) else {
+            continue
+        }
+        if k == 1 { w.turning.push(i) }
+    }
+}
+
+fn animation(mut w: World, mut s: show.Stage) {
+    sun(mut w, mut s)
+    floor(mut w, mut s)
+    let tube = bitey.content.Mesh.cylinder(0.3, 3.0, 24)
+    let mesh = bitey.content.Mesh {}
+    for k in 0..6 {
+        let ring = bitey.content.Mesh.cylinder(0.36 - k.to_f32() * 0.04, 0.5, 24).transformed(
+            bitey.Affine3.from_translation(bitey.Vec3 { y: k.to_f32() * 0.5 + 0.25 }),
+        )
+        for i in 0..ring.vertex_count() {
+            ring.set_color(i, bitey.Color.hsv(k.to_f32() * 30.0 + 160.0, 0.6, 0.95))
+            let height = bitey.saturate(ring.position(i).y / 3.0) * 2.0
+            let lower = std.num.min(height.to_u32(), 1)
+            let share = ((height - lower.to_f32()) * 255.0).to_u32()
+            ring.skin.push(lower | ((lower + 1) << 8))
+            ring.skin.push((255 - share) | (share << 8))
+        }
+        mesh.append(ring)
+    }
+    let handle = s.assets.meshes.add(move mesh)
+    let white = paint(mut s, bitey.content.Material { roughness: 0.5 })
+    let tracks: Vec<bitey.content.Track> = []
+    for joint in 1u32..4 {
+        let track = bitey.content.Track { node: joint, channel: .Rotation }
+        for k in 0..9 {
+            let q = bitey.Quat.from_rotation_z((k.to_f32() / 8.0 * std.f32.TAU + joint.to_f32()).sin() * 0.4)
+            track.times.push(k.to_f32() * 0.2)
+            for v in [q.x, q.y, q.z, q.w] { track.values.push(v) }
+        }
+        tracks.push(move track)
+    }
+    let clip = s.assets.clips.add(bitey.content.Clip { name: "sway", length: 1.6, tracks: move tracks })
+    let worm = s.assets.models.add(bitey.content.Model {
+        nodes: [
+            bitey.content.ModelNode { name: "skin", parts: [bitey.content.ModelPart { mesh: handle, material: white }], skin: .Some(0) }
+            bitey.content.ModelNode { name: "low" }
+            bitey.content.ModelNode { name: "middle", parent: .Some(1), transform: bitey.Transform.new(0.0, 1.5, 0.0) }
+            bitey.content.ModelNode { name: "high", parent: .Some(2), transform: bitey.Transform.new(0.0, 1.5, 0.0) }
+        ]
+        skins: [
+            bitey.content.Skin {
+                joints: [1, 2, 3]
+                inverse: [
+                    bitey.Affine3 {},
+                    bitey.Affine3.from_translation(bitey.Vec3 { y: -1.5 }),
+                    bitey.Affine3.from_translation(bitey.Vec3 { y: -3.0 }),
+                ]
+            },
+        ]
+        clips: [clip]
+    })
+    for k in 0..5 {
+        let .Some(i) = bitey.render.spawn_model(
+            mut w.engine,
+            mut w.scene,
+            s.assets,
+            worm,
+            bitey.Transform.new(k.to_f32() * 1.7 - 3.4, -0.8, 0.0),
+        ) else {
+            continue
+        }
+        let player = bitey.render.Player.of(clip)
+        player.seek(k.to_f32() * 0.2)
+        w.scene.players.insert(i, player)
+    }
+    let red = paint(mut s, bitey.content.Material { color: bitey.Color.hex(0xD1495B) })
+    let _ = put(mut w, mut s, tube, red, 0.0, 0.7, -3.0)
+}
+
+fn directions(mut w: World, mut s: show.Stage) {
+    sun(mut w, mut s)
+    let paints: [u32; 3] = [0xE04F4F, 0x55B85A, 0x4F7FE0]
+    let ways = [bitey.Vec3 { x: 1.0 }, bitey.Vec3 { y: 1.0 }, bitey.Vec3 { z: 1.0 }]
+    for k in 0..3 {
+        let color = paint(mut s, bitey.content.Material { color: bitey.Color.hex(paints[k]) })
+        let turn = bitey.Quat.from_rotation_arc(bitey.Vec3 { y: 1.0 }, ways[k])
+        let rod = put(mut w, mut s, bitey.content.Mesh.cylinder(0.08, 2.4, 16), color, 0.0, 0.0, 0.0)
+        w.engine.transforms.insert(rod, bitey.Transform.from_translation(ways[k].scaled(1.2)).with_rotation(turn))
+        let tip = put(mut w, mut s, bitey.content.Mesh.cone(0.25, 0.6, 24), color, 0.0, 0.0, 0.0)
+        w.engine.transforms.insert(tip, bitey.Transform.from_translation(ways[k].scaled(2.6)).with_rotation(turn))
+    }
+    let nose = paint(mut s, bitey.content.Material { color: bitey.Color.hex(0xF3A712) })
+    let i = put(mut w, mut s, bitey.content.Mesh.cone(0.4, 1.4, 4), nose, -2.6, 0.4, 0.0)
+    w.engine.transforms.insert(
+        i,
+        bitey.Transform.new(-2.6, 0.4, 0.0).with_rotation(bitey.Quat.from_rotation_arc(bitey.Vec3 { y: 1.0 }, bitey.Vec3.FORWARD)),
+    )
+}
+
+fn furnace(mut w: World, mut s: show.Stage) {
+    for k in 0..10 {
+        let white = paint(
+            mut s,
+            bitey.content.Material {
+                color: bitey.Color.WHITE
+                metallic: if k < 5 { 0.0 } else { 1.0 }
+                roughness: (k % 5).to_f32() * 0.25
+            },
+        )
+        let _ = put(
+            mut w,
+            mut s,
+            bitey.content.Mesh.sphere(0.7, 24, 36),
+            white,
+            (k % 5).to_f32() * 1.7 - 3.4,
+            0.9 - (k / 5).to_f32() * 1.8,
+            0.0,
+        )
+    }
+}
+
+fn layers(mut w: World, mut s: show.Stage) {
+    sun(mut w, mut s)
+    floor(mut w, mut s)
+    for k in 0..4 {
+        let color = paint(mut s, bitey.content.Material { color: bitey.Color.hsv(k.to_f32() * 80.0, 0.7, 0.9) })
+        let i = put(mut w, mut s, ball(), color, k.to_f32() * 2.0 - 3.0, 0.0, 0.0)
+        w.scene.visibility.insert(i, bitey.render.Visibility { layers: 1u32 << (k % 3 + 1).to_u32() })
+    }
+    w.engine.transforms.insert(s.eye, bitey.Transform.new(0.0, 3.5, 12.5).looking_at(bitey.Vec3 {}, bitey.Vec3.UP))
+    w.scene.cameras.edit(s.eye) { mut c =>
+        c.viewport = .Some(bitey.Rect.sized(bitey.Vec2.new(0.0, 0.0), bitey.Vec2.new(0.5, 1.0)))
+        c.layers = 0xF
+    }
+    for k in 0u32..3 {
+        let i = w.spawn_camera(
+            bitey.render.Camera {},
+            bitey.Transform.from_translation(bitey.Vec3 { y: 2.5, z: 8.0 }).looking_at(bitey.Vec3 {}, bitey.Vec3.UP),
+        )
+        w.scene.cameras.insert(
+            i,
+            bitey.render.Camera {
+                order: k.to_i32() + 1
+                layers: 1 | (2u32 << k)
+                viewport: .Some(bitey.Rect.sized(bitey.Vec2.new(0.5, k.to_f32() / 3.0), bitey.Vec2.new(0.5, 1.0 / 3.0)))
+                clear: .Some(bitey.Color.hsv(k.to_f32() * 80.0, 0.5, 0.03))
+            },
+        )
+    }
+}
+
+fn surfaces(mut w: World, mut s: show.Stage) {
+    sun(mut w, mut s)
+    floor(mut w, mut s)
+    w.scene.settings.look.air = .Some(bitey.render.Air {})
+    let hole = bitey.content.Image.checker(64)
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            hole.set_pixel(x, y, bitey.Color { r: 0.9, g: 0.5, b: 0.2, a: if (x / 8 + y / 8) % 2 == 0 { 1.0 } else { 0.0 } })
+        }
+    }
+    let image = s.assets.images.add(move hole)
+    let glass = bitey.Color.hex(0xCFEFFF)
+    let all = [
+        bitey.content.Material { color: bitey.Color.hex(0xE6B25A), metallic: 1.0, roughness: 0.2 }
+        bitey.content.Material { color: glass, transmission: 0.95, roughness: 0.03 }
+        bitey.content.Material { color_image: image, surface: .Mask, sides: .Both }
+        bitey.content.Material { color: bitey.Color.hex(0x3A86C8).with_alpha(0.4), surface: .Alpha }
+        bitey.content.Material { color: bitey.Color.hex(0x60FF90).scaled(0.5), surface: .Add }
+        bitey.content.Material { color: bitey.Color.hex(0xE4572E), unlit: true }
+        bitey.content.Material { color: bitey.Color.hex(0x202226), roughness: 0.05 }
+        bitey.content.Material { color: bitey.Color.hex(0xF2F2F2), roughness: 1.0 }
+    ]
+    for k in 0..all.len() {
+        let one = paint(mut s, all[k])
+        let _ = put(mut w, mut s, ball(), one, (k % 4).to_f32() * 2.1 - 3.15, 0.0, (k / 4).to_f32() * -2.4 + 1.2)
+    }
+}
+
+fn see_through(mut w: World, mut s: show.Stage) {
+    sun(mut w, mut s)
+    floor(mut w, mut s)
+    for k in 0..6 {
+        let color = paint(
+            mut s,
+            bitey.content.Material {
+                color: bitey.Color.hsv(k.to_f32() * 55.0, 0.8, 0.95).with_alpha(0.45)
+                surface: .Alpha
+                sides: .Both
+            },
+        )
+        let i = put(mut w, mut s, bitey.content.Mesh.quad(2.2, 2.2), color, k.to_f32() * 0.7 - 1.8, 0.4, 2.0 - k.to_f32() * 0.8)
+        if k == 5 { w.turning.push(i) }
+    }
+}
+
+fn normals(mut w: World, mut s: show.Stage) {
+    sun(mut w, mut s)
+    let bumps = bitey.content.Image.new(256, 256, .Rgba8)
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let p = bitey.Vec2 { x: (x % 64).to_f32() - 31.5, y: (y % 64).to_f32() - 31.5 }.scaled(1.0 / 28.0)
+            let lean = p.scaled(bitey.saturate((1.0 - p.length()) * 9.0))
+            let n = bitey.Vec3 { x: lean.x, y: -lean.y, z: 1.0 }.normalized()
+            bumps.set_pixel(x, y, bitey.Color.linear(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5))
+        }
+    }
+    let normal_image = s.assets.images.add(move bumps)
+    let studs = paint(mut s, bitey.content.Material { color: bitey.Color.hex(0xB8BEC8), metallic: 0.6, roughness: 0.35, normal_image })
+    let wall = bitey.content.Mesh.quad(3.6, 3.6)
+    wall.compute_tangents()
+    let round = bitey.content.Mesh.sphere(1.6, 32, 48)
+    round.compute_tangents()
+    let _ = put(mut w, mut s, wall, studs, -2.2, 0.4, 0.0)
+    w.turning.push(put(mut w, mut s, round, studs, 2.2, 0.4, 0.0))
+}
+
+fn air(mut w: World, mut s: show.Stage) {
+    let i = w.engine.entities.spawn_in(3)
+    let way = bitey.Vec3 { x: 0.5, y: -0.22, z: 0.9 }.normalized()
+    w.engine.transforms.insert(i, bitey.Transform {}.looking_to(way, bitey.Vec3.UP))
+    w.scene.lights.insert(i, bitey.render.Light { kind: .Directional, intensity: 6.0, shadows: true })
+    w.scene.settings.look.air = .Some(bitey.render.Air {})
+    w.scene.settings.look.occlusion.strength = 0.8
+    w.scene.settings.look.fog = bitey.render.Fog { color: bitey.Color.hex(0xB7A79A), density: 0.03, start: 5.0 }
+    let stone = paint(mut s, bitey.content.Material { color: bitey.Color.hex(0x8C8579), roughness: 0.9 })
+    let _ = put(mut w, mut s, bitey.content.Mesh.plane(200.0, 1), stone, 0.0, -0.8, 0.0)
+    for k in 0..16 {
+        let _ = put(
+            mut w,
+            mut s,
+            bitey.content.Mesh.cuboid(bitey.Vec3 { x: 1.0, y: 5.0, z: 1.0 }),
+            stone,
+            if k % 2 == 0 { -4.0 } else { 4.0 },
+            1.7,
+            2.0 - (k / 2).to_f32() * 5.0,
+        )
+    }
+}
+
+fn particles(mut w: World, mut s: show.Stage) {
+    floor(mut w, mut s)
+    let all = [
+        bitey.render.Emitter {
+            rate: 300.0
+            life: .around(1.2, 0.3)
+            speed: .around(4.5, 0.2)
+            cone: 0.3
+            gravity: 6.0
+            size: .over(0.08, 0.0)
+            color: .over(bitey.Color.hex(0xFFC46B), bitey.Color { a: 0.0 })
+            glow: 3.0
+        }
+        bitey.render.Emitter {
+            rate: 90.0
+            life: .around(1.6, 0.3)
+            speed: .around(2.6, 0.2)
+            cone: 0.3
+            size: .over(0.35, 1.1)
+            color: .over(bitey.Color.hex(0x9AA3AD).with_alpha(0.35), bitey.Color.hex(0x9AA3AD).with_alpha(0.0))
+            glow: 0.0
+        }
+        bitey.render.Emitter {
+            rate: 0.0
+            burst: 400
+            life: .around(1.5, 0.3)
+            speed: .around(2.5, 0.2)
+            cone: 3.1
+            size: .over(0.08, 0.0)
+            color: .over(bitey.Color.hex(0x7FD1FF), bitey.Color { a: 0.0 })
+            glow: 2.0
+        }
+    ]
+    for k in 0..3 {
+        let i = w.engine.entities.spawn_in(4)
+        w.engine.transforms.insert(i, bitey.Transform.new(k.to_f32() * 3.0 - 3.0, if k == 2 { 1.0 } else { -0.7 }, 0.0))
+        w.scene.emitters.insert(i, all[k].clone())
+    }
+}
+
+fn gizmos(mut l: bitey.render.Lines, t: f32) {
+    let ink = bitey.Color.hex(0xF3A712)
+    let blue = bitey.Color.hex(0x5FB3F3)
+    l.pen = bitey.render.Pen.wide(1.0)
+    l.grid(bitey.Vec3 { y: -0.8 }, 14, 14, bitey.Vec2.splat(1.0), bitey.Color.hex(0x3A4553))
+    l.pen = bitey.render.Pen.wide(2.0)
+    l.sphere(bitey.Sphere { center: bitey.Vec3 { x: -4.0, y: 0.4 }, radius: 0.8 }, ink)
+    l.box_at(
+        bitey.Affine3.from_transform(bitey.Transform.new(-1.6, 0.4, 0.0).with_rotation(bitey.Quat.from_rotation_y(t))),
+        bitey.Aabb { min: bitey.Vec3.splat(-0.7), max: bitey.Vec3.splat(0.7) },
+        blue,
+    )
+    l.capsule(bitey.Vec3 { x: 0.8, y: -0.1 }, bitey.Vec3 { x: 0.8, y: 1.0 }, 0.5, ink)
+    l.cone(bitey.Vec3 { x: 2.8, y: 1.4 }, bitey.Vec3 { y: -2.0 }, 0.4, blue)
+    l.torus(bitey.Vec3 { x: 4.8, y: 0.4 }, bitey.Vec3 { y: 1.0, z: 0.5 }, 0.8, 0.25, ink)
+    l.pen = bitey.render.Pen.dashed(0.2, 0.12)
+    l.arrow(bitey.Vec3 { x: -4.0, z: 3.0 }, bitey.Vec3 { x: 4.0, z: 3.0 }, blue)
+    l.pen = bitey.render.Pen.wide(3.0)
+    l.axes(bitey.Affine3.from_translation(bitey.Vec3 { z: -3.0 }), 1.6)
+}
+
+fn World.open(mut w: World, mut s: show.Stage) {
+    let at = w.book.at
+    let old = w.book.group
+    w.book.group = testbed.kit.clean(mut w, mut s.assets, old)
+    w.turning.clear()
+    w.scene.settings = bitey.render.Settings { look: bitey.render.Look { ambient: bitey.Color.linear(0.22, 0.24, 0.28) } }
+    s.eye = w.spawn_camera(
+        bitey.render.Camera {},
+        bitey.Transform.from_translation(bitey.Vec3 { x: 2.0, y: 3.2, z: 8.5 }).looking_at(bitey.Vec3 { y: 0.2 }, bitey.Vec3.UP),
+    )
+    match SCENES[at] {
+        "lamps" => lamps(mut w, mut s)
+        "bloom" => bloom(mut w, mut s)
+        "model" => model(mut w, mut s)
+        "animation" => animation(mut w, mut s)
+        "directions" => directions(mut w, mut s)
+        "furnace_ambient" => {
+            w.scene.settings.look.ambient = bitey.Color.WHITE
+            furnace(mut w, mut s)
+        }
+        "furnace_sky" => {
+            w.scene.settings.look.ambient = bitey.Color.BLACK
+            let white = bitey.content.Image.new(16, 8, .Rgba8Srgb)
+            white.fill(bitey.Color.WHITE)
+            w.scene.settings.look.environment.image = s.assets.images.add(move white)
+            furnace(mut w, mut s)
+        }
+        "layers" => layers(mut w, mut s)
+        "surfaces" => surfaces(mut w, mut s)
+        "see_through" => see_through(mut w, mut s)
+        "normals" => normals(mut w, mut s)
+        "air" => air(mut w, mut s)
+        "particles" => particles(mut w, mut s)
+        _ => {}
+    }
+    s.assets.end_group()
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) { w.open(mut s) }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> { testbed.kit.script(frame) }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.book.turned(w.engine.input, SCENES.len()) { w.open(mut s) }
+        let t = w.engine.time.elapsed.to_f32()
+        for i in w.turning {
+            w.engine.transforms.edit(i) { mut one => one.rotation = bitey.Quat.from_rotation_y(t) }
+        }
+        if SCENES[w.book.at] == "gizmos" { gizmos(mut w.scene.lines, t) }
+        s.note("${w.book.at + 1}/${SCENES.len()} ${SCENES[w.book.at]}")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    testbed.kit.play<World>(SCENES, show.Options { sun: false, ..show.solid("Testbed: 3D") })
+}

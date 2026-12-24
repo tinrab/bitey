@@ -1,0 +1,76 @@
+namespace bitey.render
+
+priv const PARTICLE_WORDS: u64 = 12
+
+pub struct ParticleSim {
+    pub plan: ParticlePlan = ParticlePlan {}
+    pub step: bitey.gpu.Pool = bitey.gpu.Pool.new("particle step", bitey.gpu.BufferUsage.UNIFORM)
+    pub emitters: bitey.gpu.Pool = bitey.gpu.Pool.new("particle emitters", bitey.gpu.BufferUsage.STORAGE)
+    pub jobs: bitey.gpu.Pool = bitey.gpu.Pool.new("particle jobs", bitey.gpu.BufferUsage.STORAGE)
+    pub particles: bitey.gpu.Pool = bitey.gpu.Pool.new("particles", bitey.gpu.BufferUsage.STORAGE)
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub commands: Vec<bitey.gpu.Command> = []
+    pub version: u64 = 0
+    pub shifted: bool = false
+}
+
+priv const PARTICLE_SIM_SLOTS: [bitey.gpu.Slot; 4] = [
+    .Uniform,
+    .Storage { writable: false },
+    .Storage { writable: false },
+    .Storage { writable: true },
+]
+
+priv fn particle_compute(mut core: Core, entry: str) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    core.compute(
+        "bitey::particle_sim",
+        [],
+        bitey.gpu.ComputeDesc { label: "particles", entry: entry.clone(), groups: [PARTICLE_SIM_SLOTS.to_vec()] },
+    )
+}
+
+fn ParticleSim.prepare(
+    mut s: ParticleSim,
+    mut core: Core,
+    delta: f32,
+    shift: bitey.Vec3,
+    rows: [EmitterRow],
+    assets: bitey.content.World,
+) needs { bitey.gpu.Gpu } {
+    s.commands.clear()
+    if rows.is_empty() && s.plan.active == 0 { return }
+    let advance = particle_compute(mut core, "advance")
+    let spawn = particle_compute(mut core, "spawn")
+    if advance.is_none() || spawn.is_none() { return }
+    let shifted = shift != bitey.Vec3.ZERO
+    if shifted || s.shifted { s.plan.shift(shift) }
+    s.shifted = shifted
+    let slots: Vec<u32> = []
+    for row in rows { slots.push(flat_slot(mut core, assets, row.emitter.image)) }
+    s.plan.advance(delta, rows, slots)
+    if s.plan.active == 0 { return }
+    for slot in slots { core.share_picture(slot) }
+    let replaced = s.particles.reserve(s.plan.slots.end.to_u64() * PARTICLE_WORDS)
+    if s.emitters.write(0, s.plan.emitter_words) { replaced = true }
+    if s.jobs.write(0, s.plan.job_words) { replaced = true }
+    if s.step.write(0, [delta.to_bits(), s.plan.spawned, s.plan.jobs, s.plan.slots.end]) { replaced = true }
+    if replaced {
+        regroup(mut s.group, bitey.gpu.GroupDesc {
+            label: "particle sim"
+            slots: PARTICLE_SIM_SLOTS.to_vec()
+            bindings: [s.step.binding(), s.emitters.binding(), s.jobs.binding(), s.particles.binding()]
+        })
+        s.version += 1
+    }
+    s.commands.push(.BeginCompute { label: "particles" })
+    s.commands.push(.SetGroup { index: 0, id: s.group })
+    if delta > 0.0 || shifted {
+        s.commands.push(.SetPipeline { id: advance })
+        s.commands.push(.Dispatch { x: (s.plan.slots.end + 63) / 64, y: 1, z: 1 })
+    }
+    if s.plan.spawned > 0 {
+        s.commands.push(.SetPipeline { id: spawn })
+        s.commands.push(.Dispatch { x: (s.plan.spawned + 63) / 64, y: 1, z: 1 })
+    }
+    s.commands.push(.EndCompute)
+}

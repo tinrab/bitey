@@ -1,0 +1,141 @@
+namespace audio.microphone
+
+const LONGEST: u64 = 288000
+const STEP: u64 = 2000
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub names: Vec<str> = []
+    pub problem: str = ""
+    pub wanted: bool = false
+    pub open: bool = false
+    pub fresh: Vec<f32> = []
+    pub kept: Vec<f32> = []
+    pub peaks: Vec<f32> = []
+    pub peak: f32 = 0.0
+    pub count: u64 = 0
+    pub voice: bitey.audio.Voice
+}
+
+impl show.Example for World {
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        match frame {
+            5 => bitey.Event.tap(bitey.Key.R)
+            155 => bitey.Event.tap(bitey.Key.R)
+            165 => bitey.Event.tap(bitey.Key.SPACE)
+            _ => []
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.R) {
+            w.wanted = !w.wanted
+            if w.wanted {
+                s.mixer.stop(w.voice, 0.02)
+                w.kept.clear()
+                w.peaks.clear()
+                w.peak = 0.0
+                w.count = 0
+            }
+        }
+        let fresh = std.mem.take(mut w.fresh)
+        for x in fresh {
+            w.peak = std.num.max(w.peak, x.abs())
+            w.count += 1
+            if w.count == STEP {
+                w.peaks.push(w.peak)
+                w.peak = 0.0
+                w.count = 0
+            }
+        }
+        w.kept.append_copy(fresh)
+        if w.kept.len() >= LONGEST { w.wanted = false }
+        if w.engine.input.pressed(bitey.Key.SPACE) && !w.wanted && w.kept.len() > 0 {
+            s.mixer.stop(w.voice, 0.02)
+            w.voice = s.mixer.open(bitey.audio.Play {}, 1, bitey.audio.RATE)
+            s.mixer.feed(w.voice, w.kept.clone())
+            s.mixer.finish(w.voice)
+        }
+        let playing = s.mixer.is_playing(w.voice)
+        let at = s.mixer.mixed_at(w.voice) * 48000.0 / STEP.to_f32()
+        for k in 0..w.peaks.len() {
+            let x = k.to_f32() * 8.0 - 576.0
+            let height = 4.0 + w.peaks[k] * 220.0
+            let color = if w.wanted { 0xE4572E } else if playing && k.to_f32() <= at { 0x76B041 } else { 0x3A86C8 }
+            w.scene.lines.push(
+                bitey.render.Line {
+                    from: bitey.Vec3 { x, y: -height }
+                    to: bitey.Vec3 { x, y: height }
+                    color: bitey.Color.hex(color)
+                    width: 5.0
+                },
+            )
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        if w.problem.len() > 0 { s.note(w.problem) }
+        for name in w.names { s.note("Microphone: $name") }
+        let seconds = bitey.ui.decimal_text(w.kept.len().to_f32() / 48000.0, 1)
+        s.note(
+            if w.wanted {
+                "Recording, $seconds s"
+            } else if s.mixer.is_playing(w.voice) {
+                "Playing it back"
+            } else {
+                "$seconds s recorded"
+            },
+        )
+    }
+}
+
+fn attend(mut w: World) needs { bitey.audio.Recorder } {
+    if w.open {
+        let _ = bitey.audio.Recorder.hear(0, mut w.fresh)
+        if !w.wanted {
+            bitey.audio.Recorder.quiet(0)
+            w.open = false
+        }
+        return
+    }
+    if !w.wanted { return }
+    w.problem = try {
+        bitey.audio.Recorder.listen(0)?
+        ""
+    } catch { e => e.message() }
+    w.open = w.problem.is_empty()
+    w.wanted = w.open
+}
+
+fn hold() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let options = show.Options { help: "R records and stops, Space plays it back", ..show.flat("A microphone") }
+    let w = World { names: [m.name.clone() for m in bitey.audio.Recorder.microphones()], ..World.default() }
+    let args = std.os.args()
+    if args.len() > 1 && args[1] == "listen" {
+        let l = show.Loop.new(move w, options)
+        l.listen(330)
+        let meter = audio.Meter {}
+        while l.next() {
+            attend(mut l.w)
+            let line = meter.take(l.mixed, l.run.frame)
+            if line.len() > 0 { show.print(line) }
+        }
+        if args.len() > 2 { return audio.keep(args[2], meter) }
+        return 0
+    }
+    let g = show.open(move w, options)
+    bitey.app.beside() {
+        while g.next() {
+            attend(mut g.l.w)
+            g.draw()
+        }
+    }
+    bitey.audio.Recorder.quiet(0)
+    g.close()
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let args = std.os.args()
+    if args.len() < 2 || args[1] == "window" { return hold() }
+    let said = audio.kit.tune([196.0f32, 293.7, 246.9, 329.6, 261.6], 0.5)
+    provide { bitey.audio.Recorder.Script(said.samples, 800) } { hold() }
+}

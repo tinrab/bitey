@@ -1,0 +1,134 @@
+namespace bitey
+
+pub struct Graph<T> {
+    priv out: Vec<Vec<Edge<T>>> = []
+    priv back: Vec<Vec<u32>> = []
+    priv none: Vec<Edge<T>> = []
+    priv count: u64 = 0
+    priv version: u64 = 1
+    priv swept: u64 = 0
+}
+@derive(Copy) pub struct Edge<T> { pub to: u32, pub value: T }
+
+pub fn Graph.new<T>() -> Graph<T> { Graph<T> {} }
+impl<T> Default for Graph<T> { fn default() -> Graph<T> { Graph.new() } }
+fn Graph.grow<T>(mut c: Graph<T>, i: u64) {
+    while c.out.len() <= i {
+        c.out.push([])
+        c.back.push([])
+    }
+}
+fn Graph.place<T>(c: Graph<T>, i: u64, to: u64) -> Option<u64> {
+    if i >= c.out.len() { return .None }
+    for k in 0..c.out[i].len() { if c.out[i][k].to.to_u64() == to { return .Some(k) } }
+    .None
+}
+pub fn Graph.link<T>(mut c: Graph<T>, i: u64, to: u64, move value: T) {
+    c.version += 1
+    if c.place(i, to) is .Some(k) {
+        c.out[i][k].value = move value
+        return
+    }
+    c.grow(std.num.max(i, to))
+    c.out[i].push(Edge<T> { to: to.to_u32(), value: move value })
+    c.back[to].push(i.to_u32())
+    c.count += 1
+}
+pub fn Graph.link_both<T: std.Clone>(mut c: Graph<T>, i: u64, j: u64, value: T) {
+    c.link(i, j, value.clone())
+    c.link(j, i, value.clone())
+}
+pub fn Graph.unlink<T: std.Storable>(mut c: Graph<T>, i: u64, to: u64) -> bool {
+    let .Some(k) = c.place(i, to) else { return false }
+    let _ = c.out[i].try_remove(k)
+    let mine = i.to_u32()
+    let at = for n in 0..c.back[to].len() { if c.back[to][n] == mine { break n } } else { return false }
+    let _ = c.back[to].try_remove(at)
+    c.count -= 1
+    c.version += 1
+    true
+}
+pub fn Graph.edit<T>(mut c: Graph<T>, i: u64, to: u64, change: (mut T) -> ()) {
+    let link = c.on(i, to)
+    if link.len() > 0 { change(mut link[0].value) }
+}
+pub fn Graph.linked<T>(c: Graph<T>, i: u64, to: u64) -> bool { c.place(i, to).is_some() }
+pub fn Graph.get<T>(c: Graph<T>, i: u64, to: u64) -> Option<view T> {
+    let .Some(k) = c.place(i, to) else { return .None }
+    let line: view Vec<Edge<T>> = c.out[i]
+    .Some(line[k].value)
+}
+pub fn Graph.owned<T: std.Clone + std.Storable>(c: Graph<T>, i: u64, to: u64) -> Option<T> {
+    let .Some(k) = c.place(i, to) else { return .None }
+    .Some(c.out[i][k].value.clone())
+}
+pub fn Graph.on<T>(mut c: Graph<T>, i: u64, to: u64) -> [Edge<T>] {
+    let .Some(k) = c.place(i, to) else { return c.none.slice_mut(0, 0) }
+    c.version += 1
+    c.out[i].slice_mut(k, k + 1)
+}
+pub fn Graph.links<T>(c: Graph<T>, i: u64) -> [Edge<T>] { if i < c.out.len() { c.out[i].view_of() } else { c.none.view_of() } }
+pub fn Graph.targets<T>(c: Graph<T>, i: u64) -> Vec<u64> { if i < c.out.len() { [t.to.to_u64() for t in c.out[i]] } else { [] } }
+pub fn Graph.sources<T>(c: Graph<T>, i: u64) -> Vec<u64> { if i < c.back.len() { [x.to_u64() for x in c.back[i]] } else { [] } }
+pub fn Graph.has<T>(c: Graph<T>, i: u64) -> bool { i < c.out.len() && (c.out[i].len() > 0 || c.back[i].len() > 0) }
+pub fn Graph.count<T>(c: Graph<T>) -> u64 { c.count }
+pub fn Graph.slots<T>(c: Graph<T>) -> u64 { c.out.len() }
+pub fn Graph.rows<T>(c: Graph<T>) -> bitey.Rows {
+    let bits: Vec<u64> = []
+    for i in 0..c.out.len() {
+        if i % 64 == 0 { bits.push(0) }
+        if c.has(i) { bits[i / 64] |= 1u64 << (i % 64) }
+    }
+    bitey.Rows.flat(bits)
+}
+pub fn Graph.is_new<T, S>(c: Graph<T>, mut seen: bitey.Seen<S>) -> bool {
+    let changed = seen.clock != c.version
+    seen.clock = c.version
+    changed
+}
+pub fn Graph.remove<T: std.Storable>(mut c: Graph<T>, i: u64) {
+    if !c.has(i) { return }
+    for to in c.targets(i) { let _ = c.unlink(i, to) }
+    for by in c.sources(i) { let _ = c.unlink(by, i) }
+}
+pub fn Graph.clear<T>(mut c: Graph<T>) {
+    c.out.clear()
+    c.back.clear()
+    c.count = 0
+    c.version += 1
+}
+
+impl<T> bitey.Mask for Graph<T> {
+    fn word(c: Self, w: u64) -> u64 {
+        let word: u64 = 0
+        for k in 0u64..64 { if c.has(w * 64 + k) { word |= 1u64 << k } }
+        word
+    }
+    fn width(c: Self) -> u64 { (c.out.len() + 63) / 64 }
+}
+impl<T: std.Storable + std.Clone> bitey.World for Graph<T> {
+    fn wipe(mut c: Self, dead: [u64]) { for i in dead { c.remove(i) } }
+    fn sweep(mut c: Self, alive: [u64], name: str, mut out: Vec<bitey.Stray>) {
+        if c.swept == c.version { return }
+        for i in 0..c.out.len() {
+            if !c.has(i) || bitey.holds(alive, i) { continue }
+            c.remove(i)
+            bitey.stray(mut out, i, name)
+        }
+        c.swept = c.version
+    }
+    fn clear(mut c: Self) { c.clear() }
+    fn twin(mut c: Self, mut all: bitey.Copies, component: str) {
+        if !all.takes(component) { return }
+        for p in all.pairs {
+            for to in c.targets(p.0) {
+                if c.owned(p.0, to) is .Some(v) { c.link(p.1, all.of(to), move v) }
+                if all.moves { let _ = c.unlink(p.0, to) }
+            }
+        }
+    }
+}
+
+pub fn Graph.is_empty<T>(c: bitey.Graph<T>) -> bool { c.count() == 0 }
+pub fn Graph.first<T>(c: bitey.Graph<T>) -> Option<u64> { c.rows().first() }
+pub fn Graph.only<T>(c: bitey.Graph<T>) -> Option<u64> { c.rows().only() }

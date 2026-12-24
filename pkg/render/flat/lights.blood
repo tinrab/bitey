@@ -1,0 +1,281 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum FlatLightKind { Point, Spot, Whole }
+
+@derive(Default, std.Eq, std.Json, bitey.content.Refers) pub struct FlatLight {
+    pub kind: FlatLightKind = .Point
+    pub color: bitey.Color = bitey.Color {}
+    pub intensity: f32 = 1.0
+    pub radius: f32 = 200.0
+    pub core: f32 = 0.0
+    pub falloff: f32 = 2.0
+    pub inner: f32 = 0.3
+    pub outer: f32 = 0.6
+    pub height: f32 = 40.0
+    pub slope: f32 = 0.0
+    pub shadows: bool = false
+    pub soft: f32 = 4.0
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub layers: u32 = 0xFFFF_FFFF
+}
+
+pub struct FlatLightRow {
+    pub kind: FlatLightKind = .Point
+    pub color: bitey.Vec3 = bitey.Vec3 {}
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub along: bitey.Vec2 = bitey.Vec2 { y: 1.0 }
+    pub radius: f32 = 0.0
+    pub core: f32 = 0.0
+    pub falloff: f32 = 2.0
+    pub inner: f32 = 0.3
+    pub outer: f32 = 0.6
+    pub height: f32 = 0.0
+    pub slope: f32 = 0.0
+    pub shadows: bool = false
+    pub soft: f32 = 0.0
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub layers: u32 = 0
+}
+
+const FLAT_ENTRIES: u64 = 1024
+priv const FLAT_CELLS_X: u64 = 16
+priv const FLAT_CELLS_Y: u64 = 9
+
+pub struct FlatLights {
+    pub reach: bitey.gpu.Pool = bitey.gpu.Pool.new("flat reach", bitey.gpu.BufferUsage.STORAGE)
+    pub jobs: bitey.gpu.Pool = bitey.gpu.Pool.new("reach jobs", bitey.gpu.BufferUsage.STORAGE)
+    pub edges: bitey.gpu.Pool = bitey.gpu.Pool.new("reach edges", bitey.gpu.BufferUsage.STORAGE)
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub heads: Vec<u32> = []
+    pub made: Vec<u32> = []
+    pub job_words: Vec<u32> = []
+    pub edge_words: Vec<u32> = []
+    pub count: u32 = 0
+    pub version: u64 = 0
+}
+
+@derive(Copy) priv struct FlatCells { x0: i32 = 0, y0: i32 = 0, x1: i32 = 15, y1: i32 = 8, seen: bool = true }
+
+priv const REACH_SLOTS: [bitey.gpu.Slot; 3] = [.Storage { writable: false }, .Storage { writable: false }, .Storage { writable: true }]
+
+fn flat_ambient(frame: Frame, view: View) -> bitey.Color { frame.looks[view.look].ambient }
+
+priv fn flat_cells(view: View, at: bitey.Vec2, radius: f32) -> FlatCells {
+    if !view.is_orthographic() { return FlatCells {} }
+    let m = view.world_to_clip
+    let x = m.x.x * at.x + m.y.x * at.y + m.w.x
+    let y = m.x.y * at.x + m.y.y * at.y + m.w.y
+    let wide = radius * (m.x.x * m.x.x + m.y.x * m.y.x).sqrt()
+    let high = radius * (m.x.y * m.x.y + m.y.y * m.y.y).sqrt()
+    if x + wide < -1.0 || x - wide > 1.0 || y + high < -1.0 || y - high > 1.0 { return FlatCells { seen: false } }
+    FlatCells {
+        x0: flat_cell((x - wide) * 0.5 + 0.5, FLAT_CELLS_X), x1: flat_cell((x + wide) * 0.5 + 0.5, FLAT_CELLS_X)
+        y0: flat_cell(0.5 - (y + high) * 0.5, FLAT_CELLS_Y), y1: flat_cell(0.5 - (y - high) * 0.5, FLAT_CELLS_Y)
+    }
+}
+
+priv fn flat_cell(share: f32, count: u64) -> i32 {
+    std.num.clamp((bitey.saturate(share) * count.to_f32()).floor(), 0.0, count.to_f32() - 1.0).to_i32()
+}
+
+priv fn flat_view_circle(view: View) -> (bitey.Vec2, f32) {
+    let low = bitey.Vec2 { x: std.f32.MAX, y: std.f32.MAX }
+    let high = bitey.Vec2 { x: -std.f32.MAX, y: -std.f32.MAX }
+    for k in 0u32..4 {
+        let corner = bitey.Vec3 { x: if k & 1 == 0 { -1.0 } else { 1.0 }, y: if k & 2 == 0 { -1.0 } else { 1.0 }, z: 0.5 }
+        let p = view.clip_to_world.project(corner)
+        low = bitey.Vec2 { x: std.num.min(low.x, p.x), y: std.num.min(low.y, p.y) }
+        high = bitey.Vec2 { x: std.num.max(high.x, p.x), y: std.num.max(high.y, p.y) }
+    }
+    (low.lerp(high, 0.5), std.num.max(low.distance(high) * 0.5, 0.001))
+}
+
+priv fn FlatLights.job(mut f: FlatLights, frame: Frame, light: FlatLightRow, at: bitey.Vec2, radius: f32) -> u32 {
+    let whole = light.kind is .Whole
+    let first = f.edge_words.len() / 6
+    for b in frame.blockers {
+        if b.layers & light.layers == 0 { continue }
+        if !whole && !circle_touches(at, radius, b.min, b.max) { continue }
+        let last = if b.open { b.count - 1 } else { b.count }
+        for k in 0..last {
+            let p = frame.blocker_points[b.first + k]
+            let q = frame.blocker_points[b.first + (k + 1) % b.count]
+            if !whole {
+                let min = bitey.Vec2 { x: std.num.min(p.x, q.x), y: std.num.min(p.y, q.y) }
+                let max = bitey.Vec2 { x: std.num.max(p.x, q.x), y: std.num.max(p.y, q.y) }
+                if !circle_touches(at, radius, min, max) { continue }
+            }
+            bitey.gpu.push_four(mut f.edge_words, p.x, p.y, q.x, q.y)
+            f.edge_words.push(b.rim.to_bits())
+            f.edge_words.push(if b.lit && !b.open { 1 } else { 0 })
+        }
+    }
+    bitey.gpu.push_four(mut f.job_words, at.x, at.y, light.along.x, light.along.y)
+    f.job_words.push(first.to_u32())
+    f.job_words.push((f.edge_words.len() / 6 - first).to_u32())
+    f.job_words.push(if whole { 1 } else { 0 })
+    f.job_words.push(radius.to_bits())
+    f.count += 1
+    f.count
+}
+
+priv fn circle_touches(at: bitey.Vec2, radius: f32, min: bitey.Vec2, max: bitey.Vec2) -> bool {
+    let x = std.num.max(std.num.max(min.x - at.x, at.x - max.x), 0.0)
+    let y = std.num.max(std.num.max(min.y - at.y, at.y - max.y), 0.0)
+    x * x + y * y <= radius * radius
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct FlatLightWords {
+    pub at: bitey.Vec2
+    pub along: bitey.Vec2
+    pub color: bitey.Vec3
+    pub kind: u32
+    pub radius: f32
+    pub core: f32
+    pub falloff: f32
+    pub cone_scale: f32
+    pub cone_offset: f32
+    pub height: f32
+    pub slope: f32
+    pub shadow: u32
+    pub soft: f32
+    pub image: u32
+    pub layers: u32
+}
+
+priv fn flat_light_words(light: FlatLightRow, at: bitey.Vec2, radius: f32, shadow: u32, image: u32) -> FlatLightWords {
+    let outer = std.num.clamp(light.outer, 0.001, 3.1415).cos()
+    let inner = std.num.clamp(light.inner, 0.0, 3.1415).cos()
+    let scale = 1.0 / std.num.max(inner - outer, 0.0001)
+    FlatLightWords {
+        at
+        along: light.along
+        color: light.color
+        kind: match light.kind { .Point => 0, .Spot => 1, .Whole => 2 }
+        radius
+        core: std.num.min(light.core, radius * 0.999)
+        falloff: std.num.max(light.falloff, 0.01)
+        cone_scale: scale
+        cone_offset: -outer * scale
+        height: light.height
+        slope: light.slope
+        shadow
+        soft: light.soft
+        image
+        layers: light.layers
+    }
+}
+
+fn FlatLights.plan(mut f: FlatLights, mut core: Core, frame: Frame, assets: bitey.content.World) {
+    f.heads.clear()
+    f.made = [0, 0, 0, 0]
+    f.job_words.clear()
+    f.edge_words.clear()
+    f.count = 0
+    let shadows: Vec<u32> = Vec.filled(frame.flat_lights.len(), 0)
+    for v in 0..core.cameras {
+        let head = f.plan_view(mut core, frame, assets, core.views[v], mut shadows)
+        f.heads.push(head)
+    }
+}
+
+priv fn FlatLights.plan_view(
+    mut f: FlatLights,
+    mut core: Core,
+    frame: Frame,
+    assets: bitey.content.World,
+    view: View,
+    mut shadows: Vec<u32>,
+) -> u32 {
+    let base = bitey.Vec3 {}
+    let (any, whole) = (false, false)
+    let lit: Vec<u32> = []
+    for k in 0..frame.flat_lights.len() {
+        let light = frame.flat_lights[k]
+        if light.layers & view.lit == 0 { continue }
+        any = true
+        if light.kind is .Whole {
+            whole = true
+            if light.slope == 0.0 && !light.shadows && light.image.is_none() && light.layers == 0xFFFF_FFFF {
+                base = base.add(light.color)
+                continue
+            }
+        }
+        lit.push(k.to_u32())
+    }
+    if !any { return 0 }
+    if !whole {
+        let ambient = flat_ambient(frame, view)
+        base = bitey.Vec3 { x: ambient.r, y: ambient.g, z: ambient.b }
+    }
+    let (middle, reach) = flat_view_circle(view)
+    let lists: Vec<Vec<u32>> = [[] for _ in 0..FLAT_CELLS_X * FLAT_CELLS_Y]
+    for k in lit {
+        let light = frame.flat_lights[k]
+        let sun = light.kind is .Whole
+        let at = if sun { middle } else { light.at }
+        let radius = if sun { reach } else { light.radius }
+        let cells = if sun { FlatCells {} } else { flat_cells(view, at, radius) }
+        if !cells.seen { continue }
+        let shadow: u32 = 0
+        if light.shadows && frame.blockers.len() > 0 {
+            if sun || shadows[k] == 0 { shadow = f.job(frame, light, at, radius) } else { shadow = shadows[k] }
+            if !sun { shadows[k] = shadow }
+        }
+        let image = flat_slot(mut core, assets, light.image)
+        let row = f.made.len().to_u32()
+        bitey.gpu.Row.push_words(flat_light_words(light, at, radius, shadow, image), mut f.made)
+        for y in cells.y0..=cells.y1 { for x in cells.x0..=cells.x1 { lists[y.to_u64() * FLAT_CELLS_X + x.to_u64()].push(row) } }
+    }
+    let table = f.made.len()
+    let next = table + lists.len() * 2
+    for list in lists {
+        f.made.push(next.to_u32())
+        f.made.push(list.len().to_u32())
+        next += list.len()
+    }
+    for list in lists { f.made.append_copy(list) }
+    let head = f.made.len().to_u32()
+    f.made.push(base.x.to_bits())
+    f.made.push(base.y.to_bits())
+    f.made.push(base.z.to_bits())
+    f.made.push(table.to_u32())
+    head
+}
+
+fn FlatLights.head(f: FlatLights, view: u64) -> u32 { if view < f.heads.len() { f.heads[view] } else { 0 } }
+
+fn FlatLights.prepare(mut f: FlatLights, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    f.plan(mut core, frame, assets)
+    let moved = f.reach.reserve(std.num.max(f.count.to_u64(), 1) * FLAT_ENTRIES)
+    if moved { f.version += 1 }
+    if f.count == 0 { return }
+    f.pipeline = core.compute(
+        "bitey::flat_reach",
+        [],
+        bitey.gpu.ComputeDesc { label: "flat reach", entry: "reach", groups: [REACH_SLOTS.to_vec()] },
+    )
+    if f.edge_words.is_empty() { for _ in 0..6 { f.edge_words.push(0) } }
+    if f.jobs.replace(f.job_words) { moved = true }
+    if f.edges.replace(f.edge_words) { moved = true }
+    if moved || f.group.is_none() {
+        regroup(
+            mut f.group,
+            bitey.gpu.GroupDesc {
+                label: "flat reach"
+                slots: REACH_SLOTS.to_vec()
+                bindings: [f.jobs.binding(), f.edges.binding(), f.reach.binding()]
+            },
+        )
+    }
+}
+
+fn FlatLights.record(f: FlatLights, mut out: Vec<bitey.gpu.Command>) {
+    if f.count == 0 || f.pipeline.is_none() { return }
+    out.push(.BeginCompute { label: "flat reach" })
+    out.push(.SetPipeline { id: f.pipeline })
+    out.push(.SetGroup { index: 0, id: f.group })
+    out.push(.Dispatch { x: (FLAT_ENTRIES / 64).to_u32(), y: f.count, z: 1 })
+    out.push(.EndCompute)
+}

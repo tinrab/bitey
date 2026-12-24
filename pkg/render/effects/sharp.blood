@@ -1,0 +1,101 @@
+namespace bitey.render
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Sharpen {
+    @bitey.Saved(range: "0..1") pub amount: f32 = 0.0
+    @bitey.Saved(range: "0..1", tip: "how much it spares single grains of noise") pub calm: f32 = 0.0
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum SharpLevel { Low, Medium, High, Ultra }
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Sharpness { Auto, None, Samples, Fxaa, Smaa, Temporal, Upscaled }
+
+@derive(Copy, std.Eq) pub struct SharpKey { pub target: EffectView, pub kind: Sharpness }
+@derive(Copy, Default) pub struct SharpMade {
+    pub first: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub second: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub last: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub edges: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub weights: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+}
+pub struct Sharp { pub views: Vec<ViewKept<SharpKey, SharpMade>> = [] }
+
+priv fn fxaa_slots() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.SAMPLER] }
+priv fn smaa_one() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.FLOAT] }
+priv fn smaa_two() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.FLOAT] }
+
+fn Sharp.new(mut core: Core) -> Sharp { Sharp {} }
+
+priv fn sharp_level(level: SharpLevel) -> str { match level { .Low => "LOW", .Medium => "MEDIUM", .High => "HIGH", .Ultra => "ULTRA" } }
+
+fn sharp_is_built() -> bool { true }
+
+fn Sharp.fetch(mut s: Sharp, mut core: Core) needs { bitey.gpu.Gpu } {
+    let _ = core.screen_with("bitey::fxaa", "fxaa_fragment", fxaa_slots(), core.format, .Opaque, [sharp_level(.High)])
+    let _ = core.screen_with("bitey::smaa_edges", "smaa_edges", smaa_one(), .Rg8Unorm, .Opaque, [sharp_level(.High)])
+    let _ = core.screen_with("bitey::smaa_weights", "smaa_weights", smaa_one(), .Rgba8Unorm, .Opaque, [sharp_level(.High)])
+    let _ = core.screen("bitey::smaa_blend", "smaa_blend", smaa_two(), core.format, .Opaque)
+}
+
+fn Sharp.prepare(mut s: Sharp, mut core: Core) needs { bitey.gpu.Gpu } {
+    fit_views(mut s.views, core.cameras)
+    for v in 0..core.cameras {
+        let after = core.after(v)
+        if !after.smooths || !core.targets[v].finishes {
+            s.views[v].release()
+            continue
+        }
+        let key = SharpKey { target: core.effects.rows[v].shown, kind: core.views[v].sharpness }
+        if s.views[v].renews(key) { s.views[v].made = sharp_made(core, key, mut s.views[v].parts) }
+        let level = sharp_level(core.views[v].sharp_level)
+        let format = if after.finishes { core.targets[v].ldr_format } else { core.targets[v].output_format }
+        let blend: bitey.gpu.Blend = if after.finishes { .Opaque } else { core.lays(v) }
+        if key.kind == .Fxaa {
+            s.views[v].made.last = core.screen_with("bitey::fxaa", "fxaa_fragment", fxaa_slots(), format, blend, [level])
+            continue
+        }
+        s.views[v].made.first = core.screen_with("bitey::smaa_edges", "smaa_edges", smaa_one(), .Rg8Unorm, .Opaque, [level.clone()])
+        s.views[v].made.second = core.screen_with("bitey::smaa_weights", "smaa_weights", smaa_one(), .Rgba8Unorm, .Opaque, [level])
+        s.views[v].made.last = core.screen("bitey::smaa_blend", "smaa_blend", smaa_two(), format, blend)
+    }
+}
+
+priv fn sharp_made(core: Core, key: SharpKey, mut parts: ViewParts) -> SharpMade needs { bitey.gpu.Gpu } {
+    let target = key.target
+    let uniform = core.effects.uniform(target)
+    let color = bitey.gpu.Binding.texture(target.ldr)
+    if key.kind == .Fxaa {
+        let bindings: Vec<bitey.gpu.Binding> = [uniform.clone(), color.clone(), bitey.gpu.Binding.sampler(core.clamp)]
+        let _ = parts.group(bitey.gpu.GroupDesc { label: "fxaa", slots: fxaa_slots(), bindings: move bindings })
+        return SharpMade {}
+    }
+    let edges = parts.image(lens_image("smaa edges", target.width, target.height, .Rg8Unorm))
+    let weights = parts.image(lens_image("smaa weights", target.width, target.height, .Rgba8Unorm))
+    let _ = parts.group(bitey.gpu.GroupDesc { label: "smaa edges", slots: smaa_one(), bindings: [uniform.clone(), color.clone()] })
+    let _ = parts.group(
+        bitey.gpu.GroupDesc { label: "smaa weights", slots: smaa_one(), bindings: [uniform.clone(), bitey.gpu.Binding.texture(edges)] },
+    )
+    let _ = parts.group(bitey.gpu.GroupDesc {
+        label: "smaa blend"
+        slots: smaa_two()
+        bindings: [uniform.clone(), bitey.gpu.Binding.texture(weights), color.clone()]
+    })
+    SharpMade { edges, weights }
+}
+
+fn Sharp.record(s: Sharp, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= s.views.len() { return }
+    let .Some(key) = s.views[view].key else { return }
+    let made = s.views[view].made
+    let last = s.views[view].parts.groups.len() - 1
+    if key.kind == .Smaa {
+        let clear: Option<bitey.Color> = .Some(bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+        effect_pass(mut out, "smaa edges", bitey.gpu.Target { texture: made.edges, clear }, made.first, s.views[view].parts.groups[0])
+        effect_pass(mut out, "smaa weights", bitey.gpu.Target { texture: made.weights, clear }, made.second, s.views[view].parts.groups[1])
+    }
+    if core.after(view).finishes {
+        out.push(.BeginRender { label: "sharp", colors: [bitey.gpu.Target { texture: core.effects.rows[view].middle }], depth: .None })
+    } else {
+        core.begin_output(view, "sharp", mut out)
+    }
+    effect_draw(mut out, made.last, s.views[view].parts.groups[last])
+}

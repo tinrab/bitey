@@ -1,0 +1,144 @@
+namespace bitey.host
+
+@derive(Copy) priv struct MadeCursor { id: bitey.CursorId, cursor: sdl.Cursor }
+@derive(Copy, std.Eq) priv struct Shown {
+    mode: bitey.CursorMode = .Free
+    shape: bitey.CursorShape = .Arrow
+    picture: Option<bitey.CursorId> = .None
+}
+
+pub struct Cursors {
+    shapes: [sdl.Cursor; 34] = [sdl.Cursor.null(); 34]
+    made: Vec<MadeCursor> = []
+    last: u32 = 0
+    shown: Shown = Shown {}
+}
+
+priv fn shape_cursor(shape: bitey.CursorShape) -> (u64, Option<sdl.SystemCursor>) {
+    match shape {
+        .Arrow => (0, .Some(sdl.SystemCursor.SYSTEM_CURSOR_DEFAULT))
+        .Text => (1, .Some(sdl.SystemCursor.SYSTEM_CURSOR_TEXT))
+        .Hand => (2, .Some(sdl.SystemCursor.SYSTEM_CURSOR_POINTER))
+        .Cross => (3, .Some(sdl.SystemCursor.SYSTEM_CURSOR_CROSSHAIR))
+        .Move => (4, .Some(sdl.SystemCursor.SYSTEM_CURSOR_MOVE))
+        .ResizeX => (5, .Some(sdl.SystemCursor.SYSTEM_CURSOR_EW_RESIZE))
+        .ResizeY => (6, .Some(sdl.SystemCursor.SYSTEM_CURSOR_NS_RESIZE))
+        .Wait => (7, .Some(sdl.SystemCursor.SYSTEM_CURSOR_WAIT))
+        .Forbidden => (8, .Some(sdl.SystemCursor.SYSTEM_CURSOR_NOT_ALLOWED))
+        .ResizeFalling => (9, .Some(sdl.SystemCursor.SYSTEM_CURSOR_NWSE_RESIZE))
+        .ResizeRising => (10, .Some(sdl.SystemCursor.SYSTEM_CURSOR_NESW_RESIZE))
+        .Busy => (11, .Some(sdl.SystemCursor.SYSTEM_CURSOR_PROGRESS))
+        .ResizeTop => (12, .Some(sdl.SystemCursor.SYSTEM_CURSOR_N_RESIZE))
+        .ResizeBottom => (13, .Some(sdl.SystemCursor.SYSTEM_CURSOR_S_RESIZE))
+        .ResizeLeft => (14, .Some(sdl.SystemCursor.SYSTEM_CURSOR_W_RESIZE))
+        .ResizeRight => (15, .Some(sdl.SystemCursor.SYSTEM_CURSOR_E_RESIZE))
+        .ResizeTopLeft => (16, .Some(sdl.SystemCursor.SYSTEM_CURSOR_NW_RESIZE))
+        .ResizeTopRight => (17, .Some(sdl.SystemCursor.SYSTEM_CURSOR_NE_RESIZE))
+        .ResizeBottomLeft => (18, .Some(sdl.SystemCursor.SYSTEM_CURSOR_SW_RESIZE))
+        .ResizeBottomRight => (19, .Some(sdl.SystemCursor.SYSTEM_CURSOR_SE_RESIZE))
+        .ResizeColumn => (20, .None)
+        .ResizeRow => (21, .None)
+        .Help => (22, .None)
+        .Menu => (23, .None)
+        .Cell => (24, .None)
+        .UprightText => (25, .None)
+        .Link => (26, .None)
+        .Copy => (27, .None)
+        .NoDrop => (28, .None)
+        .Grab => (29, .None)
+        .Grabbing => (30, .None)
+        .Scroll => (31, .None)
+        .ZoomIn => (32, .None)
+        .ZoomOut => (33, .None)
+    }
+}
+
+fn Cursors.release(c: Cursors) needs { sdl.Api } {
+    for s in c.shapes { if !s.is_null() { sdl.Api.destroy_cursor(s) } }
+    for m in c.made { sdl.Api.destroy_cursor(m.cursor) }
+}
+
+priv fn picture_cursor(
+    p: bitey.CursorPicture,
+    larger: Option<bitey.CursorPicture>,
+) -> Option<sdl.Cursor> needs { sdl.Api, bitey.host.c.C } {
+    let s = bitey.host.c.Scratch.new(p.pixels.len() + if larger is .Some(l) { l.pixels.len() } else { 0 } + 64)
+    defer bitey.host.c.Scratch.drop(move s)
+    let pixels = s.bytes(p.pixels)
+    let .Some(surface) = sdl.Api.create_surface_from(
+        p.size.x.to_i32(),
+        p.size.y.to_i32(),
+        sdl.PixelFormat.PIXELFORMAT_RGBA32,
+        pixels,
+        p.size.x.to_i32() * 4,
+    ) else {
+        return .None
+    }
+    if larger is .Some(l) {
+        let more = s.bytes(l.pixels)
+        if sdl.Api.create_surface_from(
+            l.size.x.to_i32(),
+            l.size.y.to_i32(),
+            sdl.PixelFormat.PIXELFORMAT_RGBA32,
+            more,
+            l.size.x.to_i32() * 4,
+        ) is .Some(twice) {
+            let _ = sdl.Api.add_surface_alternate_image(surface, twice)
+            sdl.Api.destroy_surface(twice)
+        }
+    }
+    let made = sdl.Api.create_color_cursor(surface, p.hotspot.x.to_i32(), p.hotspot.y.to_i32())
+    sdl.Api.destroy_surface(surface)
+    made
+}
+
+fn Cursors.make(mut c: Cursors, p: bitey.CursorPicture) -> Option<bitey.CursorId> needs { sdl.Api, bitey.host.c.C } {
+    if !p.is_whole() { return .None }
+    let .Some(cursor) = picture_cursor(p, .None) else { return .None }
+    c.last += 1
+    let id = bitey.CursorId { id: c.last }
+    c.made.push(MadeCursor { id, cursor })
+    .Some(id)
+}
+
+fn Cursors.drop_one(mut c: Cursors, id: bitey.CursorId) needs { sdl.Api, bitey.host.c.C } {
+    let kept: Vec<MadeCursor> = []
+    for m in c.made { if m.id == id {
+        if c.shown.picture is .Some(worn) && worn == id {
+            c.shown.picture = .None
+            let shape = c.shown.shape
+            c.wear(shape, .None)
+        }
+        sdl.Api.destroy_cursor(m.cursor)
+    } else { kept.push(m) } }
+    c.made = move kept
+}
+
+fn Cursors.wear(mut c: Cursors, shape: bitey.CursorShape, picture: Option<bitey.CursorId>) needs { sdl.Api, bitey.host.c.C } {
+    if picture is .Some(id) {
+        for m in c.made { if m.id == id {
+            let _ = sdl.Api.set_cursor(m.cursor)
+            return
+        } }
+    }
+    let (slot, system) = shape_cursor(shape)
+    if c.shapes[slot].is_null() {
+        let found = if system is .Some(known) {
+            sdl.Api.create_system_cursor(known)
+        } else {
+            picture_cursor(drawn_cursor(shape, 1), .Some(drawn_cursor(shape, 2)))
+        }
+        let .Some(made) = found else { return }
+        c.shapes[slot] = made
+    }
+    let _ = sdl.Api.set_cursor(c.shapes[slot])
+}
+
+fn Cursors.put_on(mut c: Cursors, wanted: Shown) needs { sdl.Api, bitey.host.c.C } {
+    if wanted == c.shown { return }
+    if wanted.mode != c.shown.mode {
+        let _ = if wanted.mode == .Free { sdl.Api.show_cursor() } else { sdl.Api.hide_cursor() }
+    }
+    if wanted.shape != c.shown.shape || wanted.picture != c.shown.picture { c.wear(wanted.shape, wanted.picture) }
+    c.shown = wanted
+}

@@ -1,0 +1,195 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum DebugView {
+    None
+    Normals
+    Depth
+    Roughness
+    Motion
+    Occlusion
+    Overdraw
+    Clusters
+    BaseColor
+    Metallic
+    Emissive
+    Pyramid
+}
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Debug {
+    pub view: DebugView = .None
+    @bitey.Saved(range: "0..1") pub opacity: f32 = 1.0
+    @bitey.Saved(tip: "which level of the depth pyramid") pub level: u32 = 0
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct DebugRow {
+    pub offset: u32 = 0
+    pub width: u32 = 1
+    pub height: u32 = 1
+    pub opacity: f32 = 1.0
+    pub texel: f32 = 1.0
+    pub spare_a: f32 = 0.0
+    pub spare_b: f32 = 0.0
+    pub spare_c: f32 = 0.0
+}
+@derive(Copy, std.Eq) pub struct DebugKey {
+    pub depth: bitey.gpu.TextureId
+    pub picture: bitey.gpu.TextureId
+    pub owner: bitey.gpu.TextureId
+    pub rows: bitey.gpu.BufferId
+    pub values: bitey.gpu.BufferId
+}
+@derive(Copy, Default) pub struct DebugMade {
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+pub struct DebugShow {
+    pub views: Vec<ViewKept<DebugKey, DebugMade>> = []
+    pub rows: bitey.gpu.Arena = bitey.gpu.Arena.new("debug views", bitey.gpu.BufferUsage.UNIFORM)
+    pub nothing: bitey.gpu.Pool = bitey.gpu.Pool.new("no pyramid to show", bitey.gpu.BufferUsage.STORAGE)
+}
+
+priv fn debug_slots() -> Vec<bitey.gpu.Slot> {
+    [bitey.gpu.Slot.DEPTH, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.NUMBERS, .Uniform, .Storage { writable: false }]
+}
+
+priv fn debug_flag(view: View) -> str {
+    match view.draws {
+        .Depth => return "RAW_DEPTH"
+        .Normals => return "RAW_NORMALS"
+        .Everything => {}
+    }
+    match view.debug.view {
+        .None => ""
+        .Normals => "SHOW_NORMALS"
+        .Depth => "SHOW_DEPTH"
+        .Roughness => "SHOW_ROUGHNESS"
+        .Motion => "SHOW_MOTION"
+        .Occlusion => "SHOW_OCCLUSION"
+        .Overdraw => "SHOW_OVERDRAW"
+        .Clusters => "SHOW_CLUSTERS"
+        .BaseColor => "SHOW_BASE"
+        .Metallic => "SHOW_METALLIC"
+        .Emissive => "SHOW_EMISSIVE"
+        .Pyramid => "SHOW_PYRAMID"
+    }
+}
+
+priv fn debug_picture(view: View, t: Targets, deferred: bool) -> bitey.gpu.TextureId {
+    match view.draws {
+        .Depth | .Normals => return t.normals
+        .Everything => {}
+    }
+    match view.debug.view {
+        .None | .Depth | .Clusters | .Metallic | .Pyramid | .Normals | .Roughness => t.normals
+        .Motion => t.motion
+        .Occlusion => t.occlusion
+        .Overdraw => t.color
+        .Emissive => if deferred { t.color } else { t.surfaces.base }
+        .BaseColor => t.surfaces.base
+    }
+}
+
+priv fn debug_row(view: View, pyramid: Option<view DepthPyramid>) -> DebugRow {
+    let row = DebugRow { opacity: bitey.saturate(view.debug.opacity) }
+    if pyramid is .Some(p) {
+        if p.levels.len() > 0 {
+            let at = std.num.min(view.debug.level.to_u64(), p.levels.len() - 1)
+            let level = p.levels[at]
+            row.texel = (2u64 << at).to_f32()
+            row.offset = level.to_offset
+            row.width = level.to_width
+            row.height = level.to_height
+        }
+    }
+    row
+}
+
+fn DebugShow.prepare(mut d: DebugShow, mut core: Core, culling: GpuCull) needs { bitey.gpu.Gpu } {
+    fit_views(mut d.views, core.cameras)
+    let _ = d.nothing.reserve(1)
+    d.rows.clear()
+    for v in 0..core.cameras { let _ = d.rows.push_row(debug_row(core.views[v], culling.pyramid_of(v))) }
+    if core.cameras > 0 { let _ = d.rows.upload() }
+    for v in 0..core.cameras {
+        let flag = debug_flag(core.views[v])
+        if flag.is_empty() {
+            d.views[v].release()
+            continue
+        }
+        let t = core.targets[v]
+        let deferred = t.surfaces.base != core.black
+        core.report_debug(core.views[v].debug.view, deferred, culling.pyramid_of(v).is_some())
+        let key = DebugKey {
+            depth: t.depth
+            picture: debug_picture(core.views[v], t, deferred)
+            owner: t.surfaces.owner
+            rows: d.rows.id()
+            values: if culling.pyramid_of(v) is .Some(p) { p.values.id } else { d.nothing.id }
+        }
+        if d.views[v].renews(key) {
+            d.views[v].made.group = d.views[v].parts.group(bitey.gpu.GroupDesc {
+                label: "debug view"
+                slots: debug_slots()
+                bindings: [
+                    bitey.gpu.Binding.texture(key.depth)
+                    bitey.gpu.Binding.texture(key.picture)
+                    bitey.gpu.Binding.texture(key.owner)
+                    d.rows.row<DebugRow>(v)
+                    if culling.pyramid_of(v) is .Some(p) { p.values.binding() } else { d.nothing.binding() }
+                ]
+            })
+        }
+        d.views[v].made.pipeline = debug_pipeline(mut core, v, flag)
+    }
+}
+
+priv fn Core.report_debug(mut c: Core, shown: DebugView, deferred: bool, has_pyramid: bool) {
+    if shown == .Pyramid && !has_pyramid { c.problem("the depth pyramid exists only while culling runs on the gpu") }
+    if !deferred && shown is (.BaseColor | .Metallic | .Emissive) {
+        c.problem("base colors, metal, and own light can be shown only for cameras that shade deferred")
+    }
+}
+
+priv fn debug_pipeline(mut core: Core, v: u64, flag: str) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let format = core.targets[v].output_format
+    let flags: Vec<str> = [flag.clone()]
+    if format == .Rgba8Unorm || format == .Bgra8Unorm { flags.push("ENCODE") }
+    let blend: bitey.gpu.Blend = if core.views[v].debug.opacity < 1.0 { .Alpha } else { .Opaque }
+    core.pipeline("bitey::debug_view", flags, bitey.gpu.RenderDesc {
+        label: "debug view"
+        vertex: "screen_vertex"
+        fragment: .Some("debug_fragment")
+        groups: [core.slots(), light_slots(), [], debug_slots()]
+        colors: [bitey.gpu.ColorDesc { format, blend }]
+        cull: .None
+    })
+}
+
+fn DebugShow.record(d: DebugShow, core: Core, groups: SceneGroups, mut out: Vec<bitey.gpu.Command>) {
+    let view = groups.view
+    let made = d.views[view].made
+    if made.pipeline.is_none() || !groups.are_lit() { return }
+    core.begin_output(view, "debug view", mut out)
+    out.push(.SetPipeline { id: made.pipeline })
+    core.use_view(view, mut out)
+    out.push(.SetGroup { index: 1, id: groups.lights })
+    out.push(.SetGroup { index: 2, id: groups.blank })
+    out.push(.SetGroup { index: 3, id: made.group })
+    out.push(.Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: 0 })
+    out.push(.EndRender)
+}
+
+pub fn Core.begin_overdraw(c: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let t = c.targets[view]
+    let none = bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    out.push(
+        .BeginRender {
+            label: "overdraw"
+            colors: [bitey.gpu.Target { texture: t.color, clear: .Some(none) }]
+            depth: .Some(bitey.gpu.DepthTarget { texture: t.depth, read_only: true })
+        },
+    )
+    c.whole(view, mut out)
+}
+
+fn over_colors() -> Vec<bitey.gpu.ColorDesc> { [bitey.gpu.ColorDesc { format: HDR, blend: .Add }] }

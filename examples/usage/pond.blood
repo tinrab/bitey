@@ -1,0 +1,264 @@
+namespace usage.pond
+
+@derive(Copy, Default, std.Eq) pub enum Kind { @std.Default(default) Lily, Lotus, Fish, Stone }
+@derive(Copy, Default) pub struct Thing {
+    pub kind: Kind = .Lily
+    pub size: f32 = 90.0
+    pub heading: f32 = 0.0
+    pub phase: f32 = 0.0
+    pub ink: u32 = 0
+}
+@derive(Copy, Default) pub struct Ring { pub age: f32 = 0.0, pub at: bitey.Vec2 = bitey.Vec2 {} }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub things: bitey.Column<Thing>
+    pub rings: Vec<Ring> = []
+    pub art: Vec<bitey.Handle<bitey.content.Image>> = []
+    pub water: u64 = 0
+    pub hour: u64 = 0
+    pub place: bitey.Vec2
+    pub under: Option<u64> = .None
+    pub plop: bitey.Handle<bitey.audio.Sound>
+    pub pluck: bitey.Handle<bitey.audio.Sound>
+}
+
+const PETALS: [(str, u32); 4] = [("Rose", 0xF58FB0), ("Cream", 0xFFF3D0), ("Violet", 0xB79CF2), ("Apricot", 0xFFB070)]
+const HOURS: [(str, u32); 4] = [("Morning", 0x8FD0C8), ("Noon", 0x4FA9C4), ("Evening", 0xD08A86), ("Night", 0x2B3C78)]
+
+fn put(mut w: World, mut s: show.Stage, kind: Kind, at: bitey.Vec2, ink: u32) -> u64 {
+    let size = w.engine.random.range(0.8, 1.2) * (match kind { .Lily => 105.0, .Lotus => 92.0, .Fish => 84.0, .Stone => 80.0 })
+    let color = match kind { .Lotus => bitey.Color.hex(ink), .Fish => bitey.Color.hex(ink), _ => bitey.Color {} }
+    let slot: u64 = match kind { .Lily => 0, .Lotus => 1, .Fish => 2, .Stone => 3 }
+    let turn = w.engine.random.angle()
+    let i = bitey.render.spawn_sprite(
+        mut w.engine,
+        mut w.scene,
+        bitey.render.Sprite {
+            image: w.art[slot]
+            size: bitey.Vec2.splat(size)
+            color
+            order: if kind is .Fish { 1.0 } else if kind is .Lotus { 4.0 } else { 2.0 }
+        },
+        bitey.Transform.from_translation(at.extend(0.0)).with_rotation(bitey.Quat.from_rotation_z(turn)),
+    )
+    w.things.insert(i, Thing { kind, size, heading: turn, phase: turn, ink })
+    w.rings.push(Ring { at })
+    s.play(w.plop, 0.7, 100.0 / size)
+    i
+}
+
+fn thing_under(w: World, at: bitey.Vec2) -> Option<u64> {
+    let best: Option<u64> = .None
+    let highest: f32 = -1.0
+    for i in w.things.rows() {
+        let .Some(thing) = w.things.get(i) else { continue }
+        let .Some(t) = w.engine.transforms.get(i) else { continue }
+        let rank: f32 = match thing.kind { .Fish => 0.0, .Lotus => 2.0, _ => 1.0 }
+        if w.engine.entities.is_alive(i) && t.translation.xy().distance(at) < thing.size * 0.45 && rank > highest {
+            best = .Some(i)
+            highest = rank
+        }
+    }
+    best
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.engine.random = bitey.Random.seeded(8)
+        w.plop = s.assets.sounds.add(
+            bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.18, from: 300.0, to: 720.0, grit: 0.15, volume: 0.45 }),
+        )
+        w.pluck = s.assets.sounds.add(
+            bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.12, from: 760.0, to: 380.0, grit: 0.3, volume: 0.4 }),
+        )
+        w.art = draw_art(mut s.assets)
+        let deep = s.assets.images.add(show.drawing(320, 180) { x, y =>
+            let ripple = 0.03 * (x * 9.0 + 2.0 * (y * 7.0).sin()).sin() + 0.02 * (y * 17.0 + x * 5.0).sin()
+            let v = 1.0 - 0.2 * (x * x * 0.3 + y * y) + ripple
+            bitey.Color.linear(v, v, v)
+        })
+        w.water = w.spawn_sprite(
+            bitey.render.Sprite {
+                image: deep
+                size: bitey.Vec2 { x: 1280.0, y: 720.0 }
+                color: bitey.Color.hex(HOURS[0].1)
+                order: -5.0
+            },
+            bitey.Transform {},
+        )
+        for k in 0..22 {
+            let at = bitey.Vec2 { x: w.engine.random.range(-600.0, 600.0), y: w.engine.random.range(-320.0, 320.0) }
+            let kind: Kind = if k < 11 { .Lily } else if k < 14 { .Stone } else { .Fish }
+            let _ = put(mut w, mut s, kind, at, if k % 2 == 0 { 0xFF8A4A } else { 0xFFF0E0 })
+            if k < 5 { let _ = put(mut w, mut s, .Lotus, at.add(bitey.Vec2 { x: 8.0, y: 10.0 }), PETALS[k % 4].1) }
+        }
+        w.rings.clear()
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let out = show.click(bitey.Button.RIGHT, frame, 30, bitey.Vec2 { x: 640.0, y: 330.0 })
+        for e in show.click(bitey.Button.LEFT, frame, 60, bitey.Vec2 { x: 700.0, y: 347.0 }) { out.push(e.clone()) }
+        for e in show.click(bitey.Button.RIGHT, frame, 100, bitey.Vec2 { x: 640.0, y: 330.0 }) { out.push(e.clone()) }
+        if frame == 120 { out.push(.PointerMoved { at: bitey.Vec2 { x: 700.0, y: 347.0 }, by: bitey.Vec2 { x: 1.0 } }) }
+        out
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let now = w.engine.time.elapsed.to_f32()
+        for i in w.things.rows() {
+            let things = w.things.on(i)
+            let ts = w.engine.transforms.on(i)
+            if things[0].kind is .Fish {
+                things[0].heading += ((now * 0.7 + things[0].phase * 5.0).sin() * 0.7 + 0.1) * w.engine.time.delta
+                let p = ts[0].translation.xy()
+                let home = p.neg().angle()
+                if p.x.abs() > 600.0 || p.y.abs() > 320.0 { things[0].heading = bitey.lerp_angle(things[0].heading, home, 0.04) }
+                ts[0].translation = p.add_scaled(bitey.Vec2.from_angle(things[0].heading), 46.0 * w.engine.time.delta).extend(0.0)
+                ts[0].rotation = bitey.Quat.from_rotation_z(things[0].heading + 0.08 * (now * 9.0 + things[0].phase).sin())
+            } else if !(things[0].kind is .Stone) {
+                ts[0].rotation = bitey.Quat.from_rotation_z(things[0].phase + 0.05 * (now * 0.8 + things[0].phase * 3.0).sin())
+            }
+        }
+        for r in mut w.rings { r.age += w.engine.time.delta }
+        w.rings.retain { r => r.age < 1.8 }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let tint = bitey.Color.hex(HOURS[w.hour].1)
+        w.scene.sprites.edit(w.water) { mut water => water.color = water.color.lerp(tint, 0.05) }
+        for r in w.rings { for k in 0..3 {
+            let age = r.age - k.to_f32() * 0.22
+            if age > 0.0 {
+                w.scene.lines.circle(
+                    r.at.extend(20.0),
+                    bitey.Vec3.Z,
+                    8.0 + age * 70.0,
+                    bitey.Color {}.with_alpha(0.7 * bitey.saturate(1.2 - age)),
+                )
+            }
+        } }
+        if w.under is .Some(i) && w.engine.transforms.get(i) is .Some(t) && w.things.get(i) is .Some(thing) {
+            w.scene.lines.circle(t.translation.xy().extend(30.0), bitey.Vec3.Z, thing.size * 0.56, bitey.Color.hex(0xFFF3B0))
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let field = s.ui.press(1, .Stack, bitey.ui.Box.full(), bitey.ui.Flags.FOCUS) { _, _ => () }
+        if field.menu {
+            w.place = show.flat_pointer(w.engine, 720.0)
+            w.under = thing_under(w, w.place)
+        }
+        let (shown, taken) = (false, false)
+        let wish: Option<(Kind, u32)> = .None
+        s.ui.context_menu(1) { u =>
+            shown = true
+            if w.under is .Some(i) { taken = thing_menu(mut w, mut u, i) } else { wish = water_menu(mut w, mut u) }
+        }
+        if wish is .Some((kind, ink)) {
+            let at = w.place
+            let _ = put(mut w, mut s, kind, at, ink)
+        }
+        if taken { s.play(w.pluck, 0.8, 1.0) }
+        if !shown && !field.menu { w.under = .None }
+    }
+}
+
+fn water_menu(mut w: World, mut u: bitey.ui.Ui) -> Option<(Kind, u32)> {
+    let wish: Option<(Kind, u32)> = .None
+    if u.menu_item("Float a lily pad") { wish = .Some((.Lily, 0)) }
+    u.submenu("Plant a lotus") { u =>
+        for (name, ink) in PETALS { if u.menu_item(name) { wish = .Some((.Lotus, ink)) } }
+    }
+    if u.menu_item("Release a fish") { wish = .Some((.Fish, 0xFF8A4A)) }
+    if u.menu_item("Drop a stone") { wish = .Some((.Stone, 0)) }
+    u.menu_line()
+    u.submenu("Time of day") { u =>
+        for k in 0..4 {
+            let on = w.hour == k
+            u.menu_check(HOURS[k].0, mut on)
+            if u.changed() { w.hour = k }
+        }
+    }
+    wish
+}
+
+fn thing_menu(mut w: World, mut u: bitey.ui.Ui, i: u64) -> bool {
+    let kind = w.things.on(i)[0].kind
+    let ink = w.things.on(i)[0].ink
+    let name = match kind { .Lily => "lily pad", .Lotus => "lotus", .Fish => "fish", .Stone => "stone" }
+    if kind is .Lotus {
+        u.submenu("Color of the petals") { u =>
+            for (petal, other) in PETALS {
+                let on = ink == other
+                u.menu_check(petal, mut on)
+                if u.changed() {
+                    w.scene.sprites.edit(i) { mut sprite => sprite.color = bitey.Color.hex(other) }
+                    w.things.edit(i) { mut thing => thing.ink = other }
+                }
+            }
+        }
+    }
+    if u.menu_item("Turn the $name") {
+        w.things.edit(i) { mut thing =>
+            thing.phase += 1.2
+            thing.heading += 3.1
+        }
+        w.rings.push(Ring { at: w.place })
+    }
+    u.menu_line()
+    if !u.menu_item("Take the $name out") { return false }
+    w.rings.push(Ring { at: w.place })
+    w.engine.entities.despawn(i)
+    w.under = .None
+    true
+}
+
+fn draw_art(mut assets: bitey.content.World) -> Vec<bitey.Handle<bitey.content.Image>> {
+    let px: f32 = 0.025
+    [
+        assets.images.add(show.drawing(128, 128) { x, y =>
+            let d = std.f32.sqrt(x * x + y * y)
+            let turn = std.f32.atan2(y, x)
+            let notch = (turn.abs() - 0.22) * d
+            let vein = bitey.saturate(((turn * 7.0).sin()).abs() * 6.0 * d)
+            let c = bitey.Color.hex(0x2F7D4A).lerp(bitey.Color.hex(0x5DB36A), 0.3 + 0.7 * d * vein).lerp(
+                bitey.Color.hex(0x1F5C3A),
+                show.cover((d - 0.9).abs() - 0.035, px),
+            )
+            c.with_alpha(show.cover(std.num.max(d - 0.94, -notch), px))
+        })
+        assets.images.add(show.drawing(128, 128) { x, y =>
+            let c = bitey.Color { a: 0.0 }
+            for ring in 0u32..3 {
+                let reach = 0.92 - ring.to_f32() * 0.24
+                let turn = std.f32.atan2(y, x) + ring.to_f32() * 0.4
+                let d = std.f32.sqrt(x * x + y * y)
+                let petal = reach * (0.62 + 0.38 * std.f32.sqrt((turn * 4.0).cos().abs()))
+                let a = show.cover(d - petal, px)
+                let v = 0.68 + 0.16 * ring.to_f32() + 0.22 * d / petal
+                c = bitey.Color.linear(v, v, v).faded(a).over(c)
+            }
+            let heart = show.cover(std.f32.sqrt(x * x + y * y) - 0.15, px)
+            bitey.Color.linear(1.0, 0.8, 0.2).faded(heart).over(c)
+        })
+        assets.images.add(show.drawing(128, 128) { x, y =>
+            let body = std.f32.sqrt((x - 0.15) * (x - 0.15) * 2.6 + y * y * 13.0) - 1.0
+            let tail = std.num.max((y.abs() - 0.34 * (-0.35 - x) - 0.03), std.num.max(x + 0.35, -0.95 - x))
+            let fins = std.f32.sqrt((x - 0.2) * (x - 0.2) * 22.0 + y * y * 5.0) - 1.0
+            let spot = 0.75 + 0.25 * bitey.saturate(6.0 * (x * 9.0 + 1.0).sin() * (y * 12.0).cos() + 1.0)
+            let eye = show.cover(bitey.Vec2 { x: x - 0.58, y: y.abs() - 0.12 }.length() - 0.045, px)
+            let v = bitey.lerp(spot, 0.05, eye)
+            let solid = show.cover(std.num.min(body, tail), 0.05)
+            bitey.Color { r: v, g: v, b: v, a: std.num.max(solid, show.cover(fins, 0.05) * 0.6) * 0.92 }
+        })
+        assets.images.add(show.drawing(96, 96) { x, y =>
+            let d = std.f32.sqrt(x * x * 1.2 + y * y * 1.7) + 0.05 * (std.f32.atan2(y, x) * 3.0).sin()
+            let v = 0.55 + 0.25 * y - 0.15 * x
+            bitey.Color { r: 0.42 * v + 0.12, g: 0.45 * v + 0.12, b: 0.5 * v + 0.12, a: show.cover(d - 0.9, px) }
+        })
+    ]
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options { pointer: true, help: "Right button, or the menu key, on the water or on something in it", ..show.flat("Pond") },
+    )
+}

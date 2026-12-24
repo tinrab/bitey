@@ -1,0 +1,302 @@
+namespace bitey.render
+
+pub const STANDARD_SHADING: u32 = 1
+const MOST_SHADINGS: u32 = 1023
+
+@derive(Copy) pub struct Shading {
+    pub kind: u32 = 0
+    pub mark: u32 = STANDARD_SHADING
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub form: u32 = 0
+}
+@derive(Copy, std.Eq) pub struct HeldKey { pub width: u32, pub height: u32, pub normals: bitey.gpu.TextureId }
+@derive(Copy, std.Eq, Default) pub struct HeldSource {
+    pub depth: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub maps: Option<bitey.gpu.TextureId> = .None
+    pub glow: Option<bitey.gpu.TextureId> = .None
+}
+@derive(Default) pub struct HeldMade {
+    pub buffer: GBuffer = GBuffer {}
+    pub glow: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub marks: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub maps: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub marks_group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub source: HeldSource = HeldSource {}
+    pub shadings: Vec<Shading> = []
+    pub batches: u64 = 0
+    pub glows: bool = false
+    pub mapped: bool = false
+}
+pub struct Deferred {
+    pub views: Vec<ViewKept<HeldKey, HeldMade>> = []
+    pub nobody: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub marks: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub filled: bool = false
+}
+
+fn Deferred.new(mut core: Core) -> Deferred needs { bitey.gpu.Gpu } {
+    Deferred { nobody: bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc { label: "no owners", width: 1, height: 1, format: OWNER }) }
+}
+
+fn is_deferred(view: View) -> bool { view.path == .Deferred }
+fn BatchKey.is_held(k: BatchKey) -> bool { !k.is_blended() && !k.forward && !k.marks }
+
+fn surface_targets() -> Vec<bitey.gpu.ColorDesc> {
+    [
+        bitey.gpu.ColorDesc { format: HDR }
+        bitey.gpu.ColorDesc { format: BASE }
+        bitey.gpu.ColorDesc { format: NORMALS }
+        bitey.gpu.ColorDesc { format: OWNER }
+    ]
+}
+
+fn resolve_slots(mapped: bool = true, glows: bool = true) -> Vec<bitey.gpu.Slot> {
+    let slots: Vec<bitey.gpu.Slot> = [bitey.gpu.Slot.DEPTH, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.NUMBERS]
+    if mapped { slots.push(bitey.gpu.Slot.FLOAT) }
+    if glows { slots.push(bitey.gpu.Slot.FLOAT) }
+    slots
+}
+
+fn Deferred.on(f: Deferred, view: u64) -> bool { view < f.views.len() && f.views[view].on() }
+fn Deferred.buffer(f: Deferred, view: u64) -> Option<GBuffer> { if f.on(view) { .Some(f.views[view].made.buffer) } else { .None } }
+
+fn Deferred.prepare(mut f: Deferred, mut core: Core, materials: MaterialPasses, passes: bool) needs { bitey.gpu.Gpu } {
+    fit_views(mut f.views, core.cameras)
+    f.filled = false
+    for v in 0..core.cameras {
+        if !is_deferred(core.views[v]) {
+            core.targets[v].surfaces = GBuffer { base: core.black, normals: core.targets[v].normals, owner: f.nobody }
+            f.views[v].release()
+            continue
+        }
+        f.prepare_view(mut core, materials, v, passes)
+        core.targets[v].surfaces = f.views[v].made.buffer
+        f.filled = true
+    }
+}
+
+priv fn Deferred.prepare_view(mut f: Deferred, mut core: Core, materials: MaterialPasses, v: u64, passes: bool) needs { bitey.gpu.Gpu } {
+    let t = core.targets[v]
+    if f.views[v].renews(HeldKey { width: t.width, height: t.height, normals: t.normals }) {
+        f.views[v].made.buffer = GBuffer {
+            base: f.views[v].parts.image(held_texture("base colors", t, BASE))
+            normals: t.normals
+            owner: f.views[v].parts.image(held_texture("owners", t, OWNER))
+        }
+    }
+    let before = f.views[v].made.shadings.clone()
+    f.find_shadings(core, materials, v, passes)
+    if f.views[v].made.glows && f.views[v].made.glow.is_none() {
+        f.views[v].made.glow = f.views[v].parts.image(held_texture("glow", t, HDR))
+    }
+    if f.views[v].made.mapped && f.views[v].made.maps.is_none() {
+        f.views[v].made.maps = f.views[v].parts.image(held_texture("held baked light", t, HDR))
+    }
+    if f.views[v].made.shadings.len() > 1 {
+        f.marks = core.pipeline("bitey::held_kinds", [], move bitey.gpu.RenderDesc {
+            label: "held kinds"
+            vertex: "screen_vertex"
+            fragment: .Some("held_kinds_fragment")
+            groups: [[bitey.gpu.Slot.FLOAT]]
+            depth: .Some(bitey.gpu.DepthDesc { compare: .Always })
+            cull: .None
+        })
+        if f.views[v].made.marks.is_none() {
+            f.views[v].made.marks = f.views[v].parts.image(held_texture("held kinds", t, DEPTH))
+            f.views[v].made.marks_group = f.views[v].parts.group(
+                bitey.gpu.GroupDesc {
+                    label: "held kinds"
+                    slots: [bitey.gpu.Slot.FLOAT]
+                    bindings: [bitey.gpu.Binding.texture(f.views[v].made.buffer.normals)]
+                },
+            )
+        }
+    }
+    let many = f.views[v].made.shadings.len() > 1
+    let (mapped, glows) = (f.views[v].made.mapped, f.views[v].made.glows)
+    let standard = false
+    let refused = false
+    for k in 0..f.views[v].made.shadings.len() {
+        let one = f.views[v].made.shadings[k]
+        let form: u32 = if many { 4 } else { 0 } | if mapped { 2 } else { 0 } | if glows { 1 } else { 0 }
+        let old = bitey.gpu.PipelineId {}
+        for b in before { if b.mark == one.mark && b.kind == one.kind && b.form == form { old = b.pipeline } }
+        core.pipelines.later = core.builds_later(old)
+        let made = resolve_pipeline(mut core, materials, one, many, mapped, glows)
+        made = core.swapped(old, made)
+        f.views[v].made.shadings[k].form = form
+        if one.mark == STANDARD_SHADING {
+            standard = true
+        } else if made.is_none() {
+            refused = true
+            made = resolve_pipeline(mut core, materials, Shading {}, many, mapped, glows)
+        }
+        f.views[v].made.shadings[k].pipeline = made
+    }
+    if refused && many && !standard {
+        let plain = resolve_pipeline(mut core, materials, Shading {}, many, mapped, glows)
+        f.views[v].made.shadings.push(Shading { pipeline: plain })
+    }
+    f.bind(core, materials, v)
+}
+
+priv fn Deferred.find_shadings(mut f: Deferred, core: Core, materials: MaterialPasses, v: u64, passes: bool) {
+    let found: Vec<Shading> = []
+    let glows = false
+    let mapped = false
+    let count: u64 = 0
+    if passes { found.push(Shading {}) }
+    let keys = core.batches.meshlet_keys.clone()
+    for b in core.batches.all[v] {
+        if !b.key.is_held() { continue }
+        count += 1
+        keys.push(b.key)
+    }
+    for key in keys {
+        if !key.is_held() { continue }
+        if key.baked { mapped = true }
+        let own = materials.kinds[key.kind].shade.is_some() && key.kind < MOST_SHADINGS
+        let shading = if own { Shading { kind: key.kind, mark: key.kind + 1 } } else { Shading {} }
+        if own && materials.kinds[key.kind].glows() { glows = true }
+        let known = false
+        for s in found { if s.mark == shading.mark { known = true } }
+        if !known { found.push(shading) }
+    }
+    f.views[v].made.shadings = move found
+    f.views[v].made.glows = glows
+    f.views[v].made.mapped = mapped
+    f.views[v].made.batches = count
+}
+
+priv fn Deferred.bind(mut f: Deferred, core: Core, materials: MaterialPasses, v: u64) needs { bitey.gpu.Gpu } {
+    let (mapped, glows) = (f.views[v].made.mapped, f.views[v].made.glows)
+    let g = f.views[v].made.buffer
+    let source = HeldSource {
+        depth: core.targets[v].depth
+        maps: if mapped { .Some(f.views[v].made.maps) } else { .None }
+        glow: if glows { .Some(f.views[v].made.glow) } else { .None }
+    }
+    if f.views[v].made.source == source { return }
+    let bindings: Vec<bitey.gpu.Binding> = []
+    for id in [source.depth, g.base, g.normals, g.owner] { bindings.push(bitey.gpu.Binding.texture(id)) }
+    if source.maps is .Some(id) { bindings.push(bitey.gpu.Binding.texture(id)) }
+    if source.glow is .Some(id) { bindings.push(bitey.gpu.Binding.texture(id)) }
+    let old = f.views[v].made.group
+    f.views[v].made.group = f.views[v].parts.regroup(
+        old,
+        bitey.gpu.GroupDesc { label: "held surfaces", slots: resolve_slots(mapped, glows), bindings: move bindings },
+    )
+    f.views[v].made.source = source
+}
+
+priv fn held_texture(label: str, t: Targets, format: bitey.gpu.Format) -> bitey.gpu.TextureId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: label.clone()
+            width: t.width
+            height: t.height
+            format
+            usage: bitey.gpu.TextureUsage { sampled: true, target: true, copied: true }
+        },
+    )
+}
+
+priv fn resolve_pipeline(
+    mut core: Core,
+    materials: MaterialPasses,
+    shading: Shading,
+    many: bool,
+    mapped: bool,
+    glows: bool,
+) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let flags: Vec<str> = if shading.mark == STANDARD_SHADING { [] } else { materials.kinds[shading.kind].flags() }
+    flags.push("RESOLVE")
+    if mapped { flags.push("BAKED") }
+    if shading.kind != 0 { flags.push("LAYERS") } else { flags.push("NO_GLASS") }
+    push_lacking(core.pipelines.features, EVERY_FEATURE ^ LIT_PARTICLES, mut flags)
+    core.pipeline(kind_module(shading.kind), flags, bitey.gpu.RenderDesc {
+        label: "light held surfaces"
+        vertex: "resolve_vertex"
+        fragment: .Some("resolve_fragment")
+        groups: [core.slots(), light_slots(), Environment.slots(core), resolve_slots(mapped, glows)]
+        colors: [bitey.gpu.ColorDesc { format: HDR, blend: .Add }]
+        depth: if many { .Some(bitey.gpu.DepthDesc { write: false, compare: .Equal }) } else { .None }
+        cull: .None
+    })
+}
+
+pub fn GBuffer.targets(g: GBuffer, light: bitey.gpu.TextureId, clears: bool) -> Vec<bitey.gpu.Target> {
+    let clear: Option<bitey.Color> = if clears { .Some(bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }) } else { .None }
+    [
+        bitey.gpu.Target { texture: light }
+        bitey.gpu.Target { texture: g.base, clear }
+        bitey.gpu.Target { texture: g.normals, clear }
+        bitey.gpu.Target { texture: g.owner, clear }
+    ]
+}
+
+fn Deferred.record_surfaces(f: Deferred, core: Core, materials: MaterialPasses, groups: SceneGroups, mut out: Vec<bitey.gpu.Command>) {
+    let view = groups.view
+    if !f.on(view) || !groups.are_lit() { return }
+    let t = core.targets[view]
+    out.push(
+        .BeginRender {
+            label: "surfaces"
+            colors: f.views[view].made.buffer.targets(t.color, true)
+            depth: .Some(bitey.gpu.DepthTarget { texture: t.depth, read_only: true })
+        },
+    )
+    core.whole(view, mut out)
+    if f.views[view].made.batches > 0 {
+        groups.use_solid(core, mut out)
+        materials.draw_held(core, view, .Surfaces, mut out)
+    }
+    out.push(.EndRender)
+    if !f.views[view].made.mapped { return }
+    let empty = bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    out.push(
+        .BeginRender {
+            label: "held baked light"
+            colors: [bitey.gpu.Target { texture: f.views[view].made.maps, clear: .Some(empty) }]
+            depth: .Some(bitey.gpu.DepthTarget { texture: t.depth, read_only: true })
+        },
+    )
+    core.whole(view, mut out)
+    groups.use_solid(core, mut out)
+    materials.draw_held(core, view, .Maps, mut out)
+    out.push(.EndRender)
+}
+
+fn Deferred.record_light(f: Deferred, core: Core, materials: MaterialPasses, groups: SceneGroups, mut out: Vec<bitey.gpu.Command>) {
+    let view = groups.view
+    if !f.on(view) || f.views[view].made.shadings.is_empty() || !groups.are_lit() { return }
+    let t = core.targets[view]
+    let many = f.views[view].made.shadings.len() > 1
+    if f.views[view].made.glows { out.push(.CopyTexture { from: t.color, to: f.views[view].made.glow, width: t.width, height: t.height }) }
+    if many {
+        out.push(
+            .BeginRender {
+                label: "held kinds"
+                colors: []
+                depth: .Some(bitey.gpu.DepthTarget { texture: f.views[view].made.marks, clear: .Some(0.0) })
+            },
+        )
+        effect_draw(mut out, f.marks, f.views[view].made.marks_group)
+    }
+    let marks: Option<bitey.gpu.DepthTarget> = if many {
+        .Some(bitey.gpu.DepthTarget { texture: f.views[view].made.marks, read_only: true })
+    } else {
+        .None
+    }
+    out.push(.BeginRender { label: "light held surfaces", colors: [bitey.gpu.Target { texture: t.color }], depth: marks })
+    core.whole(view, mut out)
+    groups.use_solid(core, mut out)
+    out.push(.SetGroup { index: 3, id: f.views[view].made.group })
+    for s in f.views[view].made.shadings {
+        if s.pipeline.is_none() { continue }
+        out.push(.SetPipeline { id: s.pipeline })
+        out.push(.Draw { vertices: 3, instances: 1, first_vertex: 0, first_instance: s.mark })
+    }
+    out.push(.EndRender)
+}

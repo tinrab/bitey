@@ -1,0 +1,138 @@
+namespace bitey.content
+
+@derive(Default) pub struct Packer { pub bytes: Vec<u8> = [] }
+@derive(Default) pub struct Unpacker { pub bytes: Vec<u8> = [], pub at: u64 = 0, pub broken: bool = false }
+
+pub fn Packer.u8(mut p: Packer, x: u8) { p.bytes.push(x) }
+pub fn Packer.u32(mut p: Packer, x: u32) { p.bytes.push_u32_le(x) }
+pub fn Packer.u64(mut p: Packer, x: u64) { p.bytes.push_u64_le(x) }
+pub fn Packer.f32(mut p: Packer, x: f32) { p.bytes.push_u32_le(x.to_bits()) }
+pub fn Packer.flag(mut p: Packer, x: bool) { p.bytes.push(if x { 1 } else { 0 }) }
+pub fn Packer.raw(mut p: Packer, x: [u8]) {
+    p.u64(x.len())
+    p.bytes.push_bytes(x)
+}
+pub fn Packer.text(mut p: Packer, x: str) { p.raw(std.bytes.of_str(x)) }
+pub fn Packer.words(mut p: Packer, x: [u32]) {
+    p.u64(x.len())
+    p.bytes.reserve(x.len() * 4)
+    for w in x { p.bytes.push_u32_le(w) }
+}
+pub fn Packer.floats(mut p: Packer, x: [f32]) {
+    p.u64(x.len())
+    p.bytes.reserve(x.len() * 4)
+    for w in x { p.bytes.push_u32_le(w.to_bits()) }
+}
+
+pub fn Unpacker.new(move bytes: Vec<u8>) -> Unpacker { Unpacker { bytes: move bytes } }
+pub fn Unpacker.left(p: Unpacker) -> u64 { p.bytes.len() - p.at }
+priv fn asset_step(mut p: Unpacker, n: u64) -> Option<u64> {
+    if p.broken || n > p.bytes.len() - p.at {
+        p.broken = true
+        return .None
+    }
+    let at = p.at
+    p.at += n
+    .Some(at)
+}
+pub fn Unpacker.u8(mut p: Unpacker) -> u8 { if asset_step(mut p, 1) is .Some(at) { p.bytes[at] } else { 0 } }
+pub fn Unpacker.u32(mut p: Unpacker) -> u32 { if asset_step(mut p, 4) is .Some(at) { std.bytes.load_u32_le(p.bytes, at) } else { 0 } }
+pub fn Unpacker.u64(mut p: Unpacker) -> u64 { if asset_step(mut p, 8) is .Some(at) { std.bytes.load_u64_le(p.bytes, at) } else { 0 } }
+pub fn Unpacker.f32(mut p: Unpacker) -> f32 { std.f32.from_bits(p.u32()) }
+pub fn Unpacker.flag(mut p: Unpacker) -> bool { if asset_step(mut p, 1) is .Some(at) { p.bytes[at] == 1 } else { false } }
+pub fn Unpacker.count(mut p: Unpacker, size: u64) -> u64 {
+    let n = p.u64()
+    if p.broken || n > p.left() / size {
+        p.broken = true
+        return 0
+    }
+    n
+}
+pub fn Unpacker.raw(mut p: Unpacker) -> Vec<u8> {
+    let n = p.count(1)
+    let out: Vec<u8> = []
+    if asset_step(mut p, n) is .Some(at) { out.push_bytes(p.bytes.view_of()[at..at + n]) }
+    out
+}
+pub fn Unpacker.text(mut p: Unpacker) -> str {
+    let bytes = p.raw()
+    try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            p.broken = true
+            ""
+        }
+    }
+}
+pub fn Unpacker.words(mut p: Unpacker) -> Vec<u32> {
+    let n = p.count(4)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    if asset_step(mut p, n * 4) is .Some(at) { for i in 0..n { out.push(std.bytes.load_u32_le(p.bytes, at + i * 4)) } }
+    out
+}
+pub fn Unpacker.floats(mut p: Unpacker) -> Vec<f32> {
+    let n = p.count(4)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    if asset_step(mut p, n * 4) is .Some(at) { for i in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(p.bytes, at + i * 4))) } }
+    out
+}
+
+priv const PACKED_FORMATS: [ImageFormat; 31] = [
+    .R8, .Rg8, .Rgba8Srgb, .Rgba8, .R16, .Rg16, .Rgba16, .R16Float, .Rg16Float, .Rgba16Float, .R32Float, .Rgba32Float, .Rg11b10Float
+    .Bc1Srgb, .Bc1, .Bc2Srgb, .Bc2, .Bc3Srgb, .Bc3, .Bc4, .Bc5, .Bc6h, .Bc7Srgb, .Bc7
+    .Etc2Srgb, .Etc2, .Etc2MaskSrgb, .Etc2Mask, .Etc2AlphaSrgb, .Etc2Alpha, .EacR
+]
+priv const PACKED_EAC_RG: u32 = 31
+priv const PACKED_ASTC: u32 = 64
+
+priv fn image_format_code(f: ImageFormat) -> u32 {
+    match f {
+        .AstcSrgb(tile) => image_format_code(.Astc(tile)) + 32
+        .Astc(tile) => {
+            let code = PACKED_ASTC
+            for k in 0..KTX_TILES.len() { if KTX_TILES[k] == tile { code += k.to_u32() } }
+            code
+        }
+        .EacRg => PACKED_EAC_RG
+        _ => {
+            let code: u32 = 0
+            for k in 0..PACKED_FORMATS.len() { if PACKED_FORMATS[k] == f { code = k.to_u32() } }
+            code
+        }
+    }
+}
+priv fn image_format_of(code: u32) -> Option<ImageFormat> {
+    if code == PACKED_EAC_RG { return .Some(.EacRg) }
+    if code < PACKED_EAC_RG { return .Some(PACKED_FORMATS[code]) }
+    if code < PACKED_ASTC { return .None }
+    let tile = (code - PACKED_ASTC) % 32
+    if code >= PACKED_ASTC + 64 || tile >= 14 { return .None }
+    .Some(if code >= PACKED_ASTC + 32 { .AstcSrgb(KTX_TILES[tile]) } else { .Astc(KTX_TILES[tile]) })
+}
+
+pub fn Packer.sound(mut p: Packer, s: bitey.audio.Sound) {
+    p.f32(s.gain)
+    p.flag(s.stream.is_some())
+    if s.stream is .Some(stream) {
+        p.raw(stream.bytes)
+        return
+    }
+    p.u32(s.channels)
+    p.u32(s.rate)
+    p.floats(s.samples)
+}
+pub fn Unpacker.sound(mut p: Unpacker) -> bitey.audio.Sound {
+    let gain = p.f32()
+    if p.flag() {
+        let bytes = p.raw()
+        let read = try bitey.audio.Sound.open_stream(move bytes, "")
+        let .Ok(sound) = move read else {
+            p.broken = true
+            return bitey.audio.Sound { gain }
+        }
+        sound.gain = gain
+        return sound
+    }
+    bitey.audio.Sound { gain, channels: p.u32(), rate: p.u32(), samples: p.floats() }
+}

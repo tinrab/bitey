@@ -1,0 +1,162 @@
+namespace flat2d.isometric_town
+
+const TOWN: [str; 16] = [
+    "wwwww.pp.t..p.t."
+    "..twww..p.t..p.."
+    ".p..www.t.......t"
+    "..t..wwwww...pp."
+    ".######bbb#####."
+    ".#h.H#..w.#H.h#t"
+    ".#.t.#H.ww#.T..#"
+    ".#H..#..tw#H..h#"
+    ".#####======###."
+    "p#h.t#=l==l=#.H."
+    ".#..H#==ff==#t.."
+    ".#T..#=l==l=#h.p"
+    ".#.h.#======#..t"
+    ".###########H.p."
+    "..t.H#h..t#.h..."
+    ".p...#.H..#..t.p"
+]
+const CELL: bitey.Vec2 = bitey.Vec2 { x: 64.0, y: 32.0 }
+const FOLK: u32 = 34
+
+@derive(Copy, Default) pub struct Walk {
+    pub from: bitey.IVec2 = bitey.IVec2 {}
+    pub to: bitey.IVec2 = bitey.IVec2 {}
+    pub along: f32 = 0.0
+    pub speed: f32 = 1.0
+    pub side: f32 = 0.0
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub walks: bitey.Column<Walk>
+    pub tall: u64 = 0
+}
+
+fn letter(x: i32, y: i32) -> u8 {
+    let row = TOWN.len().to_i32() - 1 - y
+    if x < 0 || row < 0 || row >= TOWN.len().to_i32() || x >= TOWN[row.to_u64()].len().to_i32() { return ' ' }
+    TOWN[row.to_u64()].byte(x.to_u64())
+}
+
+fn is_path(at: bitey.IVec2) -> bool {
+    let c = letter(at.x, at.y)
+    c == '#' || c == '=' || c == 'b'
+}
+
+fn onward(w: World, walk: Walk, random: bitey.Random) -> bitey.IVec2 {
+    let choice = random
+    let .Some(map) = w.scene.tile_maps.get(w.tall) else { return walk.from }
+    let ways = map.neighbors(walk.to).filter { n => is_path(n) && n != walk.from }
+    if ways.len() == 0 { walk.from } else { ways[choice.below(ways.len())] }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let image = s.assets.images.add(flat2d.town_art.town_sheet())
+        let sheet = bitey.content.Sheet.new(bitey.UVec2.splat(512), bitey.UVec2 { x: 64, y: 128 })
+        let ground = bitey.render.TileMap {
+            shape: .Isometric
+            picture: bitey.Vec2 { x: 64.0, y: 128.0 }
+            ..bitey.render.TileMap.new(image, sheet, CELL)
+        }
+        let tall = bitey.render.TileMap { order: 1.0, by_row: true, ..ground.clone() }
+        let water = flat2d.town_art.WATER
+        ground.animate(water, [water, water + 1, water + 2, water + 3], 0.25)
+        let spray = flat2d.town_art.FOUNTAIN
+        tall.animate(spray, [spray, spray + 1, spray + 2, spray + 3], 0.12)
+        let random = bitey.Random.seeded(8)
+        for y in 0..TOWN.len().to_i32() {
+            for x in 0..TOWN.len().to_i32() {
+                let c = letter(x, y)
+                ground.set(
+                    bitey.IVec2 { x, y },
+                    match c {
+                        'w' => water
+                        '#' | 'b' => flat2d.town_art.ROAD
+                        '=' | 'f' | 'l' => flat2d.town_art.PLAZA
+                        _ => random.below(3).to_u32()
+                    },
+                )
+                let house = flat2d.town_art.HOUSE + random.below(4).to_u32()
+                match c {
+                    'h' | 'H' => tall.set(bitey.IVec2 { x, y }, house)
+                    'T' => tall.set(bitey.IVec2 { x, y }, flat2d.town_art.TOWER)
+                    't' => tall.set(bitey.IVec2 { x, y }, flat2d.town_art.TREE)
+                    'p' => tall.set(bitey.IVec2 { x, y }, flat2d.town_art.PINE)
+                    'l' => tall.set(bitey.IVec2 { x, y }, flat2d.town_art.LAMP)
+                    'f' => tall.set(bitey.IVec2 { x, y }, spray)
+                    _ => {}
+                }
+            }
+        }
+        let walk = s.assets.images.add(flat2d.kit.walk_image())
+        let frames = bitey.content.Frames.grid(walk, bitey.UVec2 { x: 96, y: 16 }, bitey.UVec2 { x: 16, y: 16 }, 0, 0)
+        let _ = frames.add_clip("walk", [0, 1, 2, 3, 4, 5], .Forward)
+        let steps = s.assets.frames.add(move frames)
+        let _ = place(mut w, ground)
+        w.tall = place(mut w, tall)
+        for k in 0..FOLK {
+            let at = bitey.IVec2 {}
+            while !is_path(at) { at = bitey.IVec2 { x: random.below(16).to_i32(), y: random.below(16).to_i32() } }
+            let sprite = bitey.render.Sprite {
+                order: 1.0
+                by_row: true
+                crisp: true
+                color: bitey.Color.oklch(0.85, 0.09, k.to_f32() * 47.0)
+            }
+            let i = w.spawn_sprite(sprite, bitey.Transform.new(0.0, 0.0, 0.0))
+            w.scene.frame_players.insert(
+                i,
+                bitey.render.FramePlayer {
+                    anchor: bitey.Vec2 { x: 0.5, y: 0.08 }
+                    speed: 1.2
+                    time: random.range(0.0, 0.6)
+                    ..bitey.render.FramePlayer.new(steps, 1.5)
+                },
+            )
+            w.walks.insert(i, Walk { from: at, to: at, along: 1.0, speed: random.range(0.7, 1.4), side: random.range(-0.2, 0.2) })
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let step = w.engine.time.delta
+        for i in w.walks.rows() {
+            let walk = Walk {}
+            if w.walks.get(i) is .Some(now) { walk = now.to_owned() }
+            walk.along += walk.speed * step
+            if walk.along >= 1.0 {
+                let _ = w.engine.random.range(0.0, 1.0)
+                let next = onward(w, walk, w.engine.random)
+                walk = Walk { from: walk.to, to: next, along: 0.0, ..walk }
+            }
+            w.walks.insert(i, walk)
+            let way = walk.to.sub(walk.from).to_vec()
+            let cells = walk.from.to_vec().add_scaled(way, walk.along).add(bitey.Vec2 { x: 0.5 + walk.side, y: 0.5 - walk.side })
+            let at = place_of(w, cells)
+            let facing: f32 = if way.x - way.y < 0.0 { -1.0 } else { 1.0 }
+            w.engine.transforms.edit(i) { mut t =>
+                t.translation = at
+                t.scale.x = facing
+            }
+        }
+    }
+}
+
+fn place(mut w: World, map: bitey.render.TileMap) -> u64 {
+    let i = w.engine.entities.spawn()
+    w.engine.transforms.insert(i, bitey.Transform.new(0.0, CELL.y * -8.0, 0.0))
+    w.scene.tile_maps.insert(i, map.clone())
+    i
+}
+
+fn place_of(w: World, cells: bitey.Vec2) -> bitey.Vec3 {
+    let at = match w.scene.tile_maps.get(w.tall) { .Some(map) => map.from_cells(cells), .None => bitey.Vec2 {} }
+    bitey.Vec3 { x: at.x, y: at.y - CELL.y * 8.0 }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { view: .Flat { height: 640.0 }, clear: bitey.Color.hex(0x9CC7D8), ..show.flat("An isometric town") })
+}

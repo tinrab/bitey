@@ -1,0 +1,174 @@
+namespace skirmish.land
+
+pub const CELLS: u64 = 64
+pub const POINTS: u64 = 65
+pub const CHUNK: u64 = 16
+pub const CHUNKS: u64 = 4
+pub const HALF: f32 = 32.0
+pub const WATER: f32 = -1.4
+pub const FLOOR: f32 = -3.5
+pub const DEEPEST: f32 = 1.7
+
+@derive(bitey.Saved, Default) pub struct Ground {
+    pub heights: Vec<f32> = []
+    pub dug: Vec<f32> = []
+    pub ore: Vec<f32> = []
+    pub props: Vec<Prop> = []
+    pub homes: Vec<bitey.Vec2> = []
+    @bitey.Saved(skip: true) pub bare: Vec<bool> = []
+    @bitey.Saved(skip: true) pub shorn: Vec<bool> = []
+    @bitey.Saved(skip: true) pub redrawn: bool = false
+    @bitey.Saved(skip: true) pub stale: Vec<bool> = []
+}
+@derive(Copy, Default) pub struct Haul { pub soil: f32 = 0.0, pub ore: f32 = 0.0 }
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub ground: Ground
+}
+
+pub fn Ground.new(seed: u64, flat: [bitey.Vec2]) -> Ground {
+    let hills = noise.Noise { seed: (seed % 0xFFFF_FFFF).to_u32() }
+    let woods = noise.Noise { seed: (seed % 0xFFFF_FFFF).to_u32() ^ 0x5A5A }
+    let g = Ground { homes: flat.to_vec() }
+    for z in 0..POINTS {
+        for x in 0..POINTS {
+            let p = bitey.Vec2 { x: x.to_f32() - HALF, y: z.to_f32() - HALF }
+            let h = hills.fractal2(p.x * 0.045, p.y * 0.045, noise.Fractal { octaves: 4 }).value * 5.5 + 0.6
+            for f in flat { h = bitey.lerp(0.8, h, bitey.smoothstep(6.0, 13.0, p.distance(f))) }
+            let coast = HALF - std.num.max(p.x.abs(), p.y.abs()) * 0.72 - p.length() * 0.24 + woods.fractal2(
+                p.x * 0.09,
+                p.y * 0.09,
+                noise.Fractal { octaves: 3 },
+            ).value * 5.0
+            h = bitey.lerp(FLOOR + 0.3, h, bitey.smoothstep(1.0, 7.5, coast))
+            g.heights.push(std.num.max(h, FLOOR))
+            g.dug.push(0.0)
+            g.ore.push(0.0)
+        }
+    }
+    let random = bitey.Random.seeded(seed + 101)
+    let fields = g.place_fields(mut random, flat)
+    g.lay_ore(fields)
+    g.place_props(mut random, flat, fields, woods)
+    g.touch_all()
+    g
+}
+
+priv fn ground_index(x: u64, z: u64) -> u64 { z * POINTS + x }
+priv fn ground_cell(v: f32) -> (u64, f32) {
+    let at = std.num.clamp(v + HALF, 0.0, CELLS.to_f32() - 0.001)
+    let cell = at.to_u64()
+    (cell, at - cell.to_f32())
+}
+priv fn ground_blend(values: [f32], p: bitey.Vec2) -> f32 {
+    let (x, u) = ground_cell(p.x)
+    let (z, v) = ground_cell(p.y)
+    let near = bitey.lerp(values[ground_index(x, z)], values[ground_index(x + 1, z)], u)
+    let far = bitey.lerp(values[ground_index(x, z + 1)], values[ground_index(x + 1, z + 1)], u)
+    bitey.lerp(near, far, v)
+}
+
+pub fn Ground.ready(g: Ground) -> bool { g.heights.len() == POINTS * POINTS }
+pub fn Ground.height(g: Ground, p: bitey.Vec2) -> f32 { ground_blend(g.heights, p) }
+pub fn Ground.ore_at(g: Ground, p: bitey.Vec2) -> f32 { ground_blend(g.ore, p) }
+pub fn Ground.dug_at(g: Ground, p: bitey.Vec2) -> f32 { ground_blend(g.dug, p) }
+pub fn Ground.on(g: Ground, p: bitey.Vec2) -> bitey.Vec3 { bitey.Vec3 { x: p.x, y: g.height(p), z: p.y } }
+pub fn Ground.slope(g: Ground, p: bitey.Vec2, toward: bitey.Vec2) -> f32 {
+    g.height(p.add_scaled(toward, 0.5)) - g.height(p.add_scaled(toward, -0.5))
+}
+pub fn Ground.normal(g: Ground, p: bitey.Vec2) -> bitey.Vec3 {
+    let x = g.height(bitey.Vec2 { x: p.x - 0.5, y: p.y }) - g.height(bitey.Vec2 { x: p.x + 0.5, y: p.y })
+    let z = g.height(bitey.Vec2 { x: p.x, y: p.y - 0.5 }) - g.height(bitey.Vec2 { x: p.x, y: p.y + 0.5 })
+    bitey.Vec3 { x, y: 1.0, z }.normalized()
+}
+pub fn inside(p: bitey.Vec2, margin: f32) -> bitey.Vec2 {
+    let most = HALF - margin
+    p.clamp(bitey.Vec2.splat(-most), bitey.Vec2.splat(most))
+}
+
+pub fn Ground.dig(mut g: Ground, at: bitey.Vec2, radius: f32, depth: f32) -> Haul {
+    let haul = Haul {}
+    let (left, _) = ground_cell(at.x - radius)
+    let (right, _) = ground_cell(at.x + radius)
+    let (top, _) = ground_cell(at.y - radius)
+    let (bottom, _) = ground_cell(at.y + radius)
+    for z in top..=bottom + 1 {
+        for x in left..=right + 1 {
+            let d = at.distance(bitey.Vec2 { x: x.to_f32() - HALF, y: z.to_f32() - HALF })
+            if d >= radius { continue }
+            let i = ground_index(x, z)
+            let share = 1.0 - d / radius
+            let cut = std.num.min(std.num.min(depth * share, DEEPEST * share - g.dug[i]), g.heights[i] - FLOOR)
+            if cut <= 0.0 { continue }
+            g.heights[i] -= cut
+            g.dug[i] += cut
+            haul.soil += cut
+            haul.ore += cut * g.ore[i]
+            g.mark(x, z)
+            if !g.bare[i] && g.dug[i] > 0.03 {
+                g.bare[i] = true
+                g.shear(x, z)
+            }
+        }
+    }
+    haul
+}
+
+priv fn Ground.mark(mut g: Ground, x: u64, z: u64) {
+    let (left, right) = chunk_span(x)
+    let (top, bottom) = chunk_span(z)
+    for cz in top..=bottom { for cx in left..=right { g.stale[cz * CHUNKS + cx] = true } }
+}
+priv fn chunk_span(at: u64) -> (u64, u64) {
+    let first = (if at > 0 { at - 1 } else { 0 }) / CHUNK
+    let last = std.num.min((at + 1) / CHUNK, CHUNKS - 1)
+    (std.num.min(first, CHUNKS - 1), last)
+}
+priv fn Ground.shear(mut g: Ground, x: u64, z: u64) {
+    let (left, right) = chunk_span(x)
+    let (top, bottom) = chunk_span(z)
+    for cz in top..=bottom { for cx in left..=right { g.shorn[cz * CHUNKS + cx] = true } }
+}
+pub fn Ground.touch_all(mut g: Ground) {
+    g.stale = [true for _ in 0..CHUNKS * CHUNKS]
+    g.shorn = [true for _ in 0..CHUNKS * CHUNKS]
+    g.bare = [d > 0.03 for d in g.dug]
+}
+
+pub fn Ground.cast(g: Ground, ray: bitey.Ray) -> Option<bitey.Vec3> {
+    let near: f32 = 0.0
+    let far: f32 = 0.0
+    let most: f32 = 240.0
+    while far < most {
+        let p = ray.at(far)
+        if std.f32.abs(p.x) <= HALF && std.f32.abs(p.z) <= HALF && p.y <= g.height(p.xz()) {
+            for _ in 0..12 {
+                let middle = (near + far) * 0.5
+                let q = ray.at(middle)
+                if q.y <= g.height(q.xz()) { far = middle } else { near = middle }
+            }
+            return .Some(g.on(ray.at(far).xz()))
+        }
+        near = far
+        far += 0.25
+    }
+    .None
+}
+
+pub fn Ground.next_site(g: Ground, at: bitey.Vec2, reach: f32) -> Option<bitey.Vec2> {
+    let best: Option<bitey.Vec2> = .None
+    let least = reach
+    for z in 3..POINTS - 3 {
+        for x in 3..POINTS - 3 {
+            let i = ground_index(x, z)
+            if g.ore[i] < 0.35 || g.dug[i] > 0.4 || g.heights[i] < WATER + 0.4 { continue }
+            let p = bitey.Vec2 { x: x.to_f32() - HALF, y: z.to_f32() - HALF }
+            let d = p.distance(at)
+            if d < least {
+                least = d
+                best = .Some(p)
+            }
+        }
+    }
+    best
+}

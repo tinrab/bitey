@@ -1,0 +1,550 @@
+namespace bitey.text
+
+const OT_BASE: u8 = 1
+const OT_LIGATURE: u8 = 2
+const OT_MARK: u8 = 3
+
+@derive(Copy, std.Eq) pub enum Hidden { None, Other, Joiner, NonJoiner }
+
+const SHAPE_CHANGED: u8 = 1
+const SHAPE_JOINED: u8 = 2
+const SHAPE_SPLIT: u8 = 4
+const SHAPE_BROKEN: u8 = 8
+
+@derive(Copy) pub struct ShapeGlyph {
+    pub glyph: u32 = 0
+    pub code: u32 = 0
+    pub cluster: u32 = 0
+    pub mask: u32 = 1
+    pub class: u8 = 0
+    pub attach: u8 = 0
+    pub lig: u8 = 0
+    pub part: u8 = 0
+    pub parts: u8 = 1
+    pub hidden: Hidden = .None
+    pub kind: u8 = 0
+    pub place: u8 = 0
+    pub syllable: u8 = 0
+    pub flags: u8 = 0
+    pub advance: f32 = 0.0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub link: i32 = 0
+    pub cursive: bool = false
+}
+
+@derive(Default) pub struct ShapeBuffer {
+    pub g: Vec<ShapeGlyph> = []
+    pub rtl: bool = false
+    pub serial: u8 = 0
+    pub budget: u64 = 0
+    pub mask: u32 = 1
+    pub value: u32 = 1
+    pub syllables: bool = false
+    pub soft_joiner: bool = true
+    pub soft_non_joiner: bool = true
+    pub placing: bool = false
+}
+
+@derive(Copy, Default) pub struct OtDigest { pub a: u64 = 0, pub b: u64 = 0, pub c: u64 = 0 }
+@derive(Copy) pub struct OtSub { pub at: u64, pub kind: u8, pub digest: OtDigest }
+@derive(Copy) pub struct OtLookup { pub at: u64 = 0, pub kind: u8 = 0, pub props: u32 = 0, pub subs: u64 = 0 }
+@derive(Copy) pub struct OtFeature { pub tag: u32, pub at: u64 }
+
+@inline priv fn digest_bit(g: u64, shift: u64) -> u64 {
+    let one: u64 = 1
+    one << (g >> shift & 63)
+}
+
+fn OtDigest.add(mut s: OtDigest, first: u64, last: u64) {
+    s.a = digest_range(s.a, first, last, 4)
+    s.b = digest_range(s.b, first, last, 0)
+    s.c = digest_range(s.c, first, last, 9)
+}
+
+priv fn digest_range(mask: u64, first: u64, last: u64, shift: u64) -> u64 {
+    let from = first >> shift
+    let to = last >> shift
+    if to < from { return mask }
+    if to - from >= 63 { return std.u64.MAX }
+    let out = mask
+    for k in from..=to { out |= digest_bit(k, 0) }
+    out
+}
+
+fn OtDigest.join(mut s: OtDigest, other: OtDigest) {
+    s.a |= other.a
+    s.b |= other.b
+    s.c |= other.c
+}
+
+@inline pub fn OtDigest.may(s: OtDigest, glyph: u32) -> bool {
+    let g = glyph.to_u64()
+    s.b & digest_bit(g, 0) != 0 && s.a & digest_bit(g, 4) != 0 && s.c & digest_bit(g, 9) != 0
+}
+
+fn ot_covered(d: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let form = font_u16(d, at)
+    let count = font_u16(d, at + 2)
+    if form == 1 {
+        let lo = font_search(d, at + 4, count, 2, glyph)
+        return if lo < count && font_u16(d, at + 4 + lo * 2) == glyph { .Some(lo) } else { .None }
+    }
+    if form != 2 { return .None }
+    let lo = font_search(d, at + 6, count, 6, glyph)
+    let range = at + 4 + lo * 6
+    let start = font_u16(d, range)
+    if lo < count && start <= glyph && glyph <= font_u16(d, range + 2) { .Some(font_u16(d, range + 4) + glyph - start) } else { .None }
+}
+
+fn ot_class(d: [u8], at: u64, glyph: u64) -> u64 {
+    let form = font_u16(d, at)
+    if form == 1 {
+        let start = font_u16(d, at + 2)
+        return if glyph >= start && glyph - start < font_u16(d, at + 4) { font_u16(d, at + 6 + (glyph - start) * 2) } else { 0 }
+    }
+    if form != 2 { return 0 }
+    let count = font_u16(d, at + 2)
+    let lo = font_search(d, at + 6, count, 6, glyph)
+    let range = at + 4 + lo * 6
+    if lo < count && font_u16(d, range) <= glyph && glyph <= font_u16(d, range + 2) { font_u16(d, range + 4) } else { 0 }
+}
+
+priv fn ot_digest(d: [u8], at: u64) -> OtDigest {
+    let out = OtDigest {}
+    let form = font_u16(d, at)
+    let count = font_u16(d, at + 2)
+    for i in 0..count {
+        if form == 1 {
+            let g = font_u16(d, at + 4 + i * 2)
+            out.add(g, g)
+        } else if form == 2 {
+            out.add(font_u16(d, at + 4 + i * 6), font_u16(d, at + 6 + i * 6))
+            if out.a == std.u64.MAX && out.b == std.u64.MAX && out.c == std.u64.MAX { return out }
+        }
+    }
+    out
+}
+
+fn ot_lookup(d: [u8], table: u64, index: u64, extension: u64) -> OtLookup {
+    if table == 0 { return OtLookup {} }
+    let list = table + font_u16(d, table + 8)
+    if index >= font_u16(d, list) { return OtLookup {} }
+    let at = list + font_u16(d, list + 2 + index * 2)
+    let count = font_u16(d, at + 4)
+    let flag = font_u16(d, at + 2)
+    let kind = font_u16(d, at)
+    if kind == extension && count > 0 { kind = font_u16(d, at + font_u16(d, at + 6) + 2) }
+    let props = flag
+    if flag & 16 != 0 { props |= font_u16(d, at + 6 + count * 2) << 16 }
+    OtLookup { at, kind: kind.to_u8(), props: props.to_u32(), subs: count }
+}
+
+fn ot_sub(d: [u8], lookup: OtLookup, i: u64, extension: u64) -> u64 {
+    let at = lookup.at + font_u16(d, lookup.at + 6 + i * 2)
+    if font_u16(d, lookup.at) == extension { at + font_u32(d, at + 4) } else { at }
+}
+
+@derive(Copy, std.Eq) enum OtTable { Sub, Pos }
+@derive(Copy, std.Eq) enum OtRule { Plain, Chained }
+fn OtTable.extension(table: OtTable) -> u64 { if table == .Pos { 9 } else { 7 } }
+@inline fn OtTable.apply(
+    table: OtTable,
+    face: FaceView,
+    mut b: ShapeBuffer,
+    i: u64,
+    kind: u8,
+    at: u64,
+    props: u32,
+    depth: u32,
+) -> Option<u64> {
+    match table {
+        .Pos => gpos_apply(face, mut b, i, kind, at, props, depth)
+        .Sub => gsub_apply(face, mut b, i, kind, at, props, depth)
+    }
+}
+
+priv fn ot_first_coverage(d: [u8], at: u64, kind: u8, table: OtTable) -> u64 {
+    let form = font_u16(d, at)
+    let context = if table == .Pos { 7u8 } else { 5u8 }
+    if kind == context && form == 3 { return at + font_u16(d, at + 6) }
+    if kind == context + 1 && form == 3 {
+        let before = font_u16(d, at + 2)
+        return at + font_u16(d, at + 6 + before * 2)
+    }
+    at + font_u16(d, at + 2)
+}
+
+@derive(Copy) pub struct OtScript { pub tag: u32 = 0, pub at: u64 = 0 }
+
+fn ot_script(d: [u8], table: u64, wanted: [u32]) -> Option<OtScript> {
+    if table == 0 { return .None }
+    let list = table + font_u16(d, table + 4)
+    for tag in wanted {
+        if tag == 0 { continue }
+        for i in 0..font_u16(d, list) {
+            if font_u32(d, list + 2 + i * 6) == tag.to_u64() { return .Some(OtScript { tag, at: list + font_u16(d, list + 6 + i * 6) }) }
+        }
+    }
+    .None
+}
+
+fn ot_features(d: [u8], table: u64, script: u64, language: u32, coords: Vec<f32>) -> Vec<OtFeature> {
+    let out: Vec<OtFeature> = []
+    if script == 0 { return out }
+    let system = script + font_u16(d, script)
+    if font_u16(d, script) == 0 { system = 0 }
+    if language != 0 {
+        for i in 0..font_u16(d, script + 2) {
+            if font_u32(d, script + 4 + i * 6) == language.to_u64() { system = script + font_u16(d, script + 8 + i * 6) }
+        }
+    }
+    if system == 0 { return out }
+    let list = table + font_u16(d, table + 6)
+    let changes = ot_changes(d, table, coords)
+    let needed = font_u16(d, system + 2)
+    if needed != 0xFFFF && needed < font_u16(d, list) { out.push(OtFeature { tag: 0, at: ot_feature_at(d, list, needed, changes) }) }
+    for i in 0..font_u16(d, system + 4) {
+        let index = font_u16(d, system + 6 + i * 2)
+        if index >= font_u16(d, list) { continue }
+        out.push(OtFeature { tag: font_u32(d, list + 2 + index * 6).to_u32(), at: ot_feature_at(d, list, index, changes) })
+    }
+    out
+}
+
+priv fn ot_feature_at(d: [u8], list: u64, index: u64, changes: u64) -> u64 {
+    if changes != 0 {
+        for i in 0..font_u16(d, changes + 4) {
+            if font_u16(d, changes + 6 + i * 6) == index { return changes + font_u32(d, changes + 8 + i * 6) }
+        }
+    }
+    list + font_u16(d, list + 6 + index * 6)
+}
+
+priv fn ot_changes(d: [u8], table: u64, coords: Vec<f32>) -> u64 {
+    if table == 0 || font_u16(d, table + 2) < 1 || font_u32(d, table + 10) == 0 { return 0 }
+    let list = table + font_u32(d, table + 10)
+    for i in 0..font_u32(d, list + 4) {
+        let record = list + 8 + i * 8
+        if record + 8 > d.len() { return 0 }
+        let set = list + font_u32(d, record)
+        let holds = true
+        if font_u32(d, record) != 0 {
+            for k in 0..font_u16(d, set) {
+                let c = set + font_u32(d, set + 2 + k * 4)
+                let axis = font_u16(d, c + 2)
+                let v = if axis < coords.len() { coords[axis] } else { 0.0 }
+                if font_u16(d, c) != 1 || v < font_f2(d, c + 4) || v > font_f2(d, c + 6) {
+                    holds = false
+                    break
+                }
+            }
+        }
+        if holds { return if font_u32(d, record + 4) == 0 { 0 } else { list + font_u32(d, record + 4) } }
+    }
+    0
+}
+
+fn ot_passes(face: FaceView, g: ShapeGlyph, props: u32) -> bool {
+    if props & 14 != 0 {
+        if g.class == OT_BASE && props & 2 != 0 || g.class == OT_LIGATURE && props & 4 != 0 || g.class == OT_MARK && props & 8 != 0 {
+            return false
+        }
+    }
+    if g.class != OT_MARK { return true }
+    if props & 16 != 0 {
+        if face.font.sets == 0 { return true }
+        let set = (props >> 16).to_u64()
+        if set >= font_u16(face.bytes, face.font.sets + 2) { return false }
+        return ot_covered(face.bytes, face.font.sets + font_u32(face.bytes, face.font.sets + 4 + set * 4), g.glyph.to_u64()).is_some()
+    }
+    if props & 0xFF00 != 0 { return (props >> 8 & 255) == g.attach.to_u32() }
+    true
+}
+
+@derive(Copy, std.Eq) pub enum OtMatchKind { Glyph, Class, Cover, Any }
+
+@derive(Copy) pub struct OtMatch {
+    pub kind: OtMatchKind = .Glyph
+    pub base: u64 = 0
+    pub props: u32 = 0
+    pub context: bool = false
+    pub mask: u32 = 0xFFFF_FFFF
+}
+
+@inline priv fn ot_fits(d: [u8], glyph: u32, m: OtMatch, value: u64) -> bool {
+    match m.kind {
+        .Glyph => glyph.to_u64() == value
+        .Class => ot_class(d, m.base, glyph.to_u64()) == value
+        .Cover => ot_covered(d, m.base + value, glyph.to_u64()).is_some()
+        .Any => true
+    }
+}
+
+priv fn ot_softly(b: ShapeBuffer, g: ShapeGlyph, context: bool) -> bool {
+    if g.hidden == .None || g.flags & SHAPE_CHANGED != 0 { return false }
+    let over_non_joiner = b.placing || context && b.soft_non_joiner
+    let over_joiner = context || b.soft_joiner
+    (over_non_joiner || g.hidden != .NonJoiner) && (over_joiner || g.hidden != .Joiner)
+}
+
+fn ot_next(face: FaceView, b: ShapeBuffer, from: u64, m: OtMatch, value: u64, syllable: u8) -> Option<u64> {
+    let i = from + 1
+    while i < b.g.len() {
+        let g = b.g[i]
+        if !ot_passes(face, g, m.props) {
+            i += 1
+            continue
+        }
+        let fits = g.mask & m.mask != 0 && (syllable == 0 || syllable == g.syllable) && ot_fits(face.bytes, g.glyph, m, value)
+        if fits && (m.kind != .Any || !ot_softly(b, g, m.context)) { return .Some(i) }
+        if !ot_softly(b, g, m.context) { return .None }
+        i += 1
+    }
+    .None
+}
+
+fn ot_previous(face: FaceView, b: ShapeBuffer, from: u64, m: OtMatch, value: u64, syllable: u8) -> Option<u64> {
+    let i = from
+    while i > 0 {
+        i -= 1
+        let g = b.g[i]
+        if !ot_passes(face, g, m.props) { continue }
+        let fits = g.mask & m.mask != 0 && (syllable == 0 || syllable == g.syllable) && ot_fits(face.bytes, g.glyph, m, value)
+        if fits && (m.kind != .Any || !ot_softly(b, g, m.context)) { return .Some(i) }
+        if !ot_softly(b, g, m.context) { return .None }
+    }
+    .None
+}
+
+fn ShapeBuffer.merge(mut b: ShapeBuffer, from: u64, to: u64) {
+    if to <= from + 1 { return }
+    let start = from
+    let end = std.num.min(to, b.g.len())
+    let least = b.g[start].cluster
+    for i in start..end { least = std.num.min(least, b.g[i].cluster) }
+    while end < b.g.len() && b.g[end].cluster == b.g[end - 1].cluster { end += 1 }
+    while start > 0 && b.g[start - 1].cluster == b.g[start].cluster { start -= 1 }
+    for i in start..end { b.g[i].cluster = least }
+}
+
+fn ShapeBuffer.shift(mut b: ShapeBuffer, from: u64, to: u64) {
+    let moved = b.g[from]
+    let i = from
+    if from < to {
+        while i < to {
+            b.g[i] = b.g[i + 1]
+            i += 1
+        }
+    } else {
+        while i > to {
+            b.g[i] = b.g[i - 1]
+            i -= 1
+        }
+    }
+    b.g[to] = moved
+}
+
+fn ShapeBuffer.change(mut b: ShapeBuffer, face: FaceView, i: u64, glyph: u64) {
+    let g = b.g[i]
+    g.glyph = glyph.to_u32()
+    g.flags |= SHAPE_CHANGED
+    if face.font.classes != 0 {
+        g.class = ot_class(face.bytes, face.font.classes, glyph).to_u8()
+        g.attach = if g.class == OT_MARK && face.font.attaches != 0 { ot_class(face.bytes, face.font.attaches, glyph).to_u8() } else { 0 }
+    }
+    b.g[i] = g
+}
+
+fn ShapeBuffer.take_serial(mut b: ShapeBuffer) -> u8 {
+    b.serial = syllable_next(b.serial)
+    b.serial
+}
+
+pub struct OtSequence { pub count: u64 = 0, pub ats: [u64; 64] = [0; 64] }
+
+fn ot_input(face: FaceView, b: ShapeBuffer, i: u64, m: OtMatch, values: u64, count: u64, mut seq: OtSequence) -> bool {
+    if count == 0 || count > 64 { return false }
+    seq.count = count
+    seq.ats[0] = i
+    let syllable = if b.syllables && !b.placing { b.g[i].syllable } else { 0 }
+    let at = i
+    for k in 1..count {
+        let .Some(next) = ot_next(face, b, at, m, font_u16(face.bytes, values + (k - 1) * 2), syllable) else { return false }
+        seq.ats[k] = next
+        at = next
+    }
+    true
+}
+
+priv fn ot_before(face: FaceView, b: ShapeBuffer, i: u64, m: OtMatch, values: u64, count: u64) -> bool {
+    let syllable = if b.syllables && !b.placing { b.g[i].syllable } else { 0 }
+    let at = i
+    for k in 0..count {
+        let .Some(next) = ot_previous(face, b, at, m, font_u16(face.bytes, values + k * 2), syllable) else { return false }
+        at = next
+    }
+    true
+}
+
+priv fn ot_after(face: FaceView, b: ShapeBuffer, last: u64, m: OtMatch, values: u64, count: u64) -> bool {
+    let syllable = if b.syllables && !b.placing { b.g[last].syllable } else { 0 }
+    let at = last
+    for k in 0..count {
+        let .Some(next) = ot_next(face, b, at, m, font_u16(face.bytes, values + k * 2), syllable) else { return false }
+        at = next
+    }
+    true
+}
+
+priv fn ot_records(
+    face: FaceView,
+    mut b: ShapeBuffer,
+    records: u64,
+    count: u64,
+    mut seq: OtSequence,
+    table: OtTable,
+    depth: u32,
+) -> u64 {
+    let end = seq.ats[seq.count - 1] + 1
+    for r in 0..count {
+        let index = font_u16(face.bytes, records + r * 4)
+        if index >= seq.count { continue }
+        let at = seq.ats[index]
+        let before = b.g.len()
+        if at >= before { continue }
+        let lookup = font_u16(face.bytes, records + r * 4 + 2)
+        if !ot_apply_nested(face, mut b, at, lookup, table, depth + 1) { continue }
+        let after = b.g.len()
+        if after == before { continue }
+        if after > before {
+            let more = after - before
+            end += more
+            if seq.count + more > 64 { break }
+            let k = seq.count
+            while k > index + 1 {
+                k -= 1
+                seq.ats[k + more] = seq.ats[k] + more
+            }
+            for n in 0..more { seq.ats[index + 1 + n] = at + 1 + n }
+            seq.count += more
+        } else {
+            let less = before - after
+            end = if end > less + at { std.num.max(end - less, at + 1) } else { at + 1 }
+            let gone = std.num.min(less, seq.count - index - 1)
+            for k in index + 1 + gone..seq.count { seq.ats[k - gone] = if seq.ats[k] > less { seq.ats[k] - less } else { 0 } }
+            seq.count -= gone
+        }
+    }
+    std.num.min(end, b.g.len())
+}
+
+priv fn ot_apply_nested(face: FaceView, mut b: ShapeBuffer, i: u64, index: u64, table: OtTable, depth: u32) -> bool {
+    if depth > 24 || b.budget == 0 { return false }
+    b.budget -= 1
+    let start = if table == .Pos { face.font.gpos.at } else { face.font.gsub.at }
+    let lookup = ot_lookup(face.bytes, start, index, table.extension())
+    if lookup.at == 0 || !ot_passes(face, b.g[i], lookup.props) { return false }
+    for s in 0..lookup.subs {
+        let at = ot_sub(face.bytes, lookup, s, table.extension())
+        if table.apply(face, mut b, i, lookup.kind, at, lookup.props, depth).is_some() { return true }
+    }
+    false
+}
+
+fn ot_context(
+    face: FaceView,
+    mut b: ShapeBuffer,
+    i: u64,
+    at: u64,
+    rule: OtRule,
+    props: u32,
+    table: OtTable,
+    depth: u32,
+) -> Option<u64> {
+    let form = font_u16(face.bytes, at)
+    let glyph = b.g[i].glyph.to_u64()
+    let seq = OtSequence {}
+    let m = OtMatch { props, context: true }
+    if form == 3 {
+        m.kind = .Cover
+        m.base = at
+        let p = at + 2
+        let before: u64 = 0
+        let before_at: u64 = 0
+        if rule == .Chained {
+            before = font_u16(face.bytes, p)
+            before_at = p + 2
+            p += 2 + before * 2
+        }
+        let count = font_u16(face.bytes, p)
+        p += 2
+        let records: u64 = 0
+        if rule == .Plain {
+            records = font_u16(face.bytes, p)
+            p += 2
+        }
+        let input = p
+        if ot_covered(face.bytes, at + font_u16(face.bytes, input), glyph).is_none() { return .None }
+        if !ot_input(face, b, i, m, input + 2, count, mut seq) { return .None }
+        p += count * 2
+        if rule == .Chained {
+            let after = font_u16(face.bytes, p)
+            if !ot_before(face, b, i, m, before_at, before) || !ot_after(face, b, seq.ats[count - 1], m, p + 2, after) {
+                return .None
+            }
+            p += 2 + after * 2
+            records = font_u16(face.bytes, p)
+            p += 2
+        }
+        return .Some(ot_records(face, mut b, p, records, mut seq, table, depth))
+    }
+    if form != 1 && form != 2 { return .None }
+    let .Some(covered) = ot_covered(face.bytes, at + font_u16(face.bytes, at + 2), glyph) else { return .None }
+    let back = m
+    let ahead = m
+    let row = covered
+    let sets = at + 4
+    if form == 2 {
+        m.kind = .Class
+        back.kind = .Class
+        ahead.kind = .Class
+        if rule == .Chained {
+            back.base = at + font_u16(face.bytes, at + 4)
+            m.base = at + font_u16(face.bytes, at + 6)
+            ahead.base = at + font_u16(face.bytes, at + 8)
+            sets = at + 10
+        } else {
+            m.base = at + font_u16(face.bytes, at + 4)
+            sets = at + 6
+        }
+        row = ot_class(face.bytes, m.base, glyph)
+    }
+    if row >= font_u16(face.bytes, sets) || font_u16(face.bytes, sets + 2 + row * 2) == 0 { return .None }
+    let set = at + font_u16(face.bytes, sets + 2 + row * 2)
+    for r in 0..font_u16(face.bytes, set) {
+        let p = set + font_u16(face.bytes, set + 2 + r * 2)
+        if rule == .Plain {
+            let count = font_u16(face.bytes, p)
+            let records = font_u16(face.bytes, p + 2)
+            if !ot_input(face, b, i, m, p + 4, count, mut seq) { continue }
+            return .Some(ot_records(face, mut b, p + 4 + (count - 1) * 2, records, mut seq, table, depth))
+        }
+        let before = font_u16(face.bytes, p)
+        let before_at = p + 2
+        p += 2 + before * 2
+        let count = font_u16(face.bytes, p)
+        if count == 0 { continue }
+        let input = p + 2
+        p += 2 + (count - 1) * 2
+        let after = font_u16(face.bytes, p)
+        let after_at = p + 2
+        p += 2 + after * 2
+        if !ot_input(face, b, i, m, input, count, mut seq) { continue }
+        if !ot_before(face, b, i, back, before_at, before) || !ot_after(face, b, seq.ats[count - 1], ahead, after_at, after) {
+            continue
+        }
+        return .Some(ot_records(face, mut b, p + 2, font_u16(face.bytes, p), mut seq, table, depth))
+    }
+    .None
+}

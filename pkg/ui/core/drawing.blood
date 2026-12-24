@@ -1,0 +1,204 @@
+namespace bitey.ui
+
+const BLEND_STEPS: u32 = 12
+
+@derive(Copy) pub struct Pointed {
+    pub id: Id = Id {}
+    pub over: Option<u32> = .None
+    pub clicked: Option<u32> = .None
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+}
+
+pub fn Ui.drawing(mut u: Ui, key: u64, d: bitey.content.Drawing, size: bitey.Vec2) -> Pointed {
+    let t = press_open(mut u, key, .Stack, Box { w: .Fixed(size.x), h: .Fixed(size.y) }, Flags {})
+    let fit = drawing_fit(d, size)
+    let inside = bitey.Vec2 { x: u.pointer.x - t.rect.min.x, y: u.pointer.y - t.rect.min.y }
+    let out = Pointed { id: t.id, at: fit.inverse().point(inside) }
+    if t.over { out.over = d.at_point(out.at) }
+    if t.clicked { out.clicked = d.at_point(out.at) }
+    let first = u.tree.sketches.len().to_u32()
+    if d.tiles.is_empty() { for i in 0..d.elements.len() { drawing_element(mut u, d, i.to_u32(), fit, size) } } else {
+        let own = d.unfolded()
+        for i in 0..own.elements.len() { drawing_element(mut u, own, i.to_u32(), fit, size) }
+    }
+    sketch_leaf(mut u, first, size)
+    u.end()
+    out
+}
+
+priv fn drawing_fit(d: bitey.content.Drawing, size: bitey.Vec2) -> bitey.Affine2 {
+    let fit = icon_fit(d.view.size(), size)
+    let k = fit.x.x
+    bitey.Affine2 { at: bitey.Vec2 { x: fit.at.x - d.view.min.x * k, y: fit.at.y - d.view.min.y * k }, ..fit }
+}
+
+priv fn drawing_cuts(d: bitey.content.Drawing, i: u32, fit: bitey.Affine2) -> Vec<bitey.text.PathCut> {
+    let out: Vec<bitey.text.PathCut> = []
+    let at: Option<u32> = .Some(i)
+    while at is .Some(k) {
+        let clip = d.elements[k].clip
+        while clip is .Some(c) {
+            if c.to_u64() >= d.clips.len() || out.len() >= 16 { break }
+            out.push(bitey.text.PathCut { path: d.clips[c].path.transformed(fit), rule: d.clips[c].rule })
+            clip = d.clips[c].up
+        }
+        at = d.elements[k].up
+    }
+    out
+}
+
+priv fn drawing_element(mut u: Ui, d: bitey.content.Drawing, i: u32, fit: bitey.Affine2, size: bitey.Vec2) {
+    if d.elements[i].path.is_empty() || !d.is_shown(i) { return }
+    let fade = d.opacity_of(i)
+    if fade <= 0.0 { return }
+    let place = fit.mul(d.place_of(i))
+    let cuts = drawing_cuts(d, i, fit)
+    let none = bitey.Stroke { width: 0.0 }
+    let line = d.elements[i].style.width > 0.0
+    let spot = SketchSpot { rule: d.elements[i].rule, place, size, fade }
+    if line && d.elements[i].stroke_first { drawing_paint(mut u, d, i, d.elements[i].stroke, d.elements[i].style, cuts, spot) }
+    drawing_paint(mut u, d, i, d.elements[i].fill, none, cuts, spot)
+    if line && !d.elements[i].stroke_first { drawing_paint(mut u, d, i, d.elements[i].stroke, d.elements[i].style, cuts, spot) }
+}
+
+@derive(Copy) priv struct SketchSpot { rule: bitey.FillRule, place: bitey.Affine2, size: bitey.Vec2, fade: f32 }
+
+priv fn drawing_paint(
+    mut u: Ui,
+    d: bitey.content.Drawing,
+    i: u32,
+    paint: bitey.content.Paint,
+    line: bitey.Stroke,
+    cuts: [bitey.text.PathCut],
+    spot: SketchSpot,
+) {
+    match paint {
+        .None | .Tiles { .. } => {}
+        .Color { color } => sketch_add(
+            mut u,
+            d.elements[i].path,
+            spot.rule,
+            line,
+            cuts,
+            spot.place,
+            spot.size,
+            SketchInk { color: packed_fade(color.packed(), spot.fade) },
+        )
+        .Blend { index } => {
+            if index.to_u64() >= d.blends.len() { return }
+            let before = u.tree.sketches.len()
+            sketch_add(
+                mut u,
+                d.elements[i].path,
+                spot.rule,
+                line,
+                cuts,
+                spot.place,
+                spot.size,
+                SketchInk { color: packed_fade(0xFFFF_FFFF, spot.fade) },
+            )
+            if u.tree.sketches.len() == before { return }
+            let k = u.tree.sketches[before]
+            let s = k.grow / u.scale
+            let low = bitey.Vec2 { x: k.slot.left.to_f32() * s, y: k.slot.top.to_f32() * s }
+            let r = bitey.Rect {
+                min: low
+                max: bitey.Vec2 { x: low.x + k.slot.width.to_f32() * s, y: low.y + k.slot.height.to_f32() * s }
+            }
+            let gradient = blend_gradient(d.blends[index], spot.place, r)
+            u.tree.sketches[before].gradient = u.gradient_now(move gradient)
+        }
+    }
+}
+
+priv fn blend_gradient(b: bitey.content.ColorBlend, place: bitey.Affine2, r: bitey.Rect) -> bitey.render.Gradient {
+    let whole = place.mul(b.place)
+    let wide = std.f32.max(r.width(), 0.001)
+    let tall = std.f32.max(r.height(), 0.001)
+    let stops: Vec<bitey.render.GradientStop> = []
+    match b.shape {
+        .Line { from, to } => {
+            let inverse = whole.inverse()
+            let along = to.sub(from)
+            let long = std.f32.max(along.length_squared(), 0.000001f32)
+            let gx = inverse.x.dot(along) / long
+            let gy = inverse.y.dot(along) / long
+            let size = std.f32.max(std.f32.sqrt(gx * gx + gy * gy), 0.000001f32)
+            let way = bitey.Vec2 { x: gx / size, y: gy / size }
+            let length = std.f32.abs(way.x) * wide + std.f32.abs(way.y) * tall
+            let center = bitey.Vec2 { x: (r.min.x + r.max.x) * 0.5, y: (r.min.y + r.max.y) * 0.5 }
+            let start = blend_line(
+                b,
+                inverse,
+                from,
+                along,
+                long,
+                bitey.Vec2 { x: center.x - way.x * length * 0.5, y: center.y - way.y * length * 0.5 },
+            )
+            for t in blend_places(b, start, size * length) {
+                stops.push(bitey.render.GradientStop { color: packed_vec(b.shade(b.wrapped(start + t * size * length))), at: .Some(t) })
+            }
+            bitey.render.Gradient { shape: .Linear { angle: std.f32.atan2(way.x, -way.y) }, mix: .Srgb, stops }
+        }
+        .Circle { center, radius, .. } => {
+            let c = whole.point(center)
+            let across = whole.vector(bitey.Vec2 { x: radius })
+            let down = whole.vector(bitey.Vec2 { y: radius })
+            let reach = bitey.Vec2 { x: std.f32.max(across.length(), 0.001), y: std.f32.max(down.length(), 0.001) }
+            let far = std.f32.max(
+                std.f32.max(r.max.x - c.x, c.x - r.min.x) / reach.x,
+                std.f32.max(r.max.y - c.y, c.y - r.min.y) / reach.y,
+            ) * 1.4143
+            let span = if b.spread is .Hold { 1.0f32 } else { std.f32.max(far, 1.0) }
+            for t in blend_places(b, 0.0, span) {
+                stops.push(
+                    bitey.render.GradientStop {
+                        color: packed_vec(b.at(b.place.point(bitey.Vec2 { x: center.x + radius * t * span, y: center.y })))
+                        at: .Some(t)
+                    },
+                )
+            }
+            let at = bitey.Vec2 { x: (c.x - r.min.x) / wide, y: (c.y - r.min.y) / tall }
+            bitey.render.Gradient {
+                shape: .Radial { at, reach: .Size(bitey.Vec2 { x: reach.x * span, y: reach.y * span }), circle: false }
+                mix: .Srgb
+                stops
+            }
+        }
+    }
+}
+
+priv fn blend_line(
+    b: bitey.content.ColorBlend,
+    inverse: bitey.Affine2,
+    start: bitey.Vec2,
+    along: bitey.Vec2,
+    long: f32,
+    p: bitey.Vec2,
+) -> f32 {
+    let q = inverse.point(p)
+    ((q.x - start.x) * along.x + (q.y - start.y) * along.y) / long
+}
+
+priv fn blend_places(b: bitey.content.ColorBlend, start: f32, span: f32) -> Vec<f32> {
+    let out: Vec<f32> = [0.0, 1.0]
+    let wide = std.f32.max(span, 0.000001f32)
+    if b.spread is .Hold {
+        for s in b.stops {
+            let t = (s.at - start) / wide
+            for near in [t - 0.0005f32, t + 0.0005f32] { if near > 0.0 && near < 1.0 { out.push(near) } }
+        }
+    } else {
+        let steps = BLEND_STEPS * 4
+        for i in 1..steps { out.push(i.to_f32() / steps.to_f32()) }
+    }
+    out.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    out
+}
+
+priv fn packed_vec(v: bitey.Vec4) -> u32 {
+    let out: u32 = 0
+    let parts: [f32; 4] = [v.x, v.y, v.z, v.w]
+    for i in 0..4u32 { out |= (bitey.saturate(parts[i]) * 255.0 + 0.5).to_u32() << (i * 8) }
+    out
+}

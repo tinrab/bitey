@@ -1,0 +1,58 @@
+namespace bitey.gpu
+
+pub struct Pool {
+    pub label: str
+    pub usage: BufferUsage
+    pub id: BufferId = BufferId {}
+    pub capacity: u64 = 0
+}
+
+pub fn Pool.new(label: str, usage: BufferUsage) -> Pool { Pool { label: label.clone(), usage } }
+
+pub fn Pool.bytes(p: Pool) -> u64 { p.capacity * 4 }
+
+pub fn Pool.binding(p: Pool) -> Binding { .Buffer { id: p.id, offset: 0, size: p.bytes() } }
+
+pub fn Pool.row(p: Pool, index: u64, stride: u64, size: u64) -> Binding { .Buffer { id: p.id, offset: index * stride, size } }
+
+pub fn Pool.reserve(mut p: Pool, words: u64) -> bool needs { Gpu } {
+    if p.id.is_some() && words <= p.capacity { return false }
+    let capacity = pool_capacity(p.capacity, words, Gpu.limits().buffer / 4)
+    let label = p.label.clone()
+    let next = Gpu.create_buffer(BufferDesc { label, size: capacity * 4, usage: p.usage })
+    if p.id.is_some() {
+        Gpu.submit([Command.CopyBuffer { from: p.id, from_offset: 0, to: next, to_offset: 0, size: p.capacity * 4 }])
+        Gpu.release_buffer(p.id)
+    }
+    p.id = next
+    p.capacity = capacity
+    true
+}
+
+pub fn Pool.write(mut p: Pool, offset_words: u64, words: [u32]) -> bool needs { Gpu } {
+    let replaced = p.reserve(offset_words + words.len())
+    if words.len() > 0 { Gpu.write_buffer(p.id, offset_words * 4, words) }
+    replaced
+}
+
+pub fn Pool.replace(mut p: Pool, words: [u32]) -> bool needs { Gpu } {
+    let replaced = p.id.is_none() || words.len() > p.capacity
+    if replaced {
+        let next = pool_capacity(p.capacity, words.len(), Gpu.limits().buffer / 4)
+        p.release()
+        let _ = p.reserve(next)
+    }
+    if words.len() > 0 { Gpu.write_buffer(p.id, 0, words) }
+    replaced
+}
+
+pub fn Pool.release(mut p: Pool) needs { Gpu } {
+    p.id.release()
+    p.id = BufferId {}
+    p.capacity = 0
+}
+
+priv fn pool_capacity(now: u64, wanted: u64, most: u64) -> u64 {
+    let grown = if now < 16_777_216 { now * 2 } else { now + now / 2 }
+    round_up(std.num.max(std.num.max(std.num.min(grown, most / 64 * 64), wanted), 256), 64)
+}

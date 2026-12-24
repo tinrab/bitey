@@ -1,0 +1,103 @@
+namespace bitey.content
+
+priv fn pnm_word(bytes: [u8], mut at: u64) -> str fails { ImageBroken } {
+    while at < bytes.len() && (bytes[at] <= ' ' || bytes[at] == '#') {
+        if bytes[at] == '#' { while at < bytes.len() && bytes[at] != '\n' { at += 1 } } else { at += 1 }
+    }
+    let from = at
+    while at < bytes.len() && bytes[at] > ' ' && at - from < 64 { at += 1 }
+    if at == from { fail ImageBroken {} }
+    try { std.bytes.to_str(bytes[from..at])? } catch { _ => fail ImageBroken {} }
+}
+
+priv fn pnm_number(bytes: [u8], mut at: u64) -> u32 fails { ImageBroken } {
+    let word = pnm_word(bytes, mut at)?
+    let value = try { std.num.parse_u64(word)? } catch { _ => fail ImageBroken {} }
+    if value > 0x7FFF_FFFF { fail ImageBroken {} }
+    value.to_u32()
+}
+
+priv fn image_decode_pnm(bytes: [u8], path: str, linear: bool) -> Image fails { Image.Error, ImageBroken } {
+    let kind = bytes[1]
+    let at: u64 = 2
+    if kind == 'F' || kind == 'f' { return image_decode_pfm(bytes, path, if kind == 'F' { 3 } else { 1 })? }
+    let (width, height, parts, most) = (0u32, 0u32, 1u32, 1u32)
+    if kind == '7' {
+        loop {
+            let word = pnm_word(bytes, mut at)?
+            if word == "ENDHDR" { break }
+            if word == "WIDTH" { width = pnm_number(bytes, mut at)? }
+            if word == "HEIGHT" { height = pnm_number(bytes, mut at)? }
+            if word == "DEPTH" { parts = pnm_number(bytes, mut at)? }
+            if word == "MAXVAL" { most = pnm_number(bytes, mut at)? }
+            if word == "TUPLTYPE" { let _ = pnm_word(bytes, mut at)? }
+        }
+    } else {
+        width = pnm_number(bytes, mut at)?
+        height = pnm_number(bytes, mut at)?
+        if kind != '1' && kind != '4' { most = pnm_number(bytes, mut at)? }
+        if kind == '3' || kind == '6' { parts = 3 }
+    }
+    if most == 0 || most > 65535 || parts == 0 || parts > 4 { fail ImageBroken {} }
+    image_check_size(path, .Rgba16, width, height, 1, 1)?
+    let count = width.to_u64() * height.to_u64() * parts.to_u64()
+    let values: Vec<u16> = Vec.with_capacity(std.num.min<u64>(count, bytes.len() * 8))
+    if kind == '1' {
+        while values.len() < count {
+            while file_u8(bytes, at)? <= 32 || bytes[at] == '#' {
+                if bytes[at] == '#' { while file_u8(bytes, at)? != 10 { at += 1 } } else { at += 1 }
+            }
+            if bytes[at] != '0' && bytes[at] != '1' { fail ImageBroken {} }
+            values.push(if bytes[at] == '1' { 0 } else { 1 })
+            at += 1
+        }
+    } else if kind == '2' || kind == '3' {
+        while values.len() < count { values.push(std.num.min<u32>(pnm_number(bytes, mut at)?, most).to_u16()) }
+    } else {
+        at += 1
+        if kind == '4' {
+            let line = (width.to_u64() + 7) / 8
+            let data = file_part(bytes, at, line * height.to_u64())?
+            for y in 0..height.to_u64() {
+                for x in 0..width.to_u64() { values.push(if file_dot(data, y * line * 8 + x) { 0 } else { 1 }) }
+            }
+        } else if most > 255 {
+            let data = file_part(bytes, at, count * 2)?
+            for i in 0..count { values.push(std.num.min<u32>(std.bytes.load_u16_be(data, i * 2).to_u32(), most).to_u16()) }
+        } else {
+            let data = file_part(bytes, at, count)?
+            for i in 0..count { values.push(std.num.min<u32>(data[i].to_u32(), most).to_u16()) }
+        }
+    }
+    if most > 255 {
+        for i in 0..count { values[i] = ((values[i].to_u32() * 65535 + most / 2) / most).to_u16() }
+        return image_of_wide(path, width, height, parts, values, linear)?
+    }
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    let step = parts.to_u64()
+    for i in 0..width.to_u64() * height.to_u64() {
+        for c in 0..3u64 { out.push(((values[i * step + (if parts < 3 { 0 } else { c })].to_u32() * 255 + most / 2) / most).to_u8()) }
+        out.push(if parts == 2 || parts == 4 { ((values[i * step + step - 1].to_u32() * 255 + most / 2) / most).to_u8() } else { 255 })
+    }
+    Image { width, height, bytes: move out }
+}
+
+priv fn image_decode_pfm(bytes: [u8], path: str, parts: u32) -> Image fails { Image.Error, ImageBroken } {
+    let at: u64 = 2
+    let width = pnm_number(bytes, mut at)?
+    let height = pnm_number(bytes, mut at)?
+    let word = pnm_word(bytes, mut at)?
+    let big = !word.starts_with("-")
+    at += 1
+    image_check_size(path, .Rgba16Float, width, height, 1, 1)?
+    let line = width.to_u64() * parts.to_u64()
+    let data = file_part(bytes, at, line * height.to_u64() * 4)?
+    let values: Vec<f32> = Vec.with_capacity(line * height.to_u64())
+    for y in 0..height.to_u64() {
+        for x in 0..line {
+            let from = ((height.to_u64() - 1 - y) * line + x) * 4
+            values.push(std.f32.from_bits(if big { std.bytes.load_u32_be(data, from) } else { std.bytes.load_u32_le(data, from) }))
+        }
+    }
+    image_of_floats(path, width, height, parts, values)?
+}

@@ -1,0 +1,86 @@
+namespace bitey.content
+
+@derive(Copy) pub struct Taken { pub to: u32, pub fade: f32, pub matched: bool }
+
+@derive(Copy, std.Eq, std.Show) pub enum ConditionKind { Above, Below, On, Off, Trigger }
+@derive(Copy) pub struct Condition { pub parameter: Parameter.Id = Parameter.Id {}, pub kind: ConditionKind = .On, pub value: f32 = 0.0 }
+pub struct Exit {
+    pub to: u32 = 0
+    pub when: Vec<Condition> = []
+    pub after: Option<f32> = .None
+    pub fade: f32 = 0.2
+    pub matched: bool = false
+    pub restart: bool = false
+}
+@derive(bitey.content.Refers) pub struct GraphState {
+    pub name: str = ""
+    pub blend: Blend = Blend {}
+    pub speed: f32 = 1.0
+    pub looped: bool = true
+    pub exits: Vec<Exit> = []
+}
+@derive(bitey.content.Refers) pub struct GraphLayer {
+    pub name: str = ""
+    pub weight: f32 = 1.0
+    pub additive: bool = false
+    pub mask: Vec<f32> = []
+    pub states: Vec<GraphState> = []
+    pub any: Vec<Exit> = []
+    pub start: u32 = 0
+}
+@derive(Copy, std.Eq, std.Show) pub struct Parameter.Id { pub index: u32 = 0 }
+pub struct Parameter { pub name: str = "", pub value: f32 = 0.0 }
+@derive(Default, bitey.content.Refers) pub struct Graph { pub parameters: Vec<Parameter> = [], pub layers: Vec<GraphLayer> = [] }
+
+pub fn Graph.parameter(graph: Graph, name: str) -> Option<Parameter.Id> {
+    for i in 0..graph.parameters.len() { if graph.parameters[i].name == name { return .Some(Parameter.Id { index: i.to_u32() }) } }
+    .None
+}
+pub fn Graph.layer(graph: Graph, name: str) -> Option<u32> {
+    for i in 0..graph.layers.len() { if graph.layers[i].name == name { return .Some(i.to_u32()) } }
+    .None
+}
+pub fn GraphLayer.state(layer: GraphLayer, name: str) -> Option<u32> {
+    for i in 0..layer.states.len() { if layer.states[i].name == name { return .Some(i.to_u32()) } }
+    .None
+}
+pub fn Graph.with_parameter(mut graph: Graph, name: str, value: f32) -> Parameter.Id {
+    if graph.parameter(name) is .Some(id) { return id }
+    graph.parameters.push(Parameter { name: name.clone(), value })
+    Parameter.Id { index: (graph.parameters.len() - 1).to_u32() }
+}
+
+pub fn Condition.met(c: Condition, values: [f32]) -> bool {
+    let now = parameter_at(values, .Some(c.parameter), 0.0)
+    match c.kind {
+        .Above => now > c.value
+        .Below => now < c.value
+        .On | .Trigger => now > 0.5
+        .Off => !(now > 0.5)
+    }
+}
+
+pub fn Exit.met(exit: Exit, played: f32, values: [f32]) -> bool {
+    if exit.after is .Some(after) { if played < after { return false } }
+    if exit.after is .None && exit.when.len() == 0 { return false }
+    for c in exit.when { if !c.met(values) { return false } }
+    true
+}
+
+pub fn GraphLayer.leave(layer: GraphLayer, state: u32, played: f32, mut values: [f32]) -> Option<Taken> {
+    for exit in layer.any {
+        if exit.to == state && !exit.restart || exit.to.to_u64() >= layer.states.len() { continue }
+        if exit.met(played, values) { return .Some(animation_take(exit, mut values)) }
+    }
+    if state.to_u64() >= layer.states.len() { return .None }
+    for exit in layer.states[state.to_u64()].exits {
+        if exit.to.to_u64() >= layer.states.len() { continue }
+        if exit.met(played, values) { return .Some(animation_take(exit, mut values)) }
+    }
+    .None
+}
+
+priv fn animation_take(exit: Exit, mut values: [f32]) -> Taken {
+    for c in exit.when { if c.kind is .Trigger && c.parameter.index.to_u64() < values.len() { values[c.parameter.index.to_u64()] = 0.0 } }
+    Taken { to: exit.to, fade: exit.fade, matched: exit.matched }
+}

@@ -1,0 +1,51 @@
+namespace bitey.content
+
+pub const ImageReads.ALL: ImageReads = ImageReads { bc: true, etc2: true, astc: true, wide: true, bc_volume: true, astc_volume: true }
+pub const ImageReads.PHONE: ImageReads = ImageReads { bc: false, etc2: true, astc: true }
+pub const ImageReads.PLAIN: ImageReads = ImageReads { bc: false }
+
+@derive(Copy, std.Eq, Default, std.Hash, std.Json, std.Show) pub struct ImageReads {
+    pub bc: bool = true
+    pub etc2: bool = false
+    pub astc: bool = false
+    pub wide: bool = false
+    pub bc_volume: bool = false
+    pub astc_volume: bool = false
+}
+
+pub fn Image.fits(i: Image, reads: ImageReads) -> bool {
+    let f = i.format
+    if !f.is_compressed() { return reads.wide || !f.is_wide() }
+    let (across, down) = f.block()
+    if i.width % across != 0 || i.height % down != 0 { return false }
+    if f.is_bc() { return reads.bc && (i.depth == 1 || reads.bc_volume) }
+    if f.is_etc2() { return reads.etc2 && i.depth == 1 }
+    reads.astc && (i.depth == 1 || reads.astc_volume)
+}
+
+pub fn Image.fitted(i: Image, reads: ImageReads) -> Image fails { Image.Error } {
+    if i.fits(reads) { return i.clone() }
+    if i.format.is_compressed() { return i.unpacked()? }
+    let format: ImageFormat = match i.format { .R16 => .R16Float, .Rg16 => .Rg16Float, _ => .Rgba16Float }
+    i.converted(format)?
+}
+
+pub fn Image.has_alpha(i: Image) -> bool {
+    let at = i.format.block_bytes()
+    match i.format {
+        .Rgba8 | .Rgba8Srgb => {
+            for k in 0..i.bytes.len() / 4 { if i.bytes[k * 4 + 3] != 255 { return true } }
+            false
+        }
+        .Rgba16 | .Rgba16Float | .Rgba32Float => {
+            let row: Vec<f32> = Vec.filled(4, 0.0)
+            for k in 0..i.bytes.len() / at {
+                image_load_row(i.bytes.view_of()[k * at..(k + 1) * at], i.format, [], 1, mut row.view_of_mut())
+                if row[3] < 0.998 { return true }
+            }
+            false
+        }
+        .Bc2 | .Bc2Srgb | .Bc3 | .Bc3Srgb | .Bc7 | .Bc7Srgb | .Etc2Alpha | .Etc2AlphaSrgb | .Etc2Mask | .Etc2MaskSrgb | .Astc(_) | .AstcSrgb(_) => true
+        _ => false
+    }
+}

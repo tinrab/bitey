@@ -1,0 +1,463 @@
+namespace bitey.tools
+
+pub const LAST_FRAME: u64 = 1_099_511_627_776
+priv const LARGEST_SCRIPT_FILE: u64 = 67_108_864
+
+@derive(std.Eq, std.Show) pub struct Script.Error { pub line: u64 = 0, pub reason: str }
+pub fn Script.Error.message(e: Script.Error) -> str { if e.line > 0 { "line ${e.line}: ${e.reason}" } else { e.reason.clone() } }
+
+@derive(std.Eq, std.Show) pub struct ScriptStep { pub frame: u64, pub event: bitey.Event }
+@derive(Default) pub struct Script { pub steps: Vec<ScriptStep> = [], pub next: u64 = 0, pub pointer: bitey.Vec2 = bitey.Vec2 {} }
+
+@derive(std.Json) priv enum WrittenEvent {
+    Dropped { path: str, at: bitey.Vec2 = bitey.Vec2 {} }
+    DroppedText { text: str, at: bitey.Vec2 }
+    Pen { pen: bitey.Pen }
+    Glow { glow: bitey.Glow }
+    Chosen { ask: bitey.AskId, files: Vec<str>, filter: Option<u32>, problem: str }
+    NotOpened { reason: str }
+}
+priv fn event_of(move e: WrittenEvent) -> bitey.Event {
+    match move e {
+        .Dropped { path, at } => .Dropped { path, at }
+        .DroppedText { text, at } => .DroppedText { text, at }
+        .Pen { pen } => .Pen { pen }
+        .Glow { glow } => .Glow { glow }
+        .Chosen { ask, files, filter, problem } => .Chosen { ask, files, filter, problem }
+        .NotOpened { reason } => .NotOpened { reason }
+    }
+}
+priv fn event_line(e: WrittenEvent) -> str { "event ${std.json.encode<WrittenEvent>(e)}" }
+
+pub fn Script.push(mut s: Script, frame: u64, move event: bitey.Event) {
+    if event is .Within { window, events } {
+        if events.len() > 1 {
+            for e in events { s.push(frame, .Within { window, events: [e.clone()] }) }
+            return
+        }
+    }
+    s.steps.push(ScriptStep { frame, event: move event })
+    let at = s.steps.len() - 1
+    while at > s.next && s.steps[at - 1].frame > frame {
+        s.steps.swap(at - 1, at)
+        at -= 1
+    }
+}
+pub fn Script.last_frame(s: Script) -> u64 { if s.steps.len() > 0 { s.steps[s.steps.len() - 1].frame } else { 0 } }
+pub fn Script.finished(s: Script) -> bool { s.next >= s.steps.len() }
+pub fn Script.rewind(mut s: Script) { s.next = 0 }
+
+pub fn Script.feed(mut s: Script, frame: u64, mut events: Vec<bitey.Event>) {
+    while s.next < s.steps.len() && s.steps[s.next].frame <= frame {
+        events.push(s.steps[s.next].event.clone())
+        s.next += 1
+    }
+}
+pub fn Script.record(mut s: Script, frame: u64, events: [bitey.Event]) { for e in events { s.push(frame, e.clone()) } }
+pub fn Script.frames(s: Script) -> Vec<Vec<bitey.Event>> {
+    let count = if s.steps.len() == 0 { 0 } else { std.num.min(s.last_frame() + 1, bitey.remote.MOST_SCRIPT) }
+    let out: Vec<Vec<bitey.Event>> = [[] for _ in 0..count]
+    for step in s.steps {
+        if step.frame >= count { break }
+        out[step.frame].push(step.event.clone())
+    }
+    out
+}
+
+pub fn Script.parse(text: str) -> Script fails { Script.Error } {
+    let s = Script {}
+    let frame: u64 = 0
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        let w = words_of(line)
+        let .Some(first) = words_next(mut w) else { continue }
+        if first.starts_with("#") { continue }
+        frame = try {
+            script_frame(first, frame)?
+        } catch {
+            Script.Error { reason, .. } => fail Script.Error { line: number, reason: reason.clone() }
+        }
+        let one = Script { pointer: s.pointer }
+        try {
+            one.say(frame, words_rest(mut w))?
+        } catch {
+            Script.Error { reason, .. } => fail Script.Error { line: number, reason: reason.clone() }
+        }
+        s.pointer = one.pointer
+        s.steps.append_move(std.mem.take(mut one.steps))
+    }
+    s.steps.sort_by { a, b => std.Ord.cmp(a.frame, b.frame) }
+    s
+}
+priv fn script_frame(word: str, before: u64) -> u64 fails { Script.Error } {
+    let relative = word.starts_with("+")
+    let digits: view str = if relative { word[1..] } else { word[0..] }
+    let value = std.num.parse_u64(digits) ?? std.u64.MAX
+    if value > LAST_FRAME { fail Script.Error { reason: "expected a frame such as `30` or `+5`, found `$word`" } }
+    let frame = if relative { before + value } else { value }
+    if frame > LAST_FRAME { fail Script.Error { reason: "frame $frame is too far away" } }
+    frame
+}
+
+pub fn Script.say(mut s: Script, frame: u64, line: str) fails { Script.Error } {
+    let w = words_of(line)
+    let what = words_need(mut w, "an action")?
+    match what {
+        "key" | "tap" | "type" | "compose" | "layout" | "screen-keyboard" => say_keys(mut s, frame, what, mut w)?
+        "move" | "button" | "click" | "wheel" | "pinch" | "turn" | "pan" | "doubletap" | "enter" | "leave" => say_pointer(
+            mut s,
+            frame,
+            what,
+            mut w,
+        )?
+        "touch" => say_touch(mut s, frame, mut w)?
+        "drop" | "drop-text" | "drag" => say_drop(mut s, frame, what, mut w)?
+        "keyboard" | "mouse" => say_device(mut s, frame, if what == "mouse" { .Mouse } else { .Keyboard }, mut w)?
+        "pad" => script_pad(mut s, frame, mut w)?
+        "stick" => script_stick(mut s, frame, mut w)?
+        "sense" => {
+            let sensor = words_pick<bitey.Sensor>(mut w, SENSORS)?
+            s.push(frame, .Sensed { sensor, value: script_vector(mut w)? })
+        }
+        "in" => say_inside(mut s, frame, mut w)?
+        "event" => {
+            let written = words_rest(mut w)
+            let event = std.json.decode<WrittenEvent>(written) catch {
+                std.json.Bad { .. } => fail Script.Error { reason: "`$written` isn't an event" }
+            }
+            s.push(frame, event_of(move event))
+        }
+        "ask" => {
+            let id = words_count(mut w, "a widget", std.u64.MAX)?
+            let act = std.json.decode<bitey.AccessAct>(words_rest(mut w)) catch {
+                std.json.Bad { .. } => fail Script.Error { reason: "expected what to do with the widget, such as `\"Press\"`" }
+            }
+            s.push(frame, .Asked { id, act })
+        }
+        _ => say_window(mut s, frame, what, mut w)?
+    }
+    words_finish(mut w)?
+}
+priv fn say_keys(mut s: Script, frame: u64, what: str, mut w: Words) fails { Script.Error } {
+    match what {
+        "key" => {
+            let device = words_device(mut w)
+            let key = script_key(words_need(mut w, "a key")?)?
+            let turn = words_pick<KeyWord>(mut w, KEY_TURNS)?
+            let means = if words_done(mut w) { bitey.Key {} } else { script_key(words_need(mut w, "what the key means")?)? }
+            s.push(frame, .Key { key, down: turn != .Up, repeated: turn == .Repeat, means, device })
+        }
+        "tap" => {
+            let key = script_key(words_need(mut w, "a key")?)?
+            let held = if words_done(mut w) { 1 } else { words_count(mut w, "a number of frames", bitey.remote.MOST_SCRIPT)? }
+            s.push(frame, bitey.Event.key_down(key))
+            s.push(frame + held, bitey.Event.key_up(key))
+        }
+        "type" => s.push(frame, .Text { text: words_text(mut w)? })
+        "compose" => {
+            let start = words_count(mut w, "a start", 65536)?.to_u32()
+            let length = words_count(mut w, "a length", 65536)?.to_u32()
+            s.push(frame, .Composing { text: words_text(mut w)?, start, length })
+        }
+        "layout" => s.push(frame, .LayoutChanged)
+        _ => s.push(frame, .ScreenKeyboard { shown: words_pick<bool>(mut w, SWITCH)? })
+    }
+}
+priv fn say_pointer(mut s: Script, frame: u64, what: str, mut w: Words) fails { Script.Error } {
+    match what {
+        "move" => {
+            let device = words_device(mut w)
+            let at = words_vec2(mut w)?
+            let by = bitey.Vec2 {
+                x: words_float_or(mut w, "the movement in x", at.x - s.pointer.x)?
+                y: words_float_or(mut w, "the movement in y", at.y - s.pointer.y)?
+            }
+            s.pointer = at
+            s.push(frame, .PointerMoved { at, by, device })
+        }
+        "button" => {
+            let device = words_device(mut w)
+            let button = script_button(words_need(mut w, "a button")?)?
+            let down = words_pick<bool>(mut w, WAYS)?
+            script_point(mut s, mut w)?
+            s.push(frame, .PointerButton { button, down, at: s.pointer, device })
+        }
+        "click" => {
+            let button = script_button(words_need(mut w, "a button")?)?
+            script_point(mut s, mut w)?
+            s.push(frame, bitey.Event.button_down(button, s.pointer))
+            s.push(frame + 1, bitey.Event.button_up(button, s.pointer))
+        }
+        "wheel" => {
+            let device = words_device(mut w)
+            let by = words_vec2(mut w)?
+            let fine = !words_done(mut w) && words_pick<bool>(mut w, FINE)?
+            s.push(frame, .Wheel { by, fine, device })
+        }
+        "pinch" => s.push(frame, .Pinched { by: words_float(mut w, "a factor")? })
+        "turn" => s.push(frame, .Turned { by: words_float(mut w, "an angle in radians")? })
+        "pan" => s.push(frame, .Panned { by: words_vec2(mut w)? })
+        "doubletap" => s.push(frame, .DoubleTapped { at: words_vec2(mut w)? })
+        _ => s.push(frame, .PointerInside { inside: what == "enter" })
+    }
+}
+priv fn say_touch(mut s: Script, frame: u64, mut w: Words) fails { Script.Error } {
+    let id = words_count(mut w, "a finger", std.u64.MAX - 1)?
+    let phase = words_pick<bitey.TouchPhase>(mut w, TOUCHES)?
+    let at = words_vec2(mut w)?
+    let by = bitey.Vec2 { x: words_float_or(mut w, "the movement in x", 0.0)?, y: words_float_or(mut w, "the movement in y", 0.0)? }
+    s.push(frame, .Touch { id, phase, at, by, force: std.num.clamp(words_float_or(mut w, "a force from 0 to 1", 1.0)?, 0.0, 1.0) })
+}
+priv fn say_drop(mut s: Script, frame: u64, what: str, mut w: Words) fails { Script.Error } {
+    match what {
+        "drop" => s.push(frame, .Dropped { path: words_text(mut w)?, at: s.pointer })
+        "drop-text" => s.push(frame, .DroppedText { text: words_text(mut w)?, at: s.pointer })
+        _ => {
+            let phase = words_pick<bitey.DropPhase>(mut w, DROPS)?
+            script_point(mut s, mut w)?
+            s.push(frame, .Dropping { phase, at: s.pointer })
+        }
+    }
+}
+priv fn say_device(mut s: Script, frame: u64, kind: bitey.DeskKind, mut w: Words) fails { Script.Error } {
+    let device = words_count(mut w, "a device", std.u32.MAX.to_u64())?.to_u32()
+    if words_pick<bool>(mut w, COMES)? {
+        s.push(frame, .DeviceAdded { device, kind, name: words_text(mut w)? })
+    } else {
+        s.push(frame, .DeviceRemoved { device, kind })
+    }
+}
+priv fn say_inside(mut s: Script, frame: u64, mut w: Words) fails { Script.Error } {
+    let window = bitey.WindowId { id: words_count(mut w, "a window", std.u32.MAX.to_u64())?.to_u32() }
+    let inner = Script { pointer: s.pointer }
+    let rest = words_rest(mut w)
+    if rest.starts_with("in ") { fail Script.Error { reason: "a window has no windows inside" } }
+    inner.say(frame, rest)?
+    for step in inner.steps { s.push(step.frame, .Within { window, events: [step.event.clone()] }) }
+}
+priv fn say_window(mut s: Script, frame: u64, what: str, mut w: Words) fails { Script.Error } {
+    match what {
+        "resize" => {
+            let size = bitey.UVec2 {
+                x: words_count(mut w, "a width", 16384)?.to_u32()
+                y: words_count(mut w, "a height", 16384)?.to_u32()
+            }
+            let scale = words_float_or(mut w, "a scale", 1.0)?
+            if !(scale > 0.0 && scale <= 64.0) { fail Script.Error { reason: "a window has a scale above 0 and up to 64" } }
+            let pixels = bitey.UVec2 {}
+            if !words_done(mut w) {
+                pixels.x = words_count(mut w, "a width in pixels", 65536)?.to_u32()
+                pixels.y = words_count(mut w, "a height in pixels", 65536)?.to_u32()
+            }
+            s.push(frame, .Resized { size, scale, pixels })
+        }
+        "focus" => s.push(frame, .Focused { gained: words_pick<bool>(mut w, SWITCH)? })
+        "place" => s.push(frame, .Moved { at: bitey.IVec2 { x: words_float(mut w, "x")?.to_i32(), y: words_float(mut w, "y")?.to_i32() } })
+        "state" => s.push(frame, .State { state: words_pick<bitey.WindowState>(mut w, STATES)? })
+        "monitor" => s.push(frame, .OnMonitor { monitor: words_count(mut w, "a monitor", std.u32.MAX.to_u64())?.to_u32() })
+        "monitors" => s.push(frame, .MonitorsChanged)
+        "sleep" => s.push(frame, .Asleep)
+        "wake" => s.push(frame, .Awake)
+        "low-memory" => s.push(frame, .LowMemory)
+        "safe" => {
+            let left = words_float(mut w, "the left edge")?
+            let top = words_float(mut w, "the top edge")?
+            let right = words_float(mut w, "the right edge")?
+            let bottom = words_float(mut w, "the bottom edge")?
+            s.push(frame, .SafeArea { insets: bitey.Insets { left, top, right, bottom } })
+        }
+        "fullscreen" => s.push(frame, .Fullscreen { on: words_pick<bool>(mut w, SWITCH)? })
+        "covered" => s.push(frame, .Covered { covered: words_pick<bool>(mut w, SWITCH)? })
+        "theme" => s.push(frame, .SystemTheme { theme: words_pick<bitey.SystemTheme>(mut w, THEMES)? })
+        "quit" => s.push(frame, .Quit)
+        _ => fail Script.Error { reason: "`$what` isn't an action" }
+    }
+}
+priv fn script_pad(mut s: Script, frame: u64, mut w: Words) fails { Script.Error } {
+    let pad = bitey.PadId { id: words_count(mut w, "a pad", std.u32.MAX.to_u64())?.to_u32() }
+    let what = words_need(mut w, "`add`, `remove`, `button`, or `axis`")?
+    match what {
+        "add" => s.push(frame, .PadAdded { pad })
+        "remove" => s.push(frame, .PadRemoved { pad })
+        "button" => {
+            let name = words_need(mut w, "a button of the pad")?
+            let found: Option<bitey.PadButton> = if bitey.PadButton.from_name(name) is .Some(one) {
+                .Some(one)
+            } else {
+                bitey.PadButton.from_name("Pad$name")
+            }
+            let .Some(button) = found else { fail Script.Error { reason: "`$name` isn't a button of a pad" } }
+            let down = words_pick<bool>(mut w, WAYS)?
+            s.push(frame, .PadButton { pad, button, down })
+        }
+        "axis" => {
+            let name = words_need(mut w, "an axis of the pad")?
+            let found: Option<bitey.PadAxis> = if bitey.PadAxis.from_name(name) is .Some(one) {
+                .Some(one)
+            } else {
+                bitey.PadAxis.from_name("Axis$name")
+            }
+            let .Some(axis) = found else { fail Script.Error { reason: "`$name` isn't an axis of a pad" } }
+            s.push(frame, .PadAxis { pad, axis, value: std.num.clamp(words_float(mut w, "a value from -1 to 1")?, -1.0, 1.0) })
+        }
+        "touch" => {
+            let finger = words_count(mut w, "a finger", 1)?.to_u8()
+            let down = words_pick<bool>(mut w, WAYS)?
+            let at = words_vec2(mut w)?
+            s.push(frame, .PadTouched { pad, finger, down, at, force: words_float_or(mut w, "a force from 0 to 1", 1.0)? })
+        }
+        "sense" => {
+            let sensor = words_pick<bitey.Sensor>(mut w, SENSORS)?
+            s.push(frame, .PadSensed { pad, sensor, value: script_vector(mut w)? })
+        }
+        "battery" => {
+            let level = words_float(mut w, "a level from 0 to 1")?
+            let charging = if words_done(mut w) { false } else { words_need(mut w, "`charging`")? == "charging" }
+            s.push(frame, .PadBattery { pad, level: if level < 0.0 { .None } else { .Some(level) }, charging })
+        }
+        _ => fail Script.Error { reason: "expected `add`, `remove`, `button`, `axis`, `touch`, `sense`, or `battery`, found `$what`" }
+    }
+}
+priv fn script_vector(mut w: Words) -> bitey.Vec3 fails { Script.Error } {
+    bitey.Vec3 { x: words_float(mut w, "x")?, y: words_float(mut w, "y")?, z: words_float(mut w, "z")? }
+}
+priv fn script_stick(mut s: Script, frame: u64, mut w: Words) fails { Script.Error } {
+    let stick = bitey.StickId { id: words_count(mut w, "a stick", std.u32.MAX.to_u64())?.to_u32() }
+    let what = words_need(mut w, "`add`, `remove`, `button`, `axis`, or `ball`")?
+    match what {
+        "add" => {
+            let kind: bitey.StickKind = if words_done(mut w) { .Other } else { words_pick<bitey.StickKind>(mut w, STICKS)? }
+            s.push(frame, .StickAdded { stick, info: bitey.StickInfo { stick, kind } })
+        }
+        "remove" => s.push(frame, .StickRemoved { stick })
+        "button" => {
+            let name = words_need(mut w, "a button of the stick")?
+            let button = bitey.StickButton.from_name(name) ?? bitey.StickButton.from_name("Stick$name") ?? bitey.StickButton { code: 255 }
+            if button.code >= 144 { fail Script.Error { reason: "`$name` isn't a button of a stick" } }
+            let down = words_pick<bool>(mut w, WAYS)?
+            s.push(frame, .StickButton { stick, button, down })
+        }
+        "axis" => {
+            let name = words_need(mut w, "an axis of the stick")?
+            let axis = bitey.StickAxis.from_name(name) ?? bitey.StickAxis.from_name("Stick$name") ?? bitey.StickAxis { code: 255 }
+            if axis.code >= 16 { fail Script.Error { reason: "`$name` isn't an axis of a stick" } }
+            s.push(frame, .StickAxis { stick, axis, value: std.num.clamp(words_float(mut w, "a value from -1 to 1")?, -1.0, 1.0) })
+        }
+        "ball" => {
+            let ball = words_count(mut w, "a ball", 1)?.to_u8()
+            s.push(frame, .StickBall { stick, ball, by: words_vec2(mut w)? })
+        }
+        _ => fail Script.Error { reason: "expected `add`, `remove`, `button`, `axis`, or `ball`, found `$what`" }
+    }
+}
+priv fn vector_words(v: bitey.Vec3) -> str { "${v.x} ${v.y} ${v.z}" }
+priv fn script_point(mut s: Script, mut w: Words) fails { Script.Error } {
+    if words_done(mut w) { return }
+    s.pointer = words_vec2(mut w)?
+}
+priv fn script_key(name: str) -> bitey.Key fails { Script.Error } {
+    let .Some(key) = bitey.Key.from_name(name) else { fail Script.Error { reason: "`$name` isn't a key" } }
+    key
+}
+priv fn script_button(name: str) -> bitey.Button fails { Script.Error } {
+    let .Some(button) = bitey.remote.button_named(name) else { fail Script.Error { reason: "`$name` isn't a button of a mouse" } }
+    button
+}
+
+priv fn script_way(down: bool) -> str { word_for<bool>(WAYS, down) }
+priv fn script_by(device: u32) -> str { if device == 0 { "" } else { " by $device" } }
+pub fn Script.line_of(event: bitey.Event) -> str {
+    match event {
+        .Quit => "quit"
+        .Key {
+            key
+            down
+            repeated
+            means
+            device
+            ..
+        } => "key ${key.name()} ${if repeated { "repeat" } else { script_way(down) }}${if means.code == 0 || means == key { "" } else { " ${means.name()}" }}${script_by(device)}"
+        .Text { text } => "type ${std.json.encode<str>(text)}"
+        .Composing { text, start, length } => "compose $start $length ${std.json.encode<str>(text)}"
+        .PointerMoved { at, by, device, .. } => "move ${at.x} ${at.y} ${by.x} ${by.y}${script_by(device)}"
+        .PointerButton { button, down, at, device, .. } => "button ${button.name()} ${script_way(down)} ${at.x} ${at.y}${script_by(device)}"
+        .Wheel { by, fine, device, .. } => "wheel ${by.x} ${by.y}${if fine { " fine" } else { "" }}${script_by(device)}"
+        .PadAdded { pad, .. } => "pad ${pad.id} add"
+        .PadRemoved { pad, .. } => "pad ${pad.id} remove"
+        .PadButton { pad, button, down, .. } => "pad ${pad.id} button ${button.name()} ${script_way(down)}"
+        .PadAxis { pad, axis, value, .. } => "pad ${pad.id} axis ${axis.name()} $value"
+        .PadTouched { pad, finger, down, at, force, .. } => "pad ${pad.id} touch $finger ${script_way(down)} ${at.x} ${at.y} $force"
+        .PadSensed { pad, sensor, value, .. } => "pad ${pad.id} sense ${word_for<bitey.Sensor>(SENSORS, sensor)} ${vector_words(value)}"
+        .PadBattery { pad, level, charging } => "pad ${pad.id} battery ${level ?? -1.0}${if charging { " charging" } else { "" }}"
+        .StickAdded { stick, info, .. } => "stick ${stick.id} add ${word_for<bitey.StickKind>(STICKS, info.kind)}"
+        .StickRemoved { stick, .. } => "stick ${stick.id} remove"
+        .StickButton { stick, button, down, .. } => "stick ${stick.id} button ${button.name()} ${script_way(down)}"
+        .StickAxis { stick, axis, value, .. } => "stick ${stick.id} axis ${axis.name()} $value"
+        .StickBall { stick, ball, by, .. } => "stick ${stick.id} ball $ball ${by.x} ${by.y}"
+        .DeviceAdded { device, kind, name } => "${if kind is .Mouse { "mouse" } else { "keyboard" }} $device add${if name.len() > 0 { " ${std.json.encode<str>(name)}" } else { "" }}"
+        .DeviceRemoved { device, kind } => "${if kind is .Mouse { "mouse" } else { "keyboard" }} $device remove"
+        .LayoutChanged => "layout"
+        .Pinched { by, .. } => "pinch $by"
+        .Turned { by, .. } => "turn $by"
+        .Panned { by, .. } => "pan ${by.x} ${by.y}"
+        .DoubleTapped { at, .. } => "doubletap ${at.x} ${at.y}"
+        .Sensed { sensor, value, .. } => "sense ${word_for<bitey.Sensor>(SENSORS, sensor)} ${vector_words(value)}"
+        .Resized { size, scale, pixels } => if pixels.x > 0 { "resize ${size.x} ${size.y} $scale ${pixels.x} ${pixels.y}" } else {
+            "resize ${size.x} ${size.y} $scale"
+        }
+        .Focused { gained } => "focus ${word_for<bool>(SWITCH, gained)}"
+        .Dropped { path, at } => event_line(.Dropped { path: path.clone(), at })
+        .DroppedText { text, at } => event_line(.DroppedText { text: text.clone(), at })
+        .Dropping { phase, at } => "drag ${word_for<bitey.DropPhase>(DROPS, phase)} ${at.x} ${at.y}"
+        .PointerInside { inside } => if inside { "enter" } else { "leave" }
+        .Fullscreen { on } => "fullscreen ${word_for<bool>(SWITCH, on)}"
+        .Covered { covered } => "covered ${word_for<bool>(SWITCH, covered)}"
+        .SystemTheme { theme } => "theme ${word_for<bitey.SystemTheme>(THEMES, theme)}"
+        .Pen { pen } => event_line(.Pen { pen })
+        .Glow { glow } => event_line(.Glow { glow })
+        .Chosen { ask, files, filter, problem } => event_line(.Chosen { ask, files: files.clone(), filter, problem: problem.clone() })
+        .NotOpened { reason } => event_line(.NotOpened { reason: reason.clone() })
+        .Touch {
+            id
+            phase
+            at
+            by
+            force
+            ..
+        } => "touch $id ${word_for<bitey.TouchPhase>(TOUCHES, phase)} ${at.x} ${at.y} ${by.x} ${by.y} $force"
+        .Moved { at } => "place ${at.x} ${at.y}"
+        .OnMonitor { monitor } => "monitor $monitor"
+        .MonitorsChanged => "monitors"
+        .Asleep => "sleep"
+        .Awake => "wake"
+        .LowMemory => "low-memory"
+        .SafeArea { insets } => "safe ${insets.left} ${insets.top} ${insets.right} ${insets.bottom}"
+        .ScreenKeyboard { shown } => "screen-keyboard ${word_for<bool>(SWITCH, shown)}"
+        .Asked { id, act } => "ask $id ${std.json.encode<bitey.AccessAct>(act)}"
+        .State { state } => "state ${word_for<bitey.WindowState>(STATES, state)}"
+        .Within { window, events } => {
+            let lines: Vec<str> = []
+            for e in events { lines.push("in ${window.id} ${Script.line_of(e)}") }
+            std.text.join(lines, "\n")
+        }
+    }
+}
+pub fn Script.text(s: Script) -> str {
+    let out: str = ""
+    for step in s.steps { out.push("${step.frame} ${Script.line_of(step.event)}\n") }
+    out
+}
+
+pub fn Script.load(path: str) -> Script needs { std.sys.Fs } fails { Script.Error } {
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, LARGEST_SCRIPT_FILE)?
+    } catch {
+        std.sys.IoError { .. } => fail Script.Error { reason: "can't read `$path`" }
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail Script.Error { reason: "`$path` isn't UTF-8 text" } }
+    Script.parse(text)?
+}
+pub fn Script.save(s: Script, path: str) needs { std.sys.Fs } fails { Script.Error } {
+    try { std.sys.Fs.write_atomic(path, s.text())? } catch { std.sys.IoError { .. } => fail Script.Error { reason: "can't write `$path`" } }
+}

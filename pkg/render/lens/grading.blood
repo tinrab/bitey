@@ -1,0 +1,106 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Tone {
+    pub saturation: f32 = 1.0
+    pub contrast: f32 = 1.0
+    pub gamma: f32 = 1.0
+    pub gain: f32 = 1.0
+    pub lift: f32 = 0.0
+}
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Grading {
+    pub exposure: f32 = 0.0
+    pub temperature: f32 = 0.0
+    pub tint: f32 = 0.0
+    pub hue: f32 = 0.0
+    pub saturation: f32 = 1.0
+    pub shadows: Tone = Tone {}
+    pub midtones: Tone = Tone {}
+    pub highlights: Tone = Tone {}
+    pub midtones_from: f32 = 0.2
+    pub midtones_to: f32 = 0.7
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct GradeRow {
+    pub balance_r: bitey.Vec4
+    pub balance_g: bitey.Vec4
+    pub balance_b: bitey.Vec4
+    pub saturation: bitey.Vec4
+    pub contrast: bitey.Vec4
+    pub gamma: bitey.Vec4
+    pub gain: bitey.Vec4
+    pub lift: bitey.Vec4
+}
+
+fn grade_plain(g: Grading) -> bool { g == Grading {} }
+
+priv fn mix_rows(a: [bitey.Vec3; 3], b: [bitey.Vec3; 3]) -> [bitey.Vec3; 3] {
+    let out: [bitey.Vec3; 3] = [bitey.Vec3 {}; 3]
+    for i in 0u64..3 { out[i] = b[0].scaled(a[i].x).add(b[1].scaled(a[i].y)).add(b[2].scaled(a[i].z)) }
+    out
+}
+
+priv fn turn_row(row: [bitey.Vec3; 3], v: bitey.Vec3) -> bitey.Vec3 {
+    bitey.Vec3 { x: row[0].dot(v), y: row[1].dot(v), z: row[2].dot(v) }
+}
+
+priv const TO_CONES: [bitey.Vec3; 3] = [
+    bitey.Vec3 { x: 0.390473, y: 0.549904, z: 0.008902 }
+    bitey.Vec3 { x: 0.070926, y: 0.963107, z: 0.001358 }
+    bitey.Vec3 { x: 0.023143, y: 0.128012, z: 0.936052 }
+]
+
+priv fn inverse_rows(m: [bitey.Vec3; 3]) -> [bitey.Vec3; 3] {
+    let a = m[1].cross(m[2])
+    let b = m[2].cross(m[0])
+    let c = m[0].cross(m[1])
+    let s = 1.0 / m[0].dot(a)
+    [
+        bitey.Vec3 { x: a.x * s, y: b.x * s, z: c.x * s }
+        bitey.Vec3 { x: a.y * s, y: b.y * s, z: c.y * s }
+        bitey.Vec3 { x: a.z * s, y: b.z * s, z: c.z * s }
+    ]
+}
+
+fn grade_balance(g: Grading) -> [bitey.Vec3; 3] {
+    let warm = std.num.clamp(g.temperature, -1.0, 1.0)
+    let pink = std.num.clamp(g.tint, -1.0, 1.0)
+    let white = bitey.Vec3 { x: 1.0 + warm * 0.45 + pink * 0.18, y: 1.0 - pink * 0.22, z: 1.0 - warm * 0.45 + pink * 0.18 }
+    let from_cones = inverse_rows(TO_CONES)
+    let now = turn_row(TO_CONES, bitey.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    let wanted = turn_row(TO_CONES, white)
+    let scaled: [bitey.Vec3; 3] = [
+        TO_CONES[0].scaled(wanted.x / now.x),
+        TO_CONES[1].scaled(wanted.y / now.y),
+        TO_CONES[2].scaled(wanted.z / now.z),
+    ]
+    let balance = mix_rows(from_cones, scaled)
+    let light = bitey.Vec3 { x: 0.2126, y: 0.7152, z: 0.0722 }
+    let shine = light.dot(turn_row(balance, bitey.Vec3 { x: 1.0, y: 1.0, z: 1.0 }))
+    let level = g.exposure.exp2() / std.num.max(shine, 0.01)
+    let cosine = g.hue.cos()
+    let sine = g.hue.sin() * 0.57735027
+    let rest = (1.0 - cosine) / 3.0
+    let hue: [bitey.Vec3; 3] = [
+        bitey.Vec3 { x: cosine + rest, y: rest - sine, z: rest + sine }
+        bitey.Vec3 { x: rest + sine, y: cosine + rest, z: rest - sine }
+        bitey.Vec3 { x: rest - sine, y: rest + sine, z: cosine + rest }
+    ]
+    let all = mix_rows(hue, balance)
+    [all[0].scaled(level), all[1].scaled(level), all[2].scaled(level)]
+}
+
+pub fn Grading.row(g: Grading) -> GradeRow {
+    let m = grade_balance(g)
+    let (a, b, c) = (g.shadows, g.midtones, g.highlights)
+    GradeRow {
+        balance_r: m[0].extend(g.midtones_from)
+        balance_g: m[1].extend(g.midtones_to)
+        balance_b: m[2].extend(g.saturation)
+        saturation: bitey.Vec4 { x: a.saturation, y: b.saturation, z: c.saturation }
+        contrast: bitey.Vec4 { x: a.contrast, y: b.contrast, z: c.contrast }
+        gamma: bitey.Vec4 { x: a.gamma, y: b.gamma, z: c.gamma }
+        gain: bitey.Vec4 { x: a.gain, y: b.gain, z: c.gain }
+        lift: bitey.Vec4 { x: a.lift, y: b.lift, z: c.lift }
+    }
+}

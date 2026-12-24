@@ -1,0 +1,151 @@
+namespace bitey
+
+pub const SETTLE_SECONDS: f32 = 1.0
+priv const LOOK_SECONDS: f32 = 0.25
+
+pub struct Settings<T> {
+    pub value: T
+    pub path: str
+    pub problems: Vec<str> = []
+    priv kept: std.json.Value
+    priv plain: std.json.Value
+    priv written: str = ""
+    priv seen: str = ""
+    priv look: f32 = 0.0
+    priv quiet: f32 = 0.0
+}
+
+pub fn Settings.open<T: Default + std.Json + std.Clone + bitey.Saved>(path: str) -> Settings<T> needs { std.sys.Fs } {
+    let value: T = Default.default()
+    let plain = std.json.encode<T>(value)
+    let s = Settings<T> {
+        value: move value
+        path: path.clone()
+        kept: std.json.Value.Null
+        plain: std.json.Value.parse(plain) ?? std.json.Value.Null
+        seen: plain.clone()
+    }
+    let found = try bitey.read_file(path)
+    if found is .Err(e) {
+        s.problems.push(e.message())
+        s.set_aside()
+    }
+    if !(found is .Ok(.Some(_))) { return move s }
+    let text = (move found).unwrap_or(.None) ?? ""
+    let parsed = try std.json.Value.parse(text)
+    if parsed is .Err(bad) {
+        s.problems.push(bitey.malformed(path, text, bad).message())
+        s.set_aside()
+        return move s
+    }
+    let (kept, gone) = json_gone((move parsed).unwrap_or(.Null))
+    let base = s.plain.clone()
+    for lost in gone { base = json_dropped(base, lost, 0) }
+    let (read, problems) = bitey.decode_kindly<T>(base.encode(), kept)
+    s.value = move read
+    s.problems = move problems
+    s.kept = move kept
+    s.written = std.json.encode<T>(s.value)
+    s.seen = s.written.clone()
+    move s
+}
+
+priv fn Settings.set_aside<T>(mut s: Settings<T>) needs { std.sys.Fs } {
+    let moved = try std.sys.Fs.rename(s.path, s.path.concat(".bad"))
+    if moved is .Err(e) { s.problems.push("can't keep a copy of ${s.path}: ${e.kind.message()}") }
+}
+
+pub fn decode_kindly<T: Default + std.Json + std.Clone>(plain: str, found: std.json.Value) -> (T, Vec<str>) {
+    let problems: Vec<str> = []
+    let base = std.json.Value.parse(plain) ?? std.json.Value.Null
+    if !found.is_object() {
+        problems.push("expected an object, so every value is the default")
+        return (Default.default(), move problems)
+    }
+    if (try std.json.decode<T>(bitey.json_merged(base, found).encode())) is .Ok(whole) { return (whole.clone(), move problems) }
+    let leaves: Vec<(str, std.json.Value)> = []
+    bitey.json_leaves(base, found, "", mut leaves)
+    let value: T = Default.default()
+    for leaf in leaves {
+        let trial = bitey.json_placed(base, leaf.0, leaf.1) ?? base.clone()
+        if (try std.json.decode<T>(trial.encode())) is .Ok(better) {
+            value = better.clone()
+            base = move trial
+            continue
+        }
+        problems.push("`${leaf.0}` can't be ${leaf.1.encode()}, so it keeps its default")
+    }
+    (move value, move problems)
+}
+
+priv fn lost_fits(leaf: [str], lost: [str], is_list: bool) -> bool {
+    let k: u64 = 0
+    for part in leaf { if k < lost.len() && lost[k] == part { k += 1 } }
+    k == lost.len() || (is_list && k > 0)
+}
+
+priv fn Settings.repair<T: Default + std.Json + std.Clone + bitey.Saved>(mut s: Settings<T>, move text: str) -> str {
+    if !text.contains("null") { return text }
+    let lost: Vec<Vec<str>> = [json_parts(path) for path in bitey.lost_numbers(s.value)]
+    if lost.len() == 0 && (try std.json.decode<T>(text)) is .Ok(_) { return text }
+    let now = std.json.Value.parse(text) ?? std.json.Value.Null
+    let leaves: Vec<(str, std.json.Value)> = []
+    bitey.json_leaves(now, now, "", mut leaves)
+    for (path, value) in leaves {
+        let parts = json_parts(path)
+        if !value.encode().contains("null") || !lost.any({ one => lost_fits(parts, one, value is .List { .. }) }) { continue }
+        let bare = json_dropped(now, parts, 0)
+        let old = bitey.json_at(s.plain, path) ?? std.json.Value.Null
+        now = if old.is_null() { bare.clone() } else { bitey.json_placed(bare, path, old) ?? bare.clone() }
+        s.problems.push(
+            "`$path` holds a number that can't be written, so it goes back to ${if old.is_null() { "nothing" } else { "its default" }}",
+        )
+    }
+    let base = json_without_missing(s.plain, now)
+    let (value, problems) = bitey.decode_kindly<T>(base.encode(), now)
+    s.value = move value
+    for problem in problems { s.problems.push(problem.clone()) }
+    std.json.encode<T>(s.value)
+}
+
+pub fn Settings.changed<T: std.Json>(s: Settings<T>) -> bool { std.json.encode<T>(s.value) != s.written }
+
+pub fn Settings.save<T: Default + std.Json + std.Clone + bitey.Saved>(mut s: Settings<T>) -> bool needs { std.sys.Fs } fails { FileError } {
+    let text = std.json.encode<T>(s.value)
+    if text == s.written { return false }
+    text = s.repair(move text)
+    let now = std.json.Value.parse(text) ?? std.json.Value.Null
+    let before = std.json.Value.parse(s.written) ?? std.json.Value.Null
+    let whole = bitey.json_merged(json_without_removed(s.kept, before, now), now)
+    let gone: Vec<Vec<str>> = []
+    json_missing(s.plain, now, [], mut gone)
+    bitey.write_file(s.path, bitey.json_pretty(json_with_gone(whole, gone)))?
+    s.kept = move whole
+    s.written = text.clone()
+    s.seen = move text
+    s.quiet = 0.0
+    true
+}
+
+pub fn Settings.settle<T: Default + std.Json + std.Clone + bitey.Saved>(
+    mut s: Settings<T>,
+    seconds: f32,
+) -> bool needs { std.sys.Fs } fails { FileError } {
+    s.look += seconds
+    if s.look < LOOK_SECONDS { return false }
+    let passed = s.look
+    s.look = 0.0
+    let text = std.json.encode<T>(s.value)
+    if text == s.written { return false }
+    if text != s.seen {
+        s.seen = move text
+        s.quiet = 0.0
+        return false
+    }
+    s.quiet += passed
+    if s.quiet < SETTLE_SECONDS { return false }
+    s.quiet = 0.0
+    s.save()?
+}
+
+pub fn Settings.reset<T: Default>(mut s: Settings<T>) { s.value = Default.default() }

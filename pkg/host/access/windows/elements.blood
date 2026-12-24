@@ -1,0 +1,209 @@
+namespace bitey.host
+
+priv fn uia_chooses(n: NodeRow) -> bool { n.role() is .Tab | .ListItem | .TreeItem | .Row | .Radio }
+
+priv fn uia_is_reading() -> bool needs { NativeAccess } {
+    if !(std.os.target() is .Windows) { return false }
+    NativeAccess.uia_reading() != 0
+}
+
+priv fn uia_kit() -> u64 needs { NativeAccess, bitey.host.c.C } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let query = NativeAccess.win_query().raw()
+    let add = NativeAccess.win_add().raw()
+    let drop = NativeAccess.win_drop().raw()
+    let act = NativeAccess.win_act().raw()
+    let refuse = NativeAccess.win_refuse().raw()
+    let three = NativeAccess.win_get3().raw()
+    let four = NativeAccess.win_get4().raw()
+    let five = NativeAccess.win_get5().raw()
+    let six = NativeAccess.win_get6().raw()
+    let seven = NativeAccess.win_get7().raw()
+    let eight = NativeAccess.win_get8().raw()
+    let nine = NativeAccess.win_get9().raw()
+    let set = NativeAccess.win_set().raw()
+    let words: Vec<u64> = Vec.with_capacity(UIA_FACES * UIA_SLOTS)
+    let rows: [[u64; 7]; 10] = [
+        [three, NativeAccess.win_pattern().raw(), NativeAccess.win_property().raw(), six, 0, 0, 0],
+        [NativeAccess.win_navigate().raw(), four, five, six, act, eight, 0],
+        [NativeAccess.win_point().raw(), four, 0, 0, 0, 0, 0],
+        [act, 0, 0, 0, 0, 0, 0],
+        [act, four, 0, 0, 0, 0, 0],
+        [NativeAccess.win_write().raw(), four, five, 0, 0, 0, 0],
+        [set, four, five, six, seven, eight, nine],
+        [act, NativeAccess.win_shut().raw(), five, 0, 0, 0, 0],
+        [act, refuse, refuse, six, seven, 0, 0],
+        [act, 0, 0, 0, 0, 0, 0],
+    ]
+    for face in 0..UIA_FACES {
+        words.push(query)
+        words.push(add)
+        words.push(drop)
+        for k in 0..7u64 { words.push(rows[face][k]) }
+    }
+    let at = bitey.host.c.reserve(words.len() * 8)
+    bitey.host.c.put_words(at, words)
+    at
+}
+
+priv fn uia_new(pane: u64, id: u64) -> u64 needs { bitey.host.c.C } {
+    let kit = bitey.host.c.word(pane + PANE_KIT)
+    let at = bitey.host.c.reserve(UIA_SIZE)
+    if at == 0 { return 0 }
+    let words: Vec<u64> = Vec.with_capacity(UIA_SIZE / 8)
+    for face in 0..UIA_FACES {
+        words.push(kit + face * UIA_SLOTS * 8)
+        words.push(at)
+    }
+    words.push(1)
+    words.push(pane)
+    words.push(id)
+    bitey.host.c.put_words(at, words)
+    bitey.host.c.put_word(pane + PANE_USES, bitey.host.c.word(pane + PANE_USES) + 1)
+    at
+}
+
+priv fn uia_keep(base: u64) -> u64 needs { bitey.host.c.C } {
+    let uses = bitey.host.c.word(base + UIA_USES) + 1
+    bitey.host.c.put_word(base + UIA_USES, uses)
+    uses
+}
+
+priv fn uia_drop(base: u64) -> u64 needs { bitey.host.c.C } {
+    let uses = bitey.host.c.word(base + UIA_USES) - 1
+    bitey.host.c.put_word(base + UIA_USES, uses)
+    if uses > 0 { return uses }
+    pane_leave(bitey.host.c.word(base + UIA_PANE))
+    bitey.host.c.release(base)
+    0
+}
+
+priv fn uia_base(this: u64) -> u64 needs { bitey.host.c.C } { bitey.host.c.word(this + 8) }
+priv fn uia_tree(base: u64) -> u64 needs { bitey.host.c.C } {
+    let pane = bitey.host.c.word(base + UIA_PANE)
+    if bitey.host.c.word(pane + PANE_WINDOW) == 0 { 0 } else { bitey.host.c.word(pane + PANE_TREE) }
+}
+priv fn uia_row(base: u64) -> Option<NodeRow> needs { bitey.host.c.C } { tree_find(uia_tree(base), bitey.host.c.word(base + UIA_NODE)) }
+priv fn uia_is_root(base: u64) -> bool needs { bitey.host.c.C } {
+    let tree = uia_tree(base)
+    tree_count(tree) > 0 && tree_id(tree, 0) == bitey.host.c.word(base + UIA_NODE)
+}
+
+priv fn uia_put_node(base: u64, place: u64, face: u64, out: u64) -> i32 needs { bitey.host.c.C } {
+    let tree = uia_tree(base)
+    if place >= tree_count(tree) { return UIA_OK }
+    let made = uia_new(bitey.host.c.word(base + UIA_PANE), tree_id(tree, place))
+    if made == 0 { return UIA_NO_MEMORY }
+    bitey.host.c.put_word(out, made + face * 16)
+    UIA_OK
+}
+
+priv fn uia_put_one(base: u64, link: u64, out: u64) -> i32 needs { bitey.host.c.C } {
+    if link == 0 { UIA_OK } else { uia_put_node(base, link - 1, UIA_FRAGMENT, out) }
+}
+
+priv fn uia_corner(base: u64) -> (f64, f64) needs { NativeAccess, bitey.host.c.C } {
+    if !(std.os.target() is .Windows) { return (0.0, 0.0) }
+    let at = [0i32, 0i32]
+    let _ = NativeAccess.window_corner(bitey.host.c.word(bitey.host.c.word(base + UIA_PANE) + PANE_WINDOW), mut at)
+    (at[0].to_f64(), at[1].to_f64())
+}
+
+priv fn uia_put_text(out: u64, at: u64, size: u64) needs { NativeAccess, bitey.host.c.C } {
+    if !(std.os.target() is .Windows) { return }
+    bitey.host.c.put_words(out, [VARIANT_TEXT, NativeAccess.text_from(at, size.to_u32())])
+}
+priv fn uia_put_flag(out: u64, on: bool) needs { bitey.host.c.C } {
+    bitey.host.c.put_words(out, [VARIANT_BOOL, if on { 0xFFFF } else { 0 }])
+}
+priv fn uia_put_int(out: u64, v: u64) needs { bitey.host.c.C } { bitey.host.c.put_words(out, [VARIANT_INT, v]) }
+
+priv fn uia_id(base: u64, out: u64) -> i32 needs { NativeAccess, bitey.host.c.C } {
+    if !(std.os.target() is .Windows) { return UIA_OK }
+    if uia_is_root(base) { return UIA_OK }
+    let id = bitey.host.c.word(base + UIA_NODE)
+    let made = NativeAccess.array_new(3, 0, 3)
+    if made == 0 { return UIA_NO_MEMORY }
+    let parts = [3u32, (id & 0xFFFF_FFFF).to_u32(), (id >> 32).to_u32()]
+    for i in 0..3u64 { let _ = NativeAccess.array_put(made, [i.to_i32()], [parts[i]]) }
+    bitey.host.c.put_word(out, made)
+    UIA_OK
+}
+
+priv fn uia_get(this: u64, slot: u64, out: u64) -> i32 needs { NativeAccess, bitey.host.c.C } {
+    if !(std.os.target() is .Windows) { return UIA_GONE }
+    if out == 0 { return UIA_NO_POINTER }
+    let base = uia_base(this)
+    let face = (this - base) / 16
+    if face == UIA_SIMPLE && slot == SIMPLE_OPTIONS {
+        bitey.host.c.put_int(out, SERVER_SIDE | COM_THREADS)
+        return UIA_OK
+    }
+    let links = (face <= UIA_ROOT && slot != FRAGMENT_BOX)
+        || (face == UIA_VALUE && slot == VALUE_TEXT)
+        || (face == UIA_CHOSEN && slot == CHOSEN_LIST)
+    if links { bitey.host.c.put_word(out, 0) }
+    let tree = uia_tree(base)
+    let .Some(n) = uia_row(base) else { return UIA_GONE }
+    match face {
+        UIA_SIMPLE => {
+            if n.place > 0 { return UIA_OK }
+            NativeAccess.uia_host(bitey.host.c.word(bitey.host.c.word(base + UIA_PANE) + PANE_WINDOW), out)
+        }
+        UIA_FRAGMENT => {
+            if slot == FRAGMENT_ID { return uia_id(base, out) }
+            if slot == FRAGMENT_BOX {
+                let k = tree_units(tree)
+                let (x, y) = uia_corner(base)
+                bitey.host.c.put_reals(out, [x + n.x() * k, y + n.y() * k, n.wide() * k, n.high() * k])
+            }
+            if slot == FRAGMENT_ROOT { return uia_put_node(base, 0, UIA_ROOT, out) }
+            UIA_OK
+        }
+        UIA_ROOT => {
+            let .Some(f) = tree_find(tree, tree_focus(tree)) else { return UIA_OK }
+            uia_put_node(base, f.place, UIA_FRAGMENT, out)
+        }
+        UIA_TOGGLE => {
+            bitey.host.c.put_int(out, if n.has(IS_CHECKED) { 1 } else { 0 })
+            UIA_OK
+        }
+        UIA_VALUE => {
+            if slot == VALUE_TEXT {
+                bitey.host.c.put_word(out, NativeAccess.text_from(n.value_at(), n.value_size().to_u32()))
+            } else {
+                bitey.host.c.put_int(out, if !n.edits() || n.has(IS_FIXED) { 1 } else { 0 })
+            }
+            UIA_OK
+        }
+        UIA_RANGE => {
+            match slot {
+                RANGE_NOW => bitey.host.c.put_reals(out, [n.now()])
+                RANGE_FIXED => bitey.host.c.put_int(out, if n.role() is .Progress { 1 } else { 0 })
+                RANGE_MOST => bitey.host.c.put_reals(out, [n.most()])
+                RANGE_LEAST => bitey.host.c.put_reals(out, [n.least()])
+                RANGE_LARGE_STEP => bitey.host.c.put_reals(out, [n.step() * 10.0])
+                _ => bitey.host.c.put_reals(out, [n.step()])
+            }
+            UIA_OK
+        }
+        UIA_EXPAND => {
+            bitey.host.c.put_int(out, if n.has(IS_OPEN) { 1 } else { 0 })
+            UIA_OK
+        }
+        UIA_CHOSEN => {
+            if slot == CHOSEN_LIST { return if n.parent() == 0 { UIA_OK } else { uia_put_node(base, n.parent() - 1, UIA_SIMPLE, out) } }
+            bitey.host.c.put_int(out, if n.has(IS_CHOSEN | IS_CHECKED) { 1 } else { 0 })
+            UIA_OK
+        }
+        _ => UIA_OK
+    }
+}
+
+priv fn uia_text(text: str) -> u64 needs { NativeAccess } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let units = std.utf16.utf8_to_utf16(text)
+    let size = units.len().to_u32()
+    units.push(0)
+    NativeAccess.text_of(units, size)
+}

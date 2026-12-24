@@ -1,0 +1,98 @@
+namespace camera.screen_shake
+
+const REACH: f32 = 46.0
+const TWIST: f32 = 0.07
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub blocks: bitey.Column<bitey.Vec2>
+    pub trauma: f32 = 0.0
+    pub rings: Vec<bitey.Vec3> = []
+}
+
+fn wobble(t: f32, seed: f32) -> f32 {
+    ((t * 31.0 + seed).sin() + (t * 47.3 + seed * 2.7).sin() * 0.7 + (t * 73.1 + seed * 5.1).sin() * 0.4) / 2.1
+}
+
+fn blast(mut w: World, at: bitey.Vec2, strength: f32) {
+    w.trauma = std.num.min(w.trauma + strength, 1.0)
+    w.rings.push(bitey.Vec3 { x: at.x, y: at.y, z: 0.0 })
+    for i in w.blocks.rows() {
+        let .Some(t) = w.engine.transforms.get(i) else { continue }
+        let away = bitey.Vec2 { x: t.translation.x - at.x, y: t.translation.y - at.y }
+        let push = away.scaled(900.0 * strength * 100.0 / (away.length() * away.length() + 9000.0))
+        w.blocks.edit(i) { mut v => v = v.add(push) }
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        for y in -5i32..6 { for x in -9i32..10 {
+            let color = bitey.Color.oklch(0.55 + w.engine.random.range(0.0, 0.2), 0.12, 250.0 + x.to_f32() * 9.0)
+            let i = w.spawn_sprite(
+                bitey.render.Sprite { size: bitey.Vec2 { x: 46.0, y: 42.0 }, color },
+                bitey.Transform.new(x.to_f32() * 66.0, y.to_f32() * 62.0, 0.0),
+            )
+            w.blocks.insert(i, bitey.Vec2 {})
+        } }
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let at = bitey.Vec2 { x: 760.0, y: 300.0 }
+        if frame == 12 {
+            [bitey.Event.button_down(bitey.Button.LEFT, at)]
+        } else if frame == 14 {
+            [bitey.Event.button_up(bitey.Button.LEFT, at)]
+        } else {
+            []
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let dt = w.engine.time.real_delta
+        let input = w.engine.input
+        let size = w.engine.window.size
+        let at = bitey.Vec2 {
+            x: input.pointer.x - size.x.to_f32() * 0.5
+            y: size.y.to_f32() * 0.5 - input.pointer.y
+        }.scaled(720.0 / size.y.to_f32())
+        if input.button_pressed(bitey.Button.LEFT) { blast(mut w, at, 0.8) }
+        if input.pressed(bitey.Key.SPACE) { blast(mut w, bitey.Vec2 {}, 0.35) }
+        for i in w.blocks.rows() {
+            let ways = w.blocks.on(i)
+            let move_by = bitey.Vec2 {}
+            for v in mut ways {
+                move_by = v.scaled(dt)
+                v = v.scaled(std.f32.exp(-2.5 * dt))
+            }
+            w.engine.transforms.edit(i) { mut t => t.translation = t.translation.add(bitey.Vec3 { x: move_by.x, y: move_by.y }) }
+        }
+        for ring in mut w.rings {
+            ring.z += dt * 900.0
+            w.scene.lines.circle2(
+                bitey.Vec2 { x: ring.x, y: ring.y },
+                ring.z,
+                bitey.Color { a: bitey.saturate(1.0 - ring.z / 700.0), ..bitey.Color.hex(0xFFE0A3) },
+            )
+        }
+        w.rings.retain { r => r.z < 700.0 }
+        w.trauma = std.num.max(w.trauma - dt * 0.8, 0.0)
+        let shake = w.trauma * w.trauma
+        let t = w.engine.time.elapsed.to_f32()
+        let turn = bitey.Quat.from_rotation_z(TWIST * shake * wobble(t, 3.0))
+        w.engine.transforms.insert(
+            s.eye,
+            bitey.Transform.new(REACH * shake * wobble(t, 1.0), REACH * shake * wobble(t, 2.0), 1000.0).with_rotation(turn),
+        )
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let box = s.ui.theme.panel()
+        s.ui.pin(1, bitey.Vec2 {}, bitey.Vec2 { x: 16.0, y: 16.0 }, .Col, bitey.ui.Box { w: .Fixed(260.0), ..box }) { u =>
+            u.progress(w.trauma, text: "trauma")
+            u.progress(w.trauma * w.trauma, text: "shake")
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { help: "Click for a blast, Space for a knock", ..show.flat("Screen shake") })
+}

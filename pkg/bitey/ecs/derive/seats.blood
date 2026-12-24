@@ -1,0 +1,139 @@
+namespace bitey
+
+priv struct Seat {
+    steps: Vec<str>
+    ty: std.meta.Ty
+    of: u64
+    item: Option<std.meta.Ty>
+    write: bool
+    root: u32
+    key: str
+    item_key: str = ""
+}
+
+priv fn seats_of(s: std.meta.Schema, mut b: std.meta.Builder, p: std.meta.ParamSig, root: u32) -> Vec<Seat> {
+    let out: Vec<Seat> = []
+    seats_into(s, mut b, p.ty, std.meta.is_inout(p.convention), root, [], mut out)
+    out
+}
+priv fn seats_into(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    ty: std.meta.Ty,
+    write: bool,
+    root: u32,
+    steps: Vec<str>,
+    mut out: Vec<Seat>,
+) {
+    let seat = Seat { steps: steps.clone(), ty, of: std.u64.MAX, item: .None, write, root, key: type_key(b, ty) }
+    if node_of(b, ty) is std.meta.TyNode.Named { def, args } {
+        seat.of = def.id
+        if args.len() == 1 {
+            seat.item = .Some(args[0])
+            seat.item_key = type_key(b, args[0])
+        }
+    }
+    out.push(move seat)
+    for f in open_fields(s, mut b, ty) {
+        let deeper = steps.clone()
+        deeper.push(f.name.clone())
+        seats_into(s, mut b, f.ty, write, root, deeper, mut out)
+    }
+}
+priv fn seat_at(mut b: std.meta.Builder, seat: Seat) -> std.meta.Expr {
+    let place = std.meta.param(mut b, seat.root)
+    for step in seat.steps { place = std.meta.field_expr(mut b, place, step) }
+    place
+}
+priv fn seat_named(seat: Seat) -> str { std.text.join(seat.steps, ".") }
+priv fn seat_of_type(
+    s: std.meta.Schema,
+    b: std.meta.Builder,
+    all: [Seat],
+    ty: std.meta.Ty,
+    who: str,
+) -> Option<Seat> fails { std.meta.Refused } {
+    let .Named { .. } = node_of(b, ty) else { return .None }
+    let key = type_key(b, ty)
+    let hits: Vec<Seat> = [x.clone() for x in all if x.key == key]
+    if hits.len() == 0 { return .None }
+    if hits.len() > 1 {
+        fail std.meta.Refused {
+            field: who.clone()
+            reason: "more than one place of the world is a `${type_shown(s, b, ty)}`: `${seat_named(hits[0])}` and `${seat_named(hits[1])}`"
+        }
+    }
+    .Some(hits[0].clone())
+}
+priv fn seat_holding(
+    s: std.meta.Schema,
+    b: std.meta.Builder,
+    all: [Seat],
+    holder: std.meta.Def,
+    item: std.meta.Ty,
+    who: str,
+) -> Option<Seat> fails { std.meta.Refused } {
+    let key = type_key(b, item)
+    let hits: Vec<Seat> = [x.clone() for x in all if x.of == holder.id && x.item.is_some() && x.item_key == key]
+    if hits.len() == 0 { return .None }
+    if hits.len() > 1 {
+        fail std.meta.Refused {
+            field: who.clone()
+            reason: "more than one place of the world holds `${type_shown(s, b, item)}` that way: `${seat_named(hits[0])}` and `${seat_named(hits[1])}`"
+        }
+    }
+    .Some(hits[0].clone())
+}
+priv fn seat_plain(
+    s: std.meta.Schema,
+    b: std.meta.Builder,
+    all: [Seat],
+    holder: std.meta.Def,
+    who: str,
+) -> Option<Seat> fails { std.meta.Refused } {
+    let hits: Vec<Seat> = [x.clone() for x in all if x.of == holder.id]
+    if hits.len() == 0 { return .None }
+    if hits.len() > 1 {
+        fail std.meta.Refused {
+            field: who.clone()
+            reason: "the world has more than one `${type_shown(s, b, hits[0].ty)}`: `${seat_named(hits[0])}` and `${seat_named(hits[1])}`"
+        }
+    }
+    .Some(hits[0].clone())
+}
+priv fn plan_loop(
+    mut b: std.meta.Builder,
+    name: str,
+    count: std.meta.Expr,
+    body: std.meta.Expr,
+    or_else: Option<std.meta.Expr>,
+) -> std.meta.Expr {
+    let (zero, ty) = (std.meta.u64_lit(mut b, 0), std.meta.u64_ty(mut b))
+    let binder = std.meta.bind_pat(mut b, name)
+    std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.For {
+            each: std.meta.ForExpr { ty, source: .Range { start: zero, end: count }, else_body: or_else, binder, body }
+        },
+    )
+}
+priv fn plan_named(mut b: std.meta.Builder, def: std.meta.Def, args: Vec<std.meta.Ty>) -> std.meta.Ty {
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: args.clone() })
+}
+priv fn world_op(s: std.meta.Schema, what: str) -> (Vec<std.meta.OpSig>, std.meta.OpSig) fails { std.meta.Refused } {
+    let std.meta.DefShape.Service { ops, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "$what is a service, whose first operation is `fn world(mut w: World, ..)`" }
+    }
+    if ops.len() == 0 || ops[0].sig.name != "world" || ops[0].sig.params.len() == 0 || !std.meta.is_inout(ops[0].sig.params[0].convention) {
+        fail std.meta.Refused { field: "", reason: "the first operation must be `fn world(mut w: World, ..)`" }
+    }
+    let rest: Vec<std.meta.OpSig> = [ops[k].clone() for k in 1..ops.len()]
+    (move rest, ops[0].clone())
+}
+priv fn mark_on(op: std.meta.OpSig, by: std.meta.Def) -> Option<std.meta.Attr> {
+    for a in op.attrs { if a.by.id == by.id { return .Some(a.clone()) } }
+    .None
+}
+priv fn plan_arg(move name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name, ty, convention, attrs: [], refined: .None }
+}

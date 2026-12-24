@@ -1,0 +1,186 @@
+namespace bitey
+
+pub trait Leafy {
+    fn kind() -> bitey.LeafKind
+    fn holds(c: Self, i: u64) -> bool { false }
+    fn read(c: Self, i: u64) -> Option<str>
+    fn write(mut c: Self, i: u64, text: str) -> bool { false }
+    fn remove(mut c: Self, i: u64) -> bool
+    fn store(c: Self, mut out: std.json.Writer)
+    fn restore(mut c: Self, data: [u8], mut state: bitey.Restore) fails { bitey.SaveError }
+}
+
+impl<T: std.Json + Default + std.Storable> Leafy for bitey.Column<T> {
+    fn kind() -> bitey.LeafKind { .Column }
+    fn holds(c: Self, i: u64) -> bool { c.has(i) }
+    fn read(c: Self, i: u64) -> Option<str> { if c.get(i) is .Some(v) { .Some(std.json.encode<T>(v)) } else { .None } }
+    fn write(mut c: Self, i: u64, text: str) -> bool {
+        if i >= bitey.MOST_ROWS { return false }
+        let .Ok(value) = (try std.json.decode<T>(text)) else { return false }
+        c.insert(i, move value)
+        true
+    }
+    fn remove(mut c: Self, i: u64) -> bool {
+        let had = c.has(i)
+        c.remove(i)
+        had
+    }
+    fn store(c: Self, mut out: std.json.Writer) {
+        out.begin_object()
+        out.key("rows")
+        let rows: Vec<u32> = [i.to_u32() for i in c.rows()]
+        put_runs(mut out, rows, false)
+        out.key("values")
+        out.begin_array()
+        for i in rows {
+            let k = i.to_u64()
+            out.value<T>(c.pages[k / bitey.PAGE].at[k % bitey.PAGE])
+        }
+        out.end_array()
+        out.end_object()
+    }
+    fn restore(mut c: Self, data: [u8], mut state: bitey.Restore) fails { bitey.SaveError } {
+        if state.entities { return }
+        let (rows, values) = restore_rows<T>(data, state)?
+        let k: u64 = 0
+        for v in move values {
+            c.insert(rows[k].to_u64(), move v)
+            k += 1
+        }
+    }
+}
+
+impl<T: std.Json + std.Storable> Leafy for bitey.Sparse<T> {
+    fn kind() -> bitey.LeafKind { .Sparse }
+    fn holds(c: Self, i: u64) -> bool { c.has(i) }
+    fn read(c: Self, i: u64) -> Option<str> { if c.get(i) is .Some(v) { .Some(std.json.encode<T>(v)) } else { .None } }
+    fn write(mut c: Self, i: u64, text: str) -> bool {
+        if i >= bitey.MOST_ROWS { return false }
+        let .Ok(value) = (try std.json.decode<T>(text)) else { return false }
+        c.insert(i, move value)
+        true
+    }
+    fn remove(mut c: Self, i: u64) -> bool {
+        let had = c.has(i)
+        c.remove(i)
+        had
+    }
+    fn store(c: Self, mut out: std.json.Writer) {
+        out.begin_object()
+        out.key("rows")
+        let rows: Vec<u32> = [i.to_u32() for i in c.rows()]
+        put_runs(mut out, rows, false)
+        out.key("values")
+        out.begin_array()
+        for i in rows { if c.get(i.to_u64()) is .Some(v) { out.value<T>(v) } }
+        out.end_array()
+        out.end_object()
+    }
+    fn restore(mut c: Self, data: [u8], mut state: bitey.Restore) fails { bitey.SaveError } {
+        if state.entities { return }
+        let (rows, values) = restore_rows<T>(data, state)?
+        let k: u64 = 0
+        for v in move values {
+            c.insert(rows[k].to_u64(), move v)
+            k += 1
+        }
+    }
+}
+
+impl<T: std.Json> Leafy for bitey.Maybe<T> {
+    fn kind() -> bitey.LeafKind { .Maybe }
+    fn read(c: Self, i: u64) -> Option<str> { if c.get() is .Some(v) { .Some(std.json.encode<T>(v)) } else { .None } }
+    fn write(mut c: Self, i: u64, text: str) -> bool {
+        let .Ok(value) = (try std.json.decode<T>(text)) else { return false }
+        c.set(move value)
+        true
+    }
+    fn remove(mut c: Self, i: u64) -> bool {
+        let had = c.get().is_some()
+        c.clear()
+        had
+    }
+    fn store(c: Self, mut out: std.json.Writer) {
+        out.begin_array()
+        if c.get() is .Some(v) { out.value<T>(v) }
+        out.end_array()
+    }
+    fn restore(mut c: Self, data: [u8], mut state: bitey.Restore) fails { bitey.SaveError } {
+        if state.entities { return }
+        let all = restore_values<T>(data, state)?
+        c.clear()
+        for v in move all { c.set(move v) }
+    }
+}
+
+impl<T> Leafy for bitey.Tree<T> {
+    fn kind() -> bitey.LeafKind { .Tree }
+    fn holds(c: Self, i: u64) -> bool { c.has(i) }
+    fn read(c: Self, i: u64) -> Option<str> { if c.parent(i) is .Some(p) { .Some("$p") } else { .None } }
+    fn write(mut c: Self, i: u64, text: str) -> bool {
+        if i >= bitey.MOST_ROWS { return false }
+        if text == "null" {
+            c.detach(i)
+            return true
+        }
+        let .Ok(p) = (try std.json.decode<u64>(text)) else { return false }
+        p < bitey.MOST_ROWS && c.try_attach(i, p)
+    }
+    fn remove(mut c: Self, i: u64) -> bool {
+        let had = c.has(i)
+        c.detach(i)
+        had
+    }
+    fn store(c: Self, mut out: std.json.Writer) {
+        out.begin_array()
+        for p in bitey.Rows.flat(c.owns) {
+            out.begin_array()
+            out.u64(p)
+            let kid = c.first_child(p)
+            while kid is .Some(k) {
+                out.u64(k)
+                kid = c.next_sibling(k)
+            }
+            out.end_array()
+        }
+        out.end_array()
+    }
+    fn restore(mut c: Self, data: [u8], mut state: bitey.Restore) fails { bitey.SaveError } {
+        if state.entities { return }
+        for (i, p) in restore_pairs(data, state)? {
+            if c.has(i) || !c.try_attach(i, p) { fail SaveError.Links { path: state.path.clone() } }
+        }
+    }
+}
+
+impl<T> Leafy for bitey.Links<T> {
+    fn kind() -> bitey.LeafKind { .Links }
+    fn holds(c: Self, i: u64) -> bool { c.has(i) }
+    fn read(c: Self, i: u64) -> Option<str> { if c.parent(i) is .Some(p) { .Some("$p") } else { .None } }
+    fn write(mut c: Self, i: u64, text: str) -> bool {
+        if i >= bitey.MOST_ROWS { return false }
+        if text == "null" {
+            c.detach(i)
+            return true
+        }
+        let .Ok(p) = (try std.json.decode<u64>(text)) else { return false }
+        if p >= bitey.MOST_ROWS { return false }
+        c.attach(i, p)
+        true
+    }
+    fn remove(mut c: Self, i: u64) -> bool {
+        let had = c.has(i)
+        c.detach(i)
+        had
+    }
+    fn store(c: Self, mut out: std.json.Writer) {
+        bitey.Leafy.store(c.tree, mut out)
+    }
+    fn restore(mut c: Self, data: [u8], mut state: bitey.Restore) fails { bitey.SaveError } {
+        if state.entities { return }
+        for (i, p) in restore_pairs(data, state)? {
+            if c.has(i) { fail SaveError.Links { path: state.path.clone() } }
+            c.attach(i, p)
+        }
+    }
+}

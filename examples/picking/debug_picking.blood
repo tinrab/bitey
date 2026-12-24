@@ -1,0 +1,136 @@
+namespace picking.debug_picking
+
+@derive(Default, bitey.World, bitey.render.Staged) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub hover: bitey.Hover
+    pub events: Vec<str> = []
+    pub shown: bool = true
+}
+
+fn World.name(w: World, who: Option<u64>) -> str {
+    let .Some(i) = who else { return "nothing" }
+    if w.engine.names.get(i) is .Some(name) { return name.text.clone() }
+    "#$i"
+}
+
+fn World.say(w: World, e: bitey.PointerEvent) -> str {
+    let name = w.name(e.on)
+    match e.kind {
+        .Drag => "drag $name by ${e.by.x.round().to_i32()}, ${e.by.y.round().to_i32()}"
+        .Click => "click $name, ${e.count} in a row"
+        .Drop => "drop ${w.name(e.other)} on $name"
+        .Over => "over $name"
+        .Out => "out of $name"
+        .Enter => "enter $name"
+        .Leave => "leave $name"
+        .Press => "press $name"
+        .Hold => "hold $name"
+        .Release => "release $name"
+        .Scroll => "scroll $name"
+        .DragStart => "drag starts on $name"
+        .DragEnter => "drag enters $name"
+        .DragLeave => "drag leaves $name"
+        .DragEnd => "drag of $name ends"
+        .Cancel => "cancel $name"
+        .Move | .DragOver => ""
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let slab = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 2.4, y: 2.4, z: 0.3 }))
+        let names = ["front", "second", "third", "back"]
+        for k in 0u64..4 {
+            let paint = s.assets.materials.add(
+                bitey.content.Material { color: bitey.Color.oklch(0.7, 0.13, 40.0 + k.to_f32() * 70.0), roughness: 0.7 },
+            )
+            let i = w.spawn_mesh(slab, paint, bitey.Transform.new(k.to_f32() * 0.9 - 1.4, k.to_f32() * 0.35 - 0.5, 1.5 - k.to_f32() * 1.2))
+            w.engine.names.insert(i, bitey.Name { text: names[k].clone() })
+        }
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let a = show.spot(s.options, bitey.Vec3 { x: -2.0, y: -0.9, z: 1.6 })
+        let b = show.spot(s.options, bitey.Vec3 { x: -0.4, y: 0.2, z: 1.6 })
+        show.glide(
+            frame,
+            [
+                show.stop(0, a, false),
+                show.stop(8, a, true),
+                show.stop(9, a, false),
+                show.stop(20, b, true),
+                show.stop(24, b.add(bitey.Vec2 { x: 12.0, y: 2.0 }), false),
+            ],
+        )
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.F3) { w.shown = !w.shown }
+        s.point(mut w.hover, mut w.engine, w.scene)
+        for e in w.hover.events.clone() {
+            if e.kind == .Move || e.kind == .DragOver { continue }
+            let line = w.say(e)
+            w.events.push(move line)
+        }
+        let kept = w.events.slice(std.num.max(w.events.len(), 10) - 10, w.events.len())
+        w.events = move kept
+        if !w.shown { return }
+        let hits = w.hover.hits()
+        for k in 0..hits.len() {
+            let hit = hits[k]
+            let color = if k == 0 { bitey.Color.WHITE } else { bitey.Color.hex(0x8EA0B8) }
+            if w.engine.globals.get(hit.entity) is .Some(at)
+                && w.scene.meshes.get(hit.entity) is .Some(shown)
+                && s.assets.meshes.get(shown.mesh) is .Some(mesh) {
+                w.scene.lines.box_at(at.affine, mesh.bounds.grown(0.02), color)
+            }
+            w.scene.lines.cross(hit.at, 0.2, color)
+        }
+        w.scene.lines.on_top_from(0)
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        if !w.shown { return }
+        let hits = w.hover.hits()
+        let theme = s.ui.theme
+        s.ui.pin(1, bitey.Vec2 { x: 1.0, y: 0.0 }, bitey.Vec2 { x: -20.0, y: 20.0 }, .Col) { u =>
+            u.panel(1, .Col, bitey.ui.Box { w: .Fixed(300.0), ..theme.panel() }) { u =>
+                let at = w.engine.input.pointer
+                u.heading("Pointer ${at.x.round().to_i32()}, ${at.y.round().to_i32()}")
+                u.caption(
+                    if w.hover.is_dragging() {
+                        "dragging"
+                    } else if w.engine.input.button_held(bitey.Button.LEFT) {
+                        "held"
+                    } else if u.wants_pointer() {
+                        "over the UI"
+                    } else {
+                        "free"
+                    },
+                )
+                u.divider()
+                u.caption("Under it, nearest first")
+                for hit in hits {
+                    let normal = hit.normal
+                    u.label("${w.name(.Some(hit.entity))}  ${bitey.ui.decimal_text(hit.distance, 2)} m")
+                    u.caption(
+                        "triangle ${hit.part}, facing ${bitey.ui.decimal_text(normal.x, 1)} ${bitey.ui.decimal_text(normal.y, 1)} ${bitey.ui.decimal_text(normal.z, 1)}",
+                    )
+                }
+                u.divider()
+                u.caption("Events")
+                for line in w.events { u.label(line) }
+            }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let view = show.View.Solid { eye: bitey.Vec3 { x: -1.5, y: 1.5, z: 8.0 }, target: bitey.Vec3 { x: 0.6, y: 0.1, z: 0.0 } }
+    show.run<World>(
+        show.Options {
+            view
+            pointer: true
+            help: "Point, press, and drag; F3 hides the debug view"
+            ..show.solid("What the pointer sees")
+        },
+    )
+}

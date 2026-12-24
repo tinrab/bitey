@@ -1,0 +1,70 @@
+namespace bitey.tools
+
+priv fn dates_near(leaves: [bitey.Leaf], component: str, folder: str) -> Option<u64> {
+    let (columns, dates, last): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..leaves.len() {
+        if leaves[i].component != component || !leaves[i].path.starts_with(folder) { continue }
+        if leaves[i].kind is .Column | .Sparse { columns += 1 }
+        if leaves[i].kind is .Dated {
+            dates += 1
+            last = i
+        }
+    }
+    if columns == 1 && dates == 1 { .Some(last) } else { .None }
+}
+priv fn dates_leaf(leaves: [bitey.Leaf], at: u64) -> Option<u64> {
+    if !(leaves[at].kind is .Column | .Sparse) { return .None }
+    let path = leaves[at].path.clone()
+    let folder = path[0..path.len() - short_name(path).len()].clone()
+    let near = dates_near(leaves, leaves[at].component, folder)
+    if near.is_some() { near } else { dates_near(leaves, leaves[at].component, "") }
+}
+
+priv fn is_watch(component: str) -> bool { component.starts_with("bitey.On<") || component.starts_with("bitey.Later<") }
+priv fn act_name(v: std.json.Value) -> str {
+    let (name, _) = json_choice(v)
+    if name.len() > 0 { name } else { v.encode() }
+}
+priv fn act_names(text: str) -> Vec<str> {
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let out: Vec<str> = []
+    if v.get_view("acts") is .Some(all) { for one in json_items(all) { out.push(act_name(one)) } }
+    let now = if v.get_view("now") is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+    if v.get_view("list") is .Some(all) {
+        for one in json_items(all) {
+            let at = if one.get_view("at") is .Some(n) { n.as_u64() ?? now } else { now }
+            let act = if one.get_view("act") is .Some(a) { act_name(a) } else { "" }
+            out.push("$act in ${at.saturating_sub(now)} ticks")
+        }
+    }
+    out
+}
+fn Workbench.watchers<W: bitey.World + bitey.Saved>(b: Workbench, mut w: W, assets: bitey.content.World) -> Vec<Watcher> {
+    let out: Vec<Watcher> = []
+    let own: Vec<u64> = []
+    for i in 0..b.leaves.len() {
+        if !is_watch(b.leaves[i].component) { continue }
+        let path = b.leaves[i].path.clone()
+        if b.leaves[i].kind.per_entity() {
+            own.push(i)
+            continue
+        }
+        if bitey.Saved.read(w, path, 0) is .Some(text) {
+            out.push(Watcher { path: path.clone(), name: path.clone(), acts: act_names(text) })
+        }
+    }
+    if own.len() == 0 { return out }
+    let held: Vec<u64> = []
+    for e in living_entities(mut w, 0) {
+        let row = e.index.to_u64()
+        bitey.held(w, row, mut held)
+        for at in own {
+            if !held.contains(at) { continue }
+            let (name, _) = b.name(w, assets, row, group_of(mut w, row), held)
+            let text = bitey.Saved.read(w, b.leaves[at].path, row) ?? "null"
+            out.push(Watcher { path: b.leaves[at].path.clone(), entity: .Some(e), name: name.clone(), acts: act_names(text) })
+            if out.len() >= 1000 { return out }
+        }
+    }
+    out
+}

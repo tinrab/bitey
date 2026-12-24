@@ -1,0 +1,129 @@
+namespace ui_layout.ui_material
+
+@derive(Copy, bitey.gpu.Row) pub struct Gauge { pub share: f32, pub ring: f32, pub low: bitey.Color, pub high: bitey.Color }
+
+@derive(Copy, bitey.gpu.Row) pub struct Pond { pub slot: u32, pub level: f32 }
+
+const POND: str = """
+fn paint(in: PaintIn, row: Pond) -> vec4f {
+    let under = in.uv.y > 1.0 - row.level;
+    let depth = in.uv.y - (1.0 - row.level);
+    let bend = vec2f(sin(in.uv.y * 70.0 - in.time * 4.0) * 0.012, 0.0);
+    let mirror = vec2f(in.uv.x, 1.0 - row.level - depth) + bend;
+    let dry = paint_image(row.slot, in.uv).rgb;
+    let wet = paint_image(row.slot, mirror).rgb * vec3f(0.45, 0.7, 0.85);
+    return vec4f(select(dry, wet, under), in.color.a);
+}
+"""
+
+const GAUGE: str = """
+fn paint(in: PaintIn, row: Gauge) -> vec4f {
+    let p = (in.uv - 0.5) * 2.0;
+    let r = length(p);
+    let turn = atan2(p.x, -p.y) / 6.2831853 + select(0.0, 1.0, p.x < 0.0);
+    let soft = 2.0 / in.size.x;
+    let band = smoothstep(1.0, 1.0 - soft * 2.0, r) * smoothstep(row.ring - soft * 2.0, row.ring, r);
+    let full = 1.0 - smoothstep(row.share - soft, row.share, turn);
+    let wave = 0.85 + 0.15 * sin(turn * 60.0 - in.time * 5.0);
+    let lit = mix(row.low.rgb, row.high.rgb, turn) * wave;
+    let glow = pow(max(1.0 - r, 0.0), 2.0) * row.share * 0.6;
+    let color = mix(vec3f(0.02, 0.025, 0.035), lit, full);
+    let inner = 1.0 - smoothstep(row.ring - soft * 2.0, row.ring, r);
+    return vec4f(mix(color, row.high.rgb, inner), max(band, inner * glow) * in.color.a);
+}
+"""
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub kind: bitey.render.PaintOf<Gauge>
+    pub pond: bitey.render.PaintOf<Pond>
+    pub view: bitey.Handle<bitey.content.Image>
+    pub share: f32 = 0.7
+    pub runs: bool = true
+}
+
+fn gauge(mut u: bitey.ui.Ui, key: u64, kind: bitey.render.PaintOf<Gauge>, side: f32, row: Gauge) {
+    u.stack(key, w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center) { u =>
+        u.paint(bitey.ui.FILL, bitey.ui.FILL, bitey.ui.Look.NONE, kind, row)
+        u.text(
+            "${std.f32.round(row.share * 100.0).to_i32()}",
+            bitey.text.Style { size: side * 0.24, color: bitey.ui.ink(0xFFFFFF), font: .Bold },
+        )
+    }
+}
+
+fn draw(mut w: World, mut u: bitey.ui.Ui, view: u32) {
+    ui_layout.kit.page(
+        mut u,
+        "A shader of the game's own",
+        "A paint is a short WGSL function with a row of values. The interface sends a row with every box it fills, so each gauge has its own.",
+    ) { u =>
+        u.row(1, gap: 20.0, align: .Center) { u =>
+            u.checkbox("Runs by itself", mut w.runs)
+            if u.changed() {}
+            u.slider(2, mut w.share, bitey.ui.Range.stepped(0.0, 1.0, 0.01, 2), length: .Fixed(420.0), readout: true)
+            if u.changed() { w.runs = false }
+        }
+        u.row(2, bitey.ui.Box { gap: 50.0, align: .Center, justify: .Center, ..bitey.ui.Box.full() }) { u =>
+            gauge(
+                mut u,
+                1,
+                w.kind,
+                190.0,
+                Gauge { share: w.share, ring: 0.8, low: bitey.Color.hex(ui_layout.kit.GREEN), high: bitey.Color.hex(ui_layout.kit.BLUE) },
+            )
+            gauge(
+                mut u,
+                2,
+                w.kind,
+                280.0,
+                Gauge {
+                    share: 1.0 - w.share * 0.5
+                    ring: 0.72
+                    low: bitey.Color.hex(0xD62F5A)
+                    high: bitey.Color.hex(ui_layout.kit.AMBER)
+                },
+            )
+            gauge(
+                mut u,
+                3,
+                w.kind,
+                190.0,
+                Gauge {
+                    share: w.share * w.share
+                    ring: 0.55
+                    low: bitey.Color.hex(ui_layout.kit.VIOLET)
+                    high: bitey.Color.hex(ui_layout.kit.PINK)
+                },
+            )
+        }
+        u.row(3, w: bitey.ui.FILL, justify: .Center) { u =>
+            let frame = u.look(
+                bitey.render.QuadLook {
+                    border: bitey.ui.ink(ui_layout.kit.AMBER)
+                    width: 4.0
+                    radius: 20.0
+                    shadow: 0x9000_0000
+                    shadow_size: 18.0
+                },
+            )
+            u.paint(.Fixed(420.0), .Fixed(200.0), frame, w.pond, Pond { slot: view, level: 0.15 + w.share * 0.3 })
+        }
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) { w.view = s.assets.images.add(ui_layout.kit.view()) }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        w.kind = r.add_paint_of<Gauge>(bitey.render.PaintKind.new("gauge", GAUGE))
+        w.pond = r.add_paint_of<Pond>(bitey.render.PaintKind.new("pond", POND))
+    }
+    fn frame(mut w: World, mut s: show.Stage) { if w.runs { w.share = 0.5 + 0.5 * (w.engine.time.elapsed.to_f32() * 0.7).sin() } }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let view = s.slot(w.view)
+        draw(mut w, mut s.ui, view)
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } { show.run<World>(show.screen("A shader of the game's own")) }

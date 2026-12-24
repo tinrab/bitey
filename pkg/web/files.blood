@@ -1,0 +1,153 @@
+namespace bitey.web
+
+priv fn file_problem(code: i32, path: str) -> std.sys.IoError {
+    let kind: std.sys.IoKind = match code {
+        FILE_MISSING => .NotFound
+        FILE_LATE => .WouldBlock
+        FILE_FOLDER => .IsDir
+        FILE_PLAIN => .NotDir
+        FILE_THERE => .Exists
+        FILE_FULL => .NotEmpty
+        _ => .Invalid
+    }
+    std.sys.io(kind, path)
+}
+priv fn file_bytes(path: str) -> Vec<u8> needs { Js } fails { std.sys.IoError } {
+    let size = Js.file_read(std.bytes.of_str(path))
+    if size < 0 { fail file_problem(size, path) }
+    taken(size.to_u32())
+}
+priv fn file_done(code: i32, path: str) fails { std.sys.IoError } { if code < 0 { fail file_problem(code, path) } }
+priv fn file_kind(code: u32) -> std.sys.FileKind { if code == ENTRY_FOLDER { .Dir } else { .File } }
+priv fn file_stat(path: str) -> std.sys.Stat needs { Js } fails { std.sys.IoError } {
+    let told: [f64; 3] = [0.0; 3]
+    file_done(Js.file_stat(std.bytes.of_str(path), mut told), path)?
+    let modified = std.time.Timestamp { ns: told[2].to_i64() * 1000000 }
+    std.sys.Stat { kind: file_kind(told[0].to_u32()), len: told[1].to_u64(), modified, inode: 0 }
+}
+
+priv fn file_how(how: std.sys.OpenHow) -> u32 {
+    match how {
+        .Read | .ReadNonBlock | .ReadNonBlockNoFollow => 0
+        .ReadCreate => OPEN_CREATES
+        .WriteOnly | .WriteOnlyNoFollow | .ReadWrite | .ReadWriteNoFollow => OPEN_WRITES
+        .ReadWriteCreate | .ReadWriteCreateNoFollow => OPEN_WRITES | OPEN_CREATES
+        .Truncate | .ReadWriteCreateTrunc => OPEN_WRITES | OPEN_CREATES | OPEN_EMPTIES
+        .Append => OPEN_WRITES | OPEN_CREATES | OPEN_APPENDS
+        .CreateNew | .ReadWriteCreateNew => OPEN_WRITES | OPEN_CREATES | OPEN_FRESH
+    }
+}
+priv fn file_open(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { Js } fails { std.sys.IoError } {
+    let file = Js.file_open(std.bytes.of_str(path), file_how(how))
+    if file < 0 { fail file_problem(file, path) }
+    std.os.from_raw(file)
+}
+priv fn file_id(fd: std.os.Fd) -> i32 { std.os.Fd.borrow(fd).raw_fd() }
+priv fn file_look(fd: std.os.Fd, at: f64, size: u64, mut into: std.bytes.Bytes) -> u64 needs { Js } fails { std.sys.IoError } {
+    let found = Js.file_look(file_id(fd), at, std.num.min(size, 1 << 30).to_u32())
+    if found < 0 { fail file_problem(found, "") }
+    into.push_bytes(taken(found.to_u32()))
+    found.to_u64()
+}
+priv fn file_size(fd: std.os.Fd) -> u64 needs { Js } fails { std.sys.IoError } {
+    let size = Js.file_size(file_id(fd))
+    if size < 0.0 { fail std.sys.io(.Invalid, "") }
+    size.to_u64()
+}
+priv fn file_exists(path: str) -> bool needs { Js } {
+    let told: [f64; 3] = [0.0; 3]
+    Js.file_stat(std.bytes.of_str(path), mut told) >= 0
+}
+priv fn file_put(path: str, bytes: [u8]) needs { Js } fails { std.sys.IoError } {
+    file_done(Js.file_write(std.bytes.of_str(path), bytes), path)?
+}
+priv fn file_remove(path: str, whole: u32) needs { Js } fails { std.sys.IoError } {
+    file_done(Js.file_remove(std.bytes.of_str(path), whole), path)?
+}
+priv fn file_move(from: str, to: str) needs { Js } fails { std.sys.IoError } {
+    file_done(Js.file_rename(std.bytes.of_str(from), std.bytes.of_str(to)), from)?
+}
+priv fn file_folder(path: str, whole: u32) needs { Js } fails { std.sys.IoError } {
+    file_done(Js.file_folder(std.bytes.of_str(path), whole), path)?
+}
+priv fn file_lacks(path: str) -> std.sys.IoError { std.sys.io_of(std.os.ENOTSUP, path) }
+
+pub layer PageFiles: std.sys.Fs needs { Js } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { file_bytes(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { into.push_bytes(file_bytes(path)?) }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.text.from_utf8(file_bytes(path)?)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { file_put(path, bytes)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let size = Js.file_list(std.bytes.of_str(dir))
+        if size < 0 { fail file_problem(size, dir) }
+        let told = Told { bytes: taken(size.to_u32()) }
+        let out: Vec<std.sys.DirEntry> = []
+        while told.more() {
+            let kind = file_kind(told.u32())
+            let name = told.text()
+            let hidden = name.starts_with(".")
+            out.push(std.sys.DirEntry { name: move name, kind, hidden })
+        }
+        out
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { file_stat(path)? }
+    fn remove(path: str) fails { std.sys.IoError } { file_remove(path, 0)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { file_move(from, to)? }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { file_folder(path, 0)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail std.sys.io(if file_exists(path) { .Invalid } else { .NotFound }, path) }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.path.normalize(path) }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { file_exists(path) }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { file_folder(path, 1)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { file_remove(path, 1)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { file_open(path, how)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { file_done(Js.file_shut(std.os.into_raw(move fd)), "")? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        file_look(fd, -1.0, std.sys.COPY_CHUNK, mut into)?
+    }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        file_look(fd, -1.0, max_bytes, mut into)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        file_look(fd, at.to_f64(), len, mut into)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { file_done(Js.file_put(file_id(fd), -1.0, bytes), "")? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        file_done(Js.file_put(file_id(fd), at.to_f64(), bytes), "")?
+        bytes.len()
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { file_done(Js.file_cut(file_id(fd), len.to_f64()), "")? }
+    fn sync(fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } { file_done(Js.file_flush(file_id(fd)), "")? }
+    fn lock(fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } { let _ = file_size(fd)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { file_size(fd)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Stat { kind: .File, len: file_size(fd)?, modified: std.time.Timestamp { ns: Js.wall().to_i64() * 1000000 }, inode: 0 }
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn temp_seed(_leaf: str) -> (i32, u64) { (0, (Js.now() * 1000.0).to_u64()) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if opts.overwrite is .FailIfExists && file_exists(to) { fail std.sys.io(.Exists, to) }
+        let bytes = file_bytes(from)?
+        file_put(to, bytes)?
+        bytes.len()
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        file_open(path.display_safe(), how)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        into.push_bytes(file_bytes(path.display_safe())?)
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { file_put(path.display_safe(), bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { file_stat(path.display_safe())? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { file_stat(path.display_safe())? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { file_exists(path.display_safe()) }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { file_remove(path.display_safe(), 0)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        file_move(from.display_safe(), to.display_safe())?
+    }
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail file_lacks(to.display_safe()) }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } { file_folder(path.display_safe(), 0)? }
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {}
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { fail file_lacks(path.display_safe()) }
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { fail file_lacks("") }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { fail file_lacks("") }
+}

@@ -1,0 +1,62 @@
+namespace bitey.content
+
+priv fn image_of_wide(path: str, width: u32, height: u32, parts: u32, values: [u16], linear: bool) -> Image fails { Image.Error } {
+    let format: ImageFormat = if linear && parts == 1 { .R16 } else { .Rgba16 }
+    image_check_size(path, format, width, height, 1, 1)?
+    let count = width.to_u64() * height.to_u64()
+    if values.len() < count * parts.to_u64() { fail image_malformed(path, "the image ends too early") }
+    let out: Vec<u8> = Vec.with_capacity(format.layer_size(width, height))
+    if format == ImageFormat.R16 {
+        for i in 0..count { out.push_u16_le(values[i]) }
+        return Image { width, height, format, bytes: move out }
+    }
+    let table: Vec<u16> = []
+    if !linear { table = Vec.from_fn(65536) { i => image_unorm16(bitey.srgb_to_linear(i.to_f32() / 65535.0)) } }
+    let step = parts.to_u64()
+    for i in 0..count {
+        for c in 0..4u64 {
+            let value: u16 = 65535
+            if c < 3 {
+                value = values[i * step + (if parts < 3 { 0 } else { c })]
+                if !linear { value = table[value.to_u64()] }
+            } else if parts == 2 || parts == 4 {
+                value = values[i * step + step - 1]
+            }
+            out.push_u16_le(value)
+        }
+    }
+    Image { width, height, format, bytes: move out }
+}
+
+priv fn image_of_floats(path: str, width: u32, height: u32, parts: u32, values: [f32]) -> Image fails { Image.Error } {
+    let format: ImageFormat = if parts == 1 { .R16Float } else { .Rgba16Float }
+    image_check_size(path, format, width, height, 1, 1)?
+    let count = width.to_u64() * height.to_u64()
+    let step = parts.to_u64()
+    if values.len() < count * step { fail image_malformed(path, "the image ends too early") }
+    let out: Vec<u8> = Vec.with_capacity(format.layer_size(width, height))
+    for i in 0..count {
+        if parts == 1 {
+            out.push_u16_le(image_to_half(values[i]))
+            continue
+        }
+        for c in 0..3u64 { out.push_u16_le(image_to_half(values[i * step + (if parts < 3 { 0 } else { c })])) }
+        out.push_u16_le(if parts == 2 || parts == 4 { image_to_half(values[i * step + step - 1]) } else { 0x3C00 })
+    }
+    Image { width, height, format, bytes: move out }
+}
+
+priv fn image_shown_wide(i: Image) -> Image fails { Image.Error } {
+    if i.format.is_compressed() { i.unpacked()?.converted(.Rgba16)? } else { i.converted(.Rgba16)? }
+}
+
+priv fn image_wide_values(i: Image) -> Vec<u16> {
+    let table: Vec<u16> = Vec.from_fn(65536) { k => image_unorm16(bitey.linear_to_srgb(k.to_f32() / 65535.0)) }
+    let count = i.width.to_u64() * i.height.to_u64() * 4
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for k in 0..count {
+        let value = std.bytes.load_u16_le(i.bytes.view_of(), k * 2)
+        out.push(if k % 4 == 3 { value } else { table[value.to_u64()] })
+    }
+    out
+}

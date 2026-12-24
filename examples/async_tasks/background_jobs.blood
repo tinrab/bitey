@@ -1,0 +1,82 @@
+namespace async_tasks.background_jobs
+
+@derive(Copy) pub struct Dig { pub plot: u64 }
+@derive(Copy) pub struct Plot { pub plot: u64, pub height: f32 }
+impl bitey.Job<Plot> for Dig {
+    fn run(move job: Dig) -> Plot {
+        let height: f32 = 0.0
+        for k in 0..(6 - job.plot % 6) * 40_000 { height += ((k + job.plot).to_f32() * 0.001).sin() * 0.001 }
+        Plot { plot: job.plot, height }
+    }
+}
+
+@derive(bitey.World, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub digs: bitey.Jobs<Dig, Plot>
+    pub land: Land
+}
+@derive(Default) pub struct Land { pub asked: u64 = 0, pub plots: Vec<Plot> = [], pub entered: Vec<u64> = [] }
+
+@derive(bitey.System)
+pub fn explore(mut digs: bitey.Jobs<Dig, Plot>, mut land: Land, time: bitey.Time) {
+    if land.asked < 12 {
+        let _ = digs.start_due(Dig { plot: land.asked }, time.tick + 4)
+        land.asked += 1
+    }
+}
+@derive(bitey.System)
+pub fn settle(mut digs: bitey.Jobs<Dig, Plot>, mut land: Land, time: bitey.Time) {
+    for answer in digs.take() {
+        land.plots.push(answer.value)
+        land.entered.push(time.tick)
+    }
+}
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: settle) fn settle(p: settle.Inputs)
+    @bitey.add(call: explore) fn explore(p: explore.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+priv fn alone() -> World needs { std.sys.Clock } {
+    let w = World.default()
+    let inbox: bitey.Inbox<Plot> = bitey.Inbox.new()
+    while w.land.plots.len() < 12 {
+        bitey.step_frame(mut w.engine, bitey.TICK, [])
+        while bitey.begin_tick(mut w.engine) {
+            w.digs.work_now(mut inbox, w.engine.time.tick)
+            Tick.step(mut w)
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    w
+}
+
+priv fn live() -> World needs { std.sys.Clock, std.tasks.Tasks } {
+    let w = World.default()
+    bitey.with_workers<Dig, Plot>(3) { workers =>
+        while w.land.plots.len() < 12 {
+            bitey.step_frame(mut w.engine, bitey.TICK, [])
+            while bitey.begin_tick(mut w.engine) {
+                w.digs.exchange(mut workers, w.engine.time.tick)
+                Tick.step(mut w)
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    w
+}
+
+priv fn report(w: World) needs { std.sys.Stdio } {
+    show.print("plots in order: ${[p.plot for p in w.land.plots]}")
+    show.print("they entered in ticks ${w.land.entered}")
+}
+
+pub fn run_alone() needs { std.sys.Clock, std.sys.Stdio } { report(alone()) }
+
+pub fn run() needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let (a, b) = (live(), alone())
+    report(a)
+    show.print("without threads the ticks are ${if a.land.entered == b.land.entered { "the same" } else { "others" }}")
+}

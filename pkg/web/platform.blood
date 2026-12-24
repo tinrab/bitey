@@ -1,0 +1,198 @@
+namespace bitey.web
+
+pub layer Page: bitey.Platform needs { Js } {
+    fn poll() -> Vec<bitey.Event> {
+        let told = Told { bytes: taken(Js.poll()) }
+        let out: Vec<bitey.Event> = []
+        while told.more() {
+            let window = bitey.WindowId { id: told.u32() }
+            let kind = told.u32()
+            let time = told.u64()
+            let .Some(e) = page_event(kind, time, mut told) else { break }
+            if window.is_main() { out.push(move e) } else { out.push(.Within { window, events: [move e] }) }
+        }
+        out
+    }
+    fn apply(window: bitey.Window) {
+        let w = Wire {}
+        w.u32(0)
+        wire_window(mut w, window, screen_offers(Js.gpu_wide() != 0))
+        Js.apply(w.words)
+    }
+    fn apply_windows(windows: bitey.Windows) {
+        let w = Wire {}
+        let offers = screen_offers(Js.gpu_wide() != 0)
+        for s in windows.all {
+            if !s.window.open { continue }
+            w.u32(s.id.id)
+            wire_window(mut w, s.window, offers)
+        }
+        w.u32(CODE_NOTHING)
+        Js.apply(w.words)
+    }
+    fn clipboard() -> str { taken_text(Js.clipboard()) }
+    fn copy(text: str) { Js.copy(std.bytes.of_str(text)) }
+    fn monitors() -> Vec<bitey.Monitor> {
+        let told = Told { bytes: taken(Js.monitors()) }
+        let size = told.uvec2()
+        let scale = told.f32()
+        let hertz = told.f32()
+        let mode = bitey.VideoMode { size, hertz, density: scale }
+        [bitey.Monitor { id: 1, name: "browser", main: true, size, scale, hertz, modes: [mode] }]
+    }
+    fn make_cursor(picture: bitey.CursorPicture) -> Option<bitey.CursorId> {
+        if !picture.is_whole() { return .None }
+        .Some(bitey.CursorId { id: Js.cursor_make(picture.size.x, picture.size.y, picture.hotspot.x, picture.hotspot.y, picture.pixels) })
+    }
+    fn drop_cursor(cursor: bitey.CursorId) { Js.cursor_drop(cursor.id) }
+    fn make_icon(pictures: Vec<bitey.PixelPicture>) -> Option<bitey.IconId> {
+        let w = Wire {}
+        w.u32(pictures.len().to_u32())
+        for p in pictures {
+            if !p.is_whole() { return .None }
+            w.uvec2(p.size)
+            w.bytes(p.pixels)
+        }
+        let id = Js.icon_make(w.words)
+        if id == 0 { .None } else { .Some(bitey.IconId { id }) }
+    }
+    fn drop_icon(icon: bitey.IconId) { Js.icon_drop(icon.id) }
+    fn notify(window: bitey.WindowId, notice: bitey.Notice) {
+        let how = match notice { .Nothing => NOTICE_NOTHING, .Brief => NOTICE_BRIEF, .UntilSeen => NOTICE_UNTIL_SEEN }
+        Js.notify(window.id, how)
+    }
+    fn raise(window: bitey.WindowId) { Js.raise(window.id) }
+    fn warp(_window: bitey.WindowId, _at: bitey.Vec2) {}
+    fn ask_files(ask: bitey.FileAsk) -> Option<bitey.AskId> {
+        let w = Wire {}
+        w.u32(match ask.kind { .Open => ASK_OPEN, .Save => ASK_SAVE, .Folder => ASK_FOLDER })
+        w.u32(ask.window.id)
+        w.text(ask.title)
+        w.text(ask.from)
+        w.flag(ask.many)
+        w.u32(ask.filters.len().to_u32())
+        for f in ask.filters {
+            w.text(f.name)
+            w.u32(f.endings.len().to_u32())
+            for e in f.endings { w.text(e) }
+        }
+        .Some(bitey.AskId { id: Js.ask_files(w.words) })
+    }
+    fn clipboard_picture() -> Option<bitey.PixelPicture> {
+        let size = Js.clipboard_picture()
+        if size <= 8 { return .None }
+        let told = Told { bytes: taken(size.to_u32()) }
+        let side = told.uvec2()
+        .Some(bitey.PixelPicture { size: side, pixels: told.bytes.slice(8, told.bytes.len()) })
+    }
+    fn copy_picture(picture: bitey.PixelPicture) {
+        if picture.is_whole() { Js.copy_picture(picture.size.x, picture.size.y, picture.pixels) }
+    }
+    fn key_label(key: bitey.Key) -> str { taken_text(Js.key_label(key.code.to_u32())) }
+    fn pads() -> Vec<bitey.PadInfo> {
+        let told = Told { bytes: taken(Js.pads(LIST_PADS)) }
+        let out: Vec<bitey.PadInfo> = []
+        while told.more() { out.push(page_pad(mut told)) }
+        out
+    }
+    fn sticks() -> Vec<bitey.StickInfo> {
+        let told = Told { bytes: taken(Js.pads(LIST_STICKS)) }
+        let out: Vec<bitey.StickInfo> = []
+        while told.more() { out.push(page_stick(mut told)) }
+        out
+    }
+    fn light_pad(_pad: bitey.PadId, _color: bitey.Color) {}
+    fn sense_pad(_pad: bitey.PadId, _on: bool) {}
+    fn sense_device(on: bool) -> bool { Js.sensors(if on { 1 } else { 0 }) != 0 }
+    fn force(_stick: bitey.StickId, _force: bitey.Force) -> bool { false }
+    fn tell_devices_apart(_on: bool) {}
+    fn show_access(window: bitey.WindowId, nodes: [bitey.AccessNode], said: [bitey.Said]) -> bool {
+        let w = Wire {}
+        w.u32(window.id)
+        w.u32(nodes.len().to_u32())
+        for n in nodes { wire_node(mut w, n) }
+        w.u32(said.len().to_u32())
+        for s in said {
+            w.text(s.text)
+            w.flag(s.urgent)
+        }
+        Js.access(w.words) != 0
+    }
+    fn usage() -> bitey.Usage { bitey.Usage { memory: Js.memory().to_u64(), peak: Js.memory().to_u64() } }
+    fn machine() -> bitey.Machine {
+        let told = Told { bytes: taken(Js.machine()) }
+        let (system, cores, memory) = (told.text(), told.u32(), told.f32())
+        bitey.Machine { system, cores, memory: (memory.to_f64() * 1073741824.0).to_u64() }
+    }
+    fn rumble(pad: bitey.PadId, rumble: bitey.Rumble) { Js.rumble(pad.id, rumble.strong, rumble.weak, rumble.seconds) }
+}
+
+priv fn cursor_name(shape: bitey.CursorShape) -> str {
+    match shape {
+        .Arrow => "default"
+        .Text => "text"
+        .Hand => "pointer"
+        .Cross => "crosshair"
+        .Move => "move"
+        .ResizeX => "ew-resize"
+        .ResizeY => "ns-resize"
+        .Wait => "wait"
+        .Forbidden => "not-allowed"
+        .ResizeFalling => "nwse-resize"
+        .ResizeRising => "nesw-resize"
+        .Busy => "progress"
+        .ResizeTop => "n-resize"
+        .ResizeBottom => "s-resize"
+        .ResizeLeft => "w-resize"
+        .ResizeRight => "e-resize"
+        .ResizeTopLeft => "nw-resize"
+        .ResizeTopRight => "ne-resize"
+        .ResizeBottomLeft => "sw-resize"
+        .ResizeBottomRight => "se-resize"
+        .ResizeColumn => "col-resize"
+        .ResizeRow => "row-resize"
+        .Help => "help"
+        .Menu => "context-menu"
+        .Cell => "cell"
+        .UprightText => "vertical-text"
+        .Link => "alias"
+        .Copy => "copy"
+        .NoDrop => "no-drop"
+        .Grab => "grab"
+        .Grabbing => "grabbing"
+        .Scroll => "all-scroll"
+        .ZoomIn => "zoom-in"
+        .ZoomOut => "zoom-out"
+    }
+}
+
+priv fn screen_offers(wide: bool) -> bitey.ScreenColors {
+    let bits = bitey.ScreenColor.Standard.bit()
+    if wide { bits |= bitey.ScreenColor.ExtendedSrgb.bit() | bitey.ScreenColor.ExtendedP3.bit() }
+    bitey.ScreenColors { bits }
+}
+
+priv fn wire_window(mut w: Wire, s: bitey.Window, offers: bitey.ScreenColors) {
+    let color = if s.hdr { bitey.gpu.choose_screen(s.color, offers) } else { bitey.ScreenColor.Standard }
+    let white = bitey.gpu.screen_white(color, s.bright.white, 1.0)
+    let screen: [u32; 4] = if color == .Standard { [0; 4] } else { bitey.gpu.screen_words(color, white) }
+    w.text(s.title)
+    w.uvec2(s.size)
+    w.flag(s.fullscreen)
+    w.flag(s.hidden)
+    w.u32(s.frame_limit ?? 0)
+    w.u32(match s.cursor { .Free => CURSOR_FREE, .Hidden => CURSOR_HIDDEN, .Locked => CURSOR_LOCKED })
+    w.text(cursor_name(s.shape))
+    w.u32(if s.picture is .Some(cursor) { cursor.id } else { 0 })
+    w.flag(s.typing)
+    w.rect(s.caret)
+    w.flag(s.transparent)
+    w.flag(s.decorated)
+    w.flag(s.click_through)
+    w.f32(s.opacity)
+    w.f32(s.fixed_scale ?? 0.0)
+    w.u32(if s.icon is .Some(icon) { icon.id } else { 0 })
+    w.u32s([screen[0], screen[1]])
+    w.flag(s.game_mode)
+    w.f32(if s.now.focused { s.wait } else { s.wait_away })
+}

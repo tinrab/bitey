@@ -1,0 +1,149 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Show) pub enum Stage { Prepare, Depth, Surfaces, Opaque, Transparent, Hdr, Ldr, Overlay }
+
+pub enum Bind {
+    Picture
+    Light
+    Depth
+    DepthBefore
+    Surface { part: SurfacePart }
+    Normals
+    Motion
+    Row
+    Read { buffer: GameBuffer }
+    Write { buffer: GameBuffer }
+    Sample { texture: GameTexture }
+    Paint { texture: GameTexture }
+    Image { image: bitey.Handle<bitey.content.Image> }
+    Volume { image: bitey.Handle<bitey.content.Image> }
+    Mesh { mesh: bitey.Handle<bitey.content.Mesh> }
+    Vertices
+    Smooth
+    Nearest
+    Repeat
+    Other { slot: bitey.gpu.Slot, binding: bitey.gpu.Binding }
+}
+
+@derive(Copy, std.Eq) pub enum Work { Record, Screen, Draw, Compute { x: u32, y: u32, z: u32 }, Mesh { x: u32, y: u32, z: u32 } }
+
+@derive(Default) pub struct PassData {
+    pub numbers: Vec<u32> = []
+    pub values: Vec<f32> = []
+    pub pipelines: Vec<bitey.gpu.PipelineId> = []
+    pub groups: Vec<bitey.gpu.GroupId> = []
+    pub buffers: Vec<bitey.gpu.BufferId> = []
+    pub textures: Vec<bitey.gpu.TextureId> = []
+}
+
+@derive(Default) pub struct Turn {
+    pub view: u64 = 0
+    pub time: bitey.Time = bitey.Time {}
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+
+pub struct GamePass {
+    pub id: PassId = PassId {}
+    pub name: str
+    pub stage: Stage
+    pub work: Work
+    pub on: bool = true
+    pub camera: Option<u64> = .None
+    pub shader: str = ""
+    pub binary: Vec<u32> = []
+    pub fragment_binary: Vec<u32> = []
+    pub entry: str = ""
+    pub task: str = ""
+    pub conditions: Vec<str> = []
+    pub binds: Vec<Bind> = []
+    pub scene: bool = false
+    pub into: Option<GameTexture> = .None
+    pub blend: bitey.gpu.Blend = .Opaque
+    pub depth: Option<bitey.gpu.DepthDesc> = .None
+    pub mark: u32 = 1
+    pub cull: bitey.gpu.Cull = .Back
+    pub topology: bitey.gpu.Topology = .Triangles
+    pub row: Vec<u32> = []
+    pub data: PassData = PassData {}
+    pub enabled: fn(Frame) -> bool
+    pub record: fn(PassData, Core, Turn, mut Vec<bitey.gpu.Command>) -> ()
+    pub made: PassMade = PassMade {}
+}
+
+pub fn pass_always(frame: Frame) -> bool { true }
+pub fn pass_draws_nothing(data: PassData, core: Core, turn: Turn, mut out: Vec<bitey.gpu.Command>) {}
+
+pub fn GamePass.new(name: str, stage: Stage, work: Work) -> GamePass {
+    GamePass { name: name.clone(), stage, work, enabled: pass_always, record: pass_draws_nothing }
+}
+
+fn pass_module(name: str) -> str { "pass::$name" }
+
+pub fn Renderer.find_pass(r: Renderer, name: str) -> Option<PassId> {
+    for p in r.passes { if p.name == name { return .Some(p.id) } }
+    .None
+}
+
+pub fn Renderer.add_pass(mut r: Renderer, move pass: GamePass) -> PassId {
+    let old = r.find_pass(pass.name)
+    if old is .Some(id) {
+        pass.id = id
+        r.drop_pass(id)
+    } else {
+        r.last_pass += 1
+        pass.id = PassId { number: r.last_pass }
+    }
+    let id = pass.id
+    let module = pass_module(pass.name)
+    if r.core.modules.contains(module) { r.changed_shaders.push(module.clone()) }
+    r.core.modules.insert(
+        module,
+        if pass.shader.is_empty() && pass.fragment_binary.len() > 0 { "#import bitey::screen\n" } else { pass.shader.clone() },
+    )
+    r.passes.push(move pass)
+    id
+}
+
+pub fn Renderer.add_pass_of<T: bitey.gpu.Row>(mut r: Renderer, move pass: GamePass) -> PassOf<T> {
+    PassOf<T> { id: r.add_pass(move pass) }
+}
+
+pub fn Renderer.drop_pass(mut r: Renderer, pass: PassId) {
+    let .Some(i) = r.pass_at(pass) else { return }
+    r.old_passes.push(std.mem.take(mut r.passes[i].made))
+    r.passes.retain() { p => p.id != pass }
+}
+
+priv fn Renderer.pass_at(mut r: Renderer, pass: PassId) -> Option<u64> {
+    for i in 0..r.passes.len() { if r.passes[i].id == pass { return .Some(i) } }
+    r.core.problem("the pass ${pass.number} isn't there; it was never added, or it was dropped")
+    .None
+}
+
+pub fn Renderer.set_pass_on(mut r: Renderer, pass: PassId, on: bool) {
+    let .Some(i) = r.pass_at(pass) else { return }
+    r.passes[i].on = on
+}
+
+pub fn Renderer.set_pass_row<T: bitey.gpu.Row>(mut r: Renderer, pass: PassOf<T>, row: T) {
+    let .Some(i) = r.pass_at(pass.id) else { return }
+    let words = bitey.gpu.words_of(row)
+    if words == r.passes[i].row { return }
+    r.passes[i].row = move words
+    r.passes[i].made.row_sent = false
+}
+
+pub fn Renderer.set_pass_binds(mut r: Renderer, pass: PassId, move binds: Vec<Bind>) {
+    let .Some(i) = r.pass_at(pass) else { return }
+    r.passes[i].binds = move binds
+    r.passes[i].made.binds_lost = false
+}
+
+pub fn Renderer.set_pass_data(mut r: Renderer, pass: PassId, move data: PassData) {
+    let .Some(i) = r.pass_at(pass) else { return }
+    r.passes[i].data = move data
+    r.passes[i].made.data_lost = false
+}
+
+pub fn PassData.has_ids(d: PassData) -> bool { d.pipelines.len() + d.groups.len() + d.buffers.len() + d.textures.len() > 0 }

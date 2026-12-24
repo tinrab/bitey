@@ -1,0 +1,61 @@
+namespace bitey.render
+
+@derive(Copy, Default) pub struct GlassMade { pub levels: u32 = 0, pub image: bitey.gpu.TextureId = bitey.gpu.TextureId {} }
+pub struct Glass {
+    pub copy: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub down: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub active: bool = false
+    pub views: Vec<ViewKept<EffectView, GlassMade>> = []
+}
+const GLASS_LEVELS: u32 = 6
+
+fn Glass.new(mut core: Core) -> Glass { Glass {} }
+
+fn Glass.fetch(mut g: Glass, mut core: Core) needs { bitey.gpu.Gpu } {
+    g.copy = core.screen_with("bitey::fxaa", "fxaa_fragment", bloom_slots(), HDR, .Opaque, ["HIGH", "BEHIND"])
+    g.down = core.screen("bitey::bloom", "bloom_down", bloom_slots(), HDR, .Opaque)
+}
+
+fn Glass.prepare(mut g: Glass, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    g.active = false
+    for info in core.material_infos { if info.ready && info.key.transmits { g.active = true } }
+    core.effects.glass_levels = if g.active { GLASS_LEVELS } else { 1 }
+    fit_views(mut g.views, if g.active { core.cameras } else { 0 })
+    if !g.active { return }
+    g.fetch(mut core)
+    for v in 0..core.cameras {
+        let target = core.effects.rows[v].view
+        if g.views[v].renews(target) { g.views[v].made = glass_made(core, v, target, mut g.views[v].parts) }
+        core.effects.rows[v].glass = g.views[v].made.image
+    }
+}
+
+priv fn glass_made(c: Core, index: u64, target: EffectView, mut parts: ViewParts) -> GlassMade needs { bitey.gpu.Gpu } {
+    let levels = std.num.min(bitey.gpu.mip_count(target.width, target.height), GLASS_LEVELS)
+    let image = parts.image(bitey.gpu.Gpu.create_texture(bitey.gpu.TextureDesc {
+        label: "behind glass"
+        width: target.width
+        height: target.height
+        mips: levels
+        format: HDR
+        usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+    }))
+    let _ = parts.group(c.bloom_desc(index, bitey.gpu.Binding.texture(target.color)))
+    for level in 0u32..levels { let _ = parts.group(c.bloom_desc(index, bitey.gpu.Binding.mip(image, level))) }
+    GlassMade { levels, image }
+}
+
+fn Glass.record(g: Glass, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= g.views.len() { return }
+    let made = g.views[view].made
+    effect_pass(mut out, "behind glass", bitey.gpu.Target { texture: made.image }, g.copy, g.views[view].parts.groups[0])
+    for level in 1u32..made.levels {
+        effect_pass(
+            mut out,
+            "behind glass blur",
+            bitey.gpu.Target { texture: made.image, mip: level },
+            g.down,
+            g.views[view].parts.groups[level],
+        )
+    }
+}

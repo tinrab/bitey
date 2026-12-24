@@ -1,0 +1,125 @@
+namespace camera.first_person_view_model
+
+const ARM: u32 = 2
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub near_eye: u64 = 0
+    pub lamp: u64 = 0
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = -0.04
+    pub fov: f32 = 1.2
+    pub lag: bitey.Vec2
+}
+
+fn hold(
+    mut w: World,
+    mesh: bitey.Handle<bitey.content.Mesh>,
+    material: bitey.Handle<bitey.content.Material>,
+    parent: u64,
+    at: bitey.Transform,
+) -> u64 {
+    let i = w.spawn_mesh(mesh, material, at)
+    w.engine.children.attach(i, parent)
+    w.scene.visibility.insert(i, bitey.render.Visibility { layers: ARM, shadows: false })
+    i
+}
+
+fn carry_lamp(mut w: World, mut assets: bitey.content.World) {
+    let (skin, sleeve, brass) = (
+        assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xD9A07A), roughness: 0.6 }),
+        assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x8C3B4A), roughness: 0.6 }),
+        assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xC9973F), metallic: 0.9, roughness: 0.3 }),
+    )
+    let glow = assets.materials.add(
+        bitey.content.Material { color: bitey.Color.hex(0xFFD27A), emissive: bitey.Vec3 { x: 3.0, y: 1.7, z: 0.5 } },
+    )
+    w.lamp = w.engine.entities.spawn()
+    w.engine.transforms.insert(w.lamp, bitey.Transform.new(0.36, -0.12, -1.0))
+    w.engine.children.attach(w.lamp, w.near_eye)
+    let arm = assets.meshes.add(bitey.content.Mesh.capsule(0.05, 0.6, 12, 24))
+    let hand = assets.meshes.add(bitey.content.Mesh.capsule(0.036, 0.06, 12, 24))
+    let plate = assets.meshes.add(bitey.content.Mesh.cylinder(0.1, 0.025, 32))
+    let glass = assets.meshes.add(bitey.content.Mesh.sphere(0.07, 16, 24))
+    let handle = assets.meshes.add(bitey.content.Mesh.torus(0.1, 0.01, 12, 48))
+    let reach = bitey.Vec3 { x: 0.4, y: -0.42, z: 0.75 }.normalized()
+    let _ = hold(
+        mut w,
+        arm,
+        sleeve,
+        w.lamp,
+        bitey.Transform.from_translation(bitey.Vec3 { x: 0.02, y: 0.09, z: -0.03 }.add_scaled(reach, 0.4)).with_rotation(
+            bitey.Quat.from_rotation_arc(bitey.Vec3.UP, reach),
+        ),
+    )
+    let _ = hold(
+        mut w,
+        hand,
+        skin,
+        w.lamp,
+        bitey.Transform.new(0.01, 0.1, -0.05).with_rotation(bitey.Quat.from_rotation_z(std.f32.HALF_PI)),
+    )
+    let _ = hold(
+        mut w,
+        handle,
+        brass,
+        w.lamp,
+        bitey.Transform.new(0.0, 0.0, -0.05).with_rotation(bitey.Quat.from_rotation_x(std.f32.HALF_PI)),
+    )
+    for y in [-0.1f32, -0.27] { let _ = hold(mut w, plate, brass, w.lamp, bitey.Transform.new(0.0, y, -0.05)) }
+    let _ = hold(mut w, glass, glow, w.lamp, bitey.Transform.new(0.0, -0.185, -0.05))
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        camera.kit.island(mut w.engine, mut w.scene, mut s.assets)
+        w.engine.window.cursor = .Locked
+        w.near_eye = w.engine.entities.spawn()
+        w.engine.transforms.insert(w.near_eye, bitey.Transform {})
+        w.engine.children.attach(w.near_eye, s.eye)
+        w.scene.cameras.insert(
+            w.near_eye,
+            bitey.render.Camera { projection: .Perspective { fov_y: 0.9, near: 0.02 }, order: 1, layers: ARM, clear: .None },
+        )
+        w.scene.visibility.insert(s.sun, bitey.render.Visibility { layers: 1 | ARM })
+        carry_lamp(mut w, mut s.assets)
+        w.engine.transforms.insert(s.eye, bitey.Transform.new(1.2, 1.7, 4.4))
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        if frame < 60 { [.PointerMoved { at: bitey.Vec2 { x: 640.0, y: 360.0 }, by: bitey.Vec2 { x: -4.0, y: -0.6 } }] } else { [] }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let dt = w.engine.time.real_delta
+        let by = w.engine.input.fresh.pointer_by
+        w.yaw -= by.x * 0.002
+        w.pitch = std.num.clamp(w.pitch - by.y * 0.002, -1.4, 1.4)
+        w.fov += w.engine.input.axis(bitey.Key.UP, bitey.Key.DOWN) * dt
+        w.fov = std.num.clamp(w.fov, 0.35, 2.2)
+        let fov = w.fov
+        w.scene.cameras.edit(s.eye) { mut c => c.projection = .Perspective { fov_y: fov, near: 0.05 } }
+        let body = bitey.Quat.from_euler_yxz(w.yaw, w.pitch, 0.0)
+        let step = w.engine.input.move_keys(bitey.Key.W, bitey.Key.A, bitey.Key.S, bitey.Key.D).scaled(dt * 2.5)
+        let walk = bitey.Quat.from_rotation_y(w.yaw).rotate(bitey.Vec3 { x: step.x, z: -step.y })
+        w.engine.transforms.edit(s.eye) { mut t =>
+            t.rotation = body
+            t.translation = t.translation.add(walk)
+        }
+        w.lag = bitey.damp(w.lag, by.scaled(0.012), 9.0, dt)
+        let (lag, sway) = (w.lag, 0.008 * (w.engine.time.elapsed.to_f32() * 1.7).sin())
+        w.engine.transforms.edit(w.lamp) { mut t =>
+            t.translation = bitey.Vec3 { x: 0.36 - lag.x, y: -0.12 + lag.y + sway, z: -1.0 }
+            t.rotation = bitey.Quat.from_rotation_z(lag.x * 2.0)
+        }
+        s.note("Field of view of the world: ${bitey.ui.decimal_text(bitey.degrees(fov), 0)} degrees, of the hand: 52 degrees")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            help: "Pointer looks, WASD walks, Up and Down change the field of view, Escape quits"
+            ..camera.kit.seaside("Hands of their own", bitey.Vec3 { x: 1.2, y: 1.7, z: 4.4 }, bitey.Vec3 { y: 1.7 })
+        },
+    )
+}

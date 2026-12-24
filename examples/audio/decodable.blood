@@ -1,0 +1,84 @@
+namespace audio.decodable
+
+const KEYS: [bitey.Key; 5] = [bitey.Key.DIGIT_1, bitey.Key.DIGIT_2, bitey.Key.DIGIT_3, bitey.Key.DIGIT_4, bitey.Key.DIGIT_5]
+const NOTES: [f32; 5] = [196.0, 220.0, 261.6, 293.7, 329.6]
+
+@derive(Copy) pub struct Pluck { pub hertz: f32 = 196.0, pub damp: f32 = 0.4985 }
+
+fn Pluck.values(s: Pluck) -> [f32; 8] { [s.hertz, s.damp, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+fn Pluck.from_values(values: [f32; 8]) -> Pluck { Pluck { hertz: values[0], damp: values[1] } }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub voices: [bitey.audio.Voice; 5] = [bitey.audio.Voice {}; 5]
+    pub shaking: [f32; 5] = [0.0; 5]
+    pub hand: bool = false
+}
+
+fn vibrate(mut n: bitey.audio.Note, mut out: [f32]) -> bool {
+    let pluck = Pluck.from_values(n.values)
+    let size = (bitey.audio.RATE.to_f32() / pluck.hertz).to_u64()
+    if n.frame == 0 {
+        let random = bitey.Random.seeded(size)
+        for _ in 0..size { n.memory.push(random.range(-0.5, 0.5)) }
+    }
+    let loudest: f32 = 0.0
+    let at = n.frame % size
+    for x in mut out {
+        let next = if at + 1 < size { at + 1 } else { 0 }
+        x = n.memory[at]
+        n.memory[at] = (x + n.memory[next]) * pluck.damp
+        loudest = loudest.max(x.abs())
+        at = next
+    }
+    loudest > 0.0005
+}
+
+impl show.Example for World {
+    fn make(mut note: bitey.audio.Note, mut out: [f32]) -> bool { vibrate(mut note, mut out) }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        if frame == 230 { return [bitey.Event.key_down(bitey.Key.SPACE)] }
+        if frame % 40 != 0 || frame >= 200 { return [] }
+        let key = KEYS[frame / 40]
+        bitey.Event.tap(key)
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        w.hand = w.engine.input.held(bitey.Key.SPACE)
+        for k in 0..5 {
+            w.shaking[k] *= if w.hand { 0.7 } else { 0.98 }
+            if w.engine.input.pressed(bitey.Key.SPACE) { s.mixer.set_values(w.voices[k], Pluck { hertz: NOTES[k], damp: 0.47 }.values()) }
+            if !w.engine.input.pressed(KEYS[k]) { continue }
+            w.shaking[k] = 1.0
+            s.mixer.stop(w.voices[k], 0.01)
+            let made = bitey.audio.Made { values: Pluck { hertz: NOTES[k] }.values() }
+            w.voices[k] = s.mixer.play(bitey.audio.Play { made: .Some(made), volume: 0.8, pan: k.to_f32() * 0.3 - 0.6 })
+        }
+        for k in 0..5 {
+            let y = 120.0 - k.to_f32() * 60.0
+            let color = bitey.Color.hex(0xB08D45).lerp(bitey.Color.hex(0xFFE9B0), w.shaking[k])
+            for side in [-1.0f32, 1.0] {
+                let points: Vec<bitey.Vec3> = []
+                for j in 0..41 {
+                    let along = j.to_f32() / 40.0
+                    let wave = (along * std.f32.PI).sin() * w.shaking[k] * side * 24.0
+                    points.push(bitey.Vec3 { x: along * 800.0 - 400.0, y: y + wave, z: 0.0 })
+                }
+                w.scene.lines.path(points, color)
+            }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) { s.note("${s.mixer.voices()} strings sound${if w.hand { ", under a hand" } else { "" }}") }
+}
+
+fn options() -> show.Options {
+    show.Options {
+        makes: true
+        help: "1 to 5 pluck the strings, Space lays a hand on them"
+        ..show.flat("Strings that are computed while they sound")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } { audio.perform<World>(options(), 5.0) }
+
+pub fn run_window() -> u8 needs { std.sys.Host, bitey.app.Kit } { show.run_tunes<World>(options()) }

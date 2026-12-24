@@ -1,0 +1,442 @@
+namespace bitey.audio
+
+priv const QUICK_BITS: u64 = 10
+priv const MOST_VALUES: u64 = 4_194_304
+
+@derive(Default) priv struct Book {
+    dims: u64 = 1
+    entries: u64 = 0
+    mask: u64 = 0
+    quick: Vec<u32> = []
+    codes: Vec<u32> = []
+    order: Vec<u32> = []
+    values: Vec<f32> = []
+}
+priv struct Floor {
+    bends: bool = true
+    classes: Vec<u64> = []
+    dims: [u64; 16] = [0; 16]
+    splits: [u64; 16] = [0; 16]
+    masters: [u64; 16] = [0; 16]
+    books: Vec<u64> = []
+    step: u64 = 1
+    xs: Vec<u64> = []
+    order: Vec<u64> = []
+    low: Vec<u64> = []
+    high: Vec<u64> = []
+    count: u64 = 0
+    rate: u64 = 0
+    map_size: u64 = 0
+    level_bits: u64 = 0
+    level_offset: u64 = 0
+}
+priv struct Residue { kind: u64, begin: u64, end: u64, part: u64, classes: u64, classbook: u64, books: Vec<u64> }
+priv struct Mapping { pairs: Vec<(u64, u64)> = [], mux: Vec<u64> = [], floors: Vec<u64> = [], residues: Vec<u64> = [] }
+@derive(Copy) priv struct Mode { long: bool, mapping: u64 }
+
+@derive(Default) priv struct Vorbis {
+    channels: u64 = 1
+    rate: u32 = 0
+    short: u64 = 64
+    long: u64 = 64
+    books: Vec<Book> = []
+    floors: Vec<Floor> = []
+    residues: Vec<Residue> = []
+    mappings: Vec<Mapping> = []
+    modes: Vec<Mode> = []
+    waves: Vec<Mdct> = []
+    slopes: Vec<Vec<f32>> = []
+    pages: Vec<OggPage> = []
+    first: u64 = 0
+    origin: u64 = 0
+    dropped: u64 = 0
+    frames: u64 = 0
+}
+
+priv fn ilog(x: u64) -> u64 { 64 - x.leading_zeros() }
+
+priv fn short_setup() -> Flaw { .Broken("the vorbis setup ends too soon") }
+priv fn bad_setup() -> Flaw { .Broken("the vorbis setup is malformed") }
+
+priv fn low_flipped(word: u64) -> u32 { std.u32.reverse_bits((word & 0xffffffff).to_u32()) }
+
+priv fn book_fill(mut b: Book, lengths: [u8]) fails { Flaw } {
+    let free: [u32; 33] = [0; 33]
+    let used: u64 = 0
+    let only: u64 = 0
+    let longest: u64 = 0
+    for i in 0..lengths.len() {
+        if lengths[i] > 0 {
+            used += 1
+            only = i
+            longest = std.num.max(longest, lengths[i].to_u64())
+        }
+    }
+    if used == 0 { return }
+    let bits = std.num.min(longest, QUICK_BITS)
+    b.mask = (1u64 << bits) - 1
+    b.quick = Vec.filled(1u64 << bits, 0u32)
+    if used == 1 {
+        for q in mut b.quick { q = (only.to_u32() << 8) | lengths[only].to_u32() }
+        return
+    }
+    let pairs: Vec<(u32, u32)> = Vec.with_capacity(used)
+    let started = false
+    for i in 0..lengths.len() {
+        let n = lengths[i].to_u64()
+        if n == 0 { continue }
+        let code: u32 = 0
+        if !started {
+            started = true
+            for k in 1..=n { free[k] = 1u32 << (32 - k).to_u32() }
+        } else {
+            let z = n
+            while z > 0 && free[z] == 0 { z -= 1 }
+            if z == 0 { fail .Broken("a vorbis codebook has too many codes") }
+            code = free[z]
+            free[z] = 0
+            for y in z + 1..=n { free[y] = code + (1u32 << (32 - y).to_u32()) }
+        }
+        pairs.push((code, (i.to_u32() << 8) | n.to_u32()))
+        if n <= bits {
+            let at = std.u32.reverse_bits(code).to_u64()
+            while at <= b.mask {
+                b.quick[at] = (i.to_u32() << 8) | n.to_u32()
+                at += 1u64 << n
+            }
+        }
+    }
+    for k in 1..33 { if free[k] != 0 { fail .Broken("a vorbis codebook has too few codes") } }
+    if longest > bits {
+        pairs.sort_unstable_by { x, y => x.0.cmp(y.0) }
+        for p in pairs {
+            b.codes.push(p.0)
+            b.order.push(p.1)
+        }
+    }
+}
+
+priv fn book_slow(b: Book, word: u64, mut at: u64) -> u64 {
+    if b.codes.len() == 0 {
+        at += 1u64 << 40
+        return 0
+    }
+    let code = low_flipped(word)
+    let low: u64 = 0
+    let high = b.codes.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if b.codes[middle] <= code { low = middle } else { high = middle }
+    }
+    let found = b.order[low]
+    at += (found & 255).to_u64()
+    (found >> 8).to_u64()
+}
+
+@inline priv fn book_entry(b: Book, data: [u8], mut at: u64) -> u64 {
+    if b.quick.len() == 0 { return book_slow(b, 0, mut at) }
+    let word = bitey.low_word(data, at)
+    let hit = b.quick[word & b.mask]
+    if hit != 0 {
+        at += (hit & 255).to_u64()
+        return (hit >> 8).to_u64()
+    }
+    book_slow(b, word, mut at)
+}
+
+priv fn vorbis_float(data: [u8], mut at: u64) -> f32 {
+    let x = bitey.low_bits(data, mut at, 32)
+    let size = (x & 0x1fffff).to_f64()
+    let value = size * f64.from_bits((((x >> 21) & 0x3ff) + 235) << 52)
+    (if (x >> 31) != 0 { -value } else { value }).to_f32()
+}
+
+priv fn book_values(entries: u64, dims: u64) -> u64 {
+    let r: u64 = 1
+    loop (next: u64 = 2) {
+        let product: u64 = 1
+        for _ in 0..dims {
+            product *= next
+            if product > entries { return r }
+        }
+        r = next
+        continue(next + 1)
+    }
+}
+
+priv fn book_read(data: [u8], mut at: u64) -> Book fails { Flaw } {
+    let end = data.len() * 8
+    if bitey.low_bits(data, mut at, 24) != 0x564342 { fail bad_setup() }
+    let b = Book { dims: bitey.low_bits(data, mut at, 16), entries: bitey.low_bits(data, mut at, 24) }
+    if b.dims == 0 { fail bad_setup() }
+    let lengths: Vec<u8> = []
+    if bitey.low_flag(data, mut at) {
+        let size = bitey.low_bits(data, mut at, 5) + 1
+        while lengths.len() < b.entries {
+            if size > 32 { fail bad_setup() }
+            let count = bitey.low_bits(data, mut at, ilog(b.entries - lengths.len()))
+            if count > b.entries - lengths.len() || at > end { fail bad_setup() }
+            for _ in 0..count { lengths.push(size.to_u8()) }
+            size += 1
+        }
+    } else {
+        let sparse = bitey.low_flag(data, mut at)
+        for _ in 0..b.entries {
+            if at > end { fail short_setup() }
+            lengths.push(if sparse && !bitey.low_flag(data, mut at) { 0u8 } else { (bitey.low_bits(data, mut at, 5) + 1).to_u8() })
+        }
+    }
+    book_fill(mut b, lengths)?
+    let lookup = bitey.low_bits(data, mut at, 4)
+    if lookup > 2 { fail bad_setup() }
+    if lookup == 0 { return b }
+    let least = vorbis_float(data, mut at)
+    let step = vorbis_float(data, mut at)
+    let width = bitey.low_bits(data, mut at, 4) + 1
+    let runs = bitey.low_flag(data, mut at)
+    if b.entries * b.dims > MOST_VALUES { fail .Unsupported("a vorbis codebook is too large") }
+    let count = if lookup == 1 { if b.entries == 0 { 0 } else { book_values(b.entries, b.dims) } } else { b.entries * b.dims }
+    if at + count * width > end { fail short_setup() }
+    let steps: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0..count { steps.push(bitey.low_bits(data, mut at, width).to_f32()) }
+    b.values = Vec.with_capacity(b.entries * b.dims)
+    for e in 0..b.entries {
+        let last: f32 = 0.0
+        let rest = e
+        for d in 0..b.dims {
+            let k = if lookup == 1 { rest % count } else { e * b.dims + d }
+            if lookup == 1 { rest /= count }
+            let x = steps[k] * step + least + last
+            if runs { last = x }
+            b.values.push(x)
+        }
+    }
+    b
+}
+
+priv fn floor_read(data: [u8], mut at: u64, books: Vec<Book>) -> Floor fails { Flaw } {
+    let kind = bitey.low_bits(data, mut at, 16)
+    if kind > 1 { fail bad_setup() }
+    if kind == 0 {
+        let f = Floor {
+            bends: false
+            count: bitey.low_bits(data, mut at, 8)
+            rate: bitey.low_bits(data, mut at, 16)
+            map_size: bitey.low_bits(data, mut at, 16)
+            level_bits: bitey.low_bits(data, mut at, 6)
+            level_offset: bitey.low_bits(data, mut at, 8)
+        }
+        let used = bitey.low_bits(data, mut at, 4) + 1
+        for _ in 0..used {
+            let k = bitey.low_bits(data, mut at, 8)
+            if k >= books.len() || books[k].values.len() == 0 { fail bad_setup() }
+            f.books.push(k)
+        }
+        if f.count == 0 || f.rate == 0 || f.map_size == 0 { fail bad_setup() }
+        return f
+    }
+    let f = Floor {}
+    let parts = bitey.low_bits(data, mut at, 5)
+    let most: u64 = 0
+    for _ in 0..parts {
+        let k = bitey.low_bits(data, mut at, 4)
+        f.classes.push(k)
+        most = std.num.max(most, k + 1)
+    }
+    f.books = Vec.filled(128, std.u64.MAX)
+    for c in 0..most {
+        f.dims[c] = bitey.low_bits(data, mut at, 3) + 1
+        f.splits[c] = bitey.low_bits(data, mut at, 2)
+        if f.splits[c] > 0 {
+            f.masters[c] = bitey.low_bits(data, mut at, 8)
+            if f.masters[c] >= books.len() { fail bad_setup() }
+        }
+        for k in 0..1u64 << f.splits[c] {
+            let book = bitey.low_bits(data, mut at, 8)
+            if book > books.len() { fail bad_setup() }
+            if book > 0 { f.books[c * 8 + k] = book - 1 }
+        }
+    }
+    f.step = bitey.low_bits(data, mut at, 2) + 1
+    let bits = bitey.low_bits(data, mut at, 4)
+    f.xs = [0, 1u64 << bits]
+    for c in f.classes { for _ in 0..f.dims[c] { f.xs.push(bitey.low_bits(data, mut at, bits)) } }
+    if f.xs.len() > 65 { fail bad_setup() }
+    for i in 0..f.xs.len() { f.order.push(i) }
+    let xs = f.xs.clone()
+    f.order.sort_unstable_by { a, b => xs[a].cmp(xs[b]) }
+    for i in 1..f.order.len() { if f.xs[f.order[i]] == f.xs[f.order[i - 1]] { fail bad_setup() } }
+    f.low = [0, 0]
+    f.high = [0, 0]
+    for i in 2..f.xs.len() {
+        let low: u64 = 0
+        let high: u64 = 1
+        for k in 0..i {
+            if f.xs[k] < f.xs[i] && f.xs[k] > f.xs[low] { low = k }
+            if f.xs[k] > f.xs[i] && f.xs[k] < f.xs[high] { high = k }
+        }
+        f.low.push(low)
+        f.high.push(high)
+    }
+    f
+}
+
+priv fn residue_read(data: [u8], mut at: u64, books: Vec<Book>) -> Residue fails { Flaw } {
+    let r = Residue {
+        kind: bitey.low_bits(data, mut at, 16)
+        begin: bitey.low_bits(data, mut at, 24)
+        end: bitey.low_bits(data, mut at, 24)
+        part: bitey.low_bits(data, mut at, 24) + 1
+        classes: bitey.low_bits(data, mut at, 6) + 1
+        classbook: bitey.low_bits(data, mut at, 8)
+        books: []
+    }
+    if r.kind > 2 || r.classbook >= books.len() { fail bad_setup() }
+    let passes: Vec<u64> = []
+    for _ in 0..r.classes {
+        let low = bitey.low_bits(data, mut at, 3)
+        let high = if bitey.low_flag(data, mut at) { bitey.low_bits(data, mut at, 5) } else { 0 }
+        passes.push(high * 8 + low)
+    }
+    for c in 0..r.classes {
+        for p in 0..8u64 {
+            if ((passes[c] >> p) & 1) == 0 {
+                r.books.push(std.u64.MAX)
+                continue
+            }
+            let k = bitey.low_bits(data, mut at, 8)
+            if k >= books.len() || books[k].values.len() == 0 { fail bad_setup() }
+            r.books.push(k)
+        }
+    }
+    r
+}
+
+priv fn mapping_read(data: [u8], mut at: u64, v: Vorbis) -> Mapping fails { Flaw } {
+    if bitey.low_bits(data, mut at, 16) != 0 { fail bad_setup() }
+    let parts = if bitey.low_flag(data, mut at) { bitey.low_bits(data, mut at, 4) + 1 } else { 1 }
+    let m = Mapping {}
+    if bitey.low_flag(data, mut at) {
+        let count = bitey.low_bits(data, mut at, 8) + 1
+        let bits = ilog(v.channels - 1)
+        for _ in 0..count {
+            let size = bitey.low_bits(data, mut at, bits)
+            let angle = bitey.low_bits(data, mut at, bits)
+            if size == angle || size >= v.channels || angle >= v.channels { fail bad_setup() }
+            m.pairs.push((size, angle))
+        }
+    }
+    if bitey.low_bits(data, mut at, 2) != 0 { fail bad_setup() }
+    for _ in 0..v.channels {
+        let part = if parts > 1 { bitey.low_bits(data, mut at, 4) } else { 0 }
+        if part >= parts { fail bad_setup() }
+        m.mux.push(part)
+    }
+    for _ in 0..parts {
+        let _ = bitey.low_bits(data, mut at, 8)
+        let floor = bitey.low_bits(data, mut at, 8)
+        let residue = bitey.low_bits(data, mut at, 8)
+        if floor >= v.floors.len() || residue >= v.residues.len() { fail bad_setup() }
+        m.floors.push(floor)
+        m.residues.push(residue)
+    }
+    m
+}
+
+priv fn slope(size: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(size / 2)
+    for i in 0..size / 2 {
+        let s = ((i.to_f64() + 0.5) / size.to_f64() * std.f64.PI).sin()
+        out.push((s * s * std.f64.HALF_PI).sin().to_f32())
+    }
+    out
+}
+
+priv fn vorbis_setup(mut v: Vorbis, data: [u8]) fails { Flaw } {
+    if data.len() < 8 || !data[0..7].eq(b"\x05vorbis") { fail bad_setup() }
+    let end = data.len() * 8
+    let at: u64 = 56
+    let books = bitey.low_bits(data, mut at, 8) + 1
+    for _ in 0..books {
+        let b = book_read(data, mut at)?
+        v.books.push(move b)
+        if at > end { fail short_setup() }
+    }
+    let times = bitey.low_bits(data, mut at, 6) + 1
+    for _ in 0..times { if bitey.low_bits(data, mut at, 16) != 0 { fail bad_setup() } }
+    let floors = bitey.low_bits(data, mut at, 6) + 1
+    for _ in 0..floors {
+        let f = floor_read(data, mut at, v.books)?
+        v.floors.push(move f)
+    }
+    let residues = bitey.low_bits(data, mut at, 6) + 1
+    for _ in 0..residues {
+        let r = residue_read(data, mut at, v.books)?
+        v.residues.push(move r)
+    }
+    let mappings = bitey.low_bits(data, mut at, 6) + 1
+    for _ in 0..mappings {
+        let m = mapping_read(data, mut at, v)?
+        v.mappings.push(move m)
+    }
+    let modes = bitey.low_bits(data, mut at, 6) + 1
+    for _ in 0..modes {
+        let long = bitey.low_flag(data, mut at)
+        let kinds = bitey.low_bits(data, mut at, 32)
+        let mapping = bitey.low_bits(data, mut at, 8)
+        if kinds != 0 || mapping >= v.mappings.len() { fail bad_setup() }
+        v.modes.push(Mode { long, mapping })
+    }
+    if !bitey.low_flag(data, mut at) { fail bad_setup() }
+    if at > end { fail short_setup() }
+    v.waves = [mdct_new(v.short), mdct_new(v.long)]
+    v.slopes = [slope(v.short), slope(v.long)]
+}
+
+priv fn vorbis_block(v: Vorbis, packet: [u8]) -> u64 {
+    if packet.len() == 0 || (packet[0] & 1) != 0 { return 0 }
+    let at: u64 = 1
+    let mode = bitey.low_bits(packet, mut at, ilog(v.modes.len() - 1))
+    if mode >= v.modes.len() { return 0 }
+    if v.modes[mode].long { v.long } else { v.short }
+}
+
+priv fn vorbis_open(data: [u8]) -> Vorbis fails { Flaw } {
+    let v = Vorbis { pages: ogg_pages(data)? }
+    let r = OggReader {}
+    let _ = ogg_packet(mut r, data, v.pages)?
+    if r.packet.len() < 30 || std.bytes.load_u32_le(r.packet, 7) != 0 { fail .Broken("the vorbis description is malformed") }
+    v.channels = r.packet[11].to_u64()
+    v.rate = std.bytes.load_u32_le(r.packet, 12)
+    let short = (r.packet[28] & 15).to_u64()
+    let long = (r.packet[28] >> 4).to_u64()
+    if v.channels == 0 || short < 6 || long > 13 || short > long { fail .Broken("the vorbis description is malformed") }
+    if v.channels > 8 { fail .Unsupported("it has more than eight channels") }
+    v.short = 1u64 << short
+    v.long = 1u64 << long
+    if !ogg_packet(mut r, data, v.pages)? || !ogg_packet(mut r, data, v.pages)? { fail .Broken("the file ends too soon") }
+    let setup = std.mem.take(mut r.packet)
+    vorbis_setup(mut v, setup)?
+    if r.part >= v.pages[r.page].parts { ogg_from(mut r, r.page + 1) }
+    v.first = r.page
+    let last: u64 = 0
+    for i in v.first..v.pages.len() { if v.pages[i].granule != NO_GRANULE { last = v.pages[i].granule } }
+    if last >= 1u64 << 48 { fail .Broken("the length is malformed") }
+    let counted: u64 = 0
+    let before: u64 = 0
+    while r.page < v.pages.len() && ogg_packet(mut r, data, v.pages)? {
+        let size = vorbis_block(v, r.packet)
+        if size > 0 {
+            if before > 0 { counted += (before + size) / 4 }
+            before = size
+        }
+        let p = v.pages[r.page]
+        if p.granule == NO_GRANULE || ogg_more(r, data, p) { continue }
+        if !p.closes {
+            if p.granule > counted { v.origin = p.granule - counted } else { v.dropped = counted - p.granule }
+        }
+        break
+    }
+    v.frames = last - std.num.min(last, v.origin)
+    v
+}

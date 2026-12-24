@@ -1,0 +1,140 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub enum Pick { Only, Toggle, Range, More }
+@derive(Copy, std.Eq, std.Show) pub enum PickLimit { Nothing, One, Many }
+
+@derive(Default) pub struct Selection {
+    pub picked: Set<u64> = Set.new()
+    pub cursor: Option<u64> = .None
+    pub limit: PickLimit = .Many
+    anchor: Option<u64> = .None
+}
+
+@derive(Copy) priv enum PickedBy { Nothing, Step, Change, Enter }
+
+priv const PICK_ALL_THE_WAY: i64 = 1_000_000_000
+
+pub fn Selection.of(ids: [u64]) -> Selection {
+    let out = Selection {}
+    for id in ids { let _ = out.picked.insert(id) }
+    out
+}
+
+pub fn Selection.has(s: Selection, id: u64) -> bool { s.picked.contains(id) }
+
+pub fn Selection.clear(mut s: Selection) { s.picked.clear() }
+
+pub fn Selection.keep_below(mut s: Selection, count: u64) {
+    if s.picked.len() > 0 { s.picked.retain { id => id < count } }
+    let (cursor, anchor) = (s.cursor, s.anchor)
+    if cursor is .Some(id) { if id >= count { s.cursor = .None } }
+    if anchor is .Some(id) { if id >= count { s.anchor = .None } }
+}
+
+pub fn Selection.pick(mut s: Selection, id: u64, how: Pick, count: u64, id_at: (u64) -> u64) {
+    if s.limit is .Nothing {
+        s.cursor = .Some(id)
+        return
+    }
+    let many = s.limit is .Many
+    let from: Option<u64> = if many && (how is .Range | .More) { pick_place(s.anchor, count, id_at) } else { .None }
+    if from is .Some(a) {
+        let b = pick_place(.Some(id), count, id_at) ?? a
+        if how is .Range { s.picked.clear() }
+        for i in std.num.min(a, b)..=std.num.max(a, b) {
+            let one = id_at(i)
+            let _ = s.picked.insert(one)
+        }
+        s.cursor = .Some(id)
+        return
+    }
+    if many && how is .Toggle {
+        if !s.picked.remove(id) { let _ = s.picked.insert(id) }
+    } else {
+        s.picked.clear()
+        let _ = s.picked.insert(id)
+    }
+    s.cursor = .Some(id)
+    s.anchor = .Some(id)
+}
+
+pub fn Selection.step(mut s: Selection, by: i64, how: Pick, count: u64, id_at: (u64) -> u64) {
+    let .Some(id) = pick_beyond(s, by, count, id_at) else { return }
+    s.pick(id, how, count, id_at)
+}
+
+priv fn pick_place(id: Option<u64>, count: u64, id_at: (u64) -> u64) -> Option<u64> {
+    let .Some(wanted) = id else { return .None }
+    for i in 0..count { if id_at(i) == wanted { return .Some(i) } }
+    .None
+}
+
+priv fn pick_beyond(s: Selection, by: i64, count: u64, id_at: (u64) -> u64) -> Option<u64> {
+    if count == 0 { return .None }
+    let last = (count - 1).to_i64()
+    let at: i64 = if pick_place(s.cursor, count, id_at) is .Some(i) { i.to_i64() } else if by > 0 { -1 } else { last + 1 }
+    .Some(id_at(std.num.clamp(at.saturating_add(by), 0, last).to_u64()))
+}
+
+priv fn pick_how(mods: bitey.Mods) -> Pick {
+    if mods.shift { if mods.command() { .More } else { .Range } } else if mods.command() { .Toggle } else { .Only }
+}
+
+priv fn pick_key(mut s: Selection, k: KeyPress, page: i64, count: u64, id_at: (u64) -> u64) -> PickedBy {
+    let many = s.limit is .Many
+    let command = k.mods.command()
+    if k.mods.alt || (command && !many) { return .Nothing }
+    let by: i64 = if k.key == bitey.Key.DOWN {
+        1
+    } else if k.key == bitey.Key.UP {
+        -1
+    } else if k.key == bitey.Key.PAGE_DOWN {
+        page
+    } else if k.key == bitey.Key.PAGE_UP {
+        -page
+    } else if k.key == bitey.Key.HOME {
+        -PICK_ALL_THE_WAY
+    } else if k.key == bitey.Key.END {
+        PICK_ALL_THE_WAY
+    } else {
+        0
+    }
+    if by != 0 {
+        if command && !k.mods.shift {
+            let to = pick_beyond(s, by, count, id_at)
+            if to is .Some(_) { s.cursor = to }
+        } else {
+            s.step(by, if k.mods.shift { .Range } else { .Only }, count, id_at)
+        }
+        return .Step
+    }
+    if k.key == bitey.Key.ENTER || k.key == bitey.Key.NUMPAD_ENTER { return .Enter }
+    if !many { return .Nothing }
+    if k.key == bitey.Key.SPACE {
+        let cursor = s.cursor
+        if cursor is .Some(id) { s.pick(id, .Toggle, count, id_at) }
+        return .Change
+    }
+    if k.key == bitey.Key.A && command {
+        for i in 0..count {
+            let one = id_at(i)
+            let _ = s.picked.insert(one)
+        }
+        return .Change
+    }
+    .Nothing
+}
+
+pub fn Ui.selectable(mut u: Ui, key: u64, chosen: bool, b: Box, flags: Flags = Flags {}, body: (mut Ui, Touch) -> ()) -> Touch {
+    let t = selectable_open(mut u, key, chosen, b, flags)
+    body(mut u, t)
+    u.end()
+    t
+}
+
+priv fn selectable_open(mut u: Ui, key: u64, chosen: bool, b: Box, flags: Flags) -> Touch {
+    let look = u.theme.skin.row(chosen)
+    let t = press_open(mut u, key, .Row, Box { look, ..b }, flags)
+    if u.reading { u.describe_as(bitey.AccessNode { id: t.id.bits, role: .ListItem, state: bitey.AccessState { chosen } }) }
+    t
+}

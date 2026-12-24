@@ -1,0 +1,111 @@
+namespace audio.rhythm
+
+const BEAT: u64 = 24000
+const BEATS: [u32; 16] = [1, 2, 4, 2, 1, 1, 4, 2, 1, 2, 4, 6, 1, 1, 4, 5]
+const LANES: [bitey.Key; 3] = [bitey.Key.A, bitey.Key.S, bitey.Key.D]
+const COLORS: [u32; 3] = [0xE4572E, 0xF3A712, 0x3A86C8]
+const FALL: f32 = 300.0
+
+@derive(Copy) pub struct Tile { pub lane: u64, pub at: u64, pub open: bool }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub drums: Vec<bitey.Handle<bitey.audio.Sound>> = []
+    pub tiles: Vec<Tile> = []
+    pub planned: u64 = 0
+    pub flash: [f32; 3] = [0.0; 3]
+    pub hits: u64 = 0
+    pub off: f32 = 0.0
+}
+
+fn milliseconds(samples: i64) -> f32 { samples.to_f32() / 48.0 }
+
+fn strike(mut w: World, lane: u64, now: u64) {
+    for k in 0..w.tiles.len() {
+        let gap = now.to_i64() - w.tiles[k].at.to_i64()
+        if !w.tiles[k].open || w.tiles[k].lane != lane || milliseconds(gap).abs() > 90.0 { continue }
+        w.tiles[k].open = false
+        w.hits += 1
+        w.off = milliseconds(gap)
+        w.flash[lane] = 1.0
+        return
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.drums = [
+            s.assets.sounds.add(
+                bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.25, from: 150.0, to: 45.0, grit: 0.05, volume: 0.9 }),
+            ),
+            s.assets.sounds.add(
+                bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.05, from: 900.0, to: 700.0, grit: 0.9, volume: 0.25 }),
+            ),
+            s.assets.sounds.add(
+                bitey.audio.Sound.thump(bitey.audio.Thump { seconds: 0.16, from: 320.0, to: 180.0, grit: 0.7, volume: 0.6 }),
+            ),
+        ]
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let beat = frame * 800 / BEAT
+        if frame * 800 % BEAT != 800 || beat < 4 { return [] }
+        let out: Vec<bitey.Event> = []
+        for lane in 0..3 {
+            if (BEATS[beat % 16] >> lane.to_u32()) % 2 == 0 { continue }
+            out.push(bitey.Event.key_down(LANES[lane]))
+            out.push(bitey.Event.key_up(LANES[lane]))
+        }
+        out
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let now = s.mixer.frames_heard()
+        while w.planned * BEAT < now + BEAT * 4 {
+            for lane in 0..3 {
+                if (BEATS[w.planned % 16] >> lane.to_u32()) % 2 == 0 { continue }
+                let at = w.planned * BEAT
+                if w.planned >= 4 { w.tiles.push(Tile { lane, at, open: true }) }
+                let _ = s.mixer.play(bitey.audio.Play { sound: w.drums[lane], when: .Some(at) })
+            }
+            w.planned += 1
+        }
+        for lane in 0..3 {
+            w.flash[lane] *= 0.9
+            if w.engine.input.pressed(LANES[lane]) { strike(mut w, lane, now) }
+            let x = lane.to_f32() * 130.0 - 130.0
+            let color = bitey.Color.hex(COLORS[lane])
+            w.scene.lines.line(
+                bitey.Vec3 { x: x - 50.0, y: -200.0 },
+                bitey.Vec3 { x: x + 50.0, y: -200.0 },
+                color.lerp(bitey.Color.hex(0xFFFFFF), w.flash[lane]),
+            )
+            w.scene.lines.circle(bitey.Vec3 { x, y: -200.0 }, bitey.Vec3.Z, 24.0 + w.flash[lane] * 30.0, color)
+        }
+        for t in w.tiles {
+            let seconds = (t.at.to_f64() - now.to_f64()) / 48000.0
+            if !t.open || seconds < -0.2 { continue }
+            let x = t.lane.to_f32() * 130.0 - 130.0
+            let y = seconds.to_f32() * FALL - 200.0
+            w.scene.lines.push(
+                bitey.render.Line {
+                    from: bitey.Vec3 { x: x - 45.0, y }
+                    to: bitey.Vec3 { x: x + 45.0, y }
+                    color: bitey.Color.hex(COLORS[t.lane])
+                    width: 22.0
+                },
+            )
+        }
+        while w.tiles.len() > 0 && w.tiles[0].at + BEAT < now { w.tiles.drop_front(1) }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note("${w.hits} hits")
+        if w.hits > 0 { s.note("The last one was ${w.off.abs().round().to_u32()} ms ${if w.off < 0.0 { "early" } else { "late" }}") }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    audio.perform<World>(
+        show.Options { help: "Press A, S, and D when a bar reaches its ring", ..show.flat("Play along with the drums") },
+        8.0,
+    )
+}

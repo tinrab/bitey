@@ -1,0 +1,70 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Travel { pub translation: bitey.Vec3 = bitey.Vec3 {}, pub turn: f32 = 0.0 }
+
+pub fn Travel.then(a: Travel, b: Travel) -> Travel {
+    Travel { translation: a.translation.add(bitey.Quat.from_rotation_y(a.turn).rotate(b.translation)), turn: a.turn + b.turn }
+}
+pub fn Travel.since(now: Travel, before: Travel) -> Travel {
+    Travel {
+        translation: bitey.Quat.from_rotation_y(-before.turn).rotate(now.translation.sub(before.translation))
+        turn: bitey.wrap_angle(now.turn - before.turn)
+    }
+}
+pub fn Travel.about(t: Travel, center: bitey.Vec3) -> Travel {
+    Travel { translation: t.translation.add(center).sub(bitey.Quat.from_rotation_y(t.turn).rotate(center)), turn: t.turn }
+}
+
+pub struct Root {
+    pub node: u64 = 0
+    pub above: bitey.Affine3 = bitey.Affine3 {}
+    pub turn_above: bitey.Quat = bitey.Quat {}
+    pub rest: bitey.Transform = bitey.Transform {}
+    pub vertical: bool = false
+    pub turning: bool = true
+}
+
+pub fn Root.of(model: Model, name: str) -> Option<Root> {
+    let found: Option<u32> = .None
+    if name.len() > 0 {
+        found = model.node(name)
+    } else if model.skins.len() > 0 {
+        if model.skins[0].joints.len() > 0 { found = .Some(model.skins[0].joints[0]) }
+    }
+    let .Some(at) = found else { return .None }
+    let node = at.to_u64()
+    if node >= model.nodes.len() { return .None }
+    let pose = Pose { locals: [n.transform for n in model.nodes] }
+    .Some(Root { node, above: pose.space_above(model, node), turn_above: pose.turn_above(model, node), rest: model.nodes[node].transform })
+}
+
+pub fn Root.place(root: Root, local: bitey.Transform) -> Travel {
+    let at = root.above.point(local.translation)
+    if !root.vertical { at.y = 0.0 }
+    let q = root.turn_above.mul(local.rotation).mul(root.rest.rotation.inverse()).mul(root.turn_above.inverse())
+    let turn: f32 = if root.turning && (q.y != 0.0 || q.w != 0.0) { bitey.wrap_angle(2.0 * std.f32.atan2(q.y, q.w)) } else { 0.0 }
+    Travel { translation: at, turn }
+}
+
+pub fn Root.at_time(root: Root, clip: Clip, time: f32) -> Travel {
+    let local = root.rest
+    for track in clip.tracks {
+        if track.node.to_u64() != root.node || !track.usable() { continue }
+        match track.channel {
+            .Translation => local.translation = track.vector(key_span(track.times, time))
+            .Rotation => local.rotation = track.rotation(key_span(track.times, time))
+            _ => {}
+        }
+    }
+    root.place(local)
+}
+
+pub fn Root.still(root: Root, local: bitey.Transform) -> bitey.Transform {
+    let place = root.place(local)
+    let home = root.above.point(root.rest.translation)
+    let at = root.above.point(local.translation)
+    let back = bitey.Quat.from_rotation_y(-place.turn)
+    let to = bitey.Vec3 { x: home.x, y: if root.vertical { home.y } else { at.y }, z: home.z }
+    let turn = root.turn_above.inverse().mul(back).mul(root.turn_above).mul(local.rotation).normalized()
+    bitey.Transform { translation: root.above.inverse().point(to), rotation: turn, scale: local.scale }
+}

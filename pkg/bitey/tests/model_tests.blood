@@ -1,0 +1,255 @@
+namespace bitey.tests.model
+
+@derive(Default) pub struct Label { pub text: str = "" }
+@derive(Copy, Default) pub struct Hp { pub n: u64 = 7 }
+@derive(Copy, Default) pub struct Hot {}
+pub struct Big { pub list: Vec<u64> }
+@derive(Copy) pub struct ChildOf {}
+@derive(Copy) pub struct Seat {}
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub label: bitey.Column<Label>
+    pub hp: bitey.Column<Hp>
+    pub hot: bitey.Column<Hot>
+    pub big: bitey.Sparse<Big>
+    pub tree: bitey.Tree<ChildOf>
+    pub seats: bitey.Links<Seat>
+}
+@derive(Default) pub struct Links { pub kids: Map<u64, Vec<u64>> = Map.new(), pub parent: Map<u64, u64> = Map.new() }
+@derive(Default) pub struct Plain {
+    pub live: Map<u64, bitey.Entity> = Map.new()
+    pub doomed: Vec<u64> = []
+    pub label: Map<u64, str> = Map.new()
+    pub hp: Map<u64, u64> = Map.new()
+    pub hot: Set<u64> = Set.new()
+    pub big: Map<u64, Vec<u64>> = Map.new()
+    pub tree: Links = Links {}
+    pub seats: Links = Links {}
+    pub hp_moved: Set<u64> = Set.new()
+    pub tree_moved: Set<u64> = Set.new()
+    pub old: Vec<bitey.Entity> = []
+}
+
+fn Links.unlink(mut l: Links, i: u64) {
+    if l.parent.remove(i) is .Some(up) {
+        let kids = l.kids.remove(up) ?? []
+        l.kids.insert(up, [k for k in kids if k != i])
+    }
+}
+fn Links.link(mut l: Links, i: u64, p: u64) {
+    l.unlink(i)
+    l.parent.insert(i, p)
+    let kids = l.kids.remove(p) ?? []
+    kids.push(i)
+    l.kids.insert(p, move kids)
+}
+fn Links.forget(mut l: Links, i: u64) {
+    for k in l.kids.remove(i) ?? [] { let _ = l.parent.remove(k) }
+    l.unlink(i)
+}
+fn Links.above(l: Links, from: u64, look: u64) -> bool {
+    let at = from
+    while true {
+        if at == look { return true }
+        let .Some(up) = l.parent.lookup(at) else { return false }
+        at = up
+    }
+    false
+}
+
+fn doom(mut p: Plain) {
+    let at: u64 = 0
+    while at < p.doomed.len() {
+        for k in p.tree.kids.lookup(p.doomed[at]) ?? [] { if !p.doomed.contains(k) { p.doomed.push(k) } }
+        at += 1
+    }
+}
+fn reap(mut p: Plain) {
+    let doomed = std.mem.take(mut p.doomed)
+    for i in doomed {
+        for k in p.tree.kids.lookup(i) ?? [] { let _ = p.tree_moved.insert(k / 64) }
+        if p.tree.parent.contains(i) { let _ = p.tree_moved.insert(i / 64) }
+        if p.hp.contains(i) { let _ = p.hp_moved.insert(i / 64) }
+        p.old.push(p.live.lookup(i) ?? bitey.Entity {})
+        let _ = p.live.remove(i)
+        let _ = p.label.remove(i)
+        let _ = p.hp.remove(i)
+        let _ = p.hot.remove(i)
+        let _ = p.big.remove(i)
+        p.tree.forget(i)
+        p.seats.forget(i)
+    }
+}
+
+fn same_links(l: Links, i: u64, kids: Vec<u64>, up: Option<u64>) -> bool {
+    kids == (l.kids.lookup(i) ?? []) && up == l.parent.lookup(i)
+}
+fn same_marks(news: Vec<u32>, want: Set<u64>) -> bool {
+    news.len() == want.len() && (for w in news { if !want.contains(w.to_u64()) { break false } } else { true })
+}
+fn count(move rows: bitey.Rows) -> u64 {
+    let n: u64 = 0
+    for _ in rows { n += 1 }
+    n
+}
+
+fn same(w: World, p: Plain, slots: u64) -> str {
+    if w.label.count() != p.label.len() || w.hp.count() != p.hp.len() || w.hot.count() != p.hot.len() { return "column counts" }
+    if count(w.label.rows()) != p.label.len() || count(w.big.rows()) != p.big.len() || w.big.count() != p.big.len() { return "row counts" }
+    if w.entities.count() != p.live.len() || count(w.tree.rows()) != p.tree.parent.len() || count(w.seats.rows()) != p.seats.parent.len() {
+        return "entity or link counts"
+    }
+    for i in 0..slots {
+        let e = w.entities.at(i)
+        if p.live.lookup(i) is .Some(m) {
+            if m != e || w.entities.row(m) != (if p.doomed.contains(i) { Option<u64>.None } else { Option.Some(i) }) {
+                return "handle of $i"
+            }
+        } else if w.entities.row(e) is .Some(_) { return "dead $i" }
+        if w.label.has(i) != p.label.contains(i)
+            || w.hp.has(i) != p.hp.contains(i)
+            || w.hot.has(i) != p.hot.contains(i)
+            || w.big.has(i) != p.big.contains(i) {
+            return "has $i"
+        }
+        if w.label.get(i) is .Some(x) && x.text != (p.label.lookup(i) ?? "") { return "label $i" }
+        if w.hp.get(i) is .Some(x) && x.n != (p.hp.lookup(i) ?? 0) { return "hp $i" }
+        if w.big.get(i) is .Some(x) && x.list != (p.big.lookup(i) ?? []) { return "big $i" }
+        if !same_links(p.tree, i, w.tree.children(i), w.tree.parent(i)) { return "tree at $i" }
+        if !same_links(p.seats, i, w.seats.children(i), w.seats.parent(i)) { return "seats at $i" }
+    }
+    for page in w.hp.pages {
+        for k in 0..page.at.len() {
+            if (page.marks.bits[k / 64] >> (k % 64)) & 1 == 0 && page.at[k].n != 7 { return "a hole kept its value" }
+        }
+    }
+    for e in p.old { if w.entities.row(e) is .Some(_) { return "old handle" } }
+    ""
+}
+
+pub fn play(seed: u64, steps: u64, most: u64) -> str {
+    let r = std.rand.seeded(seed)
+    let (w, p) = (World.default(), Plain {})
+    let (hp_seen, tree_seen) = (bitey.Seen<World> {}, bitey.Seen<World> {})
+    let slots: u64 = 0
+    for step in 0..steps {
+        let op = r.next() % 100
+        let n = p.live.len()
+        if n == 0 || (op < 18 && n < most) {
+            let group = r.next() % 3
+            let i = w.entities.spawn_in(group)
+            if p.live.contains(i) { return "seed $seed step $step: slot given twice" }
+            if w.entities.group(i) != group { return "seed $seed step $step: wrong group" }
+            slots = std.num.max(slots, i + 1)
+            p.live.insert(i, w.entities.at(i))
+            continue
+        }
+        let i = p.live.keys_view()[r.next() % n]
+        let j = p.live.keys_view()[r.next() % n]
+        let v = r.next() % 1000
+        if op < 26 {
+            w.label.insert(i, Label { text: "a text that lives on the heap $v" })
+            p.label.insert(i, "a text that lives on the heap $v")
+        }
+        else if op < 31 {
+            w.label.remove(i)
+            let _ = p.label.remove(i)
+        }
+        else if op < 36 {
+            w.hp.insert(i, Hp { n: v })
+            p.hp.insert(i, v)
+            let _ = p.hp_moved.insert(i / 64)
+        }
+        else if op < 40 {
+            let hp = w.hp.on(i)
+            if hp.len() != (if p.hp.contains(i) { 1u64 } else { 0u64 }) { return "seed $seed step $step: on" }
+            if hp.len() == 1 {
+                hp[0].n = v
+                p.hp.insert(i, v)
+                let _ = p.hp_moved.insert(i / 64)
+            }
+        }
+        else if op < 44 {
+            w.hp.remove(i)
+            if p.hp.remove(i) is .Some(_) { let _ = p.hp_moved.insert(i / 64) }
+        }
+        else if op < 50 {
+            w.big.insert(i, Big { list: [v, v + 1] })
+            p.big.insert(i, [v, v + 1])
+        }
+        else if op < 53 {
+            let big = w.big.on(i)
+            if big.len() == 1 {
+                big[0].list.push(v)
+                let all = p.big.remove(i) ?? []
+                all.push(v)
+                p.big.insert(i, move all)
+            }
+        }
+        else if op < 56 {
+            w.big.remove(i)
+            let _ = p.big.remove(i)
+        }
+        else if op < 60 {
+            w.hot.insert(i, Hot {})
+            let _ = p.hot.insert(i)
+        }
+        else if op < 63 {
+            w.hot.remove(i)
+            let _ = p.hot.remove(i)
+        }
+        else if op < 74 {
+            let refuse = p.tree.above(j, i)
+            if w.tree.try_attach(i, j) == refuse { return "seed $seed step $step: cycle answer" }
+            if !refuse {
+                p.tree.link(i, j)
+                let _ = p.tree_moved.insert(i / 64)
+            }
+        }
+        else if op < 78 {
+            w.tree.detach(i)
+            if p.tree.parent.contains(i) {
+                p.tree.unlink(i)
+                let _ = p.tree_moved.insert(i / 64)
+            }
+        }
+        else if op < 84 {
+            w.seats.attach(i, j)
+            p.seats.link(i, j)
+        }
+        else if op < 87 {
+            w.seats.detach(i)
+            p.seats.unlink(i)
+        }
+        else if op < 94 {
+            if w.entities.try_despawn(i) == p.doomed.contains(i) { return "seed $seed step $step: despawn answer" }
+            if !p.doomed.contains(i) { p.doomed.push(i) }
+        }
+        else if op < 97 {
+            bitey.doom(mut w)
+            doom(mut p)
+            for d in p.doomed { if w.entities.is_alive(d) { return "seed $seed step $step: doom missed $d" } }
+        }
+        else {
+            bitey.doom(mut w)
+            doom(mut p)
+            reap(mut p)
+            bitey.reap(mut w)
+            if !same_marks(w.hp.news_words(mut hp_seen), p.hp_moved) { return "seed $seed step $step: marks of a column" }
+            if !same_marks(w.tree.news_words(mut tree_seen), p.tree_moved) { return "seed $seed step $step: marks of a tree" }
+            p.hp_moved = Set.new()
+            p.tree_moved = Set.new()
+        }
+        if step % 16 == 0 {
+            let why = same(w, p, slots)
+            if why != "" { return "seed $seed step $step: $why" }
+        }
+    }
+    ""
+}
+
+test "random operations leave every column type equal to plain maps" {
+    for seed in 0..12 { assert play(seed, 1200, 20) == "" }
+    for seed in 100..106 { assert play(seed, 1500, 150) == "" }
+    assert play(500, 5000, 1500) == ""
+}

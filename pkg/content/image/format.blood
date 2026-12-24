@@ -1,0 +1,219 @@
+namespace bitey.content
+
+priv const IMAGE_MAX_SIDE: u32 = 16384
+priv const IMAGE_MAX_LAYERS: u32 = 2048
+priv const IMAGE_MAX_DEPTH: u32 = 2048
+priv const IMAGE_MAX_BYTES: u64 = 1_073_741_824
+
+@derive(std.Eq, std.Show) pub enum Image.Error {
+    Unknown { path: str }
+    Malformed { path: str, text: str }
+    Unsupported { path: str, text: str }
+    TooLarge { path: str, width: u64, height: u64 }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Json, std.Show) pub enum AstcTile {
+    T4x4
+    T5x4
+    T5x5
+    T6x5
+    T6x6
+    T8x5
+    T8x6
+    T8x8
+    T10x5
+    T10x6
+    T10x8
+    T10x10
+    T12x10
+    T12x12
+}
+@derive(Copy, std.Eq, std.Hash, std.Show) pub enum ImageFormat {
+    R8, Rg8, Rgba8Srgb, Rgba8, R16, Rg16, Rgba16, R16Float, Rg16Float, Rgba16Float, R32Float, Rgba32Float, Rg11b10Float
+    Bc1Srgb, Bc1, Bc2Srgb, Bc2, Bc3Srgb, Bc3, Bc4, Bc5, Bc6h, Bc7Srgb, Bc7
+    Etc2Srgb, Etc2, Etc2MaskSrgb, Etc2Mask, Etc2AlphaSrgb, Etc2Alpha, EacR, EacRg
+    AstcSrgb(AstcTile), Astc(AstcTile)
+}
+
+pub fn Image.Error.message(e: Image.Error) -> str {
+    let path = match e {
+        .Unknown { path } => path.clone()
+        .Malformed { path, .. } => path.clone()
+        .Unsupported { path, .. } => path.clone()
+        .TooLarge { path, .. } => path.clone()
+    }
+    if path.is_empty() { image_reason(e) } else { "$path: ${image_reason(e)}" }
+}
+
+priv fn image_reason(e: Image.Error) -> str {
+    match e {
+        .Unknown { .. } => "the file isn't an image this engine reads"
+        .Malformed { text, .. } => text.clone()
+        .Unsupported { text, .. } => text.clone()
+        .TooLarge { width, height, .. } => "an image of $width by $height is too large"
+    }
+}
+
+priv fn image_malformed(path: str, text: str) -> Image.Error {
+    .Malformed { path: path.clone(), text: text.clone() }
+}
+
+priv fn image_unsupported(path: str, text: str) -> Image.Error {
+    .Unsupported { path: path.clone(), text: text.clone() }
+}
+
+priv fn image_too_large(path: str, width: u64, height: u64) -> Image.Error {
+    .TooLarge { path: path.clone(), width, height }
+}
+
+pub fn AstcTile.size(t: AstcTile) -> (u32, u32) {
+    match t {
+        .T4x4 => (4, 4)
+        .T5x4 => (5, 4)
+        .T5x5 => (5, 5)
+        .T6x5 => (6, 5)
+        .T6x6 => (6, 6)
+        .T8x5 => (8, 5)
+        .T8x6 => (8, 6)
+        .T8x8 => (8, 8)
+        .T10x5 => (10, 5)
+        .T10x6 => (10, 6)
+        .T10x8 => (10, 8)
+        .T10x10 => (10, 10)
+        .T12x10 => (12, 10)
+        .T12x12 => (12, 12)
+    }
+}
+
+pub fn ImageFormat.is_compressed(f: ImageFormat) -> bool { f.is_bc() || f.is_etc2() || f.is_astc() }
+
+pub fn ImageFormat.is_bc(f: ImageFormat) -> bool {
+    f is (.Bc1Srgb | .Bc1 | .Bc2Srgb | .Bc2 | .Bc3Srgb | .Bc3 | .Bc4 | .Bc5 | .Bc6h | .Bc7Srgb | .Bc7)
+}
+
+pub fn ImageFormat.is_etc2(f: ImageFormat) -> bool {
+    f is (.Etc2Srgb | .Etc2 | .Etc2MaskSrgb | .Etc2Mask | .Etc2AlphaSrgb | .Etc2Alpha | .EacR | .EacRg)
+}
+
+pub fn ImageFormat.is_astc(f: ImageFormat) -> bool {
+    match f {
+        .AstcSrgb(_) => true
+        .Astc(_) => true
+        _ => false
+    }
+}
+
+pub fn ImageFormat.is_srgb(f: ImageFormat) -> bool { f != f.to_linear() }
+
+pub fn ImageFormat.is_float(f: ImageFormat) -> bool {
+    f is (.R16Float | .Rg16Float | .Rgba16Float | .R32Float | .Rgba32Float | .Rg11b10Float | .Bc6h)
+}
+
+pub fn ImageFormat.is_wide(f: ImageFormat) -> bool { f is (.R16 | .Rg16 | .Rgba16) }
+
+pub fn ImageFormat.block(f: ImageFormat) -> (u32, u32) {
+    match f {
+        .AstcSrgb(tile) => tile.size()
+        .Astc(tile) => tile.size()
+        _ => if f.is_compressed() { (4, 4) } else { (1, 1) }
+    }
+}
+
+pub fn ImageFormat.block_bytes(f: ImageFormat) -> u64 {
+    match f {
+        .R8 => 1
+        .Rg8 | .R16 | .R16Float => 2
+        .Rgba8Srgb | .Rgba8 | .Rg11b10Float | .Rg16 | .Rg16Float | .R32Float => 4
+        .Rgba16Float | .Rgba16 | .Bc1Srgb | .Bc1 | .Bc4 | .Etc2Srgb | .Etc2 | .Etc2MaskSrgb | .Etc2Mask | .EacR => 8
+        _ => 16
+    }
+}
+
+pub fn ImageFormat.to_linear(f: ImageFormat) -> ImageFormat {
+    match f {
+        .Rgba8Srgb => .Rgba8
+        .Bc1Srgb => .Bc1
+        .Bc2Srgb => .Bc2
+        .Bc3Srgb => .Bc3
+        .Bc7Srgb => .Bc7
+        .Etc2Srgb => .Etc2
+        .Etc2MaskSrgb => .Etc2Mask
+        .Etc2AlphaSrgb => .Etc2Alpha
+        .AstcSrgb(tile) => .Astc(tile)
+        _ => f
+    }
+}
+
+pub fn ImageFormat.to_srgb(f: ImageFormat) -> ImageFormat {
+    match f {
+        .Rgba8 => .Rgba8Srgb
+        .Bc1 => .Bc1Srgb
+        .Bc2 => .Bc2Srgb
+        .Bc3 => .Bc3Srgb
+        .Bc7 => .Bc7Srgb
+        .Etc2 => .Etc2Srgb
+        .Etc2Mask => .Etc2MaskSrgb
+        .Etc2Alpha => .Etc2AlphaSrgb
+        .Astc(tile) => .AstcSrgb(tile)
+        _ => f
+    }
+}
+
+pub fn ImageFormat.row_bytes(f: ImageFormat, width: u32) -> u64 {
+    let (across, _) = f.block()
+    (width.to_u64() + across.to_u64() - 1) / across.to_u64() * f.block_bytes()
+}
+
+pub fn ImageFormat.layer_size(f: ImageFormat, width: u32, height: u32) -> u64 {
+    let (_, down) = f.block()
+    (height.to_u64() + down.to_u64() - 1) / down.to_u64() * f.row_bytes(width)
+}
+
+priv fn image_mip_side(side: u32, mip: u32) -> u32 {
+    if mip >= 32 { return 1 }
+    std.num.max<u32>(side >> mip, 1)
+}
+
+priv fn image_mip_count(width: u32, height: u32, depth: u32 = 1) -> u32 {
+    let side = std.num.max<u32>(std.num.max<u32>(width, height), depth)
+    let count: u32 = 1
+    while side > 1 {
+        side = side >> 1
+        count += 1
+    }
+    count
+}
+
+priv fn image_slices(layers: u32, depth: u32, mip: u32) -> u64 {
+    layers.to_u64() * image_mip_side(depth, mip).to_u64()
+}
+
+priv fn image_total_bytes(format: ImageFormat, width: u32, height: u32, layers: u32, mips: u32, depth: u32 = 1) -> u64 {
+    let total: u64 = 0
+    for mip in 0..mips {
+        total += format.layer_size(image_mip_side(width, mip), image_mip_side(height, mip)) * image_slices(layers, depth, mip)
+    }
+    total
+}
+
+priv fn image_check_size(
+    path: str,
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mips: u32,
+    depth: u32 = 1,
+) fails { Image.Error } {
+    if width == 0 || height == 0 || layers == 0 || mips == 0 || depth == 0 { fail image_malformed(path, "the image is empty") }
+    if width > IMAGE_MAX_SIDE || height > IMAGE_MAX_SIDE { fail image_too_large(path, width.to_u64(), height.to_u64()) }
+    if layers > IMAGE_MAX_LAYERS { fail image_unsupported(path, "an image can have at most $IMAGE_MAX_LAYERS layers, not $layers") }
+    if depth > IMAGE_MAX_DEPTH { fail image_unsupported(path, "an image can be at most $IMAGE_MAX_DEPTH pixels deep, not $depth") }
+    if depth > 1 && layers > 1 { fail image_unsupported(path, "an image with depth can't have layers") }
+    if mips > image_mip_count(width, height, depth) {
+        fail image_malformed(path, "the image has $mips mip levels, more than its size allows")
+    }
+    if image_total_bytes(format, width, height, layers, mips, depth) > IMAGE_MAX_BYTES {
+        fail image_too_large(path, width.to_u64(), height.to_u64())
+    }
+}

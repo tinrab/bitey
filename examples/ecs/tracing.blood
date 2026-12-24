@@ -1,0 +1,60 @@
+namespace ecs.tracing
+
+@derive(Copy, Default, std.Json) pub struct Health { pub now: i32 = 10 }
+@derive(Copy, Default, std.Json) pub struct Poison { pub left: u32 = 2 }
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub health: bitey.Column<Health>
+    pub poison: bitey.Sparse<Poison>
+}
+
+@derive(bitey.System)
+pub fn bite(mut w: World) {
+    let snake = w.entities.spawn()
+    w.health.insert(snake, Health { now: 1 })
+    let first = w.health.first() ?? return
+    if !w.poison.has(first) { w.poison.insert(first, Poison {}) }
+}
+@derive(bitey.System)
+pub fn suffer(mut health: bitey.Column<Health>, mut poison: bitey.Sparse<Poison>) {
+    for i in poison.rows() {
+        health.edit(i) { mut h => h.now -= 4 }
+        let dose = poison.on(i)
+        dose[0].left -= 1
+        if dose[0].left == 0 { poison.remove(i) }
+    }
+}
+@derive(bitey.System)
+pub fn die(health: bitey.Column<Health>, mut entities: bitey.Entities) {
+    for i in health.rows() { if health.get(i) is .Some(h) && h.now <= 0 { entities.despawn(i) } }
+}
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: bite) fn bite(p: bite.Inputs)
+    @bitey.add(call: suffer) fn suffer(p: suffer.Inputs)
+    @bitey.add(call: die) fn die(p: die.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    let hero = w.entities.spawn()
+    w.health.insert(hero, Health {})
+    let who = w.entities.at(hero)
+    let tracer = bitey.Tracer.new()
+    tracer.watch(who)
+    tracer.note(mut w, "start", 0)
+    for tick in 1..4 { for e in Tick.entries() {
+        Tick.run(e.id, mut w)
+        tracer.note(mut w, e.name, tick)
+    } }
+    show.print("what happened to the hero:")
+    for line in tracer.of(who) { show.print("  ${line.shown()}") }
+    show.print("where the others come from:")
+    for i in w.entities.rows() {
+        let e = w.entities.at(i)
+        if tracer.origin(e) is .Some(from) { show.print("  $e was spawned by `${from.0}` in tick ${from.1}") }
+    }
+}

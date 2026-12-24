@@ -1,0 +1,99 @@
+namespace bitey.tests.dated
+
+@derive(Copy, std.Eq, Default, std.Json) pub struct Heat { pub of: u32 = 0 }
+@derive(Default, bitey.World, bitey.Saved) pub struct World {
+    pub entities: bitey.Entities
+    pub heats: bitey.Column<Heat>
+    pub rare: bitey.Sparse<Heat>
+    pub dates: bitey.Dated<Heat>
+    pub rare_dates: bitey.Dated<Heat>
+}
+@derive(Copy) struct Known {
+    there: bool = false
+    entity: bitey.Entity = bitey.Entity {}
+    value: Heat = Heat {}
+    at: bitey.RowDates = bitey.RowDates {}
+}
+
+fn note(mut known: Vec<Known>, i: u64, value: Option<Heat>, entity: bitey.Entity, tick: u64) {
+    while known.len() <= i { known.push(Known {}) }
+    let old = known[i]
+    let .Some(now) = value else {
+        known[i] = Known {}
+        return
+    }
+    let at = if !old.there || old.entity != entity {
+        bitey.RowDates { added: tick, changed: tick }
+    } else if old.value != now {
+        bitey.RowDates { added: old.at.added, changed: tick }
+    } else {
+        old.at
+    }
+    known[i] = Known { there: true, entity, value: now, at }
+}
+fn compare(d: bitey.Dated<Heat>, known: [Known], tick: u64) {
+    let since = tick.saturating_sub(5)
+    let (added, changed): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..known.len() {
+        assert d.get(i) == (if known[i].there { Option.Some(known[i].at) } else { .None })
+        if known[i].there && known[i].at.added > since { added.push(i) }
+        if known[i].there && known[i].at.changed > since { changed.push(i) }
+    }
+    assert d.added_since(since) == added && d.changed_since(since) == changed
+}
+
+test "the dates of rows equal those of a naive comparison with the tick before" {
+    let r = bitey.Random.seeded(41)
+    let w = World.default()
+    let (many, few): (Vec<Known>, Vec<Known>) = ([], [])
+    let reused: u64 = 0
+    for tick in 1..=300u64 {
+        for _ in 0..r.below(12) {
+            let i = r.below(1400)
+            let value = Heat { of: r.below(3).to_u32() }
+            match if w.entities.slots() == 0 { 0u64 } else { r.below(7) } {
+                0 | 1 => {
+                    let made = w.entities.spawn()
+                    if made < many.len() && many[made].there { reused += 1 }
+                    w.heats.insert(made, value)
+                    if r.chance(0.5) { w.rare.insert(made, value) }
+                }
+                2 => if w.entities.is_alive(i % w.entities.slots()) { w.entities.despawn(i % w.entities.slots()) }
+                3 => {
+                    let at = i % w.entities.slots()
+                    if w.heats.has(at) {
+                        let one = w.heats.on(at)
+                        one[0] = value
+                    }
+                }
+                4 => {
+                    let at = i % w.entities.slots()
+                    w.heats.remove(at)
+                    w.rare.remove(at)
+                }
+                5 => {
+                    let at = i % w.entities.slots()
+                    if w.entities.is_alive(at) {
+                        w.heats.remove(at)
+                        w.heats.insert(at, value)
+                        w.rare.insert(at, value)
+                    }
+                }
+                _ => bitey.reap(mut w)
+            }
+        }
+        bitey.reap(mut w)
+        w.heats.date(mut w.dates, w.entities, tick)
+        w.rare.date(mut w.rare_dates, w.entities, tick)
+        for i in 0..w.entities.slots() {
+            note(mut many, i, w.heats.owned(i), w.entities.at(i), tick)
+            note(mut few, i, w.rare.owned(i), w.entities.at(i), tick)
+        }
+        compare(w.dates, many, tick)
+        compare(w.rare_dates, few, tick)
+    }
+    assert reused > 0 && w.entities.slots() > 64
+    assert bitey.leaves<World>().any({ l => l.path == "dates" && l.kind is .Dated }) && !bitey.save(w)?.contains("dates")
+    bitey.World.clear(mut w)
+    assert w.dates.added_since(0).len() == 0
+}

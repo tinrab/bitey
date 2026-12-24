@@ -1,0 +1,128 @@
+namespace flat2d.tilemap_chunk
+
+const TILE: f32 = 32.0
+const WIDE: i32 = 40
+const TALL: i32 = 23
+const WAVES: u32 = 4
+const SAND: u32 = 4
+const GRASS: u32 = 5
+const ROCK: u32 = 6
+const TREES: u32 = 7
+const GROUND: [(u8, u8); 7] = [('w', 'W'), ('w', 'W'), ('w', 'W'), ('w', 'W'), ('d', 'D'), ('g', 'G'), ('k', 'K')]
+const TREE: [str; 16] = [
+    "gggggGGGGGGggggg"
+    "ggggGGgGGGGGgggg"
+    "gggGGgGGGGGGGggg"
+    "ggGGgGGGGGGGGGgg"
+    "ggGGGGGGGGGGGGgg"
+    "ggGGGGGGGGgGGGgg"
+    "ggGGGGGGGGGgGGgg"
+    "gggGGGGGGGGGGggg"
+    "ggggGGGGGGGGgggg"
+    "gggggGGNNGGggggg"
+    "gggggggNNggggggg"
+    "gggggggNNggggggg"
+    "gggggggNNggggggg"
+    "ggggggNNNNgggggg"
+    "gggggggggggggggg"
+    "gggggggggggggggg"
+]
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub map: u64 = 0
+}
+
+fn sheet() -> bitey.content.Image {
+    let image = bitey.content.Image.new(128, 16, .Rgba8Srgb)
+    let random = bitey.Random.seeded(5)
+    for k in 0..GROUND.len() {
+        let (base, dot) = GROUND[k]
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let wave = (y == 4 || y == 12) && (x + y + k.to_u32() * 4) % 16 < 5
+                let marked = if k < WAVES.to_u64() { wave } else { random.chance(0.12) }
+                image.set_pixel(k.to_u32() * 16 + x, y, flat2d.kit.ink(if marked { dot } else { base }))
+            }
+        }
+    }
+    flat2d.kit.stamp(mut image, TREE, 112, 0)
+    image
+}
+
+fn height(x: i32, y: i32) -> f32 {
+    let (u, v) = (x.to_f32(), y.to_f32())
+    0.5 + 0.28 * (u * 0.21 + 0.6).sin() * (v * 0.27 + 0.4).cos() + 0.22 * (u * 0.13 - v * 0.31).sin() + 0.08 * (u * 0.7 + v * 0.9).sin()
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let image = s.assets.images.add(sheet())
+        let map = bitey.render.TileMap {
+            crisp: true
+            ..bitey.render.TileMap.new(
+                image,
+                bitey.content.Sheet.new(bitey.UVec2 { x: 128, y: 16 }, bitey.UVec2.splat(16)),
+                bitey.Vec2.splat(TILE),
+            )
+        }
+        for k in 0..WAVES { map.animate(k, [k, (k + 1) % WAVES, (k + 2) % WAVES, (k + 3) % WAVES], 0.3) }
+        let random = bitey.Random.seeded(9)
+        for y in 0..TALL {
+            for x in 0..WIDE {
+                let h = height(x, y)
+                let tile: u32 = if h < 0.42 {
+                    random.below(4).to_u32()
+                } else if h < 0.5 {
+                    SAND
+                } else if h > 0.88 {
+                    ROCK
+                } else if h > 0.62 && random.chance(0.45) {
+                    TREES
+                } else {
+                    GRASS
+                }
+                map.set(bitey.IVec2 { x, y }, tile)
+                let light = if h < 0.42 { bitey.saturate(0.55 + h) } else { 1.0 }
+                map.set_color(bitey.IVec2 { x, y }, bitey.Color.linear(light, light, light))
+            }
+        }
+        w.map = w.engine.entities.spawn()
+        w.engine.transforms.insert(w.map, bitey.Transform.new(WIDE.to_f32() * TILE * -0.5, TALL.to_f32() * TILE * -0.5, 0.0))
+        w.scene.tile_maps.insert(w.map, move map)
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        show.glide(
+            frame,
+            [
+                show.stop(4, bitey.Vec2 { x: 380.0, y: 240.0 }, true),
+                show.stop(40, bitey.Vec2 { x: 880.0, y: 470.0 }, true),
+                show.stop(44, bitey.Vec2 { x: 880.0, y: 470.0 }, false),
+            ],
+        )
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let digs = w.engine.input.button_held(bitey.Button.LEFT)
+        let plants = w.engine.input.button_held(bitey.Button.RIGHT)
+        if !digs && !plants { return }
+        let corner = w.engine.transforms.get(w.map) ?? bitey.Transform {}
+        let point = flat2d.kit.pointer(s, w.engine, w.scene).sub(corner.translation.xy())
+        let maps = w.scene.tile_maps.on(w.map)
+        for map in mut maps {
+            let at = map.tile_at(point)
+            if at.x < 0 || at.y < 0 || at.x >= WIDE || at.y >= TALL { continue }
+            map.set(at, if digs { ((at.x + at.y) % 4).to_u32() } else { TREES })
+            map.set_color(at, bitey.Color.WHITE)
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            help: "The map moves its water by itself; hold a button to dig, and the right one to plant trees"
+            ..show.flat("A tile map")
+        },
+    )
+}

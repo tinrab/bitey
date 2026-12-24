@@ -1,0 +1,138 @@
+namespace bitey.content
+
+pub struct Spawned { pub entities: Vec<bitey.Entity> = [], pub problems: Vec<str> = [], priv ids: Map<str, u64> = Map.new() }
+pub fn Spawned.find(s: Spawned, id: str) -> Option<bitey.Entity> {
+    let .Some(i) = s.ids.lookup(id) else { return .None }
+    .Some(s.entities[i])
+}
+
+pub fn Scene.load_links(mut s: Scene, mut assets: World) {
+    for m in s.materials {
+        let text = assets.load_links(m.text, mut s.problems)
+        let read = try std.json.decode<Material>(text)
+        if read is .Err(bad) {
+            s.problems.push("the material `${m.path}` can't be ${m.text}: expected ${bad.expected}")
+            continue
+        }
+        let _ = assets.materials.add_named(m.path, (move read).unwrap_or(Material {}))
+    }
+    s.materials.clear()
+    for i in 0..s.nodes.len() { for j in 0..s.nodes[i].values.len() {
+        if !bitey.has_links(s.nodes[i].values[j].text) { continue }
+        let text = assets.load_links(s.nodes[i].values[j].text, mut s.problems)
+        s.nodes[i].values[j].text = move text
+    } }
+    for r in mut s.resources { r.text = assets.load_links(r.text, mut s.problems) }
+}
+
+priv struct SpawnPlaces { family: str, kinds: Map<str, bitey.LeafKind>, open: Vec<str> = [], wanting: Set<str> = Set.new() }
+priv fn spawn_places<W: bitey.Saved>() -> SpawnPlaces {
+    let p = SpawnPlaces { family: "", kinds: Map.new() }
+    for leaf in bitey.leaves<W>() {
+        if leaf.kind is .Tree && (p.family.len() == 0 || leaf.component.ends_with("ChildOf") && !p.family.ends_with("children")) {
+            p.family = leaf.path.clone()
+        }
+        if leaf.kind is .Dynamic { p.open.push(leaf.path.clone()) }
+        if leaf.needs.len() > 0 { let _ = p.wanting.insert(leaf.path.clone()) }
+        p.kinds.insert(leaf.path.clone(), leaf.kind)
+    }
+    p
+}
+priv fn spawn_kind(p: SpawnPlaces, path: str) -> bitey.LeafKind {
+    if p.kinds.lookup(path) is .Some(kind) { return kind }
+    for one in p.open { if bitey.leaf_under(path, one) { return .Dynamic } }
+    .Resource
+}
+
+priv fn spawn_text(text: str, ids: Map<str, u64>, entities: Vec<bitey.Entity>, mut problems: Vec<str>) -> str {
+    let (out, from) = ("", 0u64)
+    while bitey.next_link(text, from) is .Some(link) {
+        out.push(text[from..link.start])
+        from = link.end
+        if link.kind != "entity" {
+            out.push(text[link.start..link.end])
+            continue
+        }
+        let who = if ids.lookup(link.name) is .Some(i) { entities[i] } else { bitey.Entity {} }
+        if who.generation == 0 && link.name.len() > 0 { problems.push("there is no entity called `${link.name}`") }
+        out.push(std.json.encode<bitey.Entity>(who))
+    }
+    if from == 0 { return text.clone() }
+    out.push(text[from..text.len()])
+    out
+}
+
+priv fn spawn_target(text: str, s: Spawned) -> Option<bitey.Entity> {
+    let .Some(link) = bitey.next_link(text, 0) else { return .None }
+    if link.kind == "entity" { s.find(link.name) } else { .None }
+}
+
+pub fn spawn_scene<W: bitey.Saved + bitey.World>(mut w: W, scene: Scene, mut assets: World, parent: Option<u64> = .None) -> Spawned {
+    let ready = scene.clone()
+    ready.problems.clear()
+    ready.load_links(mut assets)
+    let out = spawn_scene_bare(mut w, ready, parent)
+    for p in out.problems { ready.problems.push(p.clone()) }
+    out.problems = std.mem.take(mut ready.problems)
+    out
+}
+pub fn spawn_scene_bare<W: bitey.Saved + bitey.World>(mut w: W, scene: Scene, parent: Option<u64> = .None) -> Spawned {
+    let places = spawn_places<W>()
+    let needy: Vec<(u64, str)> = []
+    let out = Spawned {}
+    bitey.with_entities(mut w) { mut entities =>
+        for i in 0..scene.nodes.len() {
+            let row = entities.spawn_in(scene.nodes[i].group)
+            out.entities.push(entities.at(row))
+            out.ids.insert(scene.nodes[i].id.clone(), i)
+        }
+    }
+    for i in 0..scene.nodes.len() {
+        let row = out.entities[i].index.to_u64()
+        let above: Option<u64> = if scene.nodes[i].parent is .Some(up) { .Some(out.entities[up].index.to_u64()) } else { parent }
+        if above is .Some(p) && !bitey.Saved.write(mut w, places.family, row, "$p") {
+            out.problems.push("`${scene.nodes[i].id}` can't get its parent, because the world has no tree of children")
+        }
+        for v in scene.nodes[i].values {
+            let kind = spawn_kind(places, v.path)
+            if !kind.per_entity() || kind is .Entities {
+                out.problems.push("`${scene.nodes[i].id}`: the world has no column `${v.path}`")
+                continue
+            }
+            if kind is .Tree | .Links {
+                let above: Option<bitey.Entity> = spawn_target(v.text, out)
+                if above is .Some(e) && bitey.Saved.write(mut w, v.path, row, "${e.index}") { continue }
+                out.problems.push("`${scene.nodes[i].id}`: `${v.path}` can't link to ${v.text}")
+                continue
+            }
+            let text = if v.links { spawn_text(v.text, out.ids, out.entities, mut out.problems) } else { v.text.clone() }
+            if !bitey.Saved.write(mut w, v.path, row, text) {
+                out.problems.push("`${scene.nodes[i].id}`: `${v.path}` can't be ${v.text}")
+                continue
+            }
+            if places.wanting.contains(v.path) { needy.push((row, v.path.clone())) }
+        }
+    }
+    if needy.len() > 0 {
+        let leaves = bitey.leaves<W>()
+        for pair in needy { let _ = bitey.add_needed(mut w, leaves, pair.1, pair.0) }
+    }
+    for v in scene.resources {
+        let kind = places.kinds.lookup(v.path)
+        if !(kind is .Some(.Resource) || kind is .Some(.Maybe)) {
+            out.problems.push("the world has no resource `${v.path}`")
+            continue
+        }
+        let text = if v.links { spawn_text(v.text, out.ids, out.entities, mut out.problems) } else { v.text.clone() }
+        let now = std.json.Value.parse(bitey.Saved.read(w, v.path, 0) ?? "null") ?? std.json.Value.Null
+        let whole = bitey.json_merged(now, std.json.Value.parse(text) ?? std.json.Value.Null)
+        if !bitey.Saved.write(mut w, v.path, 0, whole.encode()) { out.problems.push("the resource `${v.path}` can't be ${v.text}") }
+    }
+    out
+}
+
+pub fn despawn_scene<W: bitey.World>(mut w: W, spawned: Spawned) {
+    bitey.with_entities(mut w) { mut entities =>
+        for e in spawned.entities { if entities.row(e) is .Some(i) { entities.despawn(i) } }
+    }
+}

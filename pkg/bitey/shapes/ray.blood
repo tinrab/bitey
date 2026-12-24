@@ -1,0 +1,231 @@
+namespace bitey
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Ray { pub origin: Vec3 = Vec3 {}, pub direction: Vec3 = Vec3 { z: -1.0 } }
+
+@inline
+pub fn Ray.new(origin: Vec3, direction: Vec3) -> Ray { Ray { origin, direction: direction.normalized() } }
+
+@inline
+pub fn Ray.between(from: Vec3, to: Vec3) -> Ray { Ray.new(from, to.sub(from)) }
+
+@inline
+pub fn Ray.at(r: Ray, t: f32) -> Vec3 { r.origin.add_scaled(r.direction, t) }
+
+@inline
+pub fn Ray.transformed(r: Ray, a: Affine3) -> Ray { Ray { origin: a.point(r.origin), direction: a.vector(r.direction) } }
+
+pub fn Ray.closest(r: Ray, p: Vec3) -> Vec3 {
+    let d = r.direction.length_squared()
+    if d == 0.0 { r.origin } else { r.at(math_max(p.sub(r.origin).dot(r.direction) / d, 0.0)) }
+}
+
+pub fn Ray.plane(r: Ray, p: Plane) -> Option<f32> {
+    let slope = p.normal.dot(r.direction)
+    let off = p.signed(r.origin)
+    if off == 0.0 { return .Some(0.0) }
+    if slope.abs() < 0.00000001f32 { return .None }
+    let t = -off / slope
+    if t >= 0.0 { .Some(t) } else { .None }
+}
+
+@derive(Copy)
+priv struct Span { near: f32, far: f32 }
+
+@inline
+priv fn span_first(s: Span) -> Option<f32> { if s.near <= s.far && s.far >= 0.0 { .Some(math_max(s.near, 0.0)) } else { .None } }
+
+@inline
+priv fn span_slab(s: Span, origin: f32, slope: f32, lo: f32, hi: f32) -> Span {
+    if slope.abs() < 0.000000000001f32 {
+        if origin < lo || origin > hi { return Span { near: std.f32.INFINITY, far: std.f32.NEG_INFINITY } }
+        return s
+    }
+    let k = 1.0 / slope
+    let a = (lo - origin) * k
+    let b = (hi - origin) * k
+    if k > 0.0 {
+        Span { near: math_max(s.near, a), far: math_min(s.far, b) }
+    } else {
+        Span { near: math_max(s.near, b), far: math_min(s.far, a) }
+    }
+}
+
+priv const SPAN_ALL: Span = Span { near: std.f32.NEG_INFINITY, far: std.f32.INFINITY }
+
+@inline
+pub fn Ray.aabb(r: Ray, b: Aabb) -> Option<f32> {
+    let total = r.origin.x + r.origin.y + r.origin.z + r.direction.x + r.direction.y + r.direction.z
+    if total != total { return .None }
+    let x = span_slab(SPAN_ALL, r.origin.x, r.direction.x, b.min.x, b.max.x)
+    let y = span_slab(x, r.origin.y, r.direction.y, b.min.y, b.max.y)
+    span_first(span_slab(y, r.origin.z, r.direction.z, b.min.z, b.max.z))
+}
+
+pub fn Ray.obb(r: Ray, o: Obb) -> Option<f32> {
+    let back = o.rotation.inverse()
+    Ray { origin: back.rotate(r.origin.sub(o.center)), direction: back.rotate(r.direction) }.aabb(Aabb { min: o.half.neg(), max: o.half })
+}
+
+pub fn Ray.sphere(r: Ray, s: Sphere) -> Option<f32> {
+    let d = r.direction.length_squared()
+    let v = r.origin.sub(s.center)
+    if d == 0.0 { return if s.contains(r.origin) { .Some(0.0) } else { .None } }
+    let middle = -v.dot(r.direction) / d
+    let gap = v.add_scaled(r.direction, middle).length_squared()
+    let room = s.radius * s.radius - gap
+    if room < 0.0 { return .None }
+    let reach = std.f32.sqrt(room / d)
+    span_first(Span { near: middle - reach, far: middle + reach })
+}
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct TriangleHit { pub distance: f32 = 0.0, pub u: f32 = 0.0, pub v: f32 = 0.0 }
+
+pub fn Ray.triangle(r: Ray, s: Triangle) -> Option<TriangleHit> {
+    let u = s.b.sub(s.a)
+    let v = s.c.sub(s.a)
+    let p = r.direction.cross(v)
+    let det = u.dot(p)
+    if det == 0.0 { return .None }
+    let k = 1.0 / det
+    let w = r.origin.sub(s.a)
+    let x = w.dot(p) * k
+    if !(x >= 0.0 && x <= 1.0) { return .None }
+    let q = w.cross(u)
+    let y = r.direction.dot(q) * k
+    if !(y >= 0.0 && x + y <= 1.0) { return .None }
+    let t = v.dot(q) * k
+    if t >= 0.0 { .Some(TriangleHit { distance: t, u: x, v: y }) } else { .None }
+}
+
+pub fn Ray.cylinder(r: Ray, c: Cylinder) -> Option<f32> {
+    let axis = c.b.sub(c.a).normalized()
+    let v = r.origin.sub(c.a)
+    let h = v.dot(axis)
+    let slope = r.direction.dot(axis)
+    let side = v.add_scaled(axis, -h)
+    let run = r.direction.add_scaled(axis, -slope)
+    let d = run.length_squared()
+    let s = SPAN_ALL
+    if d < 0.000000000001f32 {
+        if side.length_squared() > c.radius * c.radius { return .None }
+    } else {
+        let middle = -side.dot(run) / d
+        let room = c.radius * c.radius - side.add_scaled(run, middle).length_squared()
+        if room < 0.0 { return .None }
+        let reach = std.f32.sqrt(room / d)
+        s = Span { near: middle - reach, far: middle + reach }
+    }
+    span_first(span_slab(s, h, slope, 0.0, c.a.distance(c.b)))
+}
+
+priv fn ray_sooner(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(math_min(x, y))
+}
+
+pub fn Ray.capsule(r: Ray, c: Capsule) -> Option<f32> {
+    let ends = ray_sooner(r.sphere(Sphere { center: c.a, radius: c.radius }), r.sphere(Sphere { center: c.b, radius: c.radius }))
+    if c.a == c.b { return ends }
+    ray_sooner(ends, r.cylinder(Cylinder { a: c.a, b: c.b, radius: c.radius }))
+}
+
+pub fn Ray.disc(r: Ray, d: Disc) -> Option<f32> {
+    let .Some(t) = r.plane(Plane.at(d.center, d.normal)) else { return .None }
+    if r.at(t).distance_squared(d.center) <= d.radius * d.radius { .Some(t) } else { .None }
+}
+
+pub fn Ray.closest_on_line(r: Ray, point: Vec3, axis: Vec3) -> f32 {
+    let w = r.origin.sub(point)
+    let uu = r.direction.dot(r.direction)
+    let uv = r.direction.dot(axis)
+    let vv = axis.dot(axis)
+    let det = uu * vv - uv * uv
+    if det < 0.000001f32 * uu * vv { return 0.0 }
+    (uu * axis.dot(w) - uv * r.direction.dot(w)) / det
+}
+
+@inline
+priv fn span_later(s: Span, by: f32) -> Span { Span { near: s.near + by, far: s.far + by } }
+
+pub fn Ray.cone(r: Ray, c: Cone) -> Option<f32> { r.cut_cone(c.cut()) }
+
+pub fn Ray.cut_cone(r: Ray, c: CutCone) -> Option<f32> {
+    let height = c.a.distance(c.b)
+    let dd = r.direction.length_squared()
+    if height == 0.0 { return .None }
+    if dd == 0.0 { return if c.contains(r.origin) { .Some(0.0) } else { .None } }
+    let axis = c.b.sub(c.a).scaled(1.0 / height)
+    let away = r.origin.sub(c.a.lerp(c.b, 0.5))
+    let start = -away.dot(r.direction) / dd
+    let v = away.add_scaled(r.direction, start).add_scaled(axis, height * 0.5)
+    let h = v.dot(axis)
+    let slope = r.direction.dot(axis)
+    let side = v.add_scaled(axis, -h)
+    let run = r.direction.add_scaled(axis, -slope)
+    let k = (c.radius_b - c.radius_a) / height
+    let wide = c.radius_a + k * h
+    let qa = run.length_squared() - k * k * slope * slope
+    let qb = side.dot(run) - k * slope * wide
+    let qc = side.length_squared() - wide * wide
+    let slab = span_slab(SPAN_ALL, h, slope, 0.0, height)
+    if qa.abs() < 0.00000001f32 * dd {
+        if qb == 0.0 { return if qc <= 0.0 { span_first(span_later(slab, start)) } else { .None } }
+        let t = -qc / (2.0 * qb)
+        let part = if qb > 0.0 {
+            Span { near: slab.near, far: math_min(slab.far, t) }
+        } else {
+            Span { near: math_max(slab.near, t), far: slab.far }
+        }
+        return span_first(span_later(part, start))
+    }
+    let disc = qb * qb - qa * qc
+    if qa > 0.0 {
+        if !(disc >= 0.0) { return .None }
+        let reach = std.f32.sqrt(disc)
+        return span_first(
+            span_later(Span { near: math_max(slab.near, (-qb - reach) / qa), far: math_min(slab.far, (reach - qb) / qa) }, start),
+        )
+    }
+    if disc < 0.0 { return span_first(span_later(slab, start)) }
+    let reach = std.f32.sqrt(disc)
+    let first = (reach - qb) / qa
+    let second = (-qb - reach) / qa
+    ray_sooner(
+        span_first(span_later(Span { near: slab.near, far: math_min(slab.far, first) }, start)),
+        span_first(span_later(Span { near: math_max(slab.near, second), far: slab.far }, start)),
+    )
+}
+
+pub fn Ray.torus(r: Ray, s: Torus) -> Option<f32> {
+    let around = Sphere { center: s.center, radius: s.ring + s.tube }
+    let .Some(first) = r.sphere(around) else { return .None }
+    let speed = r.direction.length()
+    if speed == 0.0 { return if s.contains(r.origin) { .Some(0.0) } else { .None } }
+    let t = first
+    let slack = (s.ring + s.tube) * 0.00001f32
+    for _ in 0u32..128 {
+        let p = r.at(t)
+        let gap = s.spine(p).distance(p) - s.tube
+        if gap <= slack { return .Some(t) }
+        t += gap / speed
+        if p.distance_squared(s.center) > around.radius * around.radius * 1.001 && r.direction.dot(p.sub(s.center)) > 0.0 { return .None }
+    }
+    .None
+}
+
+pub fn Ray.tetrahedron(r: Ray, s: Tetrahedron) -> Option<f32> {
+    let span = SPAN_ALL
+    for f in s.faces() {
+        let n = f.b.sub(f.a).cross(f.c.sub(f.a))
+        let slope = n.dot(r.direction)
+        let off = n.dot(r.origin.sub(f.a))
+        if slope == 0.0 {
+            if off > 0.0 { return .None }
+            continue
+        }
+        let t = -off / slope
+        if slope < 0.0 { span.near = math_max(span.near, t) } else { span.far = math_min(span.far, t) }
+    }
+    span_first(span)
+}

@@ -1,0 +1,132 @@
+namespace bitey
+
+pub trait Job<R> { fn run(move job: Self) -> R }
+@derive(Copy) pub struct Ask<J> { pub id: u64, pub due: u64 = 0, pub sent: bool = false, pub job: J }
+@derive(Copy) pub struct Answer<R> { pub id: u64, pub value: R }
+pub struct Jobs<J, R> {
+    priv next: u64 = 1
+    pub strict: bool = false
+    pub waiting: Vec<Ask<J>> = []
+    pub answers: Vec<Answer<R>> = []
+}
+@derive(Copy) pub struct Errand<J> { priv epoch: u64, priv id: u64, priv job: J }
+@derive(Copy) pub struct Finished<R> { priv epoch: u64, priv id: u64, priv value: R }
+pub struct Inbox<R> { priv epoch: u64 = 0, priv early: Map<u64, R> }
+pub struct Workers<J, R> {
+    priv todo: view std.sync.Channel<Errand<J>>
+    priv done: view std.sync.Channel<Finished<R>>
+    pub inbox: Inbox<R>
+}
+
+pub fn Jobs.new<J, R>() -> Jobs<J, R> { Jobs<J, R> {} }
+impl<J, R> Default for Jobs<J, R> { fn default() -> Jobs<J, R> { Jobs.new() } }
+pub fn Jobs.start<J, R>(mut j: Jobs<J, R>, move job: J) -> u64 { j.start_due(move job, 0) }
+pub fn Jobs.start_due<J, R>(mut j: Jobs<J, R>, move job: J, tick: u64) -> u64 {
+    let id = j.next
+    j.next += 1
+    j.waiting.push(Ask<J> { id, due: tick, job: move job })
+    id
+}
+pub fn Jobs.cancel<J, R>(mut j: Jobs<J, R>, id: u64) -> bool {
+    let at = for k in 0..j.waiting.len() { if j.waiting[k].id == id { break k } } else { j.waiting.len() }
+    if at == j.waiting.len() { return false }
+    let _ = j.waiting.try_remove(at)
+    true
+}
+pub fn Jobs.waiting_count<J, R>(j: Jobs<J, R>) -> u64 { j.waiting.len() }
+pub fn Jobs.is_waiting<J, R>(j: Jobs<J, R>, id: u64) -> bool {
+    for a in j.waiting { if a.id == id { return true } }
+    false
+}
+pub fn Jobs.take<J: std.Storable, R: std.Storable>(mut j: Jobs<J, R>) -> Vec<Answer<R>> { std.mem.take(mut j.answers) }
+pub fn Jobs.forget<J, R>(mut j: Jobs<J, R>, mut inbox: Inbox<R>) {
+    inbox.epoch += 1
+    inbox.early = Map.new()
+    for a in mut j.waiting { a.sent = false }
+}
+
+fn Inbox.keep<R>(mut inbox: Inbox<R>, move r: Finished<R>) { if r.epoch == inbox.epoch { inbox.early.insert(r.id, move r.value) } }
+fn Jobs.owes<J, R>(j: Jobs<J, R>, inbox: Inbox<R>, tick: u64) -> bool {
+    for a in j.waiting { if a.due != 0 && a.due <= tick && !inbox.early.contains(a.id) { return true } }
+    false
+}
+priv fn Jobs.tidy<J, R>(j: Jobs<J, R>, mut inbox: Inbox<R>) {
+    let known: Set<u64> = Set.new()
+    for a in j.waiting { if inbox.early.contains(a.id) { let _ = known.insert(a.id) } }
+    if known.len() == inbox.early.len() { return }
+    for id in inbox.early.keys_view().to_vec() { if !known.contains(id) { let _ = inbox.early.remove(id) } }
+}
+fn Jobs.enter<J, R>(mut j: Jobs<J, R>, mut inbox: Inbox<R>, tick: u64) {
+    if inbox.early.len() > 0 { j.tidy(mut inbox) }
+    let ready: Vec<u64> = []
+    let held = false
+    for k in 0..j.waiting.len() {
+        let (id, due) = (j.waiting[k].id, j.waiting[k].due)
+        let here = !held && due <= tick && inbox.early.contains(id)
+        if here { ready.push(k) } else if j.strict { held = true }
+    }
+    let gone: u64 = 0
+    for k in ready {
+        let id = j.waiting[k - gone].id
+        let _ = j.waiting.try_remove(k - gone)
+        gone += 1
+        if inbox.early.remove(id) is .Some(value) { j.answers.push(Answer<R> { id, value: move value }) }
+    }
+}
+pub fn Jobs.exchange<J: std.Portable + std.Clone, R: std.Portable>(mut j: Jobs<J, R>, mut workers: Workers<J, R>, tick: u64) {
+    for k in 0..j.waiting.len() {
+        if j.waiting[k].sent { continue }
+        j.waiting[k].sent = true
+        let _ = workers.todo.send(Errand<J> { epoch: workers.inbox.epoch, id: j.waiting[k].id, job: j.waiting[k].job.clone() })
+    }
+    while workers.done.try_recv() is .Ok(r) { workers.inbox.keep(move r) }
+    while j.owes(workers.inbox, tick) {
+        let r = try { workers.done.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        workers.inbox.keep(move r)
+    }
+    j.enter(mut workers.inbox, tick)
+}
+pub fn Jobs.work_now<J: Job<R> + std.Clone, R>(mut j: Jobs<J, R>, mut inbox: Inbox<R>, tick: u64) {
+    for k in 0..j.waiting.len() {
+        if j.waiting[k].sent { continue }
+        j.waiting[k].sent = true
+        inbox.early.insert(j.waiting[k].id, Job.run(j.waiting[k].job.clone()))
+    }
+    j.enter(mut inbox, tick)
+}
+
+pub fn spare_threads(wanted: u64) -> u64 needs { std.tasks.Tasks } { std.num.clamp(wanted, 1, std.num.max(std.tasks.Tasks.width() / 4, 1)) }
+priv fn run_errands<J: Job<R> + std.Portable, R: std.Portable>(todo: std.sync.Channel<Errand<J>>, done: std.sync.Channel<Finished<R>>) {
+    loop {
+        let e = try { todo.recv()? } catch { std.sync.ChannelClosed { .. } => { return } }
+        let (epoch, id) = (e.epoch, e.id)
+        if done.send(Finished<R> { epoch, id, value: Job.run(move e.job) }) is .Err(_) { return }
+    }
+}
+priv fn dismiss<J: std.Portable, R: std.Portable>(
+    todo: std.sync.Channel<Errand<J>>,
+    done: std.sync.Channel<Finished<R>>,
+    move crew: std.tasks.Task<(),
+    std.tasks.NoError>,
+) needs { std.tasks.Tasks } {
+    std.sync.Channel.close(todo)
+    std.sync.Channel.close(done)
+    let left: Vec<Errand<J>> = []
+    let _ = todo.drain(mut left)
+    crew.join_ok()
+}
+pub fn with_workers<J: Job<R> + std.Portable, R: std.Portable>(count: u64, body: (mut Workers<J, R>) -> ()) needs { std.tasks.Tasks } {
+    let todo: std.sync.Channel<Errand<J>> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move todo)
+    let done: std.sync.Channel<Finished<R>> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move done)
+    scope {
+        let crew = fork { std.tasks.parallel_for(bitey.spare_threads(count)) { _ => run_errands(todo, done) } }
+        defer dismiss(todo, done, move crew)
+        let workers = Workers<J, R> { todo, done, inbox: bitey.Inbox.new() }
+        body(mut workers)
+    }
+}
+pub fn Inbox.new<R>() -> Inbox<R> { Inbox<R> { early: Map.new() } }
+pub fn Inbox.len<R>(inbox: Inbox<R>) -> u64 { inbox.early.len() }
+impl<R> Default for Inbox<R> { fn default() -> Inbox<R> { Inbox.new() } }

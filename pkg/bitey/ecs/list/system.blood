@@ -1,0 +1,209 @@
+namespace bitey
+
+@derive(Copy) pub struct Mut<T> {}
+@derive(Copy) pub struct See<T> {}
+@derive(Copy) pub struct Alone {}
+
+@deriver(bitey.derive_system, outputs: ["struct {T}.Inputs"], uses: [bitey.Mut, bitey.See, bitey.Alone])
+pub trait System {}
+@deriver(bitey.derive_condition, outputs: ["struct {T}.Asks"], uses: [bitey.See])
+pub trait Condition {}
+@deriver(
+    bitey.derive_fallible,
+    outputs: ["struct {T}.Inputs", "fn {T}.tried"],
+    uses: [bitey.Mut, bitey.See, bitey.Alone, bitey.Faults, bitey.Problem],
+)
+pub trait Fallible {}
+
+pub trait Problem {
+    fn message(e: Self) -> str
+    fn level(e: Self) -> bitey.Level { .Error }
+}
+impl bitey.Problem for std.sys.IoError { fn message(e: Self) -> str { std.text.show(e) } }
+impl bitey.Problem for std.json.Bad { fn message(e: Self) -> str { "bad json at ${e.at}" } }
+impl bitey.Problem for std.Malformed { fn message(e: Self) -> str { "malformed at ${e.at}" } }
+impl bitey.Problem for std.NotFound { fn message(e: Self) -> str { "not found" } }
+impl bitey.Problem for std.Overflow { fn message(e: Self) -> str { "too large a number" } }
+@derive(std.Eq, std.Json, std.Show) pub struct Fault { pub system: str, pub text: str, pub level: bitey.Level }
+@derive(Default) pub struct Faults { pub now: Vec<bitey.Fault> = [], pub count: u64 = 0 }
+pub const MOST_FAULTS: u64 = 256
+pub fn Faults.any(f: Faults) -> bool { f.now.len() > 0 }
+pub fn Faults.worst(f: Faults) -> Option<bitey.Level> {
+    let worst: Option<bitey.Level> = .None
+    for x in f.now { if worst.is_none() || worst is .Some(w) && x.level > w { worst = .Some(x.level) } }
+    worst
+}
+pub fn Faults.take(mut f: Faults) -> Vec<bitey.Fault> { std.mem.take(mut f.now) }
+pub fn Derived.fault<E: bitey.Problem>(mut f: Faults, system: str, e: E) {
+    f.count += 1
+    if f.now.len() < MOST_FAULTS {
+        f.now.push(bitey.Fault { system: system.clone(), text: bitey.Problem.message(e), level: bitey.Problem.level(e) })
+    }
+}
+
+@budget(max_steps: 5000000)
+pub fn derive_system(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { inputs_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+@budget(max_steps: 5000000)
+pub fn derive_condition(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { condition_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+@budget(max_steps: 5000000)
+pub fn derive_fallible(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { fallible_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+priv fn system_inputs(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    sig: std.meta.FnSig,
+) -> Vec<std.meta.StructField> fails { std.meta.Refused } {
+    if !(std.meta.ty_node(s, sig.return_type) is std.meta.TyNode.Unit) {
+        fail std.meta.Refused { field: "", reason: "a system returns nothing" }
+    }
+    let writes = std.meta.declared_use(s, "bitey.Mut")?
+    let reads = std.meta.declared_use(s, "bitey.See")?
+    let fields: Vec<std.meta.StructField> = []
+    for p in sig.params {
+        let mark = match p.convention {
+            .Inout => writes
+            .Move => fail std.meta.Refused { field: p.name.clone(), reason: "a system borrows from the world; it can't take `move`" }
+            _ => reads
+        }
+        fields.push(
+            std.meta.StructField { name: p.name.clone(), ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: mark, args: [p.ty] }) },
+        )
+    }
+    if sig.needs.len() > 0 {
+        let alone = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "bitey.Alone")?, args: [] })
+        fields.push(std.meta.StructField { name: "uses_services", ty: alone })
+    }
+    fields
+}
+priv fn inputs_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Fn { sig, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "a system is a function without type parameters" }
+    }
+    if sig.fails.len() > 0 {
+        fail std.meta.Refused { field: "", reason: "a system that may fail derives `bitey.Fallible`, and its list calls `.tried`" }
+    }
+    let b = std.meta.builder(s)
+    let fields = system_inputs(s, mut b, sig)?
+    std.meta.items(b, [std.meta.Item.Struct { name: info.name.concat(".Inputs"), fields }])
+}
+priv fn condition_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Fn { sig, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "a condition is a function without type parameters" }
+    }
+    if !(std.meta.ty_node(s, sig.return_type) is std.meta.TyNode.Bool | std.meta.TyNode.Scalar { kind: std.meta.Scalar.Bool }) {
+        fail std.meta.Refused { field: "", reason: "a condition returns `bool`" }
+    }
+    if sig.needs.len() > 0 || sig.fails.len() > 0 {
+        fail std.meta.Refused { field: "", reason: "a condition uses no services and can't fail" }
+    }
+    let reads = std.meta.declared_use(s, "bitey.See")?
+    let b = std.meta.builder(s)
+    let fields: Vec<std.meta.StructField> = []
+    for p in sig.params {
+        if std.meta.is_inout(p.convention) || p.convention is .Move {
+            fail std.meta.Refused { field: p.name.clone(), reason: "a condition only reads" }
+        }
+        fields.push(
+            std.meta.StructField { name: p.name.clone(), ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: reads, args: [p.ty] }) },
+        )
+    }
+    std.meta.items(b, [std.meta.Item.Struct { name: info.name.concat(".Asks"), fields }])
+}
+priv fn fault_arms(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    def: std.meta.Def,
+    out: std.meta.Expr,
+    name: str,
+    mut arms: Vec<std.meta.MatchArm>,
+) fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    let error = std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: [] })
+    match info.shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            let (held, inits) = fault_fields(mut b, info.path, fields)?
+            let pat = std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: def, fields: held })
+            let whole = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: def, type_args: [], fields: inits })
+            let body = quote { bitey.Derived.fault::<$(error)>(mut $out, $name, $whole) }
+            arms.push(std.meta.arm(mut b, pat, body))
+        }
+        std.meta.DefShape.Enum { variants, .. } => {
+            for v in variants {
+                let (held, inits) = fault_fields(mut b, info.path, v.fields)?
+                let pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: def, variant: v.name.clone(), fields: held })
+                let whole = std.meta.push_expr(
+                    mut b,
+                    std.meta.ExprNode.EnumInit { ty: def, type_args: [], variant: v.name.clone(), fields: inits },
+                )
+                let body = quote { bitey.Derived.fault::<$(error)>(mut $out, $name, $whole) }
+                arms.push(std.meta.arm(mut b, pat, body))
+            }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "`${info.path}` is neither a struct nor an enum" }
+    }
+}
+priv fn fault_fields(mut b: std.meta.Builder, path: str, fields: Vec<std.meta.Field>) -> (
+    Vec<std.meta.PatField>,
+    Vec<std.meta.FieldInit>,
+) fails { std.meta.Refused } {
+    let (held, inits): (Vec<std.meta.PatField>, Vec<std.meta.FieldInit>) = ([], [])
+    for f in fields {
+        if f.private {
+            fail std.meta.Refused {
+                field: f.name.clone()
+                reason: "`$path` hides this field, so catch it and fail with an error of your own"
+            }
+        }
+        let local = "held_${f.name}"
+        held.push(std.meta.PatField { name: f.name.clone(), pat: std.meta.bind_pat(mut b, local) })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, local) })
+    }
+    (move held, move inits)
+}
+priv fn fallible_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Fn { sig, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "a system is a function without type parameters" }
+    }
+    if sig.fails.len() == 0 {
+        fail std.meta.Refused {
+            field: ""
+            reason: "a system that may fail names its errors, `fails { E }`, each with `impl bitey.Problem for E`"
+        }
+    }
+    let b = std.meta.builder(s)
+    let fields = system_inputs(s, mut b, sig)?
+    let faults = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "bitey.Faults")?, args: [] })
+    let writes = std.meta.declared_use(s, "bitey.Mut")?
+    fields.push(
+        std.meta.StructField { name: "faults_out", ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def: writes, args: [faults] }) },
+    )
+    let params: Vec<std.meta.ParamSig> = []
+    let args: Vec<std.meta.CallArg> = []
+    for k in 0..sig.params.len() {
+        let p = sig.params[k]
+        params.push(std.meta.ParamSig { name: p.name.clone(), ty: p.ty, convention: p.convention, attrs: [], refined: .None })
+        args.push(pass(std.meta.param(mut b, k.to_u32()), std.meta.is_inout(p.convention)))
+    }
+    params.push(sign("faults_out", faults, true))
+    let out = std.meta.param(mut b, sig.params.len().to_u32())
+    let unit = std.meta.push_ty(mut b, std.meta.TyNode.Unit)
+    let call = std.meta.fn_call(mut b, s.target, args)
+    let name = info.path.clone()
+    let arms: Vec<std.meta.MatchArm> = []
+    for def in sig.fails { fault_arms(s, mut b, def, out, name, mut arms)? }
+    let tried = quote { $call? }
+    let body = std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: tried, arms, pass_on: false })
+    let needs: Vec<std.meta.Ty> = [std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: [] }) for def in sig.needs]
+    std.meta.items(b, [
+        std.meta.Item.Struct { name: info.name.concat(".Inputs"), fields }
+        std.meta.Item.Fn { name: info.name.concat(".tried"), params, return_type: unit, needs, overflow: .Default, body }
+    ])
+}

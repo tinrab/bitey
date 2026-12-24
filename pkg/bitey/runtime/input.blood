@@ -1,0 +1,480 @@
+namespace bitey
+
+@derive(Copy, Default) pub struct InputFrame {
+    pub pressed: [u64; 8] = [0; 8]
+    pub released: [u64; 8] = [0; 8]
+    pub buttons_pressed: u32 = 0
+    pub buttons_released: u32 = 0
+    pub pointer_by: Vec2 = Vec2 {}
+    pub wheel: Vec2 = Vec2 {}
+    pub wheel_steps: IVec2 = IVec2 {}
+    pub gesture: Gesture = Gesture {}
+    pub ring: [Step; 64] = [Step {}; 64]
+    pub step_count: u8 = 0
+}
+@derive(Default) pub struct Input {
+    pub clock: u64 = 0
+    pub fresh: InputFrame = InputFrame {}
+    pub down: [u64; 8] = [0; 8]
+    pub buttons_down: u32 = 0
+    pub pointer: Vec2 = Vec2 {}
+    pub pointer_inside: bool = false
+    pub wheel_rest: Vec2 = Vec2 {}
+    pub wheel_fine: bool = false
+    pub wheel_at: u64 = 0
+    pub pads: [Pad; 16] = [Pad {}; 16]
+    pub queue: [Waiting; 16] = [Waiting {}; 16]
+    pub queued: u8 = 0
+    pub sticks: [Stick; 8] = [Stick {}; 8]
+    pub boards: [Board; 8] = [Board {}; 8]
+    pub mice: [Mouse; 8] = [Mouse {}; 8]
+    pub holds: [Step; 16] = [Step {}; 16]
+    pub hold_count: u8 = 0
+    pub touches: [Touch; 10] = [Touch {}; 10]
+    pub fingers: u32 = 0
+    pub touch_center: Vec2 = Vec2 {}
+    pub tap: Vec2 = Vec2 {}
+    pub tap_time: u64 = 0
+    pub pen: Pen = Pen {}
+    pub turn: Vec3 = Vec3 {}
+    pub push: Vec3 = Vec3 {}
+    pub hand: Hand = .Desk
+    pub hand_seat: u64 = 0
+}
+
+pub const PAD_BUTTONS: u64 = 32
+priv const PAD_REAL_BUTTONS: u64 = 22
+priv const STICK_HATS: u64 = 128
+priv const STICK_SIDES: u64 = 144
+priv const MARK_BUTTON: u16 = 512
+priv const MARK_PAD: u16 = 544
+priv const MARK_STICK: u16 = 576
+priv const WHEEL_SLACK: f32 = 0.001
+priv const WHEEL_REST: u64 = 140_000_000
+
+priv fn input_when(s: Input, time: u64) -> u64 { if time > 0 { time } else { s.clock } }
+
+priv fn input_step(mut s: Input, step: Step) {
+    if s.fresh.step_count >= 64 {
+        for i in 1u64..64 { s.fresh.ring[i - 1] = s.fresh.ring[i] }
+        s.fresh.step_count = 63
+    }
+    s.fresh.ring[s.fresh.step_count.to_u64()] = step
+    s.fresh.step_count += 1
+}
+priv fn input_hold(mut s: Input, step: Step) {
+    if s.hold_count >= 16 {
+        for i in 1u64..16 { s.holds[i - 1] = s.holds[i] }
+        s.hold_count = 15
+    }
+    s.holds[s.hold_count.to_u64()] = step
+    s.hold_count += 1
+}
+priv fn input_let_go(mut s: Input, step: Step) {
+    let kept: u64 = 0
+    let out = step
+    for i in 0..s.hold_count.to_u64() {
+        if s.holds[i].mark == step.mark && s.holds[i].seat == step.seat {
+            out.mods = s.holds[i].mods
+            out.means = s.holds[i].means
+            continue
+        }
+        s.holds[kept] = s.holds[i]
+        kept += 1
+    }
+    s.hold_count = kept.to_u8()
+    input_step(mut s, out)
+}
+
+@derive(Copy) priv struct DeskId { id: u32 = 0, on: bool = false }
+priv fn board_ids(s: Input) -> [DeskId; 8] {
+    let out = [DeskId {}; 8]
+    for i in 0..DESK_SEATS { out[i] = DeskId { id: s.boards[i].id, on: s.boards[i].connected } }
+    out
+}
+priv fn mouse_ids(s: Input) -> [DeskId; 8] {
+    let out = [DeskId {}; 8]
+    for i in 0..DESK_SEATS { out[i] = DeskId { id: s.mice[i].id, on: s.mice[i].connected } }
+    out
+}
+priv fn seat_of(ids: [DeskId; 8], device: u32) -> Option<u64> {
+    for i in 0..DESK_SEATS { if ids[i].on && ids[i].id == device { return .Some(i) } }
+    .None
+}
+priv fn seat_free(ids: [DeskId; 8], device: u32) -> Option<u64> {
+    for i in 0..DESK_SEATS { if !ids[i].on && ids[i].id == device && device != 0 { return .Some(i) } }
+    for i in 0..DESK_SEATS { if !ids[i].on { return .Some(i) } }
+    .None
+}
+priv fn board_seat(mut s: Input, device: u32) -> u64 {
+    let ids = board_ids(s)
+    if seat_of(ids, device) is .Some(i) { return i }
+    let .Some(seat) = seat_free(ids, device) else { return DESK_SEATS - 1 }
+    s.boards[seat] = Board { id: device, connected: true }
+    seat
+}
+priv fn mouse_seat(mut s: Input, device: u32) -> u64 {
+    let ids = mouse_ids(s)
+    if seat_of(ids, device) is .Some(i) { return i }
+    let .Some(seat) = seat_free(ids, device) else { return DESK_SEATS - 1 }
+    s.mice[seat] = Mouse { id: device, connected: true, at: s.pointer }
+    seat
+}
+
+priv fn input_key_step(mut s: Input, key: Key, means: Key, down: bool, seat: u64, time: u64) {
+    let code = key.code.to_u64()
+    if code == 0 || code >= 512 { return }
+    let (word, bit) = (code / 64, 1u64 << (code % 64))
+    let was = s.boards[seat].down[word] & bit != 0
+    if down == was { return }
+    let step = Step {
+        time: input_when(s, time)
+        mark: key.code
+        means: if means.code == 0 { key.code } else { means.code }
+        seat: seat.to_u8()
+        down
+    }
+    if down {
+        step.mods = s.mods().bits().to_u8()
+        input_step(mut s, step)
+        input_hold(mut s, step)
+        s.boards[seat].down[word] |= bit
+        s.fresh.pressed[word] |= bit
+        s.down[word] |= bit
+        return
+    }
+    s.boards[seat].down[word] &= ~bit
+    let left = for i in 0..DESK_SEATS { if s.boards[i].down[word] & bit != 0 { break true } } else { false }
+    if !left {
+        s.fresh.released[word] |= bit
+        s.down[word] &= ~bit
+    }
+    input_let_go(mut s, step)
+}
+priv fn input_button_step(mut s: Input, button: Button, down: bool, seat: u64, time: u64) {
+    if button.code >= 32 { return }
+    let bit = 1u32 << button.code.to_u32()
+    let was = s.mice[seat].down & bit != 0
+    if down == was { return }
+    let step = Step {
+        time: input_when(s, time)
+        mark: MARK_BUTTON + button.code.to_u16()
+        mods: s.mods().bits().to_u8()
+        seat: seat.to_u8()
+        down
+    }
+    if down {
+        input_step(mut s, step)
+        input_hold(mut s, step)
+        s.mice[seat].down |= bit
+        s.fresh.buttons_pressed |= bit
+        s.buttons_down |= bit
+        return
+    }
+    s.mice[seat].down &= ~bit
+    let left = for i in 0..DESK_SEATS { if s.mice[i].down & bit != 0 { break true } } else { false }
+    if !left {
+        s.fresh.buttons_released |= bit
+        s.buttons_down &= ~bit
+    }
+    input_let_go(mut s, step)
+}
+pub fn Input.set_key(mut s: Input, key: Key, down: bool) {
+    let seat = board_seat(mut s, 0)
+    input_key_step(mut s, key, key, down, seat, 0)
+}
+pub fn Input.set_button(mut s: Input, button: Button, down: bool) {
+    let seat = mouse_seat(mut s, 0)
+    input_button_step(mut s, button, down, seat, 0)
+}
+
+priv fn input_wheel(mut s: Input, by: Vec2) {
+    if !by.is_finite() { return }
+    s.fresh.wheel = s.fresh.wheel.add(by)
+    let (steps_x, rest_x) = wheel_whole(s.wheel_rest.x, by.x)
+    let (steps_y, rest_y) = wheel_whole(s.wheel_rest.y, by.y)
+    s.fresh.wheel_steps.x += steps_x
+    s.fresh.wheel_steps.y += steps_y
+    s.wheel_rest = Vec2 { x: rest_x, y: rest_y }
+}
+priv fn wheel_whole(rest: f32, by: f32) -> (i32, f32) {
+    let sum = std.num.clamp(if rest * by < 0.0 { by } else { rest + by }, -1000.0, 1000.0)
+    let whole = if sum < 0.0 { -((-sum + WHEEL_SLACK).floor()) } else { (sum + WHEEL_SLACK).floor() }
+    (whole.to_i32(), sum - whole)
+}
+
+pub fn Input.fold(mut s: Input, e: Event) {
+    match e {
+        .Key { .. } | .PointerMoved { .. } | .PointerButton { .. } | .Wheel { .. } | .DeviceAdded { .. } | .DeviceRemoved { .. } => fold_desk(mut s, e)
+        .PadAdded { .. } | .PadRemoved { .. } | .PadButton { .. } | .PadAxis { .. } => fold_pad(mut s, e)
+        .PadTouched { .. } | .PadSensed { .. } | .PadBattery { .. } => fold_pad(mut s, e)
+        .StickAdded { .. } | .StickRemoved { .. } | .StickButton { .. } | .StickAxis { .. } | .StickBall { .. } => fold_stick(mut s, e)
+        .Touch { .. } | .Pinched { .. } | .Turned { .. } | .Panned { .. } | .DoubleTapped { .. } => fold_touch(mut s, e)
+        .Focused { gained } => if !gained { s.release_desk() }
+        .Sensed { sensor, value, .. } => match sensor {
+            .Turn | .TurnLeft | .TurnRight => s.turn = value
+            _ => s.push = value
+        }
+        .PointerInside { inside } => s.pointer_inside = inside
+        .Pen { pen } => s.pen = pen
+        .Asleep => s.release_all()
+        _ => {}
+    }
+}
+priv fn take_hand(mut s: Input, hand: Hand, seat: u64) {
+    s.hand = hand
+    s.hand_seat = seat
+}
+priv fn point_at(mut s: Input, seat: u64, at: Vec2) {
+    s.mice[seat].at = at
+    s.pointer = at
+    s.pointer_inside = true
+}
+priv fn fold_desk(mut s: Input, e: Event) {
+    match e {
+        .Key { key, down, repeated, means, device, time, .. } => {
+            if repeated { return }
+            let seat = board_seat(mut s, device)
+            input_key_step(mut s, key, means, down, seat, time)
+            if down { take_hand(mut s, .Desk, seat) }
+        }
+        .PointerMoved { at, by, device, .. } => {
+            let seat = mouse_seat(mut s, device)
+            point_at(mut s, seat, at)
+            s.mice[seat].fresh.by = s.mice[seat].fresh.by.add(by)
+            s.fresh.pointer_by = s.fresh.pointer_by.add(by)
+        }
+        .PointerButton { button, down, at, device, time, .. } => {
+            let seat = mouse_seat(mut s, device)
+            point_at(mut s, seat, at)
+            input_button_step(mut s, button, down, seat, time)
+            if down { take_hand(mut s, .Desk, seat) }
+        }
+        .Wheel { by, fine, device, time } => {
+            let now = input_when(s, time)
+            s.wheel_fine = fine || (s.wheel_fine && now < s.wheel_at + WHEEL_REST)
+            s.wheel_at = now
+            let seat = mouse_seat(mut s, device)
+            s.mice[seat].fresh.wheel = s.mice[seat].fresh.wheel.add(by)
+            input_wheel(mut s, by)
+        }
+        .DeviceAdded { device, kind, .. } => {
+            let _ = if kind is .Keyboard { board_seat(mut s, device) } else { mouse_seat(mut s, device) }
+        }
+        .DeviceRemoved { device, kind } => {
+            if kind is .Keyboard {
+                let .Some(seat) = seat_of(board_ids(s), device) else { return }
+                board_rest(mut s, seat)
+                s.boards[seat].connected = false
+            } else {
+                let .Some(seat) = seat_of(mouse_ids(s), device) else { return }
+                mouse_rest(mut s, seat)
+                s.mice[seat].connected = false
+            }
+        }
+        _ => {}
+    }
+}
+priv fn fold_pad(mut s: Input, e: Event) {
+    match e {
+        .PadAdded { pad, info, .. } => input_seat_pad(mut s, Waiting { id: pad, kind: info.kind, make: marked(info.make, pad.id) })
+        .PadRemoved { pad, time, .. } => input_leave_pad(mut s, pad, time)
+        .PadButton { pad, button, down, time, .. } => {
+            if button.code.to_u64() >= PAD_REAL_BUTTONS { return }
+            let .Some(i) = s.pad_seat(pad) else { return }
+            pad_turn(mut s, i, button, down, time)
+            if down { take_hand(mut s, .Pad, i) }
+        }
+        .PadAxis { pad, axis, value, time, .. } => {
+            let .Some(i) = s.pad_seat(pad) else { return }
+            pad_axis(mut s, i, axis, value, time)
+            if value.abs() > 0.6 { take_hand(mut s, .Pad, i) }
+        }
+        .PadTouched { pad, finger, down, at, force, .. } => {
+            let .Some(i) = s.pad_seat(pad) else { return }
+            if finger >= 2 { return }
+            let f = finger.to_u64()
+            let old = s.pads[i].touches[f]
+            if old.down && down { s.pads[i].fresh.touch_by[f] = s.pads[i].fresh.touch_by[f].add(at.sub(old.at)) }
+            s.pads[i].touches[f] = PadTouch { down, at, force: if down { force } else { 0.0 } }
+        }
+        .PadSensed { pad, sensor, value, time } => if s.pad_seat(pad) is .Some(i) {
+            pad_sense(mut s, i, sensor, value, input_when(s, time))
+        }
+        .PadBattery { pad, level, charging } => if s.pad_seat(pad) is .Some(i) {
+            s.pads[i].battery = level
+            s.pads[i].charging = charging
+        }
+        _ => {}
+    }
+}
+priv fn fold_stick(mut s: Input, e: Event) {
+    match e {
+        .StickAdded { stick, info, .. } => input_seat_stick(mut s, stick, info)
+        .StickRemoved { stick, time } => if s.stick_seat(stick) is .Some(i) {
+            stick_rest(mut s, i, time)
+            s.sticks[i].connected = false
+        }
+        .StickButton { stick, button, down, time } => if s.stick_seat(stick) is .Some(i) {
+            stick_turn(mut s, i, button.code.to_u64(), down, time)
+            if down { take_hand(mut s, .Stick, i) }
+        }
+        .StickAxis { stick, axis, value, time } => if s.stick_seat(stick) is .Some(i) { stick_axis(mut s, i, axis, value, time) }
+        .StickBall { stick, ball, by, .. } => if s.stick_seat(stick) is .Some(i) {
+            if ball >= 2 { return }
+            let b = ball.to_u64()
+            s.sticks[i].fresh.balls[b] = s.sticks[i].fresh.balls[b].add(by)
+        }
+        _ => {}
+    }
+}
+priv fn fold_touch(mut s: Input, e: Event) {
+    match e {
+        .Touch { id, phase, at, by, force, time, .. } => {
+            input_touch(mut s, id, phase, at, by, force, input_when(s, time))
+            if phase == .Down { s.hand = .Touch }
+        }
+        .Pinched { by, .. } => if by.is_finite() && by > 0.0 { s.fresh.gesture.pinch *= by }
+        .Turned { by, .. } => s.fresh.gesture.turn += by
+        .Panned { by, .. } => s.fresh.gesture.pan = s.fresh.gesture.pan.add(by)
+        .DoubleTapped { at, .. } => {
+            s.fresh.gesture.double_taps += 1
+            s.fresh.gesture.tapped = at
+        }
+        _ => {}
+    }
+}
+pub fn Input.follow(mut s: Input, e: Event) {
+    let old = s
+    s.fold(e)
+    s.fresh = old.fresh
+    s.wheel_rest = old.wheel_rest
+    for i in 0..PAD_SEATS { s.pads[i].fresh = old.pads[i].fresh }
+    for i in 0..STICK_SEATS { s.sticks[i].fresh = old.sticks[i].fresh }
+    for i in 0..DESK_SEATS { s.mice[i].fresh = old.mice[i].fresh }
+    for i in 0..TOUCHES {
+        let same = s.touches[i].id == old.touches[i].id
+        s.touches[i].began = same && old.touches[i].began
+        s.touches[i].ended = same && old.touches[i].ended
+        s.touches[i].by = if same { old.touches[i].by } else { Vec2 {} }
+        if !s.touches[i].is_live() { s.touches[i] = Touch {} }
+    }
+}
+
+priv fn board_rest(mut s: Input, seat: u64) {
+    for w in 0u64..8 {
+        let bits = s.boards[seat].down[w]
+        while bits != 0 {
+            let at = bits.trailing_zeros()
+            bits &= bits - 1
+            input_key_step(mut s, Key { code: (w * 64 + at).to_u16() }, Key {}, false, seat, 0)
+        }
+    }
+}
+priv fn mouse_rest(mut s: Input, seat: u64) {
+    for b in 0u32..32 { if (s.mice[seat].down >> b) & 1 == 1 { input_button_step(mut s, Button { code: b.to_u8() }, false, seat, 0) } }
+}
+pub fn Input.release_desk(mut s: Input) {
+    for i in 0..DESK_SEATS {
+        board_rest(mut s, i)
+        mouse_rest(mut s, i)
+    }
+    for i in 0..TOUCHES {
+        if !s.touches[i].down { continue }
+        s.touches[i].down = false
+        s.touches[i].ended = true
+        s.touches[i].cancelled = true
+    }
+    s.fingers = 0
+}
+pub fn Input.release_pads(mut s: Input) {
+    for i in 0..PAD_SEATS { pad_rest(mut s, i, 0) }
+    for i in 0..STICK_SEATS { stick_rest(mut s, i, 0) }
+}
+pub fn Input.release_all(mut s: Input) {
+    s.release_desk()
+    s.release_pads()
+}
+
+pub fn Input.settle(mut s: Input) {
+    s.fresh = InputFrame {}
+    for i in 0..PAD_SEATS { s.pads[i].fresh = PadFrame {} }
+    for i in 0..STICK_SEATS { s.sticks[i].fresh = StickFrame {} }
+    for i in 0..DESK_SEATS { s.mice[i].fresh = MouseFrame {} }
+    for i in 0..TOUCHES {
+        if !s.touches[i].is_live() { continue }
+        if s.touches[i].down {
+            s.touches[i].began = false
+            s.touches[i].ended = false
+            s.touches[i].by = Vec2 {}
+        } else {
+            s.touches[i] = Touch {}
+        }
+    }
+}
+priv fn tune_pads(from: Input, mut to: Input) {
+    for i in 0..PAD_SEATS { to.pads[i].zones = from.pads[i].zones }
+    for i in 0..STICK_SEATS { to.sticks[i].inner = from.sticks[i].inner }
+}
+
+priv fn input_key(words: [u64; 8], key: Key) -> bool {
+    let code = key.code.to_u64()
+    code < 512 && (words[code / 64] >> (code % 64)) & 1 == 1
+}
+priv fn input_bit(bits: u32, code: u8) -> bool { code < 32 && (bits >> code.to_u32()) & 1 == 1 }
+priv fn input_count(s: Input, mark: u16, seat: Option<u64>) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.fresh.step_count.to_u64() {
+        if !s.fresh.ring[i].down || s.fresh.ring[i].mark != mark { continue }
+        if seat is .Some(only) && s.fresh.ring[i].seat.to_u64() != only { continue }
+        n += 1
+    }
+    n
+}
+
+pub fn Input.wheeling(s: Input) -> bool { s.wheel_at > 0 && s.clock < s.wheel_at + WHEEL_REST }
+pub fn Input.steps(s: Input) -> Vec<Step> {
+    let out: Vec<Step> = Vec.with_capacity(s.fresh.step_count.to_u64())
+    for i in 0..s.fresh.step_count.to_u64() { out.push(s.fresh.ring[i]) }
+    out
+}
+pub fn Input.held(s: Input, key: Key) -> bool { input_key(s.down, key) }
+pub fn Input.pressed(s: Input, key: Key) -> bool { input_key(s.fresh.pressed, key) }
+pub fn Input.released(s: Input, key: Key) -> bool { input_key(s.fresh.released, key) }
+pub fn Input.count(s: Input, key: Key) -> u32 {
+    let n = input_count(s, key.code, .None)
+    if n == 0 && s.pressed(key) { 1 } else { n }
+}
+pub fn Input.axis(s: Input, less: Key, more: Key) -> f32 {
+    let up: f32 = if s.held(more) { 1.0 } else { 0.0 }
+    let down: f32 = if s.held(less) { 1.0 } else { 0.0 }
+    up - down
+}
+pub fn Input.move_keys(s: Input, up: Key, left: Key, down: Key, right: Key) -> Vec2 {
+    Vec2 { x: s.axis(left, right), y: s.axis(down, up) }.clamp_length(1.0)
+}
+pub fn Input.button_held(s: Input, button: Button) -> bool { input_bit(s.buttons_down, button.code) }
+pub fn Input.button_pressed(s: Input, button: Button) -> bool { input_bit(s.fresh.buttons_pressed, button.code) }
+pub fn Input.button_released(s: Input, button: Button) -> bool { input_bit(s.fresh.buttons_released, button.code) }
+pub fn Input.button_count(s: Input, button: Button) -> u32 {
+    let n = input_count(s, MARK_BUTTON + button.code.to_u16(), .None)
+    if n == 0 && s.button_pressed(button) { 1 } else { n }
+}
+pub fn Input.pad_count(s: Input, seat: u64, button: PadButton) -> u32 {
+    let n = input_count(s, MARK_PAD + button.code.to_u16(), .Some(seat))
+    if n == 0 && s.pad(seat).pressed(button) { 1 } else { n }
+}
+pub fn Input.mods(s: Input) -> Mods {
+    let held = s.down[3] >> 32
+    Mods.from_bits(((held | held >> 4) & 15).to_u16())
+}
+pub fn Input.pad(s: Input, seat: u64) -> Pad { if seat < PAD_SEATS { s.pads[seat] } else { Pad {} } }
+pub fn Input.stick(s: Input, seat: u64) -> Stick { if seat < STICK_SEATS { s.sticks[seat] } else { Stick {} } }
+pub fn Input.board(s: Input, seat: u64) -> Board { if seat < DESK_SEATS { s.boards[seat] } else { Board {} } }
+pub fn Input.mouse(s: Input, seat: u64) -> Mouse { if seat < DESK_SEATS { s.mice[seat] } else { Mouse {} } }
+pub fn Input.any_pressed(s: Input) -> bool {
+    for i in 0..s.fresh.step_count.to_u64() { if s.fresh.ring[i].down { return true } }
+    false
+}
+pub fn Board.held(b: Board, key: Key) -> bool { input_key(b.down, key) }
+pub fn Mouse.held(m: Mouse, button: Button) -> bool { input_bit(m.down, button.code) }

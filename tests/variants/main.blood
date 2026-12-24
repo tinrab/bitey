@@ -1,0 +1,453 @@
+namespace variants
+
+struct Room {
+    engine: bitey.engine.World
+    scene: bitey.render.World
+    assets: bitey.content.World
+    overlay: bitey.render.Overlay
+    eye: u64
+}
+
+fn picture() -> bitey.content.Image {
+    let bytes: Vec<u8> = []
+    for y in 0..64 {
+        for x in 0..64 {
+            let light: u8 = if (x / 8 + y / 8) % 2 == 0 { 230 } else { 120 }
+            for _ in 0..3 { bytes.push(light) }
+            bytes.push(if (x / 8 + y / 8) % 5 == 0 { 60 } else { 255 })
+        }
+    }
+    bitey.content.Image { width: 64, height: 64, bytes: move bytes }
+}
+
+fn put(mut r: Room, mesh: bitey.Handle<bitey.content.Mesh>, material: bitey.Handle<bitey.content.Material>, k: u64, flip: bool) -> u64 {
+    let i = r.engine.entities.spawn_in(1)
+    let at = bitey.Transform.new((k % 10).to_f32() * 1.2 - 5.4, (k / 10).to_f32() * 1.2 - 3.0, 0.0)
+    if flip { at.scale.x = -1.0 }
+    r.engine.transforms.insert(i, at)
+    r.scene.meshes.insert(i, bitey.render.MeshInstance { mesh, material })
+    i
+}
+
+fn open(flat: bool, many: bool, clusters: bool) -> Room {
+    let r = Room {
+        engine: bitey.engine.World.default()
+        scene: bitey.render.World.default()
+        assets: bitey.content.World.default()
+        overlay: bitey.render.Overlay {}
+        eye: 0
+    }
+    r.engine.window.now.pixels = bitey.UVec2 { x: 640, y: 360 }
+    r.engine.window.size = bitey.UVec2 { x: 640, y: 360 }
+    r.eye = r.engine.entities.spawn()
+    r.engine.transforms.insert(r.eye, bitey.Transform.new(0.0, 0.5, 12.0))
+    r.scene.cameras.insert(r.eye, bitey.render.Camera {})
+    let image = r.assets.images.add(picture())
+    let round = bitey.content.Mesh.sphere(0.5, 24, 32)
+    if clusters { round.build_meshlets() }
+    let ball = r.assets.meshes.add(move round)
+    let second = bitey.content.Mesh.cube(0.8)
+    second.uv2 = [0.5 for _ in 0..second.vertices.len() / bitey.content.VERTEX_WORDS * 2]
+    let box = r.assets.meshes.add(move second)
+    let k: u64 = 0
+    let surfaces: Vec<bitey.content.Surface> = [.Opaque, .Mask, .Alpha, .Premultiplied, .Add, .Multiply]
+    let base = bitey.content.Material {
+        color: bitey.Color { r: 0.8, g: 0.5, b: 0.3, a: 0.6 }
+        color_image: image
+        normal_image: image
+        metallic_roughness_image: image
+        emissive_image: image
+        occlusion_image: image
+    }
+    if many {
+        for s in surfaces {
+            for sides in [bitey.content.Sides.Front, bitey.content.Sides.Back, bitey.content.Sides.Both] {
+                let m = r.assets.materials.add(bitey.content.Material { surface: s, sides, ..base.clone() })
+                let _ = put(mut r, ball, m, k, sides is .Back)
+                k += 1
+            }
+            for n in 0..7u64 {
+                let m = bitey.content.Material { surface: s, ..base.clone() }
+                if n == 0 { m.unlit = true }
+                if n == 1 { m.fog = false }
+                if n == 2 {
+                    m.clearcoat = 1.0
+                    m.anisotropy = 0.5
+                    m.through = 0.5
+                    m.clearcoat_image = image
+                    m.clearcoat_normal_image = image
+                    m.anisotropy_image = image
+                    m.specular_image = image
+                    m.through_image = image
+                }
+                if n == 3 { m.on_uv2 = bitey.content.ImageSet { color: true, normal: true } }
+                if n == 4 {
+                    m.places = [
+                        bitey.content.TexturePlace { role: .Color, uv: bitey.Affine2 {}, second: true },
+                        bitey.content.TexturePlace { role: .Normal },
+                    ]
+                }
+                if n == 5 {
+                    m.height = 0.05
+                    m.height_image = image
+                    m.places = [bitey.content.TexturePlace { role: .Height, second: true }]
+                    m.clearcoat = 1.0
+                }
+                if n == 6 {
+                    m.transmission = 0.9
+                    m.dispersion = 0.5
+                    m.thickness = .Some(0.3)
+                    m.transmission_image = image
+                    m.thickness_image = image
+                }
+                let i = put(mut r, if n % 2 == 0 { ball } else { box }, r.assets.materials.add(move m), k, n == 4)
+                if n == 0 { r.scene.ranges.insert(i, bitey.render.VisibleRange {}) }
+                k += 1
+            }
+        }
+    } else {
+        let _ = put(mut r, ball, r.assets.materials.add(base.clone()), 11, false)
+        let _ = put(mut r, box, r.assets.materials.add(bitey.content.Material { surface: .Alpha, ..base.clone() }), 13, false)
+        let _ = put(mut r, box, r.assets.materials.add(bitey.content.Material { surface: .Mask, ..base.clone() }), 15, false)
+        let _ = put(mut r, ball, r.assets.materials.add(bitey.content.Material { transmission: 1.0, thickness: .Some(0.3) }), 17, false)
+    }
+    let ground = r.assets.meshes.add(bitey.content.Mesh.plane(30.0, 1))
+    let floor = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(floor, bitey.Transform.new(0.0, -4.0, 0.0))
+    r.scene.meshes.insert(
+        floor,
+        bitey.render.MeshInstance { mesh: ground, material: r.assets.materials.add(bitey.content.Material { roughness: 0.1 }) },
+    )
+    lights(mut r, image)
+    flat_things(mut r, image, flat)
+    r
+}
+
+fn lights(mut r: Room, image: bitey.Handle<bitey.content.Image>) {
+    for n in 0..5u64 {
+        let i = r.engine.entities.spawn_in(1)
+        r.engine.transforms.insert(i, bitey.Transform.new(n.to_f32() * 2.0 - 4.0, 5.0, 4.0).looking_at(bitey.Vec3 {}, bitey.Vec3.UP))
+        let light = bitey.render.Light { shadows: true, volumetric: true, contact: n % 2 == 0, soft: n % 2 == 1, size: 0.3 }
+        if n == 0 {
+            light.kind = .Directional
+            light.intensity = 3.0
+        }
+        if n == 1 {
+            light.kind = .Spot
+            light.image = image
+        }
+        if n == 3 { light.shape = .Rect { width: 1.0, height: 0.5 } }
+        if n == 4 { light.kind = .Spot }
+        r.scene.lights.insert(i, move light)
+    }
+}
+
+fn flat_things(mut r: Room, image: bitey.Handle<bitey.content.Image>, flat: bool) {
+    let d = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(d, bitey.Transform.new(0.0, -4.0, 2.0))
+    r.scene.decals.insert(
+        d,
+        bitey.render.Decal { material: r.assets.materials.add(bitey.content.Material { color_image: image, normal_image: image }) },
+    )
+    let effects: Vec<bitey.render.SpriteEffect> = [
+        .None,
+        .Flash { color: bitey.Color {}, amount: 0.5 },
+        .Outline { color: bitey.Color {}, width: 2.0 },
+        .Glow { color: bitey.Color {}, width: 3.0 },
+        .Dissolve { amount: 0.4, edge: 0.1, color: bitey.Color {}, grain: 8.0 },
+        .Palette { image, row: 0.0 },
+    ]
+    let clip = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(clip, bitey.Transform {})
+    r.scene.clips.insert(clip, bitey.render.FlatClip { size: bitey.Vec2 { x: 20.0, y: 20.0 }, radius: 1.0 })
+    let k: u64 = 0
+    for e in effects {
+        for blend in [bitey.render.SpriteBlend.Alpha, bitey.render.SpriteBlend.Add, bitey.render.SpriteBlend.Mask] {
+            for lit in [false, true] {
+                let i = r.engine.entities.spawn_in(1)
+                r.engine.transforms.insert(i, bitey.Transform.new((k % 12).to_f32() * 0.9 - 5.0, (k / 12).to_f32() * 0.9 + 1.0, 3.0))
+                r.scene.sprites.insert(
+                    i,
+                    bitey.render.Sprite {
+                        image
+                        effect: e.clone()
+                        blend
+                        lit
+                        normals: if lit { image } else { bitey.Handle {} }
+                        order: k.to_f32() * 0.1
+                        clip: if k % 4 == 3 { r.engine.entities.at(clip) } else { bitey.Entity {} }
+                    },
+                )
+                k += 1
+            }
+        }
+    }
+    let map = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(map, bitey.Transform.new(-6.0, -4.0, 1.0))
+    let tiles = bitey.render.TileMap.new(
+        image,
+        bitey.content.Sheet.new(bitey.UVec2.splat(64), bitey.UVec2.splat(16)),
+        bitey.Vec2 { x: 0.5, y: 0.5 },
+    )
+    for x in 0i32..6 { for y in 0i32..3 { tiles.set(bitey.IVec2 { x, y }, (x + y).to_u32() % 4) } }
+    r.scene.tile_maps.insert(map, move tiles)
+    let fire = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(fire, bitey.Transform.new(3.0, -2.0, 2.0))
+    r.scene.emitters.insert(fire, bitey.render.Emitter { rate: 200.0, image, lit: true })
+    let lamp = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(lamp, bitey.Transform.new(0.0, 1.0, 3.0))
+    r.scene.flat_lights.insert(lamp, bitey.render.FlatLight { radius: 4.0 })
+    let wall = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(wall, bitey.Transform.new(1.0, 1.0, 3.0))
+    r.scene.blockers.insert(
+        wall,
+        bitey.render.Blocker { points: [bitey.Vec2 {}, bitey.Vec2 { x: 1.0 }, bitey.Vec2 { x: 1.0, y: 1.0 }] },
+    )
+    let grid = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(grid, bitey.Transform.new(0.0, -3.9, 0.0))
+    r.scene.grids.insert(grid, bitey.render.Grid.ground(1.0))
+    let mist = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(mist, bitey.Transform.new(0.0, -2.0, 0.0).with_scale(bitey.Vec3 { x: 4.0, y: 2.0, z: 4.0 }))
+    r.scene.fog_boxes.insert(mist, bitey.render.FogBox {})
+    r.overlay.clips.push(bitey.Rect { max: bitey.Vec2 { x: 640.0, y: 360.0 } })
+    r.overlay.looks.push(bitey.render.QuadLook {})
+    r.overlay.looks.push(
+        bitey.render.QuadLook {
+            fill: 0xE820_1A17
+            border: 0xFF55_4A44
+            width: 1.5
+            radius: 14.0
+            shadow: 0xB000_0000
+            shadow_size: 18.0
+            blur: 6.0
+        },
+    )
+    r.overlay.quads.push(bitey.render.Quad { x: 24.0, y: 24.0, width: 160.0, height: 76.0, look: 1 })
+}
+
+const CASES: [str; 35] = [
+    "forward", "deferred", "msaa", "independent", "normals", "motion", "both", "reflections", "rays", "gather",
+    "effects", "temporal", "upscaled", "fxaa", "smaa", "atmosphere", "volume", "wire", "culled", "few", "bake",
+    "clusters", "views", "flat", "ordered", "scaled", "deferred_rays", "fog", "samples", "srgb", "oklab", "mirrored",
+    "switches", "deferred_switches", "cluster_switches",
+]
+
+fn shape(mut r: Room, name: str) {
+    r.scene.cameras.edit(r.eye) { mut c =>
+        match name {
+            "deferred" | "bake" | "deferred_switches" => { c.path = .Deferred }
+            "msaa" => { c.samples = .Four }
+            "independent" => { c.sorted = .Independent { sheets: bitey.render.Sheets {} } }
+            "normals" => { c.prepass.normals = true }
+            "motion" => { c.prepass.motion = true }
+            "both" => { c.prepass = bitey.render.Prepass { normals: true, motion: true } }
+            "reflections" => { c.reflections = .Some(bitey.render.Reflections {}) }
+            "rays" => { c.rays = .Some(bitey.render.RayLight {}) }
+            "gather" => { c.gather = .Some(bitey.render.Gather {}) }
+            "deferred_rays" => {
+                c.path = .Deferred
+                c.rays = .Some(bitey.render.RayLight {})
+                c.reflections = .Some(bitey.render.Reflections {})
+            }
+            "effects" => {
+                c.focus = .Some(bitey.render.Focus {})
+                c.motion_blur = .Some(bitey.render.MotionBlur {})
+                c.sharpen.amount = 0.5
+                c.grading.saturation = 0.8
+            }
+            "temporal" => { c.sharpness = .Temporal }
+            "upscaled" => {
+                c.sharpness = .Upscaled
+                c.scale = 0.5
+            }
+            "samples" => { c.sharpness = .Samples }
+            "srgb" => { c.blending = .Srgb }
+            "oklab" => { c.blending = .Oklab }
+            "fxaa" => { c.sharpness = .Fxaa }
+            "smaa" => { c.sharpness = .Smaa }
+            "scaled" => { c.scale = 0.7 }
+            "flat" | "ordered" => { c.projection = .Orthographic { height: 9.0, near: 0.0, far: 100.0 } }
+            _ => {}
+        }
+    }
+    match name {
+        "effects" => {
+            r.scene.settings.look.bloom.strength = 0.3
+            r.scene.settings.look.occlusion.strength = 1.0
+            r.scene.settings.look.exposure = .Some(bitey.render.AutoExposure {})
+            r.scene.settings.look.lens.vignette = 0.5
+            r.scene.settings.look.lens.fringes = 0.5
+            r.scene.settings.look.lens.distortion = 0.1
+        }
+        "atmosphere" | "deferred" | "rays" | "deferred_rays" => { r.scene.settings.look.air = .Some(bitey.render.Air {}) }
+        "volume" => {
+            r.scene.settings.look.air = .Some(bitey.render.Air {})
+            r.scene.settings.look.volume = .Some(bitey.render.VolumeFog { noise: 0.5 })
+        }
+        "fog" => { r.scene.settings.look.fog.density = 0.05 }
+        "wire" => { r.scene.settings.wireframe = bitey.render.Wireframe { width: 2.0 } }
+        "culled" | "clusters" | "views" | "cluster_switches" => { r.scene.settings.gpu_culling = true }
+        "ordered" => { r.scene.settings.wireframe = bitey.render.Wireframe {} }
+        _ => {}
+    }
+    if name == "mirrored" {
+        r.engine.transforms.edit(r.eye) { mut e => e.scale.x = -1.0 }
+    }
+    if name == "ordered" { for i in r.scene.grids.rows() { r.scene.grids.edit(i) { mut g => g.order = 2.0 } } }
+}
+
+fn make_plain(mut r: Room) {
+    r.scene.lights.clear()
+    r.scene.decals.clear()
+    r.scene.flat_lights.clear()
+    let fires = r.scene.emitters.rows()
+    for i in fires {
+        r.scene.emitters.edit(i) { mut e => e.lit = false }
+    }
+    let sun = r.engine.entities.spawn_in(1)
+    r.engine.transforms.insert(sun, bitey.Transform.new(3.0, 5.0, 4.0).looking_at(bitey.Vec3 {}, bitey.Vec3.UP))
+    r.scene.lights.insert(sun, bitey.render.Light { kind: .Directional, intensity: 3.0, shadows: true })
+}
+
+fn draw_switches(mut r: Room, mut draw: bitey.render.Renderer) needs { bitey.gpu.Gpu } {
+    make_plain(mut r)
+    step(mut r, mut draw)
+    for bit in 0u32..32 {
+        if bitey.render.EVERY_FEATURE >> bit == 0 { break }
+        draw.core.pipelines.features = 1u32 << bit
+        step(mut r, mut draw)
+    }
+    r.overlay.quads.push(bitey.render.Quad { x: 200.0, y: 24.0, width: 80.0, height: 80.0, kind: .Hues })
+    step(mut r, mut draw)
+}
+
+layer Still: bitey.gpu.Gpu needs { bitey.gpu.Gpu } {
+    fn finish(mut commands: Vec<bitey.gpu.Command>, _shows: bool) { bitey.gpu.Gpu.finish(mut commands, false) }
+    fn read_buffer(id: bitey.gpu.BufferId, offset: u64, size: u64) -> Vec<u8> { [] }
+    fn read_texture(id: bitey.gpu.TextureId, mip: u32, layer: u32) -> Vec<u8> { [] }
+    fn timestamps() -> Vec<u64> { [] }
+    ..
+}
+
+fn look_through(mut r: Room, view: bitey.render.DebugView) {
+    r.scene.cameras.edit(r.eye) { mut c => c.debug.view = view }
+}
+
+fn draw_case(name: str, frames: u64, spare: bool) -> bool needs { bitey.gpu.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let r = open(name == "flat" || name == "ordered", !(name == "few" || name == "bake"), name == "clusters" || name == "cluster_switches")
+    shape(mut r, name)
+    let draw = bitey.render.Renderer.new(bitey.gpu.Gpu.acquire().format)
+    if name == "views" {
+        for view in [
+            bitey.render.DebugView.Normals,
+            bitey.render.DebugView.Depth,
+            bitey.render.DebugView.Roughness,
+            bitey.render.DebugView.Motion,
+            bitey.render.DebugView.Occlusion,
+            bitey.render.DebugView.Overdraw,
+            bitey.render.DebugView.Clusters,
+            bitey.render.DebugView.BaseColor,
+            bitey.render.DebugView.Metallic,
+            bitey.render.DebugView.Emissive,
+            bitey.render.DebugView.Pyramid,
+        ] {
+            look_through(mut r, view)
+            step(mut r, mut draw)
+        }
+    }
+    draw.core.pipelines.waits = true
+    if name.ends_with("switches") { draw_switches(mut r, mut draw) }
+    if name == "bake" {
+        let baked = try bitey.render.bake(
+            mut draw,
+            r.engine,
+            mut r.scene,
+            mut r.assets,
+            bitey.render.BakeOptions { samples: 8, side: 128 },
+        )
+        if baked is .Err(e) { std.sys.Stdio.eprintln("problem: ${e.message()}") }
+    }
+    if name == "forward" { draw.warm(r.assets) }
+    for _ in 0..frames { step(mut r, mut draw) }
+    draw.core.settle(true)
+    let errors = bitey.gpu.Gpu.errors()
+    let problems = draw.take_problems()
+    for text in problems { std.sys.Stdio.eprintln("problem: $text") }
+    for text in errors { std.sys.Stdio.eprintln("error: $text") }
+    std.sys.Stdio.write_out("$name: ${draw.core.pipelines.made.len()} pipelines, ${problems.len()} problems, ${errors.len()} errors\n")?
+    errors.is_empty() && !problems.any { p => !spare || p.starts_with("pipeline ") }
+}
+
+fn check(frames: u64, spare: bool) -> bool needs { bitey.gpu.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    let good = true
+    provide { Still } { for name in CASES { if !draw_case(name, frames, spare)? { good = false } } }
+    good
+}
+
+fn run(name: str, frames: u64, path: str) -> bool needs { bitey.gpu.Gpu, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let good = draw_case(name, frames, false)?
+    let surface = bitey.gpu.Gpu.acquire()
+    let pixels = bitey.gpu.Gpu.read_texture(surface.texture, 0, 0)
+    std.sys.Fs.write(path, bitey.content.encode_png(surface.width, surface.height, pixels))?
+    good
+}
+
+fn step(mut r: Room, mut draw: bitey.render.Renderer) needs { bitey.gpu.Gpu } {
+    bitey.step_frame(mut r.engine, 0.05, [])
+    while bitey.begin_tick(mut r.engine) { bitey.transform.Systems.step(mut r.engine) }
+    r.scene.lines.clear()
+    r.scene.lines.line(bitey.Vec3 { x: -3.0 }, bitey.Vec3 { x: 3.0, y: 2.0 }, bitey.Color {})
+    draw.draw(r.engine, r.scene, r.assets, r.overlay)
+}
+
+const LEVELS: [(str, bitey.host.GpuLevel); 3] = [("full", .Full), ("browser", .Browser), ("least", .Least)]
+
+fn finish(done: Result<bool, std.sys.IoError>) -> u8 needs { std.sys.Stdio } {
+    match done {
+        .Ok(good) => if good { 0 } else { 1 }
+        .Err(e) => {
+            std.sys.Stdio.eprintln(std.text.show(e))
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let size = bitey.UVec2 { x: 640, y: 360 }
+        if args.len() == 2 && args[0] == "check" {
+            for (word, level) in LEVELS {
+                if word != args[1] { continue }
+                provide {
+                    bitey.host.GpuNative,
+                    bitey.host.Offscreen(bitey.host.GpuOptions { level, size, only_shaders: true }),
+                    bitey.host.Wgpu,
+                } {
+                    return finish(try check(2, level != .Full))
+                }
+            }
+        }
+        let known = (args.len() == 4 || args.len() == 5) && args[1] == "picture" && CASES.any { c => c == args[0] }
+        if !known {
+            std.sys.Stdio.eprintln(
+                "usage: variants check full, browser, or least, or variants CASE picture FRAMES FILE.png [LEVEL], with one of these cases:",
+            )
+            for c in CASES { std.sys.Stdio.eprintln(c) }
+            return 2
+        }
+        let name = args[0].clone()
+        let path = args[3].clone()
+        let frames = std.num.parse_u64(args[2]) catch { std.Malformed { .. } => 3, std.Overflow { .. } => 3 }
+        let asked = if args.len() == 5 { args[4].clone() } else { "full" }
+        for (word, level) in LEVELS {
+            if word != asked { continue }
+            provide { bitey.host.GpuNative, bitey.host.Offscreen(bitey.host.GpuOptions { level, size }), bitey.host.Wgpu } {
+                return finish(try run(name, frames, path))
+            }
+        }
+        std.sys.Stdio.eprintln("no such level: $asked")
+        return 2
+    }
+    0
+}

@@ -1,0 +1,93 @@
+namespace bitey.engine
+
+pub fn World.global(engine: World, i: u64) -> bitey.Affine3 {
+    let out = if engine.transforms.get(i) is .Some(t) { bitey.Affine3.from_transform(t) } else { bitey.Affine3 {} }
+    let root = i
+    let up = engine.children.parent(i)
+    while up is .Some(a) {
+        if engine.transforms.get(a) is .Some(t) { out = bitey.Affine3.from_transform(t).mul(out) }
+        root = a
+        up = engine.children.parent(a)
+    }
+    bitey.Affine3 { at: out.at.add(bitey.root_start(engine.places, engine.origin, root)), ..out }
+}
+
+pub fn World.space_over(engine: World, i: u64) -> bitey.Affine3 {
+    bitey.flow_base(engine.globals, engine.children, engine.places, engine.origin, i)
+}
+
+pub fn World.whole(engine: World, i: u64) -> bitey.DAffine3 {
+    let out = if engine.transforms.get(i) is .Some(t) { bitey.DAffine3.from_transform(t) } else { bitey.DAffine3 {} }
+    let root = i
+    let up = engine.children.parent(i)
+    while up is .Some(a) {
+        if engine.transforms.get(a) is .Some(t) { out = bitey.DAffine3.from_transform(t).mul(out) }
+        root = a
+        up = engine.children.parent(a)
+    }
+    let start = if engine.places.get(root) is .Some(place) {
+        if place.rides { engine.origin.at() } else { engine.origin.join(place.cell, bitey.Vec3 {}) }
+    } else {
+        bitey.DVec3 {}
+    }
+    bitey.DAffine3 { at: out.at.add(start), ..out }
+}
+
+pub fn World.between(engine: World, from: u64, to: u64) -> bitey.Vec3 { engine.whole(to).at.sub(engine.whole(from).at).to_vec() }
+
+pub fn World.set_whole(mut engine: World, i: u64, whole: bitey.DVec3) {
+    let at = whole.to_vec()
+    if engine.children.parent(i) is .Some(up) {
+        at = engine.whole(up).inverse().point(whole).to_vec()
+    } else {
+        let (cell, rest) = engine.origin.split(whole)
+        at = rest
+        engine.places.insert(i, bitey.Place { cell, rides: false })
+    }
+    if !engine.transforms.has(i) { engine.transforms.insert(i, bitey.Transform {}) }
+    let local = engine.transforms.on(i)
+    for t in mut local { t.translation = at }
+}
+
+pub fn World.jump_whole(mut engine: World, i: u64, whole: bitey.DVec3) {
+    engine.set_whole(i, whole)
+    engine.before.remove(i)
+}
+
+pub fn World.rides_origin(engine: World, i: u64) -> bool {
+    engine.places.pages.len() > 0 && bitey.flow_rides(engine.places, engine.children, i)
+}
+
+pub fn World.attach_in_place(mut engine: World, i: u64, p: u64) -> bool {
+    let (now, under) = (engine.whole(i), engine.whole(p))
+    if !engine.children.try_attach(i, p) { return false }
+    engine.places.remove(i)
+    let local = engine.transforms.on(i)
+    if local.len() == 1 { local[0] = under.inverse().mul(now).to_affine().parts() }
+    true
+}
+
+pub fn World.detach_in_place(mut engine: World, i: u64) {
+    if !engine.children.has(i) { return }
+    let root = engine.children.root(i)
+    let place = if engine.places.get(root) is .Some(p) { Option<bitey.Place>.Some(p.to_owned()) } else { Option<bitey.Place>.None }
+    let now = engine.whole(i)
+    engine.children.detach(i)
+    if place is .Some(home) {
+        now.at = now.at.sub(if home.rides { engine.origin.at() } else { engine.origin.join(home.cell, bitey.Vec3 {}) })
+        engine.places.insert(i, home)
+    }
+    let local = engine.transforms.on(i)
+    if local.len() == 1 { local[0] = now.to_affine().parts() }
+}
+
+pub fn World.teleport(mut engine: World, i: u64, to: bitey.Transform) {
+    engine.transforms.insert(i, to)
+    engine.before.remove(i)
+}
+
+pub fn World.global_at(engine: World, i: u64, t: f32) -> Option<bitey.Affine3> {
+    let .Some(now) = engine.globals.get(i) else { return .None }
+    let .Some(old) = engine.before.get(i) else { return .Some(now.affine) }
+    .Some(old.between(now, t))
+}

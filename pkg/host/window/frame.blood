@@ -1,0 +1,164 @@
+namespace bitey.host
+
+pub shareable extern service Titles {
+    @target(os: "windows")
+    priv fn win_style(window: u64, index: i32) -> i64 = "GetWindowLongPtrW"
+    @target(os: "windows")
+    priv fn win_set_style(window: u64, index: i32, style: i64) -> i64 = "SetWindowLongPtrW"
+    @target(os: "windows")
+    priv fn win_menu(window: u64, revert: i32) -> u64 = "GetSystemMenu"
+    @target(os: "windows")
+    priv fn win_allow(menu: u64, item: u32, flags: u32) -> i32 = "EnableMenuItem"
+    @target(os: "windows")
+    priv fn win_place(window: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    @target(os: "macos")
+    priv fn mac_find(object: u64, message: u64, which: u64) -> u64 = "objc_msgSend"
+    @target(os: "macos")
+    priv fn mac_allow(object: u64, message: u64, on: bool) = "objc_msgSend"
+    @target(os: "macos")
+    priv fn mac_count(object: u64, message: u64, value: i64) = "objc_msgSend"
+    @target(os: "macos")
+    priv fn mac_read(object: u64, message: u64) -> u64 = "objc_msgSend"
+    @target(os: "macos")
+    priv fn mac_text(object: u64, message: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
+    @target(os: "windows")
+    priv fn win_tint(window: u64, what: u32, @ptr value: [u32], size: u32) -> i32 = "DwmSetWindowAttribute"
+}
+
+@derive(Copy) pub struct FrameChange { buttons: bool = false, level: bool = false, theme: bool = false, mac: bool = false }
+fn FrameChange.any(c: FrameChange) -> bool { c.buttons || c.level || c.theme || c.mac }
+
+priv fn put_frame(
+    at: sdl.Window,
+    w: bitey.Window,
+    change: FrameChange,
+) needs { Titles, NativeAccess, sdl.Api, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows { win_frame(at, w, change) }
+    if std.os.target() is .MacOs { mac_frame(at, w, change) }
+    if std.os.target() is .Linux && (change.buttons || change.level || change.theme) { x_frame(at, w, change) }
+}
+
+priv fn win_frame(at: sdl.Window, w: bitey.Window, change: FrameChange) needs { Titles, sdl.Api } {
+    if !(std.os.target() is .Windows) { return }
+    if change.buttons { win_buttons(at, w) }
+    let window = win32_window(at)
+    if window == 0 { return }
+    if change.level && w.level == .Below { let _ = Titles.win_place(window, 1, 0, 0, 0, 0, 0x13) }
+    if change.theme {
+        let dark = if w.frame_theme == .Unknown { system_theme() == .Dark } else { w.frame_theme == .Dark }
+        let _ = Titles.win_tint(window, 20, [if dark { 1u32 } else { 0u32 }], 4)
+    }
+}
+
+priv fn mac_frame(at: sdl.Window, w: bitey.Window, change: FrameChange) needs { Titles, NativeAccess, sdl.Api } {
+    if !(std.os.target() is .MacOs) { return }
+    if change.buttons { mac_buttons(at, w) }
+    let window = cocoa_window(at)
+    if window == 0 { return }
+    if change.level {
+        Titles.mac_count(window, NativeAccess.selector(c"setLevel:"), match w.level { .Normal => 0i64, .Above => 3i64, .Below => -1i64 })
+    }
+    if change.theme {
+        let name = match w.frame_theme {
+            .Unknown => 0
+            .Light => mac_word(c"NSAppearanceNameAqua")
+            .Dark => mac_word(c"NSAppearanceNameDarkAqua")
+        }
+        let look = if name == 0 {
+            0
+        } else {
+            Titles.mac_find(NativeAccess.find_class(c"NSAppearance"), NativeAccess.selector(c"appearanceNamed:"), name)
+        }
+        let _ = Titles.mac_find(window, NativeAccess.selector(c"setAppearance:"), look)
+    }
+    if change.mac { mac_dress(window, w) }
+}
+
+priv fn mac_word(text: std.ffi.CStr) -> u64 needs { Titles, NativeAccess } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    Titles.mac_text(NativeAccess.find_class(c"NSString"), NativeAccess.selector(c"stringWithUTF8String:"), text)
+}
+
+priv fn mac_dress(window: u64, w: bitey.Window) needs { Titles, NativeAccess } {
+    if !(std.os.target() is .MacOs) { return }
+    let m = w.mac
+    let style = Titles.mac_read(window, NativeAccess.selector(c"styleMask"))
+    if style & 0x4000 == 0 {
+        style = if m.under_title { style | 0x8000 } else { style & (std.u64.MAX ^ 0x8000) }
+        style = if m.title_bar && w.decorated { style | 1 } else { style & (std.u64.MAX ^ 1) }
+        Titles.mac_count(window, NativeAccess.selector(c"setStyleMask:"), style.to_i64())
+    }
+    Titles.mac_count(window, NativeAccess.selector(c"setTitleVisibility:"), if m.title { 0 } else { 1 })
+    Titles.mac_allow(window, NativeAccess.selector(c"setTitlebarAppearsTransparent:"), m.clear_title)
+    Titles.mac_allow(window, NativeAccess.selector(c"setHasShadow:"), m.shadow)
+    Titles.mac_allow(window, NativeAccess.selector(c"setMovableByWindowBackground:"), m.drag_anywhere)
+    for which in 0u64..3 {
+        let button = Titles.mac_find(window, NativeAccess.selector(c"standardWindowButton:"), which)
+        if button != 0 { Titles.mac_allow(button, NativeAccess.selector(c"setHidden:"), !m.buttons) }
+    }
+}
+
+priv fn win_buttons(at: sdl.Window, w: bitey.Window) needs { Titles, sdl.Api } {
+    if !(std.os.target() is .Windows) { return }
+    let window = win32_window(at)
+    if window == 0 || !w.decorated { return }
+    let style = Titles.win_style(window, -16) & (-1 ^ 0x3_0000)
+    if w.buttons.minimize { style |= 0x2_0000 }
+    if w.buttons.maximize && w.resizable { style |= 0x1_0000 }
+    let _ = Titles.win_set_style(window, -16, style)
+    let _ = Titles.win_allow(Titles.win_menu(window, 0), 0xF060, if w.buttons.close { 0 } else { 1 })
+    let _ = Titles.win_place(window, 0, 0, 0, 0, 0, 0x37)
+}
+
+priv fn mac_buttons(at: sdl.Window, w: bitey.Window) needs { Titles, NativeAccess, sdl.Api } {
+    if !(std.os.target() is .MacOs) { return }
+    let window = cocoa_window(at)
+    if window == 0 { return }
+    let find = NativeAccess.selector(c"standardWindowButton:")
+    let allow = NativeAccess.selector(c"setEnabled:")
+    for (which, on) in [(0u64, w.buttons.close), (1u64, w.buttons.minimize), (2u64, w.buttons.maximize && w.resizable)] {
+        let button = Titles.mac_find(window, find, which)
+        if button != 0 { Titles.mac_allow(button, allow, on) }
+    }
+}
+
+priv fn x_frame(
+    at: sdl.Window,
+    w: bitey.Window,
+    change: FrameChange,
+) needs { sdl.Api, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Fs } {
+    let window = x11_window(at)
+    if window <= 0 || window > 0xFFFF_FFFF { return }
+    try { x_dress(window.to_u32(), w, change)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn x_rows(w: bitey.Window) -> [u32; 5] {
+    let can: u32 = 4
+    if w.resizable { can |= 2 }
+    if w.buttons.minimize { can |= 8 }
+    if w.buttons.maximize && w.resizable { can |= 16 }
+    if w.buttons.close { can |= 32 }
+    let shown: u32 = 0
+    if w.decorated {
+        shown = 2 | 8 | 16
+        if w.resizable { shown |= 4 }
+        if w.buttons.minimize { shown |= 32 }
+        if w.buttons.maximize && w.resizable { shown |= 64 }
+    }
+    [3, can, shown, 0, 0]
+}
+
+fn Pane.frame_change(p: Pane, w: bitey.Window) -> FrameChange {
+    let usual = w.buttons.minimize && w.buttons.maximize && w.buttons.close
+    let shown = p.asked.hidden && !w.hidden
+    FrameChange {
+        buttons: p.asked.buttons != w.buttons
+            || (!usual && (p.asked.fresh || p.asked.decorated != w.decorated || p.asked.resizable != w.resizable))
+        level: (p.asked.level != w.level && (p.asked.level == .Below || w.level == .Below)) || (w.level == .Below && shown)
+        theme: p.asked.frame_theme != w.frame_theme
+        mac: p.asked.mac != w.mac || (
+            w.mac != bitey.MacFrame {}
+                && (p.asked.decorated != w.decorated || p.asked.fullscreen != w.fullscreen || p.asked.resizable != w.resizable)
+        )
+    }
+}

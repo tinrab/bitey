@@ -1,0 +1,178 @@
+namespace bitey.render
+
+priv fn animation_rest(rig: Rig, model: bitey.content.Model, mut pose: bitey.content.Pose) {
+    pose.locals.clear()
+    for node in model.nodes { pose.locals.push(node.transform) }
+    pose.weights.clear()
+    pose.first_weight.clear()
+    pose.first_weight.append_copy(rig.first_weight)
+    for n in 0..model.nodes.len() {
+        for k in 0..(rig.first_weight[n + 1] - rig.first_weight[n]).to_u64() { pose.weights.push(model.nodes[n].rest_weight(k)) }
+    }
+}
+
+priv fn animation_write(mut engine: bitey.engine.World, mut rig: Rig, touched: [u32], pose: bitey.content.Pose) {
+    for n in 0..std.num.min(touched.len(), rig.nodes.len()) {
+        if touched[n] == 0 { continue }
+        if touched[n] & bitey.content.WEIGHED != 0 {
+            for k in rig.first_weight[n].to_u64()..rig.first_weight[n + 1].to_u64() { rig.weights[k] = pose.weights[k] }
+        }
+        if touched[n] & (bitey.content.MOVED | bitey.content.TURNED | bitey.content.SCALED) == 0 { continue }
+        let .Some(e) = engine.entities.row(rig.nodes[n]) else { continue }
+        let .Some(now) = engine.transforms.get(e) else { continue }
+        let next = now.to_owned()
+        if touched[n] & bitey.content.MOVED != 0 { next.translation = pose.locals[n].translation }
+        if touched[n] & bitey.content.TURNED != 0 { next.rotation = pose.locals[n].rotation }
+        if touched[n] & bitey.content.SCALED != 0 { next.scale = pose.locals[n].scale }
+        let same = now == next
+        if !same { engine.transforms.insert(e, next) }
+    }
+}
+
+pub struct PoseJob {
+    pub row: u64 = 0
+    pub leaves: Vec<TimedLeaf> = []
+    pub pose: bitey.content.Pose = bitey.content.Pose {}
+    pub touched: Vec<u32> = []
+    pub moved: Option<bitey.content.Travel> = .None
+}
+
+priv fn animation_start(engine: bitey.engine.World, mut scene: World, assets: bitey.content.World, row: u64) -> Vec<TimedLeaf> {
+    let nodes: u64 = 0
+    if scene.rigs.get(row) is .Some(rig) { if assets.models.get(rig.model) is .Some(model) { nodes = model.nodes.len() } }
+    let out: Vec<TimedLeaf> = []
+    let player_on = scene.players.on(row)
+    for player in mut player_on { out = player.advance(engine.time.delta, nodes, engine.entities.at(row), assets, mut scene.moments) }
+    if out.len() == 0 { return out }
+    let .Some(player) = scene.players.get(row) else { return out }
+    for leaf in out {
+        let .Some(clip) = assets.clips.get(leaf.clip) else { continue }
+        for track in clip.tracks {
+            if !(track.channel is .Field | .Turn) { continue }
+            let target = row
+            if track.node != bitey.content.OWN_NODE {
+                let .Some(rig) = scene.rigs.get(row) else { continue }
+                if track.node.to_u64() >= rig.nodes.len() { continue }
+                let .Some(e) = engine.entities.row(rig.nodes[track.node.to_u64()]) else { continue }
+                target = e
+            }
+            let layer: view AnimationLayer = player.layers[leaf.layer]
+            let share = if track.node == bitey.content.OWN_NODE {
+                1.0
+            } else {
+                bitey.content.mask_at(layer.mask, track.node.to_u64()) * bitey.content.mask_at(leaf.mask, track.node.to_u64())
+            }
+            scene.fields.gather(
+                target,
+                leaf.layer + 1,
+                track,
+                leaf.time,
+                leaf.weight * layer.weight * share,
+                leaf.additive || layer.additive,
+            )
+        }
+    }
+    out
+}
+
+priv fn animation_pose(
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    mut job: PoseJob,
+    mut mix: bitey.content.PoseMix,
+) {
+    job.touched.clear()
+    job.moved = .None
+    let .Some(rig) = scene.rigs.get(job.row) else { return }
+    let .Some(model) = assets.models.get(rig.model) else { return }
+    let solves = scene.solvers.has(job.row)
+    if !rig.fits(model) || (job.leaves.len() == 0 && !solves) { return }
+    animation_rest(rig, model, mut job.pose)
+    mix.reset(job.pose)
+    if scene.players.get(job.row) is .Some(player) && job.leaves.len() > 0 {
+        blend_layers(job.leaves, player.layers, assets, mut mix, mut job.pose)
+        if player.root is .Some(motion) {
+            if bitey.content.Root.of(model, motion.node) is .Some(root) {
+                root.vertical = motion.vertical
+                root.turning = motion.turning
+                let home = root.above.point(root.rest.translation)
+                if !root.vertical { home.y = 0.0 }
+                job.moved = .Some(blend_travel(root, job.leaves, player.layers, assets).about(home))
+                if mix.touched[root.node] != 0 {
+                    job.pose.locals[root.node] = root.still(job.pose.locals[root.node])
+                    mix.touched[root.node] |= bitey.content.MOVED | bitey.content.TURNED
+                }
+            }
+        }
+    }
+    std.mem.swap(mut job.touched, mut mix.touched)
+    if scene.solvers.get(job.row) is .Some(solvers) { animation_solve(engine, solvers, rig, model, job.row, mut job.pose, mut job.touched) }
+}
+
+priv fn animation_end(mut engine: bitey.engine.World, mut scene: World, job: PoseJob) {
+    let rig_on = scene.rigs.on(job.row)
+    for rig in mut rig_on { animation_write(mut engine, mut rig, job.touched, job.pose) }
+    let .Some(moved) = job.moved else { return }
+    let apply = if scene.players.get(job.row) is .Some(player) {
+        if player.root is .Some(root) { root.apply } else { false }
+    } else {
+        false
+    }
+    apply_root(
+        mut engine,
+        mut scene,
+        job.row,
+        RootMove { translation: moved.translation, turn: moved.turn, seconds: engine.time.delta },
+        apply,
+    )
+}
+
+priv fn animation_fields(mut engine: bitey.engine.World, mut scene: World) {
+    scene.fields.finish()
+    if scene.fields.changes.len() == 0 { return }
+    apply_fields(mut engine.transforms, "transforms", mut scene.fields)
+    apply_fields(mut scene.cameras, "cameras", mut scene.fields)
+    apply_fields(mut scene.lights, "lights", mut scene.fields)
+    apply_fields(mut scene.visibility, "visibility", mut scene.fields)
+    apply_fields(mut scene.sprites, "sprites", mut scene.fields)
+    apply_fields(mut scene.emitters, "emitters", mut scene.fields)
+    apply_fields(mut scene.decals, "decals", mut scene.fields)
+    apply_fields(mut scene.fog_boxes, "fog_boxes", mut scene.fields)
+    apply_resource(mut scene.settings, "settings", mut scene.fields)
+}
+
+pub fn animate(mut engine: bitey.engine.World, mut scene: World, assets: bitey.content.World) {
+    play_flat(mut scene, engine, assets, engine.time.delta)
+    ready_rigs(engine, mut scene, assets)
+    scene.fields.begin()
+    let job = PoseJob {}
+    let mix = bitey.content.PoseMix {}
+    for row in scene.players.rows().or(scene.solvers).without(engine.asleep) {
+        job.row = row
+        job.leaves = animation_start(engine, mut scene, assets, row)
+        animation_pose(engine, scene, assets, mut job, mut mix)
+        animation_end(mut engine, mut scene, job)
+    }
+    animation_fields(mut engine, mut scene)
+    write_poses(engine, mut scene, assets)
+}
+
+pub fn animate_threads(mut engine: bitey.engine.World, mut scene: World, assets: bitey.content.World) needs { std.tasks.Tasks } {
+    if std.tasks.Tasks.width() < 2 { return animate(mut engine, mut scene, assets) }
+    play_flat(mut scene, engine, assets, engine.time.delta)
+    ready_rigs(engine, mut scene, assets)
+    scene.fields.begin()
+    let jobs: Vec<PoseJob> = []
+    for row in scene.players.rows().or(scene.solvers).without(engine.asleep) {
+        jobs.push(PoseJob { row, leaves: animation_start(engine, mut scene, assets, row) })
+    }
+    let (world, stage): (view bitey.engine.World, view World) = (engine, scene)
+    std.tasks.par_for_chunks_mut(mut jobs.view_of_mut(), 8) { _, mut some =>
+        let mix = bitey.content.PoseMix {}
+        for job in mut some { animation_pose(world, stage, assets, mut job, mut mix) }
+    }
+    for job in jobs { animation_end(mut engine, mut scene, job) }
+    animation_fields(mut engine, mut scene)
+    write_poses(engine, mut scene, assets)
+}

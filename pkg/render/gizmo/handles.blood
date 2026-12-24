@@ -1,0 +1,497 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum HandleMode { Move, Turn, Size }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum HandleSpace { World, Local }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum HandlePart { None, X, Y, Z, YZ, ZX, XY, View, All }
+
+@derive(Copy, std.Eq, Default) pub struct HandleInput {
+    pub pointer: bitey.Vec2 = bitey.Vec2 {}
+    pub pressed: bool = false
+    pub held: bool = false
+    pub snap: bool = false
+    pub cancel: bool = false
+}
+
+@derive(Copy) priv struct HandleHold {
+    part: HandlePart = .None
+    start: bitey.Transform = bitey.Transform {}
+    center: bitey.Vec3 = bitey.Vec3 {}
+    axes: [bitey.Vec3; 3] = [bitey.Vec3 {}; 3]
+    unit: f32 = 1.0
+    pointer: bitey.Vec2 = bitey.Vec2 {}
+    grab: bitey.Vec3 = bitey.Vec3 {}
+    spin: bitey.Vec3 = bitey.Vec3 {}
+    slide: Option<bitey.Vec2> = .None
+    pixels: f32 = 1.0
+    first: f32 = 0.0
+    last: f32 = 0.0
+    turned: f32 = 0.0
+    shown: f32 = 0.0
+    cell: bitey.IVec3 = bitey.IVec3 {}
+    base: bitey.Vec3 = bitey.Vec3 {}
+}
+
+@derive(Default) pub struct Handles {
+    pub mode: HandleMode = .Move
+    pub space: HandleSpace = .World
+    pub flat: bool = false
+    pub size: f32 = 100.0
+    pub in_world: bool = false
+    pub reach: f32 = 8.0
+    pub snapping: bool = false
+    pub snap_move: f32 = 0.5
+    pub snap_turn: f32 = 0.2617994
+    pub snap_size: f32 = 0.1
+    pub size_speed: f32 = 1.0
+    pub confine: bool = false
+    pub layers: u32 = 1
+    pub enabled: bool = true
+    pub hot: HandlePart = .None
+    priv hold: Option<HandleHold> = .None
+    priv walled: bool = false
+}
+
+priv const HANDLE_RED: bitey.Color = bitey.Color { r: 0.85, g: 0.06, b: 0.08, a: 1.0 }
+priv const HANDLE_GREEN: bitey.Color = bitey.Color { r: 0.1, g: 0.6, b: 0.05, a: 1.0 }
+priv const HANDLE_BLUE: bitey.Color = bitey.Color { r: 0.05, g: 0.2, b: 0.95, a: 1.0 }
+priv const HANDLE_HOT: bitey.Color = bitey.Color { r: 1.0, g: 0.65, b: 0.02, a: 1.0 }
+priv const HANDLE_PLAIN: bitey.Color = bitey.Color { r: 0.75, g: 0.75, b: 0.78, a: 1.0 }
+priv const HANDLE_HEAD: f32 = 0.8
+priv const HANDLE_NEAR: f32 = 0.24
+priv const HANDLE_FAR: f32 = 0.46
+priv const HANDLE_OUTER: f32 = 1.22
+priv const HANDLE_STEPS: u32 = 64
+
+pub fn Handles.new(mode: HandleMode) -> Handles { Handles { mode, ..Handles {} } }
+
+pub fn Handles.busy(h: Handles) -> bool { h.hold.is_some() || h.hot != .None }
+
+pub fn Handles.dragging(h: Handles) -> bool { h.hold.is_some() }
+
+pub fn Handles.release(mut h: Handles) {
+    h.hold = .None
+    h.hot = .None
+}
+
+pub fn View.pixel_size(view: View, at: bitey.Vec3) -> f32 {
+    let w = view.world_to_clip.transform(at.extend(1.0)).w
+    2.0 * std.num.max(w, view.near * 0.01) / (view.view_to_clip.y.y * view.height.to_f32())
+}
+
+priv fn Handles.unit(h: Handles, view: View, at: bitey.Vec3) -> f32 { if h.in_world { h.size } else { view.pixel_size(at) * h.size } }
+
+priv fn Handles.pixels(h: Handles, view: View, at: bitey.Vec3) -> f32 { if h.in_world { h.size / view.pixel_size(at) } else { h.size } }
+
+priv fn handle_look(view: View, at: bitey.Vec3) -> bitey.Vec3 {
+    let forward = bitey.Vec3 { x: -view.world_to_view.x.z, y: -view.world_to_view.y.z, z: -view.world_to_view.z.z }
+    if !view.is_orthographic() { at.sub(view.eye).normalized_or(forward) } else { forward }
+}
+
+priv fn handle_axes(h: Handles, parent: bitey.Affine3, t: bitey.Transform) -> [bitey.Vec3; 3] {
+    if h.space is .World && !(h.mode is .Size) { return [bitey.Vec3.X, bitey.Vec3.Y, bitey.Vec3.Z] }
+    let turn = parent.parts().rotation.mul(t.rotation).normalized()
+    [turn.rotate(bitey.Vec3.X), turn.rotate(bitey.Vec3.Y), turn.rotate(bitey.Vec3.Z)]
+}
+
+priv fn handle_index(part: HandlePart) -> u64 {
+    match part {
+        .X | .YZ => 0
+        .Y | .ZX => 1
+        _ => 2
+    }
+}
+
+priv fn handle_axis(i: u64) -> HandlePart { if i == 0 { .X } else if i == 1 { .Y } else { .Z } }
+
+priv fn handle_plane(i: u64) -> HandlePart { if i == 0 { .YZ } else if i == 1 { .ZX } else { .XY } }
+
+priv fn handle_axis_color(i: u64) -> bitey.Color { if i == 0 { HANDLE_RED } else if i == 1 { HANDLE_GREEN } else { HANDLE_BLUE } }
+
+priv fn handle_single(part: HandlePart) -> bool { part is .X || part is .Y || part is .Z }
+
+priv fn handle_axis_shown(h: Handles, axis: bitey.Vec3, look: bitey.Vec3, i: u64) -> bool {
+    !(h.flat && i == 2) && axis.dot(look).abs() < 0.985
+}
+
+priv fn handle_plane_shown(h: Handles, axis: bitey.Vec3, look: bitey.Vec3, i: u64) -> bool {
+    !(h.flat && i != 2) && axis.dot(look).abs() > 0.17
+}
+
+priv fn handle_away(a: bitey.Vec2, b: bitey.Vec2, p: bitey.Vec2) -> f32 { bitey.Segment2 { a, b }.distance(p) }
+
+priv fn handle_around(center: bitey.Vec3, x: bitey.Vec3, y: bitey.Vec3, radius: f32, angle: f32) -> bitey.Vec3 {
+    center.add_scaled(x, angle.cos() * radius).add_scaled(y, angle.sin() * radius)
+}
+
+priv fn handle_ring_away(
+    view: View,
+    center: bitey.Vec3,
+    axis: bitey.Vec3,
+    radius: f32,
+    look: bitey.Vec3,
+    whole: bool,
+    p: bitey.Vec2,
+) -> f32 {
+    let (x, y) = line_basis(axis)
+    let best: f32 = 1000000.0
+    let last: Option<bitey.Vec2> = .None
+    for i in 0..=HANDLE_STEPS {
+        let at = handle_around(center, x, y, radius, i.to_f32() * std.f32.TAU / HANDLE_STEPS.to_f32())
+        let front = whole || at.sub(center).dot(look) < 0.05 * radius
+        let spot: Option<bitey.Vec2> = if front { view.project(at) } else { .None }
+        if spot is .Some(b) { if last is .Some(a) { best = std.num.min(best, handle_away(a, b, p)) } }
+        last = spot
+    }
+    best
+}
+
+pub fn Handles.pick(h: Handles, view: View, pointer: bitey.Vec2, parent: bitey.Affine3, t: bitey.Transform) -> HandlePart {
+    let center = parent.point(t.translation)
+    let .Some(c) = view.project(center) else { return .None }
+    let axes = handle_axes(h, parent, t)
+    let look = handle_look(view, center)
+    let unit = h.unit(view, center)
+    let pixels = h.pixels(view, center)
+    let best = h.reach
+    let found: HandlePart = .None
+    if h.mode is .Turn {
+        for i in 0u64..3 {
+            if h.flat && i != 2 { continue }
+            let away = handle_ring_away(view, center, axes[i], unit, look, h.flat, pointer)
+            if away < best {
+                best = away
+                found = handle_axis(i)
+            }
+        }
+        if !h.flat && found is .None && (c.distance(pointer) - pixels * HANDLE_OUTER).abs() < h.reach { found = .View }
+        return found
+    }
+    if c.distance(pointer) < pixels * 0.12 { return if h.mode is .Size { .All } else { .View } }
+    for i in 0u64..3 {
+        if !handle_axis_shown(h, axes[i], look, i) { continue }
+        let .Some(tip) = view.project(center.add_scaled(axes[i], unit)) else { continue }
+        let away = handle_away(c, tip, pointer)
+        if away < best {
+            best = away
+            found = handle_axis(i)
+        }
+    }
+    if found != .None { return found }
+    let ray = view.ray(pointer)
+    let nearest: f32 = 1000000000.0
+    for i in 0u64..3 {
+        if !handle_plane_shown(h, axes[i], look, i) { continue }
+        let .Some(far) = ray.plane(bitey.Plane.at(center, axes[i])) else { continue }
+        let p = ray.at(far).sub(center)
+        let u = p.dot(axes[(i + 1) % 3]) / unit
+        let v = p.dot(axes[(i + 2) % 3]) / unit
+        if u > HANDLE_NEAR && u < HANDLE_FAR && v > HANDLE_NEAR && v < HANDLE_FAR && far < nearest {
+            nearest = far
+            found = handle_plane(i)
+        }
+    }
+    found
+}
+
+priv fn handle_angle(axis: bitey.Vec3, from: bitey.Vec3) -> f32 {
+    let (x, y) = line_basis(axis)
+    std.f32.atan2(from.dot(y), from.dot(x))
+}
+
+priv fn handle_begin(
+    h: Handles,
+    part: HandlePart,
+    view: View,
+    pointer: bitey.Vec2,
+    parent: bitey.Affine3,
+    t: bitey.Transform,
+) -> HandleHold {
+    let center = parent.point(t.translation)
+    let axes = handle_axes(h, parent, t)
+    let look = handle_look(view, center)
+    let hold = HandleHold { part, start: t, center, axes, unit: h.unit(view, center), pixels: h.pixels(view, center), pointer }
+    let ray = view.ray(pointer)
+    let axis = axes[handle_index(part)]
+    if h.mode is .Turn {
+        hold.spin = if part is .View { look.neg() } else { axis }
+        if hold.spin.dot(look).abs() > 0.2 {
+            if ray.plane(bitey.Plane.at(center, hold.spin)) is .Some(far) { hold.first = handle_angle(hold.spin, ray.at(far).sub(center)) }
+        } else {
+            let side = hold.spin.cross(look.neg()).normalized()
+            let to = view.project(center.add_scaled(side, hold.unit)) ?? pointer
+            let from = view.project(center) ?? pointer
+            hold.slide = .Some(to.sub(from).normalized())
+            hold.first = handle_angle(hold.spin, look.neg())
+        }
+        hold.last = hold.first
+        return hold
+    }
+    if handle_single(part) {
+        hold.grab.x = ray.closest_on_line(center, axis)
+        return hold
+    }
+    hold.grab = center
+    let normal = if part is .View || part is .All { look } else { axis }
+    if ray.plane(bitey.Plane.at(center, normal)) is .Some(far) { hold.grab = ray.at(far) }
+    hold
+}
+
+priv fn handle_snap(v: f32, step: f32, on: bool) -> f32 { if on && step > 0.0 { std.f32.round(v / step) * step } else { v } }
+
+priv fn handle_move(h: Handles, hold: HandleHold, view: View, ray: bitey.Ray, snap: bool) -> bitey.Vec3 {
+    let i = handle_index(hold.part)
+    if handle_single(hold.part) {
+        return hold.axes[i].scaled(handle_snap(ray.closest_on_line(hold.center, hold.axes[i]) - hold.grab.x, h.snap_move, snap))
+    }
+    let free = hold.part is .View
+    let normal = if free { handle_look(view, hold.center) } else { hold.axes[i] }
+    let .Some(far) = ray.plane(bitey.Plane.at(hold.center, normal)) else { return bitey.Vec3.ZERO }
+    let by = ray.at(far).sub(hold.grab)
+    if free && !snap { return by }
+    let out = bitey.Vec3.ZERO
+    for k in 0u64..3 {
+        if !free && k == i { continue }
+        out = out.add_scaled(hold.axes[k], handle_snap(by.dot(hold.axes[k]), h.snap_move, snap))
+    }
+    out
+}
+
+priv fn handle_size(h: Handles, hold: HandleHold, ray: bitey.Ray, pointer: bitey.Vec2, snap: bool) -> bitey.Vec3 {
+    let i = handle_index(hold.part)
+    let whole = hold.part is .All || hold.part is .View
+    let single = handle_single(hold.part)
+    let grow: f32 = 1.0
+    if whole {
+        grow = 1.0 + (pointer.x - hold.pointer.x - pointer.y + hold.pointer.y) / hold.pixels
+    } else if single {
+        grow = ray.closest_on_line(hold.center, hold.axes[i]) / std.num.max(hold.grab.x, hold.unit * 0.05)
+    } else if ray.plane(bitey.Plane.at(hold.center, hold.axes[i])) is .Some(far) {
+        let way = hold.grab.sub(hold.center)
+        grow = ray.at(far).sub(hold.center).dot(way) / std.num.max(way.length_squared(), 0.0000001f32)
+    }
+    grow = std.num.max(1.0 + handle_snap((grow - 1.0) * h.size_speed, h.snap_size, snap), 0.01)
+    let by = [1.0f32, 1.0, 1.0]
+    for k in 0u64..3 { if whole || single == (k == i) { by[k] = grow } }
+    hold.start.scale.mul(bitey.Vec3.from_array(by))
+}
+
+pub fn Handles.steer(mut h: Handles, view: View, input: HandleInput, parent: bitey.Affine3, mut t: bitey.Transform) -> bool {
+    if !h.enabled {
+        h.release()
+        return false
+    }
+    let hold = HandleHold {}
+    let holding = false
+    if h.hold is .Some(held) {
+        hold = held
+        holding = true
+    }
+    if !holding {
+        let part = h.pick(view, input.pointer, parent, t)
+        h.hot = part
+        if input.pressed && part != .None { h.hold = .Some(handle_begin(h, part, view, input.pointer, parent, t)) }
+        return false
+    }
+    let next = hold.start
+    if input.cancel {
+        h.release()
+    } else if !input.held {
+        h.release()
+        return false
+    } else {
+        let snap = h.snapping != input.snap
+        let ray = view.ray(input.pointer)
+        h.hot = hold.part
+        match h.mode {
+            .Move => { next.translation = parent.inverse().point(hold.center.add(handle_move(h, hold, view, ray, snap))) }
+            .Size => { next.scale = handle_size(h, hold, ray, input.pointer, snap) }
+            .Turn => {
+                if hold.slide is .Some(way) {
+                    hold.turned = input.pointer.sub(hold.pointer).dot(way) / hold.pixels
+                } else if ray.plane(bitey.Plane.at(hold.center, hold.spin)) is .Some(far) {
+                    let angle = handle_angle(hold.spin, ray.at(far).sub(hold.center))
+                    hold.turned += bitey.wrap_angle(angle - hold.last)
+                    hold.last = angle
+                }
+                hold.shown = handle_snap(hold.turned, h.snap_turn, snap)
+                let base = parent.parts().rotation
+                let turn = bitey.Quat.from_axis_angle(hold.spin, hold.shown)
+                next.rotation = base.inverse().mul(turn).mul(base).mul(hold.start.rotation).normalized()
+            }
+        }
+        h.hold = .Some(hold)
+    }
+    if t == next || !next.is_finite() { return false }
+    t.translation = next.translation
+    t.rotation = next.rotation
+    t.scale = next.scale
+    true
+}
+
+pub fn handle_input(engine: bitey.engine.World) -> HandleInput {
+    HandleInput {
+        pointer: engine.pointer_pixels()
+        pressed: engine.input.button_pressed(bitey.Button.LEFT)
+        held: engine.input.button_held(bitey.Button.LEFT)
+        snap: engine.input.mods().control
+        cancel: engine.input.pressed(bitey.Key.ESCAPE) || engine.input.button_pressed(bitey.Button.RIGHT)
+    }
+}
+
+priv fn Handles.carry(mut h: Handles, engine: bitey.engine.World, row: u64, base: bitey.Vec3) {
+    let .Some(held) = h.hold else { return }
+    let hold = held
+    let by = engine.origin.between(engine.origin.cell, hold.cell)
+    let slid = if engine.children.parent(row).is_none() { hold.base.add(by).sub(base) } else { bitey.Vec3.ZERO }
+    if by == bitey.Vec3.ZERO && slid == bitey.Vec3.ZERO { return }
+    hold.center = hold.center.add(by)
+    if !handle_single(hold.part) { hold.grab = hold.grab.add(by) }
+    hold.start.translation = hold.start.translation.add(slid)
+    h.hold = .Some(hold)
+}
+
+pub fn Handles.run(mut h: Handles, mut engine: bitey.engine.World, view: View, row: u64) -> bool {
+    let input = handle_input(engine)
+    let parent = engine.space_over(row)
+    if !engine.transforms.has(row) {
+        h.release()
+        return false
+    }
+    let t = bitey.Transform {}
+    if engine.transforms.get(row) is .Some(found) { t = found.to_owned() }
+    h.carry(engine, row, parent.at)
+    let moved = h.steer(view, input, parent, mut t)
+    if h.hold is .Some(held) { h.hold = .Some(HandleHold { cell: engine.origin.cell, base: parent.at, ..held }) }
+    let wall = h.confine && h.dragging()
+    if wall != h.walled {
+        h.walled = wall
+        engine.window.confined = wall
+    }
+    if moved { engine.transforms.insert(row, t) }
+    moved
+}
+
+pub fn Handles.show(h: Handles, engine: bitey.engine.World, view: View, row: u64, mut lines: Lines) {
+    if engine.transforms.get(row) is .Some(t) { h.draw(view, engine.space_over(row), t, mut lines) }
+}
+
+priv fn handle_color(h: Handles, part: HandlePart, plain: bitey.Color) -> bitey.Color {
+    if h.hot == part { HANDLE_HOT } else if h.hold.is_some() { plain.faded(0.25) } else { plain }
+}
+
+priv fn handle_ring(
+    mut lines: Lines,
+    center: bitey.Vec3,
+    axis: bitey.Vec3,
+    radius: f32,
+    look: bitey.Vec3,
+    color: bitey.Color,
+    behind: f32,
+) {
+    let (x, y) = line_basis(axis)
+    let points: Vec<bitey.Vec3> = Vec.with_capacity(HANDLE_STEPS.to_u64())
+    let colors: Vec<bitey.Color> = Vec.with_capacity(HANDLE_STEPS.to_u64())
+    for i in 0..HANDLE_STEPS {
+        let at = handle_around(center, x, y, radius, i.to_f32() * std.f32.TAU / HANDLE_STEPS.to_f32())
+        points.push(at)
+        colors.push(if at.sub(center).dot(look) < 0.05 * radius { color } else { color.faded(behind) })
+    }
+    lines.ring_colors(points, colors)
+}
+
+pub fn Handles.draw(h: Handles, view: View, parent: bitey.Affine3, t: bitey.Transform, mut lines: Lines) {
+    let center = parent.point(t.translation)
+    if !h.enabled || view.world_to_clip.transform(center.extend(1.0)).w <= 0.0 { return }
+    let axes = handle_axes(h, parent, t)
+    let look = handle_look(view, center)
+    let unit = h.unit(view, center)
+    lines.push_pen(Pen { width: 3.0, on_top: true, layers: h.layers, segments: 24 })
+    if h.hold is .Some(hold) {
+        if h.mode is .Turn { axes = hold.axes }
+        handle_trace(h, hold, center, unit, mut lines)
+    }
+    let order: Vec<u64> = [0, 1, 2]
+    order.sort_by { a, b =>
+        if axes[a].dot(look) > axes[b].dot(look) { .Less } else if axes[a].dot(look) < axes[b].dot(look) { .Greater } else { .Equal }
+    }
+    if h.mode is .Turn {
+        if !h.flat { handle_ring(mut lines, center, look, unit * HANDLE_OUTER, look, handle_color(h, .View, HANDLE_PLAIN), 1.0) }
+        for i in order {
+            if h.flat && i != 2 { continue }
+            handle_ring(
+                mut lines,
+                center,
+                axes[i],
+                unit,
+                look,
+                handle_color(h, handle_axis(i), handle_axis_color(i)),
+                if h.flat { 1.0 } else { 0.18 },
+            )
+        }
+        lines.pop_pen()
+        return
+    }
+    for i in order {
+        if handle_plane_shown(h, axes[i], look, i) {
+            let u = axes[(i + 1) % 3].scaled(unit)
+            let v = axes[(i + 2) % 3].scaled(unit)
+            let color = handle_color(h, handle_plane(i), handle_axis_color(i))
+            let a = center.add_scaled(u, HANDLE_NEAR).add_scaled(v, HANDLE_NEAR)
+            let b = center.add_scaled(u, HANDLE_FAR).add_scaled(v, HANDLE_NEAR)
+            let c = center.add_scaled(u, HANDLE_FAR).add_scaled(v, HANDLE_FAR)
+            let d = center.add_scaled(u, HANDLE_NEAR).add_scaled(v, HANDLE_FAR)
+            lines.fill_quad(a, b, c, d, color.faded(0.45))
+            lines.pen.width = 1.5
+            lines.ring([a, b, c, d], color)
+            lines.pen.width = 3.0
+        }
+        if !handle_axis_shown(h, axes[i], look, i) { continue }
+        let color = handle_color(h, handle_axis(i), handle_axis_color(i))
+        let neck = center.add_scaled(axes[i], unit * HANDLE_HEAD)
+        lines.line(center.add_scaled(axes[i], unit * 0.12), neck, color)
+        if h.mode is .Size {
+            handle_block(mut lines, axes, center.add_scaled(axes[i], unit * 0.88), unit * 0.085, color)
+        } else {
+            lines.fill_cone(neck, center.add_scaled(axes[i], unit), unit * 0.075, color)
+        }
+    }
+    if h.mode is .Size {
+        handle_block(mut lines, axes, center, unit * 0.11, handle_color(h, .All, HANDLE_PLAIN))
+    } else {
+        lines.pen.width = 2.0
+        lines.circle(center, look, unit * 0.1, handle_color(h, .View, HANDLE_PLAIN))
+    }
+    lines.pop_pen()
+}
+
+priv fn handle_block(mut lines: Lines, axes: [bitey.Vec3; 3], center: bitey.Vec3, half: f32, color: bitey.Color) {
+    let at = bitey.Affine3 { x: axes[0].scaled(half), y: axes[1].scaled(half), z: axes[2].scaled(half), at: center }
+    let whole = bitey.Aabb { min: bitey.Vec3.splat(-1.0), max: bitey.Vec3.ONE }
+    lines.fill_box(at, whole, color.scaled(0.7).with_alpha(1.0))
+    lines.pen.width = 1.0
+    lines.box_at(at, whole, color)
+    lines.pen.width = 3.0
+}
+
+priv fn handle_trace(h: Handles, hold: HandleHold, center: bitey.Vec3, unit: f32, mut lines: Lines) {
+    let pen = lines.pen
+    if h.mode is .Turn {
+        let (x, y) = line_basis(hold.spin)
+        let radius = if hold.part is .View { unit * HANDLE_OUTER } else { unit }
+        let sweep = std.num.max(std.num.min(hold.shown, std.f32.TAU), -std.f32.TAU)
+        if sweep.abs() > 0.001 {
+            lines.disc(center, x.scaled(radius), y.scaled(radius), hold.first, hold.first + sweep, HANDLE_HOT.faded(0.3))
+        }
+        lines.pen.width = 2.0
+        lines.line(center, handle_around(center, x, y, radius, hold.first), HANDLE_HOT.faded(0.6))
+        lines.line(center, handle_around(center, x, y, radius, hold.first + hold.shown), HANDLE_HOT)
+    } else if h.mode is .Move {
+        lines.pen.width = 1.5
+        lines.pen.dash = unit * 0.06
+        lines.pen.gap = unit * 0.05
+        lines.line(hold.center, center, HANDLE_HOT)
+        lines.pen.gap = 0.0
+        lines.cross(hold.center, unit * 0.1, HANDLE_HOT)
+    }
+    lines.pen = pen
+}

@@ -1,0 +1,102 @@
+namespace window.custom_cursor_image
+
+const FRAMES: u64 = 8
+const SIDE: u32 = 48
+
+@derive(Default, bitey.World, bitey.render.Staged) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub sheet: bitey.Handle<bitey.content.Image>
+    pub cursors: Vec<bitey.CursorId> = []
+    pub drawn: bool = true
+}
+
+fn sheet() -> bitey.content.Image {
+    let image = bitey.content.Image.new(SIDE * FRAMES.to_u32(), SIDE, .Rgba8Srgb)
+    for y in 0u32..SIDE {
+        for x in 0u32..image.width {
+            let frame = (x / SIDE).to_f32()
+            let (dx, dy) = ((x % SIDE).to_f32() - 23.5, y.to_f32() - 23.5)
+            let far = (dx * dx + dy * dy).sqrt()
+            let around = dy.atan2(dx) / std.f32.TAU + 1.0 - frame / FRAMES.to_f32()
+            let ring = bitey.saturate(4.5 - (far - 18.0).abs())
+            let dot = bitey.saturate(3.5 - far)
+            let color = bitey.Color.hex(0xF3A712).lerp(bitey.Color.hex(0x3A86C8), around - around.floor())
+            image.set_pixel(x, y, if dot > 0.0 { bitey.Color.WHITE.with_alpha(dot) } else { color.with_alpha(ring) })
+        }
+    }
+    image
+}
+
+fn frame_now(w: World) -> u64 { (w.engine.time.real_elapsed * 12.0).to_u64() % FRAMES }
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) { w.sheet = s.assets.images.add(sheet()) }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        show.glide(
+            frame,
+            [show.stop(0, bitey.Vec2 { x: 300.0, y: 480.0 }, false), show.stop(50, bitey.Vec2 { x: 760.0, y: 470.0 }, false)],
+        )
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.button_pressed(bitey.Button.LEFT) { w.drawn = !w.drawn }
+        w.engine.window.picture = if w.drawn { w.cursors.get_cloned(frame_now(w)) } else { .None }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let slot = s.slot(w.sheet)
+        let step = 1.0 / FRAMES.to_f32()
+        for k in 0u64..FRAMES {
+            let at = bitey.Rect.sized(bitey.Vec2.new(160.0 + k.to_f32() * 122.0, 190.0), bitey.Vec2.new(106.0, 106.0))
+            let edge: u32 = if k == frame_now(w) { 0xF3A712 } else { 0x3B4656 }
+            let look = s.ui.look(
+                bitey.render.QuadLook { fill: bitey.ui.ink(0x232A35), border: bitey.ui.ink(edge), width: 2.0, radius: 10.0 },
+            )
+            s.ui.rect_at(at, look)
+            s.ui.picture_at(
+                at.grown(-5.0),
+                slot: slot,
+                uv: bitey.Rect.sized(bitey.Vec2.new(k.to_f32() * step, 0.0), bitey.Vec2.new(step, 1.0)),
+            )
+        }
+        if s.off_screen {
+            s.ui.picture_at(
+                bitey.Rect.from_center(w.engine.input.pointer, bitey.Vec2.splat(SIDE.to_f32())),
+                slot: slot,
+                uv: bitey.Rect.sized(bitey.Vec2.new(frame_now(w).to_f32() * step, 0.0), bitey.Vec2.new(step, 1.0)),
+            )
+        }
+        s.note(
+            if w.engine.window.picture is .Some(cursor) {
+                "Cursor ${cursor.id}, frame ${frame_now(w) + 1} of $FRAMES"
+            } else {
+                "The system's own arrow"
+            },
+        )
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let g = show.open(
+        World.default(),
+        show.Options { help: "One picture holds all frames; a click goes back to the arrow", ..show.screen("A cursor of the game's own") },
+    )
+    let image = sheet()
+    for k in 0u32..FRAMES.to_u32() {
+        let part = image.cursor_part(
+            bitey.UVec2 { x: k * SIDE, y: 0 },
+            bitey.UVec2 { x: SIDE, y: SIDE },
+            bitey.UVec2 { x: SIDE / 2, y: SIDE / 2 },
+        )
+        if part is .Some(picture) {
+            if bitey.Platform.make_cursor(picture) is .Some(cursor) { g.l.w.cursors.push(cursor) }
+        }
+    }
+    bitey.app.beside() {
+        while g.next() {
+            g.draw()
+        }
+    }
+    let cursors = std.mem.take(mut g.l.w.cursors)
+    for cursor in cursors { bitey.Platform.drop_cursor(cursor) }
+    g.close()
+}

@@ -1,0 +1,310 @@
+namespace bitey
+
+pub struct Binding<A> {
+    pub action: A
+    pub chord: Chord = Chord {}
+    pub context: str = ""
+    pub direction: Vec2 = Vec2.X
+}
+@derive(std.Eq, Default, std.Show) pub struct InputContext { pub name: str = "", pub blocks: bool = false }
+pub struct Clash<A> { pub first: A, pub second: A, pub chord: Chord, pub context: str }
+@derive(Default) pub struct Actions<A> {
+    pub bindings: Vec<Binding<A>> = []
+    pub contexts: Vec<InputContext> = []
+    pub seat: PlayerSeat = PlayerSeat {}
+}
+
+@derive(Copy, std.Eq, Default, std.Show) pub struct ControlPart { pub chord: Chord = Chord {}, pub direction: Vec2 = Vec2.X }
+@derive(std.Eq, Default, std.Show) pub struct Control { pub parts: Vec<ControlPart> = [] }
+
+pub fn Control.toward(chord: Chord, direction: Vec2) -> Control { Control { parts: [ControlPart { chord, direction }] } }
+pub fn Control.chord(chord: Chord) -> Control { Control.toward(chord, Vec2.X) }
+pub fn Control.key(key: Key) -> Control { Control.chord(Chord.key(key)) }
+pub fn Control.button(button: Button) -> Control { Control.chord(Chord.button(button)) }
+pub fn Control.pad(button: PadButton) -> Control { Control.chord(Chord.pad(button)) }
+pub fn Control.stick(button: StickButton) -> Control { Control.chord(Chord.stick(button)) }
+pub fn Control.axis(less: InputSource, more: InputSource) -> Control {
+    Control { parts: [
+        ControlPart { chord: Chord.of(less).any(), direction: Vec2 { x: -1.0 } }
+        ControlPart { chord: Chord.of(more).any(), direction: Vec2.X }
+    ] }
+}
+pub fn Control.keys(up: Key, left: Key, down: Key, right: Key) -> Control {
+    Control { parts: [
+        ControlPart { chord: Chord.key(up).any(), direction: Vec2.Y }
+        ControlPart { chord: Chord.key(left).any(), direction: Vec2 { x: -1.0 } }
+        ControlPart { chord: Chord.key(down).any(), direction: Vec2 { y: -1.0 } }
+        ControlPart { chord: Chord.key(right).any(), direction: Vec2.X }
+    ] }
+}
+priv fn control_axes(x: Chord, y: Chord) -> Control {
+    Control { parts: [ControlPart { chord: x }, ControlPart { chord: y, direction: Vec2 { y: -1.0 } }] }
+}
+pub fn Control.left_stick() -> Control { control_axes(Chord.axis(PadAxis.LEFT_X), Chord.axis(PadAxis.LEFT_Y)) }
+pub fn Control.right_stick() -> Control { control_axes(Chord.axis(PadAxis.RIGHT_X), Chord.axis(PadAxis.RIGHT_Y)) }
+pub fn Control.stick_axes(x: StickAxis, y: StickAxis) -> Control { control_axes(Chord.stick_axis(x), Chord.stick_axis(y)) }
+pub fn Control.pointer(speed: f32) -> Control {
+    Control { parts: [
+        ControlPart { chord: Chord.of(.PointerX).any(), direction: Vec2 { x: speed } }
+        ControlPart { chord: Chord.of(.PointerY).any(), direction: Vec2 { y: -speed } }
+    ] }
+}
+
+@derive(Default) pub struct BindOptions { pub within: str = "" }
+pub fn Actions.bind<A: std.Clone>(mut m: Actions<A>, action: A, control: Control, options: BindOptions = BindOptions {}) {
+    for part in control.parts {
+        m.bindings.push(
+            Binding<A> { action: action.clone(), chord: part.chord, context: options.within.clone(), direction: part.direction },
+        )
+    }
+}
+
+pub fn Actions.enter<A>(mut m: Actions<A>, context: str) {
+    m.leave(context)
+    m.contexts.push(InputContext { name: context.clone() })
+}
+pub fn Actions.enter_alone<A>(mut m: Actions<A>, context: str) {
+    m.leave(context)
+    m.contexts.push(InputContext { name: context.clone(), blocks: true })
+}
+pub fn Actions.leave<A>(mut m: Actions<A>, context: str) { m.contexts.retain { c => c.name != context } }
+pub fn Actions.inside<A>(m: Actions<A>, context: str) -> bool { m.level(context) is .Some(_) }
+
+fn Actions.level<A>(m: Actions<A>, context: str) -> Option<u64> {
+    if context.len() == 0 { return .Some(0) }
+    for i in 0..m.contexts.len() { if m.contexts[i].name == context { return .Some(i + 1) } }
+    .None
+}
+fn Actions.live<A>(m: Actions<A>, at: u64) -> bool {
+    let .Some(own) = m.level(m.bindings[at].context) else { return false }
+    for i in own..m.contexts.len() { if m.contexts[i].blocks { return false } }
+    if own == m.contexts.len() { return true }
+    for i in 0..m.bindings.len() {
+        if i == at || m.bindings[i].context == m.bindings[at].context { continue }
+        if !m.bindings[i].chord.overlaps(m.bindings[at].chord) { continue }
+        if m.level(m.bindings[i].context) is .Some(other) && other > own { return false }
+    }
+    true
+}
+
+priv fn chord_same_source(a: InputSource, b: InputSource) -> bool {
+    if a == b { return true }
+    match a {
+        .Key(k) => if b is .Means(m) { k == m } else { false }
+        .Means(k) => if b is .Key(m) { k == m } else { false }
+        _ => false
+    }
+}
+fn Actions.eased<A>(m: Actions<A>, at: u64) -> bool {
+    let c = m.bindings[at].chord
+    if c.loose || c.mods.bits() != 0 || !(c.source is .Key(_) || c.source is .Means(_)) { return false }
+    for i in 0..m.bindings.len() {
+        let other = m.bindings[i].chord
+        if i == at || !other.mods.shift || !chord_same_source(other.source, c.source) { continue }
+        if m.level(m.bindings[i].context) is .Some(_) { return false }
+    }
+    true
+}
+fn Actions.taken<A>(m: Actions<A>, at: u64, s: Input) -> bool {
+    let c = m.bindings[at].chord
+    if !(c.with is .None) { return false }
+    for i in 0..m.bindings.len() {
+        let other = m.bindings[i].chord
+        if i == at || other.with is .None || other.source != c.source { continue }
+        if m.level(m.bindings[i].context) is .Some(_) && source_down(other, other.with, s, m.seat, false) { return true }
+    }
+    false
+}
+priv fn Actions.was_taken<A>(m: Actions<A>, at: u64, s: Input) -> bool {
+    if m.taken(at, s) { return true }
+    let c = m.bindings[at].chord
+    if !(c.with is .None) { return false }
+    for i in 0..m.bindings.len() {
+        let other = m.bindings[i].chord
+        if i == at || other.with is .None || other.source != c.source { continue }
+        if m.level(m.bindings[i].context) is .Some(_) && source_steps(other, other.with, s, m.seat, false, false) > 0 { return true }
+    }
+    false
+}
+
+pub fn Actions.count<A: std.Eq>(m: Actions<A>, s: Input, action: A) -> u32 {
+    let n: u32 = 0
+    for i in 0..m.bindings.len() {
+        if m.bindings[i].action == action && m.live(i) && !m.taken(i, s) { n += chord_presses(m.bindings[i].chord, s, m.seat, m.eased(i)) }
+    }
+    n
+}
+pub fn Actions.pressed<A: std.Eq>(m: Actions<A>, s: Input, action: A) -> bool { m.count(s, action) > 0 }
+pub fn Actions.held<A: std.Eq>(m: Actions<A>, s: Input, action: A) -> bool {
+    for i in 0..m.bindings.len() {
+        if m.bindings[i].action == action && chord_down(m.bindings[i].chord, s, m.seat, m.eased(i)) && m.live(i) && !m.taken(i, s) {
+            return true
+        }
+    }
+    false
+}
+pub fn Actions.released<A: std.Eq>(m: Actions<A>, s: Input, action: A) -> bool {
+    for i in 0..m.bindings.len() {
+        if m.bindings[i].action == action && chord_lifted(m.bindings[i].chord, s, m.seat, m.eased(i)) && m.live(i) && !m.was_taken(i, s) {
+            return true
+        }
+    }
+    false
+}
+pub fn Actions.vector<A: std.Eq>(m: Actions<A>, s: Input, action: A) -> Vec2 {
+    let keys = Vec2 {}
+    let free = Vec2 {}
+    let pads: [Vec2; 16] = [Vec2 {}; 16]
+    let sticks: [Vec2; 8] = [Vec2 {}; 8]
+    for i in 0..m.bindings.len() {
+        if m.bindings[i].action != action || !m.live(i) { continue }
+        let (chord, d) = (m.bindings[i].chord, m.bindings[i].direction)
+        if !(chord.with is .None) && !source_down(chord, chord.with, s, m.seat, false) { continue }
+        if !chord.source.is_smooth() {
+            if chord_down(chord, s, m.seat, m.eased(i)) && !m.taken(i, s) { keys = keys.add(d) }
+            continue
+        }
+        if !chord_fits(chord, s.mods().bits(), false) { continue }
+        match chord.source {
+            .Axis(axis) => for p in 0..PAD_SEATS {
+                if s.pads[p].connected && (m.seat.pad ?? p) == p { pads[p] = pads[p].add(d.scaled(s.pads[p].shaped(axis))) }
+            }
+            .StickAxis(axis) => for p in 0..STICK_SEATS {
+                if s.sticks[p].connected && (m.seat.stick ?? p) == p { sticks[p] = sticks[p].add(d.scaled(s.sticks[p].axis(axis))) }
+            }
+            .PointerX => free = free.add(d.scaled(pointer_way(s, m.seat).x))
+            .PointerY => free = free.add(d.scaled(pointer_way(s, m.seat).y))
+            _ => free = free.add(d.scaled(wheel_way(s, chord.source, m.seat)))
+        }
+    }
+    let best = keys.clamp_length(1.0)
+    for v in pads { best = farther(best, v) }
+    for v in sticks { best = farther(best, v) }
+    best.add(free)
+}
+priv fn pointer_way(s: Input, seat: PlayerSeat) -> Vec2 {
+    match seat.mouse { .Some(only) => s.mouse(only).fresh.by, .None => s.fresh.pointer_by }
+}
+priv fn farther(a: Vec2, b: Vec2) -> Vec2 {
+    let short = b.clamp_length(1.0)
+    if short.length_squared() > a.length_squared() { short } else { a }
+}
+pub fn Actions.value<A: std.Eq>(m: Actions<A>, s: Input, action: A) -> f32 { m.vector(s, action).x }
+
+pub fn Actions.chords<A: std.Eq>(m: Actions<A>, action: A) -> Vec<Chord> {
+    let out: Vec<Chord> = []
+    for b in m.bindings { if b.action == action && !(b.chord.source is .None) { out.push(b.chord) } }
+    out
+}
+pub fn Actions.names<A: std.Eq>(m: Actions<A>, action: A) -> str {
+    let names: Vec<str> = []
+    for c in m.chords(action) { names.push(c.name()) }
+    std.text.join(names, " / ")
+}
+pub fn Actions.label<A: std.Eq>(m: Actions<A>, action: A, names: KeyNames, kind: PadKind) -> str {
+    let out: Vec<str> = []
+    for c in m.chords(action) {
+        let label = c.label(names, kind)
+        if !out.contains(label) { out.push(move label) }
+    }
+    std.text.join(out, " / ")
+}
+pub fn Actions.prompt<A: std.Eq>(m: Actions<A>, action: A, names: KeyNames, s: Input) -> str {
+    let all = m.chords(action)
+    let pads = s.hand == .Pad || s.hand == .Stick
+    for c in all { if c.source.is_pad() == pads { return c.label(names, s.pad_kind()) } }
+    if all.len() > 0 { all[0].label(names, s.pad_kind()) } else { "" }
+}
+pub fn Actions.rebind<A: std.Eq + std.Clone>(mut m: Actions<A>, action: A, which: u64, chord: Chord) {
+    let seen: u64 = 0
+    let context: str = ""
+    for i in 0..m.bindings.len() {
+        if m.bindings[i].action != action { continue }
+        if seen == which || m.bindings[i].chord.source is .None {
+            m.bindings[i].chord = Chord { loose: chord.loose || (m.bindings[i].chord.loose && chord.mods.bits() == 0), ..chord }
+            return
+        }
+        if seen == 0 { context = m.bindings[i].context.clone() }
+        seen += 1
+    }
+    m.bindings.push(Binding<A> { action: action.clone(), chord, context: move context })
+}
+pub fn Actions.unbind<A: std.Eq>(mut m: Actions<A>, action: A) { for b in mut m.bindings { if b.action == action { b.chord = Chord {} } } }
+pub fn Actions.free<A>(mut m: Actions<A>, context: str, chord: Chord) {
+    for b in mut m.bindings { if b.context == context && b.chord.overlaps(chord) { b.chord = Chord {} } }
+}
+pub fn Actions.restore<A: std.Eq + std.Clone>(mut m: Actions<A>, defaults: Actions<A>, action: A) {
+    m.bindings.retain { b => b.action != action }
+    for b in defaults.bindings { if b.action == action { m.bindings.push(b.clone()) } }
+}
+
+pub fn Actions.users<A: std.Clone>(m: Actions<A>, context: str, chord: Chord) -> Vec<A> {
+    let out: Vec<A> = []
+    for b in m.bindings { if b.context == context && b.chord.overlaps(chord) { out.push(b.action.clone()) } }
+    out
+}
+pub fn Actions.conflicts<A: std.Eq + std.Clone>(m: Actions<A>) -> Vec<Clash<A>> {
+    let out: Vec<Clash<A>> = []
+    for i in 0..m.bindings.len() {
+        for j in (i + 1)..m.bindings.len() {
+            if m.bindings[i].context != m.bindings[j].context || m.bindings[i].action == m.bindings[j].action { continue }
+            if !m.bindings[i].chord.overlaps(m.bindings[j].chord) { continue }
+            out.push(
+                Clash<A> {
+                    first: m.bindings[i].action.clone()
+                    second: m.bindings[j].action.clone()
+                    chord: m.bindings[i].chord
+                    context: m.bindings[i].context.clone()
+                },
+            )
+        }
+    }
+    out
+}
+
+@derive(std.Json) priv struct StoredBinding<A> {
+    action: A
+    on: str
+    context: str = ""
+    toward: Vec2 = Vec2 { x: 1.0 }
+}
+pub fn Actions.save<A: std.Json + std.Clone>(m: Actions<A>) -> str {
+    let rows: Vec<str> = []
+    for b in m.bindings {
+        rows.push(
+            std.json.encode(
+                StoredBinding<A> { action: b.action.clone(), on: b.chord.name(), context: b.context.clone(), toward: b.direction },
+            ),
+        )
+    }
+    "[\n  ${std.text.join(rows, ",\n  ")}\n]\n"
+}
+pub fn Actions.load<A: std.Json + std.Eq + std.Clone>(mut m: Actions<A>, text: str) -> Vec<str> fails { std.json.Bad } {
+    let skipped: Vec<str> = []
+    let found: Vec<Binding<A>> = []
+    let rows = std.json.Cursor.new(text)
+    while rows.next_elem()? is .Some(row) {
+        let named = row.field("action")?
+        let stored = try {
+            Option<StoredBinding<A>>.Some(row.decode<StoredBinding<A>>()?)
+        } catch {
+            std.json.Bad { .. } => Option<StoredBinding<A>>.None
+        }
+        let .Some(b) = stored else {
+            skipped.push(std.text.from_utf8_lossy(named.raw()?))
+            continue
+        }
+        let .Some(chord) = Chord.from_name(b.on) else {
+            skipped.push(b.on.clone())
+            continue
+        }
+        found.push(Binding<A> { action: b.action.clone(), chord, context: b.context.clone(), direction: b.toward })
+    }
+    m.bindings.retain { old => !binding_named(found, old.action) }
+    m.bindings.append_move(move found)
+    skipped
+}
+priv fn binding_named<A: std.Eq>(rows: Vec<Binding<A>>, action: A) -> bool {
+    for r in rows { if r.action == action { return true } }
+    false
+}

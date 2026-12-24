@@ -1,0 +1,268 @@
+namespace bitey.text
+
+@derive(std.Eq, std.Show) pub enum Error { Broken { text: str }, Unsupported { text: str } }
+pub fn Error.message(e: Error) -> str { match e { .Broken { text } | .Unsupported { text } => text.clone() } }
+
+@derive(Copy) pub struct Metrics { pub ascent: f32 = 0.93, pub descent: f32 = 0.25, pub gap: f32 = 0.0 }
+
+@derive(Default) pub struct Fonts {
+    pub scale: f32 = 1.0
+    pub generation: u32 = 0
+    priv files: Vec<Vec<u8>> = []
+    priv faces: Vec<FontFace> = []
+    priv drawings: Vec<LetterDrawing> = []
+    priv families: Vec<FontFamily> = []
+    priv made: Map<u64, u32> = Map.new()
+    priv plans: Vec<ShapePlan> = []
+    priv plan_index: Map<u64, u32> = Map.new()
+    priv sets: Vec<FeatureSet> = [FeatureSet {}]
+    priv set_names: Map<str, u32> = Map.new()
+    priv set_loose: Map<u32, u32> = Map.new()
+    priv language: u32 = 0
+    priv words: Words = Words {}
+    priv packed: u32 = 0
+    priv regular: u32 = FONT_DRAWN
+    priv medium: u32 = FONT_DRAWN
+    priv bold: u32 = FONT_DRAWN_BOLD
+    priv fixed: u32 = FONT_MONO
+    priv sheets: Vec<SheetFace> = []
+    priv apart: bool = false
+    priv fallbacks: Vec<u32> = []
+    priv missing: Set<u32> = Set.new()
+    priv drawn: DrawnFont = DrawnFont {}
+    priv mono: DrawnFont = DrawnFont {}
+    priv shelf: bitey.gpu.Shelf = bitey.gpu.Shelf { width: 2048, height: 2048 }
+    priv slots: Map<GlyphKey, Slot> = Map.new()
+    priv sent: Vec<GlyphWrite> = []
+    priv writes: Vec<GlyphWrite> = []
+    priv full: bool = false
+    priv frame: u64 = 0
+    priv cleared: u64 = 0
+    priv kept_index: Map<u64, u32> = Map.new()
+    priv kept_all: Vec<Kept> = []
+    priv work: Work = Work {}
+}
+
+pub fn Fonts.drawn() -> Fonts { Fonts {} }
+
+priv const INTER_FACES: [(u32, str); 3] = [(400, INTER_REGULAR), (500, INTER_MEDIUM), (700, INTER_BOLD)]
+priv const INTER_EM: f32 = 2048.0
+priv const INTER_ASCENT: f32 = 1984.0
+priv const INTER_DESCENT: f32 = 494.0
+
+pub fn Fonts.new() -> Fonts {
+    let fonts = Fonts { packed: INTER_FACES.len().to_u32(), regular: FONT_FIRST, medium: FONT_FIRST + 1, bold: FONT_FIRST + 2 }
+    fonts.files.push([])
+    for (weight, _) in INTER_FACES {
+        fonts.faces.push(
+            FontFace {
+                em: INTER_EM
+                ascent: INTER_ASCENT
+                descent: INTER_DESCENT
+                about: FontAbout { family: "Inter", weight, kind: .Sans }
+            },
+        )
+    }
+    fonts
+}
+
+priv fn inter_bytes(i: u64) -> Vec<u8> fails { Error } {
+    try {
+        std.compress.gzip.decompress(std.enc.base64_decode_vec(std.bytes.of_str(INTER_FACES[i].1), .Standard)?, 1_000_000)?
+    } catch { _ => fail .Broken { text: "the built-in font is damaged" } }
+}
+
+priv fn fonts_unpack(mut fonts: Fonts, font: u32) {
+    if font < FONT_FIRST || font - FONT_FIRST >= fonts.packed { return }
+    let i = (font - FONT_FIRST).to_u64()
+    if fonts.faces[i].glyphs > 0 { return }
+    let file = fonts.files.len().to_u32()
+    let bytes = (try inter_bytes(i)).ok() ?? []
+    let opened = (try FontFace.open(bytes, file, 0)).ok()
+    assert opened.is_some()
+    let .Some(face) = opened else { return }
+    fonts.faces[i] = move face
+    fonts.files.push(move bytes)
+}
+
+pub fn Fonts.add(mut fonts: Fonts, move bytes: Vec<u8>) -> Font fails { Error } { fonts.add_face(move bytes, 0)? }
+
+pub fn Fonts.add_face(mut fonts: Fonts, move bytes: Vec<u8>, index: u32) -> Font fails { Error } {
+    let plain = font_unpack(move bytes)?
+    let face = FontFace.open(plain, fonts.files.len().to_u32(), index)?
+    fonts.files.push(move plain)
+    let font = fonts_push_face(mut fonts, move face)?
+    font_of(font)
+}
+
+pub fn Fonts.add_all(mut fonts: Fonts, move bytes: Vec<u8>) -> Vec<Font> fails { Error } {
+    let plain = font_unpack(move bytes)?
+    let faces: Vec<FontFace> = []
+    for i in 0..font_faces(plain) { faces.push(FontFace.open(plain, fonts.files.len().to_u32(), i)?) }
+    fonts.files.push(move plain)
+    let out: Vec<Font> = []
+    for face in faces {
+        let font = fonts_push_face(mut fonts, face.clone())?
+        out.push(font_of(font))
+    }
+    out
+}
+
+pub fn Fonts.replace(mut fonts: Fonts, font: Font, move bytes: Vec<u8>) fails { Error } {
+    let code = font_code(font)
+    if !fonts_is_face(fonts, code) { fail .Unsupported { text: "only an added font can be replaced" } }
+    fonts_ready(mut fonts, code)
+    let plain = font_unpack(move bytes)?
+    let file = fonts.faces[code - FONT_FIRST].file
+    let next: Vec<(u64, FontFace)> = []
+    for i in 0..fonts.faces.len() {
+        if fonts.faces[i].file != file { continue }
+        let face = FontFace.open(plain, file, std.num.min(fonts.faces[i].about.index, font_faces(plain) - 1))?
+        let places = fonts.faces[i].places.clone()
+        face.place(plain, places)?
+        next.push((i, move face))
+    }
+    fonts.files[file] = move plain
+    fonts.drawings.clear()
+    for (i, face) in next { fonts.faces[i] = face.clone() }
+    fonts.plans.clear()
+    fonts.plan_index = Map.new()
+    fonts.clear()
+}
+
+priv fn fonts_push_face(mut fonts: Fonts, move face: FontFace) -> u32 fails { Error } {
+    if fonts.faces.len() + 16 > SHEET_FIRST.to_u64() { fail .Unsupported { text: "there are too many fonts" } }
+    fonts.faces.push(move face)
+    fonts.faces.len().to_u32() + FONT_FIRST - 1
+}
+
+priv fn fonts_is_face(fonts: Fonts, font: u32) -> bool {
+    font >= FONT_FIRST && font < SHEET_FIRST && font.to_u64() < fonts.faces.len() + FONT_FIRST.to_u64()
+}
+
+priv fn fonts_is_known(fonts: Fonts, font: u32) -> bool {
+    if font >= FONT_FAMILY { return (font - FONT_FAMILY).to_u64() < fonts.families.len() }
+    if font >= SHEET_FIRST { return (font - SHEET_FIRST).to_u64() < fonts.sheets.len() }
+    font < FONT_FIRST || fonts_is_face(fonts, font)
+}
+
+pub fn Fonts.has(fonts: Fonts, font: Font) -> bool { fonts_is_known(fonts, font_code(font)) }
+
+pub fn Fonts.about(fonts: Fonts, font: Font) -> Option<FontAbout> {
+    let code = font_code(font)
+    if fonts_is_face(fonts, code) { .Some(fonts.faces[code - FONT_FIRST].about.clone()) } else { .None }
+}
+
+pub fn Fonts.axes(fonts: Fonts, font: Font) -> Vec<FontAxis> {
+    let real = fonts_actual(fonts, font_code(font))
+    if fonts_is_face(fonts, real) { fonts.faces[real - FONT_FIRST].about.axes.clone() } else { [] }
+}
+
+pub fn Fonts.metrics(fonts: Fonts, font: Font) -> Metrics { fonts_metrics_of(fonts, font_code(font)) }
+
+priv fn fonts_metrics_of(fonts: Fonts, font: u32) -> Metrics {
+    let real = if fonts_is_face(fonts, font) { font } else { fonts_actual(fonts, font) }
+    if real < FONT_FIRST { return Metrics {} }
+    if real >= SHEET_FIRST { return sheet_metrics(fonts.sheets[real - SHEET_FIRST]) }
+    let i = (real - FONT_FIRST).to_u64()
+    let em = fonts.faces[i].em
+    Metrics { ascent: fonts.faces[i].ascent / em, descent: fonts.faces[i].descent / em, gap: fonts.faces[i].gap / em }
+}
+
+pub fn Fonts.line_height(fonts: Fonts, style: Style) -> f32 {
+    let (face, places) = fonts_settled(fonts, font_code(style.font), style.face.weight ?? 0, style.face.italic, style.face.stretch ?? 0.0)
+    let real = if places.is_empty() { face } else { fonts.made.lookup(font_key(face, places)) ?? face }
+    let m = fonts_metrics_of(fonts, real)
+    fonts_snap(fonts, (m.ascent + m.descent + m.gap) * text_size(style.size) * style.block.leading)
+}
+
+priv fn fonts_ready(mut fonts: Fonts, font: u32) {
+    if font >= FONT_FIRST {
+        fonts_unpack(mut fonts, font)
+        return
+    }
+    if fonts.drawn.glyphs.is_empty() { fonts.drawn = DrawnFont.new(false) }
+    if font == FONT_MONO && fonts.mono.glyphs.is_empty() { fonts.mono = DrawnFont.new(true) }
+}
+
+pub fn Fonts.forget(mut fonts: Fonts) {
+    fonts.kept_index = Map.new()
+    fonts.kept_all.clear()
+}
+
+pub fn Fonts.clear(mut fonts: Fonts) {
+    fonts.forget()
+    fonts.slots = Map.new()
+    fonts.sent.clear()
+    fonts.shelf.clear()
+    fonts.writes.clear()
+    fonts.full = false
+    fonts.generation = fonts.generation.wrapping_add(1)
+    fonts.cleared = fonts.frame
+}
+
+pub fn Fonts.begin(mut fonts: Fonts, scale: f32) {
+    let next = if scale >= 0.1 && scale <= 16.0 { scale } else { 1.0 }
+    fonts.frame += 1
+    if next != fonts.scale {
+        fonts.scale = next
+        fonts.forget()
+    }
+    let crowded = fonts.shelf.top > GLYPH_ATLAS / 8 * 7 && fonts.frame > fonts.cleared + 60
+    if fonts.full || crowded { fonts.clear() }
+    if fonts.frame % 64 == 0 { fonts_drop_old(mut fonts) }
+}
+
+pub fn Fonts.again(mut fonts: Fonts) {
+    fonts.writes.clear()
+    for w in fonts.sent { fonts.writes.push(w.clone()) }
+}
+
+pub fn Fonts.take_writes(mut fonts: Fonts) -> Vec<GlyphWrite> { std.mem.take(mut fonts.writes) }
+
+priv fn fonts_snap(fonts: Fonts, v: f32) -> f32 { std.f32.round(v * fonts.scale) / fonts.scale }
+
+fn Fonts.view_of(fonts: Fonts, i: u64) -> FaceView { FaceView { font: fonts.faces[i], bytes: fonts.files[fonts.faces[i].file] } }
+
+priv fn fonts_glyph_in(fonts: Fonts, font: u32, code: u32) -> u32 {
+    if font >= SHEET_FIRST { return sheet_glyph(fonts.sheets[font - SHEET_FIRST], code) }
+    if font >= FONT_FIRST {
+        let i = (font - FONT_FIRST).to_u64()
+        fonts.view_of(i).glyph(code)
+    } else if font == FONT_MONO { fonts.mono.glyph(code) } else { fonts.drawn.glyph(code) }
+}
+
+priv fn fonts_has_ascii(fonts: Fonts, font: u32, code: u32) -> bool {
+    let i = (font - FONT_FIRST).to_u64()
+    fonts.faces[i].ascii.len() == 128 && fonts.faces[i].ascii[code] != 0
+}
+
+priv fn fonts_colored(fonts: Fonts, font: u32) -> bool { fonts_is_face(fonts, font) && fonts.faces[font - FONT_FIRST].paint != .Plain }
+
+priv fn fonts_advance_of(fonts: Fonts, font: u32, glyph: u32, size: f32) -> f32 {
+    if font >= SHEET_FIRST {
+        let s = (font - SHEET_FIRST).to_u64()
+        return sheet_advance(fonts.sheets[s], glyph) * size / sheet_tall(fonts.sheets[s])
+    }
+    if font >= FONT_FIRST {
+        let i = (font - FONT_FIRST).to_u64()
+        return fonts.view_of(i).advance(glyph) * size / fonts.faces[i].em
+    }
+    if font == FONT_MONO { return fonts.mono.advance(glyph) * size / DRAWN_EM }
+    (fonts.drawn.advance(glyph) + (if font == FONT_DRAWN_BOLD { 0.5 } else { 0.0 })) * size / DRAWN_EM
+}
+
+priv fn fonts_kerning_of(mut fonts: Fonts, font: u32, left: u32, right: u32, size: f32) -> f32 {
+    if font >= SHEET_FIRST { return 0.0 }
+    if font < FONT_FIRST { return if font == FONT_MONO { 0.0 } else { fonts.drawn.kerning(left, right) * size / DRAWN_EM } }
+    fonts_ready(mut fonts, font)
+    let i = (font - FONT_FIRST).to_u64()
+    let plan = fonts_plan(mut fonts, font, S_LATN, false, 0)
+    let b = ShapeBuffer {}
+    for glyph in [left, right] { b.g.push(ShapeGlyph { glyph, advance: fonts.view_of(i).advance(glyph) }) }
+    let before = b.g[0].advance
+    b.budget = 1000
+    plan_run(fonts.view_of(i), fonts.plans[plan], fonts.plans[plan].places, .Pos, mut b)
+    if !fonts.plans[plan].kerned { gpos_kern_table(fonts.view_of(i), mut b) }
+    (b.g[0].advance - before + b.g[1].x) * size / fonts.faces[i].em
+}

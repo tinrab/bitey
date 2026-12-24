@@ -1,0 +1,140 @@
+namespace bitey.audio
+
+priv const SLOWEST: u32 = 1000
+priv const FASTEST: u32 = 768000
+priv const LOUDEST: f32 = 1024.0
+
+@derive(Copy, std.Eq, std.Show) pub enum Coding { @std.Default(default) Wav, Flac, Vorbis, Mp3, Aac }
+
+priv enum Head { Wav(WavHead), Flac(FlacHead), Vorbis(Vorbis), Mp3(Mp3), Aac(Aac) }
+
+@derive(Default) pub struct Stream {
+    pub coding: Coding = .Wav
+    pub channels: u32 = 1
+    pub rate: u32 = 0
+    pub frames: u64 = 0
+    pub bytes: Vec<u8> = []
+    priv fold: Fold = Fold {}
+    priv head: Head = .Wav(WavHead {})
+}
+
+@derive(Default) pub struct Decoder {
+    priv next: u64 = 0
+    priv skip: u64 = 0
+    priv flac: FlacReader = FlacReader {}
+    priv vorbis: VorbisReader = VorbisReader {}
+    priv mp3: Mp3Reader = Mp3Reader {}
+    priv aac: AacReader = AacReader {}
+}
+
+priv fn tag_end(bytes: [u8]) -> u64 {
+    let start: u64 = 0
+    loop {
+        let rest = bytes[start..]
+        if rest.len() < 10 || !rest[0..3].eq(b"ID3") { return start }
+        let size: u64 = 0
+        for i in 6..10 {
+            if rest[i] > 127 { return start }
+            size = size * 128 + rest[i].to_u64()
+        }
+        if (rest[5] & 16) != 0 { size += 10 }
+        if size + 10 > rest.len() { return start }
+        start += size + 10
+    }
+}
+
+priv fn head_open(bytes: [u8]) -> Head fails { Flaw } {
+    if bytes.len() < 12 { fail .Broken("the file ends too soon") }
+    let start = tag_end(bytes)
+    let mark: [u8; 12] = [0; 12]
+    for i in 0..12 { if start + i < bytes.len() { mark[i] = bytes[start + i] } }
+    if mark[0..4].eq(b"RIFF") && mark[8..12].eq(b"WAVE") { return .Wav(wav_open(bytes)?) }
+    if mark[0..4].eq(b"fLaC") { return .Flac(flac_open(bytes, start)?) }
+    if mark[0..4].eq(b"OggS") { return .Vorbis(vorbis_open(bytes)?) }
+    if mark[4..8].eq(b"ftyp") || adts_size(bytes, start) > 0 {
+        let aac = if mark[4..8].eq(b"ftyp") { mp4_open(bytes)? } else { adts_open(bytes, start)? }
+        aac_tables(mut aac)
+        return .Aac(move aac)
+    }
+    .Mp3(mp3_open(bytes, start)?)
+}
+
+pub fn Stream.open(move bytes: Vec<u8>) -> Stream fails { Flaw } {
+    let head = head_open(bytes)?
+    let (coding, rate, frames, fold): (Coding, u32, u64, Fold) = match head {
+        .Wav(h) => (.Wav, h.rate, h.frames, fold_of(speaker_roles(h.channels)))
+        .Flac(h) => (.Flac, h.rate, h.frames, fold_of(speaker_roles(h.channels)))
+        .Vorbis(h) => (.Vorbis, h.rate, h.frames, fold_of(vorbis_roles(h.channels)))
+        .Mp3(h) => (.Mp3, h.rate, h.frames, fold_of(speaker_roles(h.channels)))
+        .Aac(h) => (.Aac, h.rate, h.frames, fold_of(h.roles))
+    }
+    if rate < SLOWEST || rate > FASTEST { fail .Unsupported("the sample rate is out of range") }
+    let t = Stream { coding, channels: heard_channels(fold), rate, frames, bytes: move bytes, fold, head: move head }
+    if t.frames == 0 && t.head is .Flac(h) {
+        let unknown = h
+        t.frames = stream_count(t)?
+        t.head = .Flac(FlacHead { frames: t.frames, ..unknown })
+    }
+    t
+}
+
+priv fn stream_count(t: Stream) -> u64 fails { Flaw } {
+    let d = Decoder.open(t)
+    let unheard: Vec<f32> = []
+    let total: u64 = 0
+    loop {
+        unheard.clear()
+        let got = decoder_step(mut d, t, mut unheard)?
+        if got == 0 { return total }
+        total += got
+    }
+}
+
+pub fn Decoder.open(t: Stream) -> Decoder {
+    let d = Decoder {}
+    d.seek(t, 0)
+    d
+}
+
+priv fn decoder_step(mut d: Decoder, t: Stream, mut out: Vec<f32>) -> u64 fails { Flaw } {
+    let before = out.len()
+    let got = match t.head {
+        .Wav(h) => wav_next(t.bytes, h, t.fold, d.next, mut out)
+        .Flac(h) => flac_next(mut d.flac, t.bytes, h, t.fold, mut out)?
+        .Vorbis(h) => vorbis_next(mut d.vorbis, t.bytes, h, t.fold, mut out)?
+        .Mp3(h) => mp3_next(mut d.mp3, t.bytes, h, t.fold, mut out)?
+        .Aac(h) => aac_next(mut d.aac, t.bytes, h, t.fold, mut out)?
+    }
+    if got == 0 && d.next < t.frames { fail .Broken("the file ends too soon") }
+    for i in before..out.len() { if !out[i].is_finite() || out[i].abs() > LOUDEST { out[i] = 0.0 } }
+    d.next += got
+    got
+}
+
+pub fn Decoder.read(mut d: Decoder, t: Stream, mut out: Vec<f32>) -> bool fails { Flaw } {
+    let stride = t.channels.to_u64()
+    loop {
+        let before = out.len()
+        let got = decoder_step(mut d, t, mut out)?
+        if got == 0 { return false }
+        let gone = std.num.min(d.skip, got)
+        d.skip -= gone
+        if gone > 0 {
+            out.copy_within(before, before + gone * stride, (got - gone) * stride)
+            out.truncate(before + (got - gone) * stride)
+        }
+        if gone < got { return true }
+    }
+}
+
+pub fn Decoder.seek(mut d: Decoder, t: Stream, frame: u64) {
+    let to = std.num.min(frame, t.frames)
+    d.next = match t.head {
+        .Wav(_) => to
+        .Flac(h) => flac_seek(mut d.flac, t.bytes, h, t.fold, to)
+        .Vorbis(h) => vorbis_seek(mut d.vorbis, t.bytes, h, to)
+        .Mp3(h) => mp3_seek(mut d.mp3, t.bytes, h, to)
+        .Aac(h) => aac_seek(mut d.aac, t.bytes, h, to)
+    }
+    d.skip = to - std.num.min(d.next, to)
+}

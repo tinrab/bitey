@@ -1,0 +1,251 @@
+namespace skirmish.view
+
+const PANEL: f32 = 152.0
+const MAP: f32 = 138.0
+
+@derive(Copy, Default) pub struct Clicks { pub restart: bool = false, pub save: bool = false, pub load: bool = false }
+
+pub fn hud(mut u: bitey.ui.Ui, mut view: World, mut units: skirmish.units.World, mut engine: bitey.engine.World) -> Clicks {
+    let clicks = Clicks {}
+    let theme = u.theme
+    bars(mut u, view, units, engine, .Everything)
+    if view.band.from is .Some(from) && from.distance(view.band.to) >= 6.0 {
+        let look = u.look(
+            bitey.render.QuadLook {
+                fill: bitey.ui.ink(0x8CFF9A) & 0x00FF_FFFF | 0x1C00_0000
+                border: bitey.ui.ink(0x8CFF9A)
+                width: 1.0
+            },
+        )
+        let min = from.min(view.band.to).scaled(1.0 / u.scale)
+        let size = from.max(view.band.to).scaled(1.0 / u.scale).sub(min)
+        u.float(7, min, bitey.ui.Box { look }.sized(.Fixed(size.x), .Fixed(size.y))) { _ => () }
+    }
+    u.col(1, bitey.ui.Box.full().pad(14.0, 14.0)) { u =>
+        u.row(1, w: bitey.ui.FILL, gap: 10.0) { u =>
+            u.panel(1, .Row, theme.panel().pad(18.0, 9.0).spaced(22.0)) { u =>
+                figure(mut u, "Ore", "${units.stock.ore.to_u64()}", 0xFFBE4A)
+                figure(mut u, "Wave", "${units.waves.number} of ${units.waves.last}", 0xFF9079)
+                if units.waves.number < units.waves.last {
+                    figure(mut u, "Next wave", "${std.num.max(units.waves.left, 0.0).to_u64()} s", 0xE8EDF2)
+                }
+                figure(mut u, "Killed", "${units.score.killed}", 0xE8EDF2)
+                figure(mut u, "Lost", "${units.score.lost}", 0xE8EDF2)
+            }
+            u.space()
+            u.panel(2, .Row, theme.panel().pad(8.0, 8.0)) { u =>
+                if u.button(if engine.time.paused { "Resume" } else { "Pause" }, key: .Some(1)) { engine.time.toggle() }
+                if u.button("Save") { clicks.save = true }
+                if u.button("Load") { clicks.load = true }
+            }
+        }
+        u.space()
+        u.row(2, w: bitey.ui.FILL, gap: 10.0, align: .End) { u =>
+            small_map(mut u, mut view, units, engine)
+            crew_panel(mut u, mut view, mut units, engine)
+            build_panel(mut u, mut units)
+            u.space()
+        }
+    }
+
+    for cue in units.heard.now {
+        match cue.noise {
+            .Alarm => u.toast(
+                if units.waves.number == 1 { "Raiders! They come from the north-east" } else { "Raiders are leaving their camp" },
+                .Danger,
+            )
+            .Trained => u.toast("A new unit is ready", .Good)
+            .Denied => u.toast("Not enough ore", .Warning)
+            _ => {}
+        }
+    }
+
+    let over = !skirmish.units.playing(units.phase)
+    u.nav = over
+    u.modal(9, if units.phase is .Won { "The camp has fallen" } else { "The base is lost" }, mut over, w: 360.0) { u =>
+        u.text(
+            "Enemies killed: ${units.score.killed}. Units lost: ${units.score.lost}. Ore mined: ${units.stock.mined.to_u64()}.",
+            bitey.text.Style { wrap: true, ..theme.muted() },
+            bitey.ui.FILL,
+        )
+        if u.button("Play again", tone: .Accent) { clicks.restart = true }
+    }
+    clicks
+}
+
+priv fn figure(mut u: bitey.ui.Ui, name: str, value: str, color: u32) {
+    let theme = u.theme
+    u.col(bitey.ui.key(name), gap: 1.0) { u =>
+        u.text(name, theme.caption())
+        u.text(value, bitey.text.Style { size: theme.large, color: bitey.ui.ink(color), font: .Bold })
+    }
+}
+
+@derive(Copy, std.Eq) priv enum Shown { Everything, Buildings }
+priv fn bars(mut u: bitey.ui.Ui, view: World, units: skirmish.units.World, engine: bitey.engine.World, shown: Shown) {
+    for i in units.healths.rows().with(units.units) {
+        let .Some(health) = units.healths.get(i) else { continue }
+        let .Some(unit) = units.units.get(i) else { continue }
+        let still = unit.kind is .Base | .Camp
+        if shown == .Buildings && !still { continue }
+        if health.now >= health.most && !view.selected.has(i) { continue }
+        let at = bitey.render.shown_at(engine, i, engine.time.overstep).at
+        at.y += if still { 4.6 } else { 1.5 }
+        health_over(mut u, 0x1000 + i, view.sight.view, at, health.now / health.most, if still { 92.0 } else { 34.0 }, unit.side is .Red)
+    }
+}
+
+priv fn crew_panel(mut u: bitey.ui.Ui, mut view: World, mut units: skirmish.units.World, engine: bitey.engine.World) {
+    let theme = u.theme
+    let diggers: u64 = 0
+    let troopers: u64 = 0
+    let load: f32 = 0.0
+    let health: f32 = 0.0
+    let most: f32 = 0.0
+    for i in view.selected.rows().with(units.units) {
+        if units.diggers.get(i) is .Some(d) {
+            diggers += 1
+            load += d.load
+        } else {
+            troopers += 1
+        }
+        if units.healths.get(i) is .Some(h) {
+            health += h.now
+            most += h.most
+        }
+    }
+    u.panel(1, .Col, bitey.ui.Box { w: .Fixed(330.0), h: .Fixed(PANEL), ..theme.panel() }) { u =>
+        if diggers + troopers == 0 {
+            u.text("Nothing selected", theme.heading())
+            u.text(
+                "Drag a box over units, then right-click to send them. Diggers mine the amber crystals.",
+                bitey.text.Style { wrap: true, ..theme.muted() },
+                bitey.ui.FILL,
+            )
+        } else {
+            let parts: Vec<str> = []
+            if diggers > 0 { parts.push(if diggers == 1 { "1 digger" } else { "$diggers diggers" }) }
+            if troopers > 0 { parts.push(if troopers == 1 { "1 trooper" } else { "$troopers troopers" }) }
+            u.text(std.text.join(parts, ", "), theme.heading())
+            gauge(mut u, if most > 0.0 { health / most } else { 0.0 }, 8.0)
+            u.text("Health ${std.f32.ceil(health).to_u64()} of ${most.to_u64()}", theme.muted())
+            if diggers > 0 { u.text("Carrying ${load.to_u64()} ore", theme.muted()) }
+            u.space()
+            u.row(2, gap: theme.gap) { u =>
+                if u.button("Stop") {
+                    units.commands.send(.Give { who: chosen(view.selected, units.units, engine.entities), order: .Idle })
+                }
+                if diggers > 0 && u.button(
+                    if view.tool.digging { "Pick a place" } else { "Dig" },
+                    tone: if view.tool.digging { .Accent } else { .Plain },
+                    key: .Some(2),
+                ) {
+                    view.tool.digging = !view.tool.digging
+                }
+            }
+        }
+    }
+}
+
+priv fn build_panel(mut u: bitey.ui.Ui, mut units: skirmish.units.World) {
+    let theme = u.theme
+    u.panel(2, .Col, bitey.ui.Box { w: .Fixed(270.0), h: .Fixed(PANEL), ..theme.panel() }) { u =>
+        u.row(1, w: bitey.ui.FILL, align: .Center) { u =>
+            u.text("Base", theme.heading())
+            u.space()
+            if units.queue.kinds.len() > 0 { u.text("${units.queue.kinds[0].title()}, ${units.queue.kinds.len()} in line", theme.muted()) }
+        }
+        for kind in [skirmish.units.Kind.Digger, skirmish.units.Kind.Trooper] {
+            u.row(bitey.ui.key(kind.title()), w: bitey.ui.FILL, align: .Center, gap: theme.gap) { u =>
+                u.text(kind.title(), theme.body())
+                u.space()
+                u.text("${kind.cost().to_u64()} ore", if units.stock.ore >= kind.cost() { theme.muted() } else { theme.faint() })
+                if u.button("Train") { units.commands.send(.Train { kind }) }
+            }
+        }
+        if units.queue.kinds.len() > 0 {
+            let first = units.queue.kinds[0]
+            u.progress(1.0 - units.stock.left / first.seconds())
+        }
+    }
+}
+
+priv fn health_ink(share: f32) -> u32 {
+    if share > 0.6 { bitey.ui.ink(0x6FD36B) } else if share > 0.3 { bitey.ui.ink(0xF2C14C) } else { bitey.ui.ink(0xF0604D) }
+}
+
+priv fn gauge(mut u: bitey.ui.Ui, share: f32, tall: f32) {
+    let back = u.look(bitey.render.QuadLook { fill: bitey.ui.ink_alpha(0x000000, 150), radius: tall * 0.5 })
+    let front = u.look(bitey.render.QuadLook { fill: health_ink(share), radius: tall * 0.5 })
+    u.stack(bitey.ui.key("gauge"), w: bitey.ui.FILL, h: .Fixed(tall)) { u =>
+        u.rect(bitey.ui.FILL, bitey.ui.FILL, back)
+        u.row(1, bitey.ui.Box.full()) { u =>
+            if share > 0.0 { u.rect(.Fill(share), bitey.ui.FILL, front) }
+            if share < 1.0 { u.space_of(1.0 - share) }
+        }
+    }
+}
+
+priv fn health_over(mut u: bitey.ui.Ui, key: u64, view: bitey.render.View, at: bitey.Vec3, share: f32, wide: f32, foe: bool) {
+    let .Some(p) = u.world_point(view, at) else { return }
+    let left = bitey.saturate(share)
+    let back = u.look(bitey.render.QuadLook { fill: bitey.ui.ink_alpha(0x101418, 215), radius: 2.0 })
+    let front = u.look(bitey.render.QuadLook { fill: if foe { bitey.ui.ink(0xF0604D) } else { health_ink(left) }, radius: 1.0 })
+    let min = bitey.Vec2 { x: p.x - wide * 0.5, y: p.y - 3.0 }.round()
+    u.rect_at(bitey.Rect { min, max: min.add(bitey.Vec2 { x: wide, y: 6.0 }) }, back)
+    let inner = min.add(bitey.Vec2 { x: 1.0, y: 1.0 })
+    u.rect_at(bitey.Rect { min: inner, max: inner.add(bitey.Vec2 { x: (wide - 2.0) * left, y: 4.0 }) }, front)
+}
+
+priv fn on_map(p: bitey.Vec2) -> bitey.Vec2 { p.scaled(MAP / (skirmish.land.HALF * 2.0)).add(bitey.Vec2.splat(MAP * 0.5)) }
+
+priv fn small_map(mut u: bitey.ui.Ui, mut view: World, units: skirmish.units.World, engine: bitey.engine.World) {
+    let theme = u.theme
+    let room = (PANEL - MAP) * 0.5
+    u.panel(3, .Col, bitey.ui.Box { w: .Fixed(PANEL), h: .Fixed(PANEL), ..theme.panel() }.pad(room, room)) { u =>
+        let _ = u.press(
+            1,
+            .Stack,
+            bitey.ui.Box { w: .Fixed(MAP), h: .Fixed(MAP) },
+            bitey.ui.Flags.SENSE.with(bitey.ui.Flags.CLIP).with(bitey.ui.Flags.GRAB),
+        ) { u, touch =>
+            if touch.held {
+                let p = u.pointer_in(touch.id)
+                view.rig.focus = skirmish.land.inside(p.sub(bitey.Vec2.splat(MAP * 0.5)).scaled(skirmish.land.HALF * 2.0 / MAP), 4.0)
+            }
+            u.picture(.Fixed(MAP), .Fixed(MAP), slot: view.kit.map_slot, look: u.look(bitey.render.QuadLook { radius: 4.0 }))
+            for i in units.units.rows().with(engine.transforms) {
+                let .Some(unit) = units.units.get(i) else { continue }
+                let .Some(t) = engine.transforms.get(i) else { continue }
+                let at = on_map(t.translation.xz())
+                let size: f32 = if unit.kind is .Base | .Camp { 5.5 } else { 2.4 }
+                let color: u32 = if unit.side is .Red { 0xFF5A44 } else if view.selected.has(i) { 0xE9FFD9 } else { 0x7DB8FF }
+                u.color_at(
+                    bitey.Rect { min: at.sub(bitey.Vec2.splat(size + 1.0)), max: at.add(bitey.Vec2.splat(size + 1.0)) },
+                    bitey.ui.ink_alpha(0x0C1015, 190),
+                )
+                u.color_at(bitey.Rect { min: at.sub(bitey.Vec2.splat(size)), max: at.add(bitey.Vec2.splat(size)) }, bitey.ui.ink(color))
+            }
+            let corners: Vec<bitey.Vec2> = []
+            let (w, h) = (view.sight.view.width.to_f32(), view.sight.view.height.to_f32())
+            for corner in [bitey.Vec2 {}, bitey.Vec2 { x: w, y: 0.0 }, bitey.Vec2 { x: w, y: h }, bitey.Vec2 { x: 0.0, y: h }] {
+                let ray = view.sight.view.ray(corner)
+                let far = if ray.direction.y < -0.01 { ray.origin.y / -ray.direction.y } else { 200.0 }
+                corners.push(on_map(ray.at(far).xz()))
+            }
+            for k in 0..corners.len() {
+                let from = corners[k]
+                let to = corners[(k + 1) % 4]
+                let count = (from.distance(to) / 1.5).to_u64() + 1
+                for s in 0..count {
+                    let p = from.lerp(to, s.to_f32() / count.to_f32())
+                    if p.x < 0.0 || p.y < 0.0 || p.x > MAP || p.y > MAP { continue }
+                    u.color_at(
+                        bitey.Rect { min: p.sub(bitey.Vec2.splat(0.75)), max: p.add(bitey.Vec2.splat(0.75)) },
+                        bitey.ui.ink_alpha(0xFFFFFF, 210),
+                    )
+                }
+            }
+        }
+    }
+}

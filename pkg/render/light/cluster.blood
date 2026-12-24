@@ -1,0 +1,252 @@
+namespace bitey.render
+
+const CLUSTERS_X: u32 = 16
+const CLUSTERS_Y: u32 = 9
+const CLUSTERS_Z: u32 = 24
+const CLUSTER_COUNT: u64 = 3456
+
+pub struct ClusterGrid {
+    pub perspective: bool = true
+    pub near: f32 = 0.1
+    pub first: f32 = 1.0
+    pub far: f32 = 100.0
+    pub scale: f32 = 1.0
+    pub bias: f32 = 0.0
+    pub columns: [f32; 17] = [0.0; 17]
+    pub rows: [f32; 10] = [0.0; 10]
+    pub column_scale: [f32; 17] = [1.0; 17]
+    pub row_scale: [f32; 10] = [1.0; 10]
+}
+
+@derive(Copy) pub struct ClusterLight {
+    pub index: u32 = 0
+    pub center: bitey.Vec3 = bitey.Vec3 {}
+    pub radius: f32 = 0.0
+    pub spot: bool = false
+    pub apex: bitey.Vec3 = bitey.Vec3 {}
+    pub direction: bitey.Vec3 = bitey.Vec3 { z: -1.0 }
+    pub range: f32 = 0.0
+    pub sine: f32 = 0.0
+    pub cosine: f32 = 1.0
+    pub endless: bool = false
+}
+
+@derive(Default) pub struct Clusters {
+    pub offsets: Vec<u32> = []
+    pub indices: Vec<u32> = []
+    pub hits: Vec<u32> = []
+    pub hit_lights: Vec<u32> = []
+    pub cursor: Vec<u32> = []
+}
+
+fn ClusterGrid.new(view: View, reach: f32) -> ClusterGrid {
+    let m = view.view_to_clip
+    let perspective = !m.is_orthographic()
+    let near = view.near
+    let first = std.num.max(near * 2.0, 1.0)
+    let far = std.num.max(reach, first * 2.0)
+    let grid = ClusterGrid { perspective, near, first, far }
+    if perspective {
+        let steps = (CLUSTERS_Z - 1).to_f32()
+        grid.scale = steps / (far / first).ln()
+        grid.bias = 1.0 - first.ln() * grid.scale
+    } else {
+        grid.far = std.num.max(reach, near + 1.0)
+        grid.scale = CLUSTERS_Z.to_f32() / (grid.far - near)
+        grid.bias = -near * grid.scale
+    }
+    for i in 0..17 {
+        let ndc = i.to_f32() / 16.0 * 2.0 - 1.0
+        grid.columns[i] = if perspective { (ndc + m.z.x) / m.x.x } else { (ndc - m.w.x) / m.x.x }
+        grid.column_scale[i] = if perspective { 1.0 / (1.0 + grid.columns[i] * grid.columns[i]).sqrt() } else { 1.0 }
+    }
+    for i in 0..10 {
+        let ndc = 1.0 - i.to_f32() / 9.0 * 2.0
+        grid.rows[i] = if perspective { (ndc + m.z.y) / m.y.y } else { (ndc - m.w.y) / m.y.y }
+        grid.row_scale[i] = if perspective { 1.0 / (1.0 + grid.rows[i] * grid.rows[i]).sqrt() } else { 1.0 }
+    }
+    grid
+}
+
+fn ClusterGrid.slice(g: ClusterGrid, depth: f32) -> u32 {
+    let value = if g.perspective { std.num.max(depth, 0.000001).ln() * g.scale + g.bias } else { depth * g.scale + g.bias }
+    if value <= 0.0 { return 0 }
+    if value >= (CLUSTERS_Z - 1).to_f32() { return CLUSTERS_Z - 1 }
+    value.to_u32()
+}
+
+fn ClusterGrid.slice_start(g: ClusterGrid, slice: u32) -> f32 {
+    if !g.perspective { return (slice.to_f32() - g.bias) / g.scale }
+    if slice == 0 { return 0.0 }
+    ((slice.to_f32() - g.bias) / g.scale).exp()
+}
+
+priv fn cluster_span(low: f32, high: f32, near: f32, far: f32, perspective: bool) -> bitey.Vec2 {
+    if !perspective { return bitey.Vec2 { x: low, y: high } }
+    bitey.Vec2 { x: std.num.min(low * near, low * far), y: std.num.max(high * near, high * far) }
+}
+
+priv fn cluster_gap(span: bitey.Vec2, at: f32) -> f32 {
+    if at < span.x { return span.x - at }
+    if at > span.y { return at - span.y }
+    0.0
+}
+
+fn cone_touches(l: ClusterLight, center: bitey.Vec3, radius: f32) -> bool {
+    let to = center.sub(l.apex)
+    let along = to.dot(l.direction)
+    let across = std.num.max(to.length_squared() - along * along, 0.0).sqrt()
+    let outside = l.cosine * across - along * l.sine
+    outside <= radius && along <= radius + l.range && along >= -radius
+}
+
+priv fn Clusters.place(mut c: Clusters, g: ClusterGrid, l: ClusterLight) {
+    let depth = -l.center.z
+    let r = l.radius
+    if depth + r < g.near && g.perspective { return }
+    let x0: u32 = CLUSTERS_X
+    let x1: u32 = 0
+    for i in 0..CLUSTERS_X {
+        let left = if g.perspective { (l.center.x - g.columns[i] * depth) * g.column_scale[i] } else { l.center.x - g.columns[i] }
+        let right = if g.perspective {
+            (l.center.x - g.columns[i + 1] * depth) * g.column_scale[i + 1]
+        } else {
+            l.center.x - g.columns[i + 1]
+        }
+        if left >= -r && right <= r {
+            if x0 == CLUSTERS_X { x0 = i }
+            x1 = i + 1
+        }
+    }
+    let y0: u32 = CLUSTERS_Y
+    let y1: u32 = 0
+    for i in 0..CLUSTERS_Y {
+        let top = if g.perspective { (l.center.y - g.rows[i] * depth) * g.row_scale[i] } else { l.center.y - g.rows[i] }
+        let bottom = if g.perspective { (l.center.y - g.rows[i + 1] * depth) * g.row_scale[i + 1] } else { l.center.y - g.rows[i + 1] }
+        if top <= r && bottom >= -r {
+            if y0 == CLUSTERS_Y { y0 = i }
+            y1 = i + 1
+        }
+    }
+    if x0 >= x1 || y0 >= y1 { return }
+    let z0 = g.slice(depth - r)
+    let z1 = g.slice(depth + r) + 1
+    let r2 = r * r
+    for z in z0..z1 {
+        let near = g.slice_start(z)
+        let far = if z + 1 == CLUSTERS_Z { if l.endless { 1.0e9 } else { std.num.max(g.far, near) } } else { g.slice_start(z + 1) }
+        let dz = cluster_gap(bitey.Vec2 { x: near, y: far }, depth)
+        for y in y0..y1 {
+            let tall = cluster_span(g.rows[y + 1], g.rows[y], near, far, g.perspective)
+            let dy = cluster_gap(tall, l.center.y)
+            let used = dz * dz + dy * dy
+            if used > r2 { continue }
+            for x in x0..x1 {
+                let wide = cluster_span(g.columns[x], g.columns[x + 1], near, far, g.perspective)
+                let dx = cluster_gap(wide, l.center.x)
+                if used + dx * dx > r2 { continue }
+                if l.spot {
+                    let half = bitey.Vec3 { x: (wide.y - wide.x) * 0.5, y: (tall.y - tall.x) * 0.5, z: (far - near) * 0.5 }
+                    let center = bitey.Vec3 { x: wide.x + half.x, y: tall.x + half.y, z: -near - half.z }
+                    if !cone_touches(l, center, half.length()) { continue }
+                }
+                c.hits.push((z * CLUSTERS_Y + y) * CLUSTERS_X + x)
+                c.hit_lights.push(l.index)
+            }
+        }
+    }
+}
+
+fn Clusters.assign(mut c: Clusters, view: View, lights: Vec<LightRow>, decals: Vec<DecalRow>) -> ClusterGrid {
+    let near: Vec<ClusterLight> = []
+    let reach: f32 = 0.0
+    for i in 0..lights.len() {
+        let row = lights[i]
+        if row.light.kind is .Directional || row.layers & view.layers == 0 { continue }
+        let l = cluster_light(row, i.to_u32(), view.world_to_view)
+        if !(l.radius > 0.0) { continue }
+        reach = std.num.max(reach, l.radius - l.center.z)
+        near.push(l)
+    }
+    let lamps = near.len()
+    for i in 0..decals.len() {
+        if decals[i].layers & view.layers == 0 { continue }
+        let sphere = decal_sphere(decals[i])
+        if !view.frustum.sees_sphere(sphere) { continue }
+        let l = ClusterLight { index: i.to_u32(), center: view.world_to_view.point(sphere.center), radius: sphere.radius }
+        reach = std.num.max(reach, l.radius - l.center.z)
+        near.push(l)
+    }
+    let grid = ClusterGrid.new(view, reach)
+    c.fill(grid, near, lamps)
+    grid
+}
+
+fn Clusters.assign_boxes(mut c: Clusters, view: View, grid: ClusterGrid, boxes: Vec<BakedBox>) {
+    let near: Vec<ClusterLight> = []
+    for b in boxes {
+        if b.layers & view.layers == 0 { continue }
+        near.push(ClusterLight { index: b.code, center: view.world_to_view.point(b.sphere.center), radius: b.sphere.radius, endless: true })
+    }
+    c.fill(grid, near, near.len())
+}
+
+priv fn Clusters.fill(mut c: Clusters, grid: ClusterGrid, near: Vec<ClusterLight>, lamps: u64) {
+    c.hits.clear()
+    c.hit_lights.clear()
+    for k in 0..lamps { c.place(grid, near[k]) }
+    let split = c.hits.len()
+    for k in lamps..near.len() { c.place(grid, near[k]) }
+    let start = c.indices.len().to_u32()
+    c.cursor.clear()
+    for _i in 0..CLUSTER_COUNT { c.cursor.push(0) }
+    for k in 0..split { c.cursor[c.hits[k]] += 1 }
+    for k in split..c.hits.len() { c.cursor[c.hits[k]] += 0x1_0000 }
+    let sum = start
+    for i in 0..CLUSTER_COUNT {
+        let count = c.cursor[i]
+        c.offsets.push(sum)
+        c.offsets.push(count)
+        c.cursor[i] = sum
+        sum += (count & 0xFFFF) + (count >> 16)
+    }
+    for _i in 0..c.hits.len() { c.indices.push(0) }
+    for i in 0..c.hits.len() {
+        let cell = c.hits[i]
+        let at = c.cursor[cell]
+        c.indices[at] = c.hit_lights[i]
+        c.cursor[cell] = at + 1
+    }
+}
+
+fn Clusters.clear(mut c: Clusters) {
+    c.offsets.clear()
+    c.indices.clear()
+}
+
+fn light_sphere(row: LightRow) -> bitey.Sphere {
+    let range = row.light.range
+    if !(row.light.kind is .Spot) { return bitey.Sphere { center: row.at, radius: range } }
+    let angle = std.num.clamp(row.light.outer, 0.01, 1.5)
+    if angle > bitey.QUARTER_PI {
+        return bitey.Sphere { center: row.at.add_scaled(row.direction, range * angle.cos()), radius: range * angle.sin() }
+    }
+    let half = range / (2.0 * angle.cos())
+    bitey.Sphere { center: row.at.add_scaled(row.direction, half), radius: half }
+}
+
+fn cluster_light(row: LightRow, index: u32, world_to_view: bitey.Mat4) -> ClusterLight {
+    let sphere = light_sphere(row)
+    let angle = std.num.clamp(row.light.outer, 0.01, 1.5)
+    ClusterLight {
+        index
+        center: world_to_view.point(sphere.center)
+        radius: sphere.radius
+        spot: row.light.kind is .Spot
+        apex: world_to_view.point(row.at)
+        direction: world_to_view.vector(row.direction)
+        range: row.light.range
+        sine: angle.sin()
+        cosine: angle.cos()
+    }
+}

@@ -1,0 +1,78 @@
+namespace app.crash
+
+@derive(Copy, Default, std.Json) pub struct Cart { pub at: u64 = 0 }
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub carts: bitey.Column<Cart>
+    pub stops: Vec<u64> = [3, 1, 4, 1, 5, 9]
+    pub loaded: u64 = 0
+}
+
+@derive(bitey.System)
+pub fn drive(mut carts: bitey.Column<Cart>) {
+    for i in carts.rows() {
+        carts.edit(i) { mut cart => cart.at += 1 }
+    }
+}
+@derive(bitey.System)
+pub fn load_up(mut w: World) {
+    for i in w.carts.rows() {
+        if w.carts.get(i) is .Some(cart) {
+            let at = cart.at
+            w.loaded += w.stops[at]
+        }
+    }
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: drive) fn drive(p: drive.Inputs)
+    @bitey.add(call: load_up) fn load_up(p: load_up.Inputs)
+}
+
+pub fn play(folder: str) needs { std.sys.Stdio, std.sys.Fs } fails { bitey.FileError } {
+    let saves = std.path.join(folder, "saves")
+    let w = World.default()
+    let from = bitey.tools.last_autosave(saves)
+    if from is .Some(path) {
+        let read = try bitey.load(mut w, bitey.read_file(path)? ?? "")
+        show.print(if read.is_ok() { "going on from the last autosave, with ${w.loaded} loaded" } else { "the autosave can't be read" })
+        w.stops.push(2)
+    } else {
+        let cart = w.entities.spawn()
+        w.carts.insert(cart, Cart {})
+    }
+    for _ in 0..6 {
+        Tick.step(mut w)
+        show.print("  ${w.loaded} loaded")
+        let saved = try bitey.save(w)
+        match saved {
+            .Ok(text) => { let _ = bitey.tools.autosave(saves, text, 3)? }
+            .Err(e) => show.print(e.message())
+        }
+        if from.is_some() { break }
+    }
+}
+
+priv fn watched(
+    folder: str,
+    args: [str],
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bitey.FileError, std.sys.IoError } {
+    let program = std.sys.Process.self_path()?
+    let command = bitey.tools.guarded(folder, program, args)?
+    let ended = std.sys.Process.run_status(command)?
+    let found = bitey.tools.note_crash(folder, ended.status, Tick.entries(), std.path.join(folder, "saves"))?
+    if found is .Some(crash) { show.print(crash.shown()) }
+    found.is_some()
+}
+
+pub fn run(args: [str]) needs { std.sys.Host } fails { bitey.FileError, std.sys.IoError } {
+    if bitey.tools.is_guarded(args) { return play(args[1])? }
+    let place = std.r#test.TempDir.with_prefix("bitey-crash")?
+    defer std.r#test.TempDir.close_quiet(move place)
+    let folder = place.path().clone()
+    let again: Vec<str> = ["crash", folder.clone()]
+    if watched(folder, again)? { let _ = watched(folder, again)? }
+}

@@ -1,0 +1,120 @@
+namespace bitey.text
+
+priv const K_OTHER: u8 = 0
+priv const K_BASE: u8 = 1
+priv const K_COENG: u8 = 3
+priv const K_LEFT: u8 = 4
+priv const K_MARK: u8 = 5
+priv const K_JOINER: u8 = 6
+priv const K_REPHA: u8 = 12
+
+priv fn use_left(c: u32) -> bool {
+    match c {
+        0xDD9 | 0xDDB | 0x1A19 | 0x1A55 | 0x1BA6 | 0x1C27 | 0x1C28 | 0x1C29 | 0xA9BA | 0xA9BB | 0xAA2F | 0xAA30 | 0xAA34 | 0x1B3E | 0x1B3F | 0x1112C | 0x110B1 | 0x111B4 | 0x112E1 | 0x11347 | 0x11348 | 0x114B1 | 0x114B9 | 0x115B8 | 0x116AE | 0x1182D | 0x11726 | 0x11436 => true
+        _ => c >= 0x1A6E && c <= 0x1A72 || c == 0x115B0 || c == 0xAAEB || c == 0xAAEE
+    }
+}
+
+priv fn use_virama(c: u32) -> bool {
+    match c {
+        0xDCA | 0x1A60 | 0x1B44 | 0x1BAB | 0xA9C0 | 0xAAF6 | 0xABED | 0xA806 | 0xA8C4 | 0x11046 | 0x110B9 | 0x11133 | 0x111C0 | 0x11235 | 0x112EA | 0x1134D | 0x11442 | 0x114C2 | 0x115BF | 0x1163F | 0x116B6 | 0x1172B | 0x11839 | 0x10A3F | 0x11A47 | 0x11A99 => true
+        _ => false
+    }
+}
+
+priv fn use_syllables(mut b: ShapeBuffer) {
+    let number: u8 = 0
+    let stacked = false
+    for i in 0..b.g.len() {
+        let c = b.g[i].code
+        let virama = use_virama(c)
+        let left = use_left(c)
+        let attached = virama || left || text_is_mark(c) || c == 0x200C || c == 0x200D || use_spacing(c)
+        b.g[i].kind = if virama {
+            K_COENG
+        } else if left {
+            K_LEFT
+        } else if attached {
+            if c == 0x200C || c == 0x200D { K_JOINER } else { K_MARK }
+        } else if script_shaper(script_of(c)) == .Universal {
+            K_BASE
+        } else {
+            K_OTHER
+        }
+        let starts = i == 0 || !attached && !stacked || b.g[i - 1].kind == K_OTHER
+        if starts { number = syllable_next(number) }
+        let shut = c == 0xDCA && i > 0 && b.g[i - 1].code >= 0xDCF && b.g[i - 1].code <= 0xDDF
+        stacked = !starts && (virama && !shut || stacked && b.g[i].kind == K_JOINER)
+        b.g[i].syllable = number
+    }
+    let start: u64 = 0
+    while start < b.g.len() {
+        let end = syllable_end(b, start)
+        if start + 2 < end && b.g[start + 1].kind == K_COENG && (b.g[start].code == 0xDBB || b.g[start].code == 0xA9AB) {
+            b.g[start].mask |= PART_RPHF
+            b.g[start + 1].mask |= PART_RPHF
+            b.g[start + 2].mask |= PART_RPHF
+        }
+        if b.g[start].code == 0x1B03 || b.g[start].code == 0xA982 { b.g[start].kind = K_REPHA }
+        start = end
+    }
+}
+
+priv fn use_spacing(c: u32) -> bool {
+    c >= 0xDCF && c <= 0xDDF
+        || c == 0xD82
+        || c == 0xD83
+        || c >= 0x1B35 && c <= 0x1B43
+        || c == 0x1B04
+        || c >= 0xA9B4 && c <= 0xA9C0
+        || c == 0xA983
+        || c >= 0x1BA1 && c <= 0x1BAD
+        || c == 0x1B82
+        || c >= 0xAA29 && c <= 0xAA36
+        || c >= 0xABE3 && c <= 0xABED
+        || c == 0xF7F
+        || c == 0xF3E
+        || c == 0xF3F
+        || c >= 0x1A17 && c <= 0x1A1B
+        || c >= 0x1A55 && c <= 0x1A7C
+        || c >= 0x1C24 && c <= 0x1C37
+        || c >= 0x1920 && c <= 0x193B
+        || c >= 0xAAEB && c <= 0xAAEF
+        || c == 0xAAF5
+        || c == 0xA823
+        || c == 0xA824
+        || c == 0xA827
+        || c == 0xA880
+        || c == 0xA881
+        || c >= 0xA8B4 && c <= 0xA8C3
+}
+
+priv fn use_reph(mut b: ShapeBuffer) {
+    for i in 0..b.g.len() { if b.g[i].mask & PART_RPHF != 0 && b.g[i].flags & SHAPE_JOINED != 0 { b.g[i].kind = K_REPHA } }
+}
+
+priv fn use_after(g: ShapeGlyph) -> bool { g.kind == K_MARK || g.kind == K_LEFT || g.kind == K_COENG && g.flags & SHAPE_JOINED == 0 }
+
+priv fn use_order(mut b: ShapeBuffer) {
+    let start: u64 = 0
+    while start < b.g.len() {
+        let end = syllable_end(b, start)
+        if b.g[start].kind == K_REPHA && start + 1 < end {
+            let to = start + 1
+            while to + 1 < end && !use_after(b.g[to + 1]) { to += 1 }
+            b.merge(start, to + 1)
+            b.shift(start, to)
+        }
+        let first = start
+        for i in start..end {
+            let g = b.g[i]
+            if g.kind == K_COENG && g.flags & SHAPE_JOINED == 0 {
+                first = i + 1
+            } else if g.kind == K_LEFT && g.flags & SHAPE_SPLIT == 0 && first < i {
+                b.merge(first, i + 1)
+                b.shift(i, first)
+            }
+        }
+        start = end
+    }
+}

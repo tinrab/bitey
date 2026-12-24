@@ -1,0 +1,166 @@
+namespace shaders.sprite_material
+
+const WATER: str = """
+fn sprite_surface(in: SpriteIn) -> SpriteSurface {
+    var out: SpriteSurface;
+    let at = in.local * in.params.xy;
+    let first = texture_color_at(in.image, at + vec2f(view.time * in.params.z, 0.0), 0.0).r;
+    let second = texture_color_at(in.image, at * 1.6 - vec2f(0.0, view.time * in.params.z * 1.4), 0.0).r;
+    let line = smoothstep(0.05, 0.0, abs(first - second)) * smoothstep(0.2, 0.7, first + second);
+    out.color = vec4f(mix(in.tint.rgb * (0.8 + first * 0.4), in.others.rgb, line * 0.7), 1.0);
+    return out;
+}
+"""
+
+const POISON: str = """
+fn sprite_surface(in: SpriteIn) -> SpriteSurface {
+    var out: SpriteSurface;
+    let own = sprite_near(in, vec2f(0.0));
+    let sides = max(sprite_near(in, vec2f(1.0, 0.0)).a, sprite_near(in, vec2f(-1.0, 0.0)).a);
+    let ends = max(sprite_near(in, vec2f(0.0, 1.0)).a, sprite_near(in, vec2f(0.0, -1.0)).a);
+    let rim = max(sides, ends) * (1.0 - own.a) * step(0.01, in.params.x);
+    let band = smoothstep(0.4, 0.5, abs(fract(in.local.y * 3.0 - view.time * in.params.y) - 0.5) + 0.2);
+    let skin = mix(own.rgb * in.tint.rgb, in.others.rgb, band * in.params.x);
+    out.color = vec4f(mix(skin, in.others.rgb, rim), max(own.a, rim));
+    out.glow = rim;
+    return out;
+}
+"""
+
+const FROG: [str; 12] = [
+    "..ggg..ggg.."
+    ".gwwbggbwwg."
+    ".gwwbggbwwg."
+    ".gggggggggg."
+    "gggggggggggg"
+    "gpggggggggpg"
+    "ggbggggggbgg"
+    ".ggbbbbbbgg."
+    ".gyyyyyyyyg."
+    "ggyyyyyyyygg"
+    "gdgyyyyyygdg"
+    "gg.dd..dd.gg"
+]
+
+const REED: [str; 14] = [
+    "..N........."
+    "..N.....N..."
+    "..N..G..N..."
+    "..N.GG..N..G"
+    "..G.G...N.GG"
+    "G.G.G...G.G."
+    "GGG.GG..GGG."
+    ".GG..G..GG.."
+    ".GGG.GG.GG.."
+    "..GG.GG.GG.."
+    "..GGGGGGG..."
+    "...GGGGGG..."
+    "...GGGGG...."
+    "....GGG....."
+]
+
+const FROGS: u64 = 7
+const REEDS: u64 = 18
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub frogs: Vec<u64> = []
+}
+
+fn ripples() -> bitey.content.Image {
+    let image = bitey.content.Image.new(128, 128, .Rgba8Srgb)
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            let (u, v) = (x.to_f32() / 128.0 * std.f32.TAU, y.to_f32() / 128.0 * std.f32.TAU)
+            let h = 0.5 + 0.2 * (u * 2.0 + (v * 3.0).sin()).sin() + 0.2 * (v * 3.0 + (u * 2.0).cos() * 1.5).cos() + 0.1 * (u * 5.0 - v * 4.0).sin()
+            image.set_pixel(x, y, bitey.Color.linear(h, h, h))
+        }
+    }
+    image
+}
+
+fn art(rows: [str]) -> bitey.content.Image {
+    let image = bitey.content.Image.new(rows[0].len().to_u32(), rows.len().to_u32(), .Rgba8Srgb)
+    for y in 0..rows.len() {
+        for x in 0..rows[y].len() {
+            let color = match rows[y].byte(x) {
+                'g' => bitey.Color.hex(0x5FB548)
+                'd' => bitey.Color.hex(0x3B7A33)
+                'w' => bitey.Color.hex(0xFFFFFF)
+                'b' => bitey.Color.hex(0x1D2B1A)
+                'p' => bitey.Color.hex(0xF28FA0)
+                'y' => bitey.Color.hex(0xE6EFA0)
+                'G' => bitey.Color.hex(0x4C7D36)
+                'N' => bitey.Color.hex(0x7A4B2A)
+                _ => bitey.Color.CLEAR
+            }
+            image.set_pixel(x.to_u32(), y.to_u32(), color)
+        }
+    }
+    image
+}
+
+fn depth(y: f32) -> f32 { 2.0 - y * 0.001 }
+
+impl show.Example for World {
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let water = r.add_sprite_kind(bitey.render.SpriteKind.new("water", WATER))
+        let poison = r.add_sprite_kind(bitey.render.SpriteKind { grow: 1.0, ..bitey.render.SpriteKind.new("poison", POISON) })
+        let noise = s.assets.images.add(ripples())
+        let pond: bitey.render.SpriteEffect = .Kind {
+            kind: water
+            params: bitey.Vec4 { x: 3.2, y: 1.8, z: 0.05 }
+            more: bitey.Vec4 { x: 0.55, y: 0.85, z: 0.9 }
+            image: noise
+        }
+        let _ = w.spawn_sprite(
+            bitey.render.Sprite { size: bitey.Vec2 { x: 1280.0, y: 720.0 }, color: bitey.Color.hex(0x2F6F8F), effect: move pond },
+            bitey.Transform {},
+        )
+        let reed = s.assets.images.add(art(REED))
+        let random = bitey.Random.seeded(4)
+        for k in 0..REEDS {
+            let y = 250.0 - k.to_f32() * 30.0
+            let at = bitey.Transform.new(random.range(-590.0, 590.0), y + 60.0, 0.0)
+            let _ = w.spawn_sprite(
+                bitey.render.Sprite { image: reed, size: bitey.Vec2 { x: 120.0, y: 140.0 }, order: depth(y - 10.0), crisp: true },
+                at,
+            )
+        }
+        let skin = s.assets.images.add(art(FROG))
+        let glows: [u32; 7] = [0xFFFFFF, 0xE34BFF, 0xFF5A36, 0xFFD60A, 0x3BF0C5, 0x4C8DFF, 0xFF4F8B]
+        for k in 0..FROGS {
+            let glow = bitey.Color.hex(glows[k])
+            let more = bitey.Vec4 { x: glow.r * 1.6, y: glow.g * 1.6, z: glow.b * 1.6 }
+            let effect: bitey.render.SpriteEffect = .Kind {
+                kind: poison
+                params: bitey.Vec4 { x: k.to_f32() * 0.14, y: 0.3 + k.to_f32() * 0.1 }
+                more
+                image: bitey.Handle {}
+            }
+            w.frogs.push(
+                w.spawn_sprite(
+                    bitey.render.Sprite { image: skin, size: bitey.Vec2.splat(96.0), crisp: true, effect: move effect },
+                    bitey.Transform {},
+                ),
+            )
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        for k in 0..w.frogs.len() {
+            let way = w.engine.time.elapsed.to_f32() * (0.5 + k.to_f32() * 0.05) + k.to_f32() * 1.7
+            let hop = std.f32.min(way - way.floor(), 0.6) / 0.6
+            let x = ((way.floor() + bitey.smoothstep(0.0, 1.0, hop)) * 130.0 + k.to_f32() * 190.0) % 1400.0 - 700.0
+            let y = 210.0 - k.to_f32() * 80.0
+            let to = bitey.Transform.new(x, y + (hop * std.f32.PI).sin() * 46.0, 0.0)
+            w.scene.sprites.edit(w.frogs[k]) { mut sprite => sprite.order = depth(y - 44.0) }
+            w.engine.transforms.insert(w.frogs[k], to)
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note("Two shaders for sprites: the pond, and frogs of growing poison that hop between plain reeds")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } { show.run<World>(show.flat("Sprites with a shader of their own")) }

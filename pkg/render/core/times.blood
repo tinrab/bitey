@@ -1,0 +1,89 @@
+namespace bitey.render
+
+priv const TIME_PLACES: u32 = 128
+priv const TIME_PATIENCE: u64 = 120
+priv const TIME_DELAY: u64 = 8
+priv const TIME_BACK: u64 = 5_000_000_000
+
+pub struct PassMark { pub name: str = "", pub since: u64 = 0, pub last: u64 = 0 }
+
+pub struct PassTimes {
+    pub on: bool = false
+    pub profile: bitey.Profile = bitey.Profile.new()
+    pub marks: Vec<PassMark> = []
+    pub places: Map<str, u32> = Map.new()
+    pub turn: u64 = 0
+    pub newest: u64 = 0
+    pub missed: u64 = 0
+}
+
+fn pass_label(command: bitey.gpu.Command) -> Option<str> {
+    match command {
+        .BeginRender { label, .. } => .Some(label.clone())
+        .BeginCompute { label } => .Some(label.clone())
+        _ => .None
+    }
+}
+
+priv fn PassTimes.place_of(mut t: PassTimes, name: str) -> Option<u32> {
+    if t.places.lookup(name) is .Some(place) {
+        t.marks[place].last = t.turn
+        return .Some(place)
+    }
+    let place = t.marks.len()
+    if place == TIME_PLACES.to_u64() {
+        for k in 0..t.marks.len() { if t.marks[k].last + TIME_PATIENCE < t.turn { place = k } }
+        if place == TIME_PLACES.to_u64() {
+            t.missed += 1
+            return .None
+        }
+        let _ = t.places.remove(t.marks[place].name)
+        t.marks[place] = PassMark { name: name.clone(), since: t.turn, last: t.turn }
+    } else {
+        t.marks.push(PassMark { name: name.clone(), since: t.turn, last: t.turn })
+    }
+    t.places.insert(name.clone(), place.to_u32())
+    .Some(place.to_u32())
+}
+
+fn PassTimes.stamp(mut t: PassTimes, mut commands: Vec<bitey.gpu.Command>) {
+    t.turn += 1
+    t.missed = 0
+    let old = std.mem.take(mut commands)
+    let out: Vec<bitey.gpu.Command> = Vec.with_capacity(old.len() + 128)
+    let seen: Map<str, u32> = Map.new()
+    let open: Option<u32> = .None
+    let now = ""
+    for command in move old {
+        if pass_label(command) is .Some(label) {
+            if label != now {
+                if open is .Some(place) { out.push(.Timestamp { index: place * 2 + 1 }) }
+                let times = (seen.lookup(label) ?? 0) + 1
+                seen.insert(label.clone(), times)
+                open = t.place_of(if times == 1 { label.clone() } else { "$label $times" })
+                if open is .Some(place) { out.push(.Timestamp { index: place * 2 }) }
+                now = label
+            }
+        }
+        out.push(move command)
+    }
+    if open is .Some(place) { out.push(.Timestamp { index: place * 2 + 1 }) }
+    commands = move out
+}
+
+fn PassTimes.read(mut t: PassTimes, values: Vec<u64>) {
+    let newest: u64 = 0
+    for value in values { newest = std.num.max(newest, value) }
+    if newest == t.newest { return }
+    if newest + TIME_BACK < t.newest { t.newest = 0 }
+    for k in 0..t.marks.len() {
+        if k * 2 + 1 >= values.len() || t.marks[k].since + TIME_DELAY > t.turn { continue }
+        let start = values[k * 2]
+        let end = values[k * 2 + 1]
+        if start > t.newest && end >= start { t.profile.record(t.marks[k].name, end - start) }
+    }
+    t.newest = newest
+    t.profile.end_frame()
+}
+
+pub fn PassTimes.total(t: PassTimes) -> f64 { t.profile.frame_average() }

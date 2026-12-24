@@ -1,0 +1,75 @@
+namespace asset
+
+@derive(std.Json, Default) pub struct Paint { pub wall: str = "#", pub floor: str = "." }
+pub struct Room { pub rows: Vec<str> = [], pub paint: Paint = Paint {} }
+pub struct Tune { pub notes: Vec<u32> = [] }
+@derive(std.Json, Default) priv struct RoomFile { rows: Vec<str> = [], paint: str = "" }
+@derive(Copy, std.Json, Default) priv struct TuneSettings { up: u32 = 0 }
+
+impl bitey.content.Format for Room {
+    fn decode(mut from: bitey.content.Reader) -> Room fails { bitey.content.FormatError } {
+        try {
+            let file = std.json.decode<RoomFile>(from.text()?)?
+            let paint = std.json.decode<Paint>(from.read_text(file.paint)?)?
+            Room { rows: file.rows.clone(), paint }
+        } catch {
+            bitey.content.FormatError { text } => fail bitey.content.FormatError { text }
+            std.json.Bad { .. } => fail bitey.content.FormatError { text: "this is no room" }
+        }
+    }
+    fn cached() -> str { "room 1" }
+    fn pack(value: Room, mut to: bitey.content.Packer) {
+        to.u64(value.rows.len())
+        for r in value.rows { to.text(r) }
+        to.text(value.paint.wall)
+        to.text(value.paint.floor)
+    }
+    fn unpack(mut from: bitey.content.Unpacker) -> Option<Room> {
+        let room = Room {}
+        for _ in 0..from.count(8) { room.rows.push(from.text()) }
+        room.paint = Paint { wall: from.text(), floor: from.text() }
+        .Some(move room)
+    }
+}
+impl bitey.content.Format for Tune {
+    fn decode(mut from: bitey.content.Reader) -> Tune fails { bitey.content.FormatError } {
+        let up = from.decode_settings<TuneSettings>()?.up
+        Tune { notes: [(b - 'a').to_u32() + 1 + up for b in from.bytes() if b >= 'a' && b <= 'g'] }
+    }
+}
+
+@derive(bitey.content.Shelf, Default) pub struct Shelf {
+    pub rooms: bitey.content.Assets<Room> = bitey.content.Assets {}
+    pub tunes: bitey.content.Assets<Tune> = bitey.content.Assets {}
+}
+
+pub fn several_formats() needs { std.sys.Host } fails { std.sys.IoError } {
+    std.r#test.with_temp_dir("formats") { folder =>
+        std.sys.Fs.make_dir_all("$folder/game/paints")?
+        std.sys.write_text("$folder/game/cell.room", r#"{ "rows": ["xxxxx", "x   x", "xxxxx"], "paint": "paints/moss.json" }"#)?
+        std.sys.write_text("$folder/game/paints/moss.json", r#"{ "wall": "%", "floor": "," }"#)?
+        std.sys.write_text("$folder/game/bell.tune", "cage")?
+        std.sys.write_text("$folder/game/bell.tune.import", r#"{ "up": 12 }"#)?
+        for start in 1..=3 {
+            let assets = bitey.content.World.new("$folder/game")
+            assets.cache = "$folder/kept"
+            let shelf = Shelf {}
+            let room = assets.load_custom(mut shelf.rooms, "cell.room")
+            let tune = assets.load_custom(mut shelf.tunes, "bell.tune")
+            assets.load_now_with(mut shelf)
+            say("start $start, ${std.sys.Fs.list("$folder/kept")?.len()} kept file")?
+            if shelf.rooms.get(room) is .Some(r) {
+                for row in r.rows {
+                    let walls = row.clone().replace("x", r.paint.wall)
+                    say("    ${walls.replace(" ", r.paint.floor)}")?
+                }
+            } else { say(shelf.rooms.error(room))? }
+            if shelf.tunes.get(tune) is .Some(t) {
+                say("    ${std.text.join([std.text.show(n) for n in t.notes], " ")}")?
+            } else {
+                say(shelf.tunes.error(tune))?
+            }
+            if start == 2 { std.sys.write_text("$folder/game/paints/moss.json", r#"{ "wall": "@" }"#)? }
+        }
+    }?
+}

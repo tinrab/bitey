@@ -1,0 +1,338 @@
+namespace bitey.text
+
+priv const WOFF_TAGS: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+
+@derive(Copy) priv struct WoffTable { tag: u32 = 0, packed: bool = false, size: u64 = 0, whole: u64 = 0 }
+priv struct WoffFace { flavor: u64 = 0, tables: Vec<u64> = [] }
+priv struct WoffOutlines { glyf: Vec<u8> = [], loca: Vec<u8> = [], lefts: Vec<u64> = [] }
+
+priv fn woff_u8(d: [u8], mut at: u64) -> u64 fails { Error } {
+    if at >= d.len() { fail .Broken { text: "the packed font ends too early" } }
+    at += 1
+    d[at - 1].to_u64()
+}
+
+priv fn woff_u16(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let high = woff_u8(d, mut at)?
+    high * 256 + woff_u8(d, mut at)?
+}
+
+priv fn woff_u32(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let high = woff_u16(d, mut at)?
+    high * 65536 + woff_u16(d, mut at)?
+}
+
+priv fn woff_small(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let code = woff_u8(d, mut at)?
+    if code == 253 { return woff_u16(d, mut at)? }
+    if code == 254 { return 506 + woff_u8(d, mut at)? }
+    if code == 255 { return 253 + woff_u8(d, mut at)? }
+    code
+}
+
+priv fn woff_size(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let v: u64 = 0
+    for _ in 0..5u32 {
+        let b = woff_u8(d, mut at)?
+        v = v * 128 + (b & 127)
+        if b < 128 {
+            if v > 0xFFFF_FFFF { break }
+            return v
+        }
+    }
+    fail .Broken { text: "a table of the packed font has a wrong size" }
+}
+
+priv fn woff_copy(d: [u8], mut at: u64, size: u64, mut out: Vec<u8>) fails { Error } {
+    if size > d.len() - at { fail .Broken { text: "the packed font ends too early" } }
+    for b in d[at..at + size] { out.push(b) }
+    at += size
+}
+
+priv fn woff_signed(positive: bool, v: u64) -> i64 { if positive { v.to_i64() } else { 0 - v.to_i64() } }
+
+priv fn woff_step(form: u64, d: [u8], mut at: u64) -> (i64, i64) fails { Error } {
+    let right = form & 1 == 1
+    let up = form & 2 == 2
+    let a = woff_u8(d, mut at)?
+    if form < 10 { return (0, woff_signed(right, (form >> 1) * 256 + a)) }
+    if form < 20 { return (woff_signed(right, ((form - 10) >> 1) * 256 + a), 0) }
+    if form < 84 {
+        let k = (form - 20) >> 2
+        return (woff_signed(right, 1 + (k >> 2) * 16 + (a >> 4)), woff_signed(up, 1 + (k & 3) * 16 + (a & 15)))
+    }
+    let b = woff_u8(d, mut at)?
+    if form < 120 {
+        let k = (form - 84) >> 2
+        return (woff_signed(right, 1 + k / 3 * 256 + a), woff_signed(up, 1 + k % 3 * 256 + b))
+    }
+    let c = woff_u8(d, mut at)?
+    if form < 124 { return (woff_signed(right, a * 16 + (b >> 4)), woff_signed(up, (b & 15) * 256 + c)) }
+    let e = woff_u8(d, mut at)?
+    (woff_signed(right, a * 256 + b), woff_signed(up, c * 256 + e))
+}
+
+priv fn woff_word(v: i64) -> u64 { (v & 65535).to_u64() }
+
+priv fn woff_bit(d: [u8], i: u64) -> bool { font_u8(d, i / 8) & (128u64 >> (i % 8).to_u32()) != 0 }
+
+priv fn woff_outlines(d: [u8]) -> WoffOutlines fails { Error } {
+    if d.len() < 36 { fail .Broken { text: "the packed outlines are too short" } }
+    let count = font_u16(d, 4)
+    let starts: Vec<u64> = [36]
+    for i in 0..7u64 { starts.push(starts[i] + font_u32(d, 8 + i * 4)) }
+    let end = starts[7]
+    if end > d.len() { fail .Broken { text: "the packed outlines end too early" } }
+    let contours: [u8] = d[starts[0]..starts[1]]
+    let counts: [u8] = d[starts[1]..starts[2]]
+    let forms: [u8] = d[starts[2]..starts[3]]
+    let steps: [u8] = d[starts[3]..starts[4]]
+    let joined: [u8] = d[starts[4]..starts[5]]
+    let boxes: [u8] = d[starts[5]..starts[6]]
+    let hints: [u8] = d[starts[6]..end]
+    let overlaps: [u8] = d[end..d.len()]
+    let marked = font_u16(d, 2) & 1 == 1
+    let contours_at: u64 = 0
+    let counts_at: u64 = 0
+    let forms_at: u64 = 0
+    let steps_at: u64 = 0
+    let joined_at: u64 = 0
+    let boxes_at = (count + 31) / 32 * 4
+    let hints_at: u64 = 0
+    let out = WoffOutlines {}
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    let on: Vec<u8> = []
+    for g in 0..count {
+        font_push_u32(mut out.loca, out.glyf.len())
+        let rings = woff_u16(contours, mut contours_at)?
+        let boxed = woff_bit(boxes, g)
+        if rings == 0 {
+            if boxed { fail .Broken { text: "an empty letter of the packed font has a box" } }
+            out.lefts.push(0)
+            continue
+        }
+        let start = out.glyf.len()
+        if rings == 65535 {
+            if !boxed { fail .Broken { text: "a joined letter of the packed font has no box" } }
+            font_push_u16(mut out.glyf, rings)
+            woff_copy(boxes, mut boxes_at, 8, mut out.glyf)?
+            let hinted = false
+            let more = true
+            while more {
+                let flags = woff_u16(joined, mut joined_at)?
+                font_push_u16(mut out.glyf, flags)
+                let size: u64 = if flags & 1 == 1 { 6 } else { 4 }
+                if flags & 8 != 0 { size += 2 } else if flags & 64 != 0 { size += 4 } else if flags & 128 != 0 { size += 8 }
+                woff_copy(joined, mut joined_at, size, mut out.glyf)?
+                if flags & 256 != 0 { hinted = true }
+                more = flags & 32 != 0
+            }
+            if hinted {
+                let size = woff_small(steps, mut steps_at)?
+                font_push_u16(mut out.glyf, size)
+                woff_copy(hints, mut hints_at, size, mut out.glyf)?
+            }
+        } else {
+            let ends: Vec<u64> = []
+            let points: u64 = 0
+            for _ in 0..rings {
+                points += woff_small(counts, mut counts_at)?
+                if points == 0 || points > 65535 { fail .Broken { text: "a letter of the packed font has a wrong number of points" } }
+                ends.push(points - 1)
+            }
+            xs.clear()
+            ys.clear()
+            on.clear()
+            let x: i64 = 0
+            let y: i64 = 0
+            let low = (std.i64.MAX, std.i64.MAX)
+            let high = (std.i64.MIN, std.i64.MIN)
+            for _ in 0..points {
+                let form = woff_u8(forms, mut forms_at)?
+                let step = woff_step(form & 127, steps, mut steps_at)?
+                x += step.0
+                y += step.1
+                low = (std.num.min(low.0, x), std.num.min(low.1, y))
+                high = (std.num.max(high.0, x), std.num.max(high.1, y))
+                xs.push(step.0)
+                ys.push(step.1)
+                on.push(if form < 128 { 1 } else { 0 })
+            }
+            if marked && woff_bit(overlaps, g) { on[0] = on[0] | 64 }
+            font_push_u16(mut out.glyf, rings)
+            if boxed {
+                woff_copy(boxes, mut boxes_at, 8, mut out.glyf)?
+            } else {
+                for v in [low.0, low.1, high.0, high.1] { font_push_u16(mut out.glyf, woff_word(v)) }
+            }
+            for e in ends { font_push_u16(mut out.glyf, e) }
+            let size = woff_small(steps, mut steps_at)?
+            font_push_u16(mut out.glyf, size)
+            woff_copy(hints, mut hints_at, size, mut out.glyf)?
+            out.glyf.append_copy(on)
+            for v in xs { font_push_u16(mut out.glyf, woff_word(v)) }
+            for v in ys { font_push_u16(mut out.glyf, woff_word(v)) }
+        }
+        let left = font_u16(out.glyf, start + 2)
+        out.lefts.push(left)
+        while out.glyf.len() % 4 != 0 { out.glyf.push(0) }
+        if out.glyf.len() > FONT_UNPACKED { fail .Broken { text: "the unpacked font is too large" } }
+    }
+    font_push_u32(mut out.loca, out.glyf.len())
+    out
+}
+
+priv fn woff_widths(d: [u8], wide: u64, lefts: [u64]) -> Vec<u8> fails { Error } {
+    let at: u64 = 0
+    let flags = woff_u8(d, mut at)?
+    if flags & 3 == 0 || flags > 3 || wide > lefts.len() { fail .Broken { text: "the packed widths are damaged" } }
+    let widths: Vec<u64> = []
+    for _ in 0..wide { widths.push(woff_u16(d, mut at)?) }
+    let out: Vec<u8> = []
+    for i in 0..wide {
+        font_push_u16(mut out, widths[i])
+        let left = if flags & 1 == 1 { lefts[i] } else { woff_u16(d, mut at)? }
+        font_push_u16(mut out, left)
+    }
+    for i in wide..lefts.len() {
+        let left = if flags & 2 == 2 { lefts[i] } else { woff_u16(d, mut at)? }
+        font_push_u16(mut out, left)
+    }
+    out
+}
+
+priv fn woff_faces(d: [u8], mut at: u64, tables: u64) -> Vec<WoffFace> fails { Error } {
+    let _ = woff_u32(d, mut at)?
+    let out: Vec<WoffFace> = []
+    for _ in 0..woff_small(d, mut at)? {
+        let count = woff_small(d, mut at)?
+        let face = WoffFace { flavor: woff_u32(d, mut at)? }
+        for _ in 0..count {
+            let i = woff_small(d, mut at)?
+            if i >= tables { fail .Broken { text: "a face of the packed font names a missing table" } }
+            face.tables.push(i)
+        }
+        out.push(move face)
+    }
+    out
+}
+
+priv fn font_unwoff2(d: [u8]) -> Vec<u8> fails { Error } {
+    let flavor = font_u32(d, 4)
+    let count = font_u16(d, 12)
+    let packed = font_u32(d, 20)
+    let at: u64 = 48
+    let glyf = font_tag("glyf")
+    let loca = font_tag("loca")
+    let tables: Vec<WoffTable> = []
+    let total: u64 = 0
+    for _ in 0..count {
+        let flags = woff_u8(d, mut at)?
+        let known = (flags & 63) * 4
+        let tag = if known < WOFF_TAGS.len() { font_tag(WOFF_TAGS[known..known + 4]) } else { woff_u32(d, mut at)?.to_u32() }
+        let outline = tag == glyf || tag == loca
+        let kind = flags >> 6
+        if outline && kind != 0 && kind != 3 || !outline && kind > 1 || kind == 1 && tag != font_tag("hmtx") {
+            fail .Unsupported { text: "the packed font changes a table in an unknown way" }
+        }
+        let table = WoffTable { tag, packed: (outline && kind == 0) || (!outline && kind == 1) }
+        table.whole = woff_size(d, mut at)?
+        table.size = if table.packed { woff_size(d, mut at)? } else { table.whole }
+        total += table.size
+        if total > FONT_UNPACKED { fail .Broken { text: "the unpacked font is too large" } }
+        tables.push(table)
+    }
+    let faces: Vec<WoffFace> = []
+    if flavor == TAG_COLLECTION { faces = woff_faces(d, mut at, count)? } else {
+        let all: Vec<u64> = []
+        for i in 0..count { all.push(i) }
+        faces.push(WoffFace { flavor, tables: move all })
+    }
+    if at + packed > d.len() { fail .Broken { text: "the packed font ends too early" } }
+    let body: [u8] = d[at..at + packed]
+    let plain = brotli.decompress(body, total) catch { _ => { fail .Broken { text: "the packed font is damaged" } } }
+    if plain.len() != total { fail .Broken { text: "the packed font has the wrong size" } }
+    let parts: Vec<FontPart> = []
+    let lefts: Vec<Vec<u64>> = []
+    let from: u64 = 0
+    let next: Vec<u8> = []
+    for i in 0..count {
+        let t = tables[i]
+        let bytes: Vec<u8> = []
+        let made: Vec<u64> = []
+        if t.packed && t.tag == glyf {
+            let whole = woff_outlines(plain.view_of()[from..from + t.size])?
+            bytes = std.mem.take(mut whole.glyf)
+            next = std.mem.take(mut whole.loca)
+            made = std.mem.take(mut whole.lefts)
+        } else if t.packed && t.tag == loca {
+            if t.size != 0 || next.is_empty() { fail .Broken { text: "the packed places have no outlines" } }
+            bytes = std.mem.take(mut next)
+        } else { bytes = plain.view_of()[from..from + t.size].to_vec() }
+        from += t.size
+        lefts.push(move made)
+        parts.push(FontPart { tag: t.tag, bytes: move bytes })
+    }
+    for face in faces {
+        let outlines = woff_table(tables, face.tables, "glyf")
+        let head = woff_table(tables, face.tables, "head")
+        let wide = woff_table(tables, face.tables, "hhea")
+        let widths = woff_table(tables, face.tables, "hmtx")
+        if outlines < count && tables[outlines].packed {
+            if head >= count || parts[head].bytes.len() < 52 { fail .Broken { text: "the head table is missing" } }
+            parts[head].bytes[50] = 0
+            parts[head].bytes[51] = 1
+        }
+        if widths < count && tables[widths].packed {
+            if outlines >= count || !tables[outlines].packed || wide >= count {
+                fail .Broken { text: "the packed widths have no outlines" }
+            }
+            let fresh = woff_widths(parts[widths].bytes, font_u16(parts[wide].bytes, 34), lefts[outlines])?
+            parts[widths].bytes = move fresh
+            tables[widths].packed = false
+        }
+    }
+    if flavor != TAG_COLLECTION { return font_assemble(flavor, parts) }
+    woff_collection(faces, parts)
+}
+
+priv fn woff_table(tables: [WoffTable], own: [u64], name: str) -> u64 {
+    let tag = font_tag(name)
+    for i in own { if tables[i].tag == tag { return i } }
+    tables.len()
+}
+
+priv fn woff_collection(faces: [WoffFace], parts: [FontPart]) -> Vec<u8> {
+    let start = 12 + faces.len() * 4
+    let head: Vec<u8> = []
+    font_push_u32(mut head, TAG_COLLECTION)
+    font_push_u32(mut head, 65536)
+    font_push_u32(mut head, faces.len())
+    let at = start
+    for f in faces {
+        font_push_u32(mut head, at)
+        at += 12 + f.tables.len() * 16
+    }
+    let places: Vec<u64> = []
+    for p in parts {
+        places.push(at)
+        at += (p.bytes.len() + 3) / 4 * 4
+    }
+    for f in faces {
+        font_push_u32(mut head, f.flavor)
+        font_push_u16(mut head, f.tables.len())
+        for _ in 0..3u32 { font_push_u16(mut head, 0) }
+        for i in f.tables {
+            font_push_u32(mut head, parts[i].tag.to_u64())
+            font_push_u32(mut head, 0)
+            font_push_u32(mut head, places[i])
+            font_push_u32(mut head, parts[i].bytes.len())
+        }
+    }
+    for p in parts {
+        head.append_copy(p.bytes)
+        while head.len() % 4 != 0 { head.push(0) }
+    }
+    head
+}

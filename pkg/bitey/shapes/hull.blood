@@ -1,0 +1,111 @@
+namespace bitey
+
+@derive(std.Eq, Default, std.Json) pub struct Hull { pub points: Vec<Vec3> = [] }
+
+priv fn hull2(points: [Vec2]) -> Vec<Vec2> {
+    let sorted: Vec<Vec2> = points.to_vec()
+    sorted.sort_by { a, b => if a.x < b.x || (a.x == b.x && a.y < b.y) { .Less } else if a == b { .Equal } else { .Greater } }
+    let n = sorted.len()
+    if n < 3 { return sorted }
+    let out: Vec<Vec2> = Vec.with_capacity(n)
+    for i in 0..n { hull2_add(mut out, sorted[i], 1) }
+    let floor = out.len()
+    for i in 1..n { hull2_add(mut out, sorted[n - 1 - i], floor) }
+    if out.len() > 1 { out.truncate(out.len() - 1) }
+    out
+}
+
+priv fn hull2_add(mut out: Vec<Vec2>, p: Vec2, least: u64) {
+    while out.len() > least && out[out.len() - 1].sub(out[out.len() - 2]).cross(p.sub(out[out.len() - 1])) <= 0.0 {
+        out.truncate(out.len() - 1)
+    }
+    out.push(p)
+}
+
+@derive(Copy) priv struct HullFace { at: [u64; 3], normal: Vec3, away: f32 }
+
+priv fn hull_face(a: Vec3, b: Vec3, c: Vec3, at: [u64; 3], inside: Vec3) -> HullFace {
+    let n = b.sub(a).cross(c.sub(a)).normalized()
+    if n.dot(a.sub(inside)) < 0.0 { return HullFace { at: [at[0], at[2], at[1]], normal: n.neg(), away: -n.dot(a) } }
+    HullFace { at, normal: n, away: n.dot(a) }
+}
+
+priv fn hull_side(points: [Vec3], a: u64, b: u64, c: u64, inside: Vec3) -> HullFace {
+    hull_face(points[a], points[b], points[c], [a, b, c], inside)
+}
+
+priv fn rim_toggle(mut rim: Vec<(u64, u64)>, from: u64, to: u64) {
+    for k in 0..rim.len() {
+        if rim[k].0 != to || rim[k].1 != from { continue }
+        rim[k] = rim[rim.len() - 1]
+        let _ = rim.try_pop()
+        return
+    }
+    rim.push((from, to))
+}
+
+priv fn hull_far(points: [Vec3], score: (Vec3) -> f32) -> (u64, f32) {
+    let (best, most): (u64, f32) = (0, -1.0)
+    for i in 0..points.len() {
+        let s = score(points[i])
+        if s > most {
+            best = i
+            most = s
+        }
+    }
+    (best, most)
+}
+
+pub fn Hull.faces(h: Hull) -> Vec<[u64; 3]> {
+    let points = h.points.view_of()
+    let out: Vec<[u64; 3]> = []
+    if points.len() < 4 { return out }
+    let size = Aabb.from_points(points).size().length()
+    let slack = size * 0.000001f32
+    let a: u64 = 0
+    let (b, wide) = hull_far(points) { p => p.distance(points[a]) }
+    let along = points[b].sub(points[a])
+    let (c, broad) = hull_far(points) { p => p.sub(points[a]).reject_from(along).length() }
+    let up = along.cross(points[c].sub(points[a])).normalized()
+    let (d, deep) = hull_far(points) { p => p.sub(points[a]).dot(up).abs() }
+    if wide <= slack || broad <= slack || deep <= slack { return out }
+    let inside = points[a].add(points[b]).add(points[c]).add(points[d]).scaled(0.25)
+    let faces: Vec<HullFace> = [
+        hull_side(points, a, b, c, inside),
+        hull_side(points, a, b, d, inside),
+        hull_side(points, a, c, d, inside),
+        hull_side(points, b, c, d, inside),
+    ]
+    for i in 0..points.len() {
+        let p = points[i]
+        let kept: Vec<HullFace> = []
+        let rim: Vec<(u64, u64)> = []
+        for f in faces {
+            if f.normal.dot(p) - f.away <= slack {
+                kept.push(f)
+                continue
+            }
+            for k in 0u64..3 { rim_toggle(mut rim, f.at[k], f.at[(k + 1) % 3]) }
+        }
+        if rim.len() < 3 { continue }
+        for (from, to) in rim { kept.push(hull_side(points, from, to, i, inside)) }
+        faces = move kept
+    }
+    for f in faces { out.push(f.at) }
+    out
+}
+
+pub fn Hull.around(points: [Vec3]) -> Hull {
+    let all = Hull { points: points.to_vec() }
+    let used: Vec<bool> = [false for _ in 0..points.len()]
+    let faces = all.faces()
+    if faces.len() == 0 { return all }
+    for f in faces { for k in 0u64..3 { used[f[k]] = true } }
+    let out = Hull {}
+    for i in 0..points.len() { if used[i] { out.points.push(points[i]) } }
+    out
+}
+
+pub fn Hull.bounds(h: Hull) -> Aabb { Aabb.from_points(h.points) }
+
+pub fn Polygon.around(points: [Vec2]) -> Polygon { Polygon { points: hull2(points) } }

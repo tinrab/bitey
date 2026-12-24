@@ -1,0 +1,111 @@
+namespace math.sampling
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub random: bitey.Random = bitey.Random.seeded(5)
+    pub knot: bitey.content.Mesh
+    pub sampler: bitey.content.MeshSampler
+    pub clouds: Vec<Vec<bitey.Vec3>> = []
+    pub surface: bool = false
+}
+
+const SHAPES: u64 = 10
+const MOST: u64 = 700
+
+fn ball() -> bitey.Sphere { bitey.Sphere { center: bitey.Vec3 {}, radius: 0.9 } }
+fn cube() -> bitey.Aabb { bitey.Aabb.from_center(bitey.Vec3 {}, bitey.Vec3.splat(1.5)) }
+fn ring() -> bitey.Torus { bitey.Torus { ring: 0.7, tube: 0.28 } }
+fn can() -> bitey.Cylinder { bitey.Cylinder { a: bitey.Vec3.new(0.0, -0.8, 0.0), b: bitey.Vec3.new(0.0, 0.8, 0.0), radius: 0.6 } }
+fn cup() -> bitey.CutCone {
+    bitey.CutCone { a: bitey.Vec3.new(0.0, -0.8, 0.0), b: bitey.Vec3.new(0.0, 0.8, 0.0), radius_a: 0.4, radius_b: 0.8 }
+}
+fn hat() -> bitey.Cone { bitey.Cone { base: bitey.Vec3.new(0.0, -0.8, 0.0), tip: bitey.Vec3.new(0.0, 0.9, 0.0), radius: 0.8 } }
+fn pill() -> bitey.Capsule { bitey.Capsule { a: bitey.Vec3.new(0.0, -0.45, 0.0), b: bitey.Vec3.new(0.0, 0.45, 0.0), radius: 0.45 } }
+fn sheet() -> bitey.Triangle {
+    bitey.Triangle { a: bitey.Vec3.new(-0.9, -0.7, 0.3), b: bitey.Vec3.new(0.9, -0.7, 0.0), c: bitey.Vec3.new(0.0, 0.9, -0.3) }
+}
+fn rock() -> bitey.Tetrahedron {
+    bitey.Tetrahedron {
+        a: bitey.Vec3.new(-0.8, -0.6, 0.5)
+        b: bitey.Vec3.new(0.8, -0.6, 0.5)
+        c: bitey.Vec3.new(0.0, -0.6, -0.9)
+        d: bitey.Vec3.new(0.0, 0.9, 0.0)
+    }
+}
+
+fn sample(mut r: bitey.Random, shape: u64, surface: bool, sampler: bitey.content.MeshSampler, knot: bitey.content.Mesh) -> bitey.Vec3 {
+    match shape {
+        0 => (if surface { r.on_sphere() } else { r.in_sphere() }).scaled(ball().radius)
+        1 => if surface { cube().edge(mut r) } else { cube().inside(mut r) }
+        2 => if surface { ring().edge(mut r) } else { ring().inside(mut r) }
+        3 => if surface { can().edge(mut r) } else { can().inside(mut r) }
+        4 => if surface { cup().edge(mut r) } else { cup().inside(mut r) }
+        5 => if surface { hat().edge(mut r) } else { hat().inside(mut r) }
+        6 => if surface { pill().edge(mut r) } else { pill().inside(mut r) }
+        7 => if surface { rock().edge(mut r) } else { rock().inside(mut r) }
+        8 => sheet().inside(mut r)
+        _ => if sampler.sample(knot, mut r) is .Some(p) { p.at } else { bitey.Vec3 {} }
+    }
+}
+
+fn outline(mut l: bitey.render.Lines, shape: u64, at: bitey.Affine3, pale: bitey.Color) {
+    let (c, up) = (at.at, at.y)
+    match shape {
+        0 => l.sphere(bitey.Sphere { center: c, radius: ball().radius }, pale)
+        1 => l.box_at(at, cube(), pale)
+        2 => l.torus(c, up, ring().ring, ring().tube, pale)
+        3 => l.cylinder(at.point(can().a), at.point(can().b), can().radius, pale)
+        4 => l.frustum_cone(at.point(cup().a), at.point(cup().b), cup().radius_a, cup().radius_b, pale)
+        5 => l.frustum_cone(at.point(hat().base), at.point(hat().tip), hat().radius, 0.0, pale)
+        6 => l.capsule(at.point(pill().a), at.point(pill().b), pill().radius, pale)
+        7 => for face in rock().faces() { l.triangle(at.point(face.a), at.point(face.b), at.point(face.c), pale) }
+        8 => l.triangle(at.point(sheet().a), at.point(sheet().b), at.point(sheet().c), pale)
+        _ => {}
+    }
+}
+
+fn place(shape: u64) -> bitey.Vec3 { bitey.Vec3.new((shape % 5).to_f32() * 2.6 - 5.2, if shape < 5 { 1.3 } else { -1.3 }, 0.0) }
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        for _ in 0..SHAPES { w.clouds.push([]) }
+        w.knot = bitey.content.Mesh.ico_sphere(0.8, 2)
+        for i in 0..w.knot.vertex_count() {
+            let p = w.knot.position(i)
+            w.knot.set_position(i, p.scaled(1.0 + 0.35 * (p.x * 7.0).sin() * (p.y * 7.0).sin()))
+        }
+        w.sampler = bitey.content.MeshSampler.new(w.knot)
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let input = w.engine.input
+        if input.pressed(bitey.Key.S) || input.pressed(bitey.Key.R) {
+            if input.pressed(bitey.Key.S) { w.surface = !w.surface }
+            for cloud in mut w.clouds { cloud.clear() }
+        }
+        let turn = bitey.Quat.from_euler_yxz(w.engine.time.elapsed.to_f32() * 0.5, 0.4, 0.0)
+        for i in 0..SHAPES {
+            if w.clouds[i].len() < MOST { for _ in 0..10 { w.clouds[i].push(sample(mut w.random, i, w.surface, w.sampler, w.knot)) } }
+            let at = bitey.Affine3.from_parts(bitey.Vec3.ONE, turn, place(i))
+            w.scene.lines.pen = bitey.render.Pen {}
+            outline(mut w.scene.lines, i, at, bitey.Color.hex(0x7C8AA0))
+            w.scene.lines.pen = bitey.render.Pen { width: 3.0, round: true }
+            let color = bitey.Color.okhsl(20.0 + i.to_f32() * 36.0, 0.8, 0.7)
+            for p in w.clouds[i] {
+                let dot = at.point(p)
+                w.scene.lines.line(dot, dot, color)
+            }
+        }
+        s.note(if w.surface { "Points on the surface; the last shape is a mesh" } else { "Points inside; the last shape is a mesh" })
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3.new(0.0, 0.6, 9.5), target: bitey.Vec3.new(0.0, 0.0, 0.0) }
+            help: "S changes between inside and surface, R starts again"
+            ..show.solid("Random points in shapes")
+        },
+    )
+}

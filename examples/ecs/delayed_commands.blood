@@ -1,0 +1,63 @@
+namespace ecs.delayed_commands
+
+const WIDTH: u64 = 25
+const HEIGHT: u64 = 9
+
+@derive(Copy) pub enum Order { Light { cell: u64 }, Darken { cell: u64 }, Blink }
+pub struct Lights { pub on: Vec<bool>, pub blinks: u32 = 0 }
+impl Default for Lights { fn default() -> Lights { Lights { on: [false for _ in 0..WIDTH * HEIGHT] } } }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub later: bitey.Later<Order>
+    pub lights: Lights
+}
+
+@derive(bitey.System)
+pub fn act(mut later: bitey.Later<Order>, entities: bitey.Entities, mut lights: Lights) {
+    for due in later.tick(entities) {
+        match due.act {
+            .Light { cell } => {
+                lights.on[cell] = true
+                let _ = later.after(2, Order.Darken { cell })
+            }
+            .Darken { cell } => { lights.on[cell] = false }
+            .Blink => { lights.blinks += 1 }
+        }
+    }
+}
+
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.add(call: act) fn act(p: act.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn tap(mut w: World, x: u64, y: u64) {
+    for cell in 0..WIDTH * HEIGHT {
+        let dx = (cell % WIDTH).to_f32() - x.to_f32()
+        let dy = ((cell / WIDTH).to_f32() - y.to_f32()) * 2.0
+        let wait = std.f32.sqrt(dx * dx + dy * dy).to_u64()
+        if wait <= 12 { let _ = w.later.after(wait + 1, Order.Light { cell }) }
+    }
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World { lights: Default.default(), ..World.default() }
+    let buoy = w.entities.spawn()
+    let _ = w.later.every_for(2, w.entities.at(buoy), Order.Blink)
+    tap(mut w, 6, 4)
+    for tick in 0..12 {
+        if tick == 4 { tap(mut w, 19, 4) }
+        if tick == 7 { w.entities.despawn(buoy) }
+        Tick.step(mut w)
+        if tick % 4 != 3 { continue }
+        show.print("tick $tick, ${w.later.len()} orders wait, the buoy blinked ${w.lights.blinks} times")
+        for y in 0..HEIGHT {
+            let line = ""
+            for x in 0..WIDTH { line.push(if w.lights.on[y * WIDTH + x] { "o" } else { "." }) }
+            show.print("  $line")
+        }
+    }
+}

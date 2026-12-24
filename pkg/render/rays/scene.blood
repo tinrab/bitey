@@ -1,0 +1,455 @@
+namespace bitey.render
+
+const RAY_HEADER_ROWS: u32 = 16
+pub const RAY_INSTANCE_WORDS: u64 = 16
+const RAY_SOLID: u32 = 1
+const RAY_UNCAST: u32 = 0x8000_0000
+const RAY_REFIT_STRIDE: u64 = 64
+const RAY_REFIT_GROUP: u32 = 64
+priv const RAY_BUILD_BUDGET: u64 = 400000
+
+@derive(Default) pub struct RayMesh {
+    pub generation: u32 = 0
+    pub version: u32 = 0
+    pub ready: bool = false
+    pub nodes_at: u32 = 0
+    pub nodes: u32 = 0
+    pub triangles_at: u32 = 0
+    pub triangles: u32 = 0
+    pub area: f32 = 0.0
+    pub bounds: bitey.Aabb = bitey.Aabb {}
+    pub levels: Vec<bitey.gpu.Span> = []
+}
+@derive(Copy) pub struct RayOwn { pub nodes_at: u32 = 0, pub nodes: u32 = 0, pub mesh: u32 = 0, pub stamp: u64 = 0, pub frame: u64 = 0 }
+@derive(Copy) pub struct RayPlace {
+    pub entity: u32 = 0
+    pub mesh: u32 = 0
+    pub nodes_at: u32 = 0
+    pub first_vertex: u32 = 0
+    pub solid: bool = true
+    pub casts: bool = true
+    pub common: bool = true
+}
+fn RayPlace.asks(p: RayPlace) -> bool { !p.solid || !p.common }
+
+pub struct RayScene {
+    pub wanted: bool = false
+    pub on: bool = false
+    pub pool: bitey.gpu.Pool = bitey.gpu.Pool.new("ray trees", bitey.gpu.BufferUsage.STORAGE)
+    pub rows: bitey.gpu.Ranges = bitey.gpu.Ranges {}
+    pub meshes: Vec<RayMesh> = []
+    pub own: Map<u32, RayOwn> = Map.new()
+    pub places: Vec<RayPlace> = []
+    pub boxes: Vec<bitey.Aabb> = []
+    pub top: RayTree = RayTree {}
+    pub top_cost: f32 = 0.0
+    pub top_span: bitey.gpu.Span = bitey.gpu.Span {}
+    pub place_words: Vec<u32> = []
+    pub lights: RayLights = RayLights {}
+    pub jobs: bitey.gpu.Pool = bitey.gpu.Pool.new("ray refit jobs", bitey.gpu.BufferUsage.STORAGE)
+    pub levels: bitey.gpu.Pool = bitey.gpu.Pool.new("ray refit levels", bitey.gpu.BufferUsage.UNIFORM)
+    pub level_groups: Vec<u32> = []
+    pub refit: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub refit_groups: Vec<bitey.gpu.GroupId> = []
+    pub refit_bound: Vec<bitey.gpu.BufferId> = []
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub bound: Vec<u32> = []
+    pub hardware: RayHardware = RayHardware {}
+    pub version: u64 = 0
+    pub stamp: u64 = 0
+}
+
+fn RayScene.slots(s: RayScene) -> Vec<bitey.gpu.Slot> {
+    if s.hardware.on {
+        [bitey.gpu.Slot.Storage { writable: false }, bitey.gpu.Slot.Scene, bitey.gpu.Slot.Storage { writable: false }]
+    } else {
+        [bitey.gpu.Slot.Storage { writable: false }]
+    }
+}
+fn RayScene.flags(s: RayScene) -> Vec<str> { if s.hardware.on { ["RAY_HARDWARE"] } else { [] } }
+priv fn refit_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Storage { writable: true },
+        bitey.gpu.Slot.Storage { writable: false },
+        bitey.gpu.Slot.Storage { writable: false },
+        bitey.gpu.Slot.Uniform,
+    ]
+}
+
+fn RayScene.new(mut core: Core) -> RayScene {
+    let s = RayScene {}
+    s.hardware.on = core.limits.rays
+    let _ = s.rows.alloc(RAY_HEADER_ROWS)
+    s
+}
+
+priv fn RayScene.write(mut s: RayScene, row: u32, words: [u32]) needs { bitey.gpu.Gpu } { let _ = s.pool.write(row.to_u64() * 4, words) }
+
+priv fn ray_surface(mesh: bitey.content.Mesh) -> f32 {
+    let sum: f32 = 0.0
+    for t in 0..(mesh.indices.len() / 3) {
+        let a = mesh.position(mesh.indices[t * 3].to_u64())
+        let b = mesh.position(mesh.indices[t * 3 + 1].to_u64())
+        let c = mesh.position(mesh.indices[t * 3 + 2].to_u64())
+        sum += b.sub(a).cross(c.sub(a)).length() * 0.5
+    }
+    sum
+}
+
+priv fn RayScene.drop_mesh(mut s: RayScene, i: u64) {
+    let _ = s.rows.release(s.meshes[i].nodes_at, s.meshes[i].nodes * 4)
+    let _ = s.rows.release(s.meshes[i].triangles_at, s.meshes[i].triangles)
+    s.meshes[i] = RayMesh {}
+}
+
+priv fn RayScene.has_room(s: RayScene, mut core: Core, rows: u64) -> bool {
+    let fits = s.rows.end.to_u64() + rows <= std.num.min(core.limits.buffer / 16, 0x0FFF_FFFF)
+    if !fits {
+        core.problem("the trees for tracing rays need more memory than one buffer of this gpu can hold, so some meshes are left out")
+    }
+    fits
+}
+
+priv fn RayScene.build_mesh(
+    mut s: RayScene,
+    mut core: Core,
+    i: u64,
+    generation: u32,
+    version: u32,
+    mesh: bitey.content.Mesh,
+) needs { bitey.gpu.Gpu } {
+    s.drop_mesh(i)
+    s.meshes[i].generation = generation
+    s.meshes[i].version = version
+    if mesh.shape != .Triangles { return }
+    let boxes = ray_mesh_boxes(mesh)
+    if boxes.is_empty() { return }
+    if s.hardware.on {
+        let order: Vec<u32> = []
+        for k in 0..boxes.len() { order.push(k.to_u32()) }
+        if !s.has_room(mut core, order.len()) { return }
+        let count = order.len().to_u32()
+        let at = s.rows.alloc(count)
+        s.write(at, ray_mesh_triangles(mesh, order))
+        s.meshes[i] = RayMesh {
+            generation
+            version
+            ready: true
+            triangles_at: at
+            triangles: count
+            area: ray_surface(mesh)
+            bounds: mesh.bounds
+        }
+        return
+    }
+    let tree = ray_tree(boxes, RAY_TRIANGLES, true)
+    let nodes = (tree.nodes.len() / RAY_NODE_WORDS).to_u32()
+    let triangles = tree.order.len().to_u32()
+    if !s.has_room(mut core, nodes.to_u64() * 4 + triangles.to_u64()) { return }
+    let nodes_at = s.rows.alloc(nodes * 4)
+    let triangles_at = s.rows.alloc(triangles)
+    let corners = ray_mesh_triangles(mesh, tree.order)
+    s.write(nodes_at, tree.nodes)
+    s.write(triangles_at, corners)
+    s.meshes[i] = RayMesh {
+        generation
+        version
+        ready: true
+        nodes_at
+        nodes
+        triangles_at
+        triangles
+        area: ray_surface(mesh)
+        bounds: mesh.bounds
+        levels: tree.levels.clone()
+    }
+}
+
+priv fn RayScene.sync_meshes(mut s: RayScene, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    while s.meshes.len() < assets.meshes.items.len() { s.meshes.push(RayMesh {}) }
+    let used: Vec<bool> = Vec.filled(s.meshes.len(), false)
+    for one in frame.instances { if one.layers != 0 && one.mesh.to_u64() < used.len() { used[one.mesh] = true } }
+    let built: u64 = 0
+    for i in 0..s.meshes.len() {
+        let known = s.meshes[i].generation
+        let generation = assets.meshes.items[i].generation
+        let version = assets.meshes.items[i].version
+        if known == generation && s.meshes[i].version == version { continue }
+        if assets.meshes.at(i) is .Some(mesh) {
+            if !used[i] || built > RAY_BUILD_BUDGET { continue }
+            built += mesh.indices.len() / 3 + 1
+            s.build_mesh(mut core, i, generation, version, mesh)
+            s.version += 1
+        } else if s.meshes[i].ready && known != generation {
+            s.drop_mesh(i)
+            s.version += 1
+        }
+    }
+}
+
+priv fn RayScene.own_nodes(mut s: RayScene, mut core: Core, entity: u32, mesh: u32, now: u64) -> Option<u32> {
+    let from = s.meshes[mesh].nodes
+    let stamp = (s.meshes[mesh].generation.to_u64() << 32) | s.meshes[mesh].version.to_u64()
+    if s.own.lookup(entity) is .Some(own) {
+        if own.mesh == mesh && own.stamp == stamp {
+            s.own.insert(entity, RayOwn { frame: now, ..own })
+            return .Some(own.nodes_at)
+        }
+        let _ = s.rows.release(own.nodes_at, own.nodes * 4)
+        let _ = s.own.remove(entity)
+    }
+    if !s.has_room(mut core, from.to_u64() * 4) { return .None }
+    let nodes_at = s.rows.alloc(from * 4)
+    s.own.insert(entity, RayOwn { nodes_at, nodes: from, mesh, stamp, frame: now })
+    .Some(nodes_at)
+}
+
+priv fn RayScene.sweep(mut s: RayScene, now: u64) {
+    if s.own.len() == 0 { return }
+    let gone: Vec<u32> = []
+    for entity in s.own.keys_view() { if s.own.lookup(entity) is .Some(own) { if own.frame != now { gone.push(entity) } } }
+    for entity in gone { if s.own.remove(entity) is .Some(own) { let _ = s.rows.release(own.nodes_at, own.nodes * 4) } }
+}
+
+priv fn ray_world_box(bounds: bitey.Aabb, at: bitey.Affine3) -> bitey.Aabb {
+    let center = at.point(bounds.min.add(bounds.max).scaled(0.5))
+    let half = bounds.max.sub(bounds.min).scaled(0.5)
+    let reach = at.x.abs().scaled(half.x).add(at.y.abs().scaled(half.y)).add(at.z.abs().scaled(half.z))
+    let slack = reach.scaled(0.0001).add(bitey.Vec3 { x: 0.0001, y: 0.0001, z: 0.0001 })
+    bitey.Aabb { min: center.sub(reach).sub(slack), max: center.add(reach).add(slack) }
+}
+
+priv fn RayScene.collect(mut s: RayScene, mut core: Core, frame: Frame) -> bool {
+    let bounds: Map<u32, bitey.Aabb> = Map.new()
+    for item in frame.skinned {
+        let size = item.skinned.bounds.half().length()
+        if size > 0.0 && std.f32.is_finite(size) { bounds.insert(item.entity, item.skinned.bounds) }
+    }
+    let old = std.mem.take(mut s.places)
+    let askers: Vec<u32> = []
+    for view in core.views {
+        if (view.rays.is_some() || view.gather.is_some()) && !askers.contains(view.layers) { askers.push(view.layers) }
+    }
+    for row in frame.lights { if row.light.layers != std.u32.MAX && !askers.contains(row.light.layers) { askers.push(row.light.layers) } }
+    s.boxes.clear()
+    let now = frame.time.frame
+    for one in frame.instances {
+        if one.layers == 0 || one.mesh.to_u64() >= s.meshes.len() || !s.meshes[one.mesh].ready || one.flags & InstanceFlags.HOLLOW != 0 {
+            continue
+        }
+        if !one.now.is_finite() || one.now.determinant() == 0.0 { continue }
+        let row = core.instance_row(one)
+        if row == NO_MESH || !core.geometry.mesh_infos[row].ready { continue }
+        let nodes_at = s.meshes[one.mesh].nodes_at
+        let around = s.meshes[one.mesh].bounds
+        if row != core.mesh_row(one.mesh) && !s.hardware.on {
+            let .Some(own) = s.own_nodes(mut core, one.entity, one.mesh, now) else { continue }
+            nodes_at = own
+            if bounds.len() > 0 && bounds.lookup(one.entity) is .Some(b) { around = b }
+        }
+        let info = core.material_infos[core.material_row(one)]
+        for k in [0u64, 2, 3] { core.share_picture(info.shown[k]) }
+        let key = info.key
+        let solid = !key.is_blended() && !(key.surface is .Mask)
+        let common = true
+        for asker in askers { if asker & one.layers == 0 { common = false } }
+        s.places.push(
+            RayPlace {
+                entity: one.entity
+                mesh: one.mesh
+                nodes_at
+                first_vertex: core.geometry.mesh_infos[row].first_vertex
+                solid
+                casts: one.flags & InstanceFlags.CASTS != 0
+                common
+            },
+        )
+        s.boxes.push(ray_world_box(around, one.pose(frame.views)))
+    }
+    s.sweep(now)
+    if old.len() != s.places.len() { return true }
+    for k in 0..old.len() { if old[k].entity != s.places[k].entity { return true } }
+    false
+}
+
+priv fn RayScene.arrange(mut s: RayScene, changed: bool) {
+    if !changed && s.top.nodes.len() > 0 {
+        let cost = ray_refit(mut s.top.nodes, s.top.order, s.boxes)
+        if s.top_cost == 0.0 { s.top_cost = cost }
+        if cost <= s.top_cost * 1.5 { return }
+    }
+    s.top = ray_tree(s.boxes, 1, s.boxes.len() < 512)
+    s.top_cost = ray_refit(mut s.top.nodes, s.top.order, s.boxes)
+}
+
+fn push_ray_place(mut out: Vec<u32>, now: bitey.Affine3, place: RayPlace, triangles_at: u32) {
+    let back = now.inverse()
+    for v in [back.x.x, back.y.x, back.z.x, back.at.x, back.x.y, back.y.y, back.z.y, back.at.y, back.x.z, back.y.z, back.z.z, back.at.z] {
+        out.push(v.to_bits())
+    }
+    out.push(place.nodes_at)
+    out.push(triangles_at)
+    out.push(place.first_vertex)
+    out.push((place.entity << 1) | (if place.solid { RAY_SOLID } else { 0 }) | if place.casts { 0 } else { RAY_UNCAST })
+}
+
+priv fn RayScene.put_places(mut s: RayScene, frame: Frame) {
+    s.place_words.clear()
+    for k in s.top.order {
+        let place = s.places[k]
+        push_ray_place(mut s.place_words, frame.instances[place.entity].pose(frame.views), place, s.meshes[place.mesh].triangles_at)
+    }
+}
+
+priv fn RayScene.send_top(mut s: RayScene, mut core: Core) needs { bitey.gpu.Gpu } {
+    let nodes = (s.top.nodes.len() / 4).to_u32()
+    let places = (s.place_words.len() / 4).to_u32()
+    let lights = (s.lights.words.len() / 4).to_u32()
+    let rows = nodes + places + lights
+    if rows > s.top_span.count {
+        let _ = s.rows.release(s.top_span.at, s.top_span.count)
+        let count = rows + rows / 2 + 64
+        s.top_span = bitey.gpu.Span { at: s.rows.alloc(count), count }
+    }
+    let at = s.top_span.at
+    let words: Vec<u32> = Vec.with_capacity(rows.to_u64() * 4)
+    words.append_copy(s.top.nodes)
+    words.append_copy(s.place_words)
+    words.append_copy(s.lights.words)
+    s.write(at, words)
+    let asked: u32 = 0
+    let layered: u32 = 0
+    for place in s.places {
+        if place.asks() { asked += 1 }
+        if !place.common { layered += 1 }
+    }
+    let head: [u32; 8] = [at, at + nodes, at + nodes + places, s.lights.slots(), s.lights.total(), places / 4, asked, layered]
+    s.write(0, head)
+}
+
+priv fn RayScene.plan_refit(mut s: RayScene, mut core: Core) needs { bitey.gpu.Gpu } {
+    s.level_groups.clear()
+    if s.own.len() == 0 { return }
+    let jobs: Vec<u32> = []
+    let picked: Vec<RayPlace> = []
+    for place in s.places {
+        if place.nodes_at == s.meshes[place.mesh].nodes_at { continue }
+        for word in [s.meshes[place.mesh].nodes_at, place.nodes_at, s.meshes[place.mesh].triangles_at, place.first_vertex] {
+            jobs.push(word)
+        }
+        picked.push(place)
+    }
+    if picked.is_empty() { return }
+    let deepest: u64 = 0
+    for place in picked { deepest = std.num.max(deepest, s.meshes[place.mesh].levels.len()) }
+    let first_task = jobs.len() / 4
+    let levels: Vec<u32> = []
+    for back in 1..=deepest {
+        let level = deepest - back
+        let start = jobs.len() / 4
+        for k in 0..picked.len() {
+            if level >= s.meshes[picked[k].mesh].levels.len() { continue }
+            let span = s.meshes[picked[k].mesh].levels[level]
+            let from: u32 = 0
+            while from < span.count {
+                let count = std.num.min(span.count - from, RAY_REFIT_GROUP)
+                for word in [k.to_u32(), span.at + from, count, 0] { jobs.push(word) }
+                from += count
+            }
+        }
+        let groups = (jobs.len() / 4 - start).to_u32()
+        levels.push(start.to_u32())
+        levels.push(groups)
+        bitey.gpu.pad(mut levels, RAY_REFIT_STRIDE)
+        s.level_groups.push(groups)
+    }
+    if first_task == jobs.len() / 4 {
+        s.level_groups.clear()
+        return
+    }
+    let _ = s.jobs.write(0, jobs)
+    let _ = s.levels.write(0, levels)
+    s.refit = core.compute(
+        "bitey::rays::refit",
+        [],
+        bitey.gpu.ComputeDesc { label: "ray refit", entry: "refit_compute", groups: [refit_slots()] },
+    )
+}
+
+priv fn RayScene.bind(mut s: RayScene, core: Core) needs { bitey.gpu.Gpu } {
+    let key: Vec<u32> = [s.pool.id.index, s.pool.id.generation]
+    if s.hardware.on {
+        for word in [
+            core.geometry.indices.id.index,
+            core.geometry.indices.id.generation,
+            s.hardware.scene.index,
+            s.hardware.scene.generation,
+        ] {
+            key.push(word)
+        }
+    }
+    if s.group.is_none() || s.bound != key {
+        s.group.release()
+        let bindings: Vec<bitey.gpu.Binding> = [s.pool.binding()]
+        if s.hardware.on {
+            bindings.push(.Scene { id: s.hardware.scene })
+            bindings.push(core.geometry.indices.binding())
+        }
+        s.group = bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc { label: "rays", slots: s.slots(), bindings: move bindings })
+        s.bound = move key
+    }
+    if s.level_groups.is_empty() { return }
+    let now: Vec<bitey.gpu.BufferId> = [s.pool.id, core.geometry.vertices.id, s.jobs.id, s.levels.id]
+    if now != s.refit_bound { bitey.gpu.release_groups(mut s.refit_groups) }
+    s.refit_bound = move now
+    for k in s.refit_groups.len()..s.level_groups.len() {
+        let level: bitey.gpu.Binding = s.levels.row(k, RAY_REFIT_STRIDE * 4, 16)
+        s.refit_groups.push(
+            bitey.gpu.Gpu.create_group(
+                bitey.gpu.GroupDesc {
+                    label: "ray refit"
+                    slots: refit_slots()
+                    bindings: [s.pool.binding(), core.geometry.vertices.binding(), s.jobs.binding(), level.clone()]
+                },
+            ),
+        )
+    }
+}
+
+fn RayScene.prepare(mut s: RayScene, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    s.on = s.wanted
+    s.wanted = false
+    if !s.on { return }
+    let known = s.version
+    s.sync_meshes(mut core, frame, assets)
+    let changed = s.collect(mut core, frame) || known != s.version
+    if s.hardware.on {
+        s.hardware.prepare(core, frame, s.meshes, s.places)
+    } else {
+        s.arrange(changed)
+        s.put_places(frame)
+    }
+    s.lights.sync(mut core, frame, assets, s.meshes, s.places)
+    s.send_top(mut core)
+    if !s.hardware.on { s.plan_refit(mut core) }
+    s.bind(core)
+}
+
+fn RayScene.record(s: RayScene, mut out: Vec<bitey.gpu.Command>) {
+    if s.on && s.hardware.on { for c in s.hardware.commands { out.push(c.clone()) } }
+    if !s.on || s.level_groups.is_empty() || s.refit.is_none() { return }
+    out.push(.BeginCompute { label: "ray refit" })
+    out.push(.SetPipeline { id: s.refit })
+    for k in 0..s.level_groups.len() {
+        if s.level_groups[k] == 0 { continue }
+        out.push(.SetGroup { index: 0, id: s.refit_groups[k] })
+        out.push(
+            .Dispatch {
+                x: std.num.min(s.level_groups[k], SKIN_GROUPS_WIDE)
+                y: (s.level_groups[k] + SKIN_GROUPS_WIDE - 1) / SKIN_GROUPS_WIDE
+                z: 1
+            },
+        )
+    }
+    out.push(.EndCompute)
+}

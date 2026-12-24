@@ -1,0 +1,84 @@
+namespace bitey.render
+
+@derive(std.Eq) pub struct PaintKind {
+    pub name: str = ""
+    pub row: str = ""
+    pub words: u32 = 1
+    pub source: str = ""
+}
+
+pub fn PaintKind.new(name: str, source: str) -> PaintKind { PaintKind { name: name.clone(), source: source.clone() } }
+
+pub fn PaintKind.module(k: PaintKind) -> str {
+    let name = paint_row_name(k.row)
+    let out = "#import bitey::overlay\n"
+    if name.is_empty() {
+        name = "PaintRow"
+        out.push("struct PaintRow {\n    unused: u32,\n}\n")
+    } else {
+        out.push(k.row)
+        out.push("\n")
+    }
+    out.push("@group(3) @binding(5) var<storage, read> paint_rows: array<$name>;\n")
+    out.push(k.source)
+    out.push("\nfn overlay_paint(in: PaintIn, row: u32) -> vec4f {\n    return paint(in, paint_rows[row]);\n}\n")
+    out
+}
+
+priv fn paint_module(id: u32) -> str { "bitey::paint_$id" }
+
+pub fn Renderer.add_paint(mut r: Renderer, move kind: PaintKind) -> PaintId {
+    let number = r.paints.len().to_u32() + 1
+    r.core.modules.insert(paint_module(number), kind.module())
+    r.paints.push(.Some(move kind))
+    PaintId { number }
+}
+
+pub fn Renderer.add_paint_of<T: bitey.gpu.Row>(mut r: Renderer, move kind: PaintKind) -> PaintOf<T> {
+    kind.row = T.wgsl_struct()
+    kind.words = bitey.gpu.stride_words<T>().to_u32()
+    PaintOf<T> { id: r.add_paint(move kind) }
+}
+
+pub fn Renderer.set_paint(mut r: Renderer, id: PaintId, move kind: PaintKind) {
+    let .Some(old) = r.paint_of(id) else { return }
+    if kind.row.is_empty() {
+        kind.row = old.row
+        kind.words = old.words
+    }
+    r.core.modules.insert(paint_module(id.number), kind.module())
+    r.changed_shaders.push(paint_module(id.number))
+    r.paints[id.number - 1] = .Some(move kind)
+}
+
+pub fn Renderer.drop_paint(mut r: Renderer, id: PaintId) {
+    if r.paint_of(id).is_none() { return }
+    let _ = r.core.modules.remove(paint_module(id.number))
+    r.changed_shaders.push(paint_module(id.number))
+    r.paints[id.number - 1] = .None
+}
+
+pub fn Renderer.find_paint(r: Renderer, name: str) -> Option<PaintId> {
+    for i in 0..r.paints.len() {
+        if r.paints[i] is .Some(kind) { if kind.name == name { return .Some(PaintId { number: i.to_u32() + 1 }) } }
+    }
+    .None
+}
+
+priv fn Renderer.paint_of(mut r: Renderer, id: PaintId) -> Option<PaintKind> {
+    if id.number > 0 && id.number.to_u64() <= r.paints.len() {
+        let kept = r.paints[id.number - 1].clone()
+        if kept.is_some() { return kept }
+    }
+    r.core.problem("the paint ${id.number} isn't there; it was never added, or it was dropped")
+    .None
+}
+
+priv fn paint_row_name(row: str) -> str {
+    let parts = row.split("struct ")
+    if parts.len() < 2 { return "" }
+    let last = parts[parts.len() - 1].clone()
+    let to: u64 = 0
+    while to < last.len() && last.byte(to) != ' ' && last.byte(to) != '{' && last.byte(to) != '\n' { to += 1 }
+    last[0..to].clone()
+}

@@ -1,0 +1,119 @@
+namespace bitey.tools
+
+@derive(Copy, std.Eq) priv enum KeyWord { Down, Up, Repeat }
+priv const KEY_TURNS: [(str, KeyWord); 3] = [("down", .Down), ("up", .Up), ("repeat", .Repeat)]
+priv const WAYS: [(str, bool); 2] = [("down", true), ("up", false)]
+priv const SWITCH: [(str, bool); 2] = [("on", true), ("off", false)]
+priv const COMES: [(str, bool); 2] = [("add", true), ("remove", false)]
+priv const FINE: [(str, bool); 1] = [("fine", true)]
+priv const TOUCHES: [(str, bitey.TouchPhase); 4] = [("down", .Down), ("move", .Moved), ("up", .Up), ("cancel", .Cancelled)]
+priv const DROPS: [(str, bitey.DropPhase); 3] = [("begin", .Began), ("over", .Over), ("end", .Ended)]
+priv const STATES: [(str, bitey.WindowState); 3] = [("normal", .Normal), ("minimized", .Minimized), ("maximized", .Maximized)]
+priv const THEMES: [(str, bitey.SystemTheme); 3] = [("light", .Light), ("dark", .Dark), ("unknown", .Unknown)]
+priv const SENSORS: [(str, bitey.Sensor); 6] = [
+    ("turn", .Turn)
+    ("push", .Push)
+    ("turnleft", .TurnLeft)
+    ("pushleft", .PushLeft)
+    ("turnright", .TurnRight)
+    ("pushright", .PushRight)
+]
+priv const STICKS: [(str, bitey.StickKind); 8] = [
+    ("other", .Other)
+    ("wheel", .Wheel)
+    ("flight", .Flight)
+    ("throttle", .Throttle)
+    ("arcade", .Arcade)
+    ("dance", .Dance)
+    ("guitar", .Guitar)
+    ("drums", .Drums)
+]
+
+@derive(Default) priv struct Words { text: str = "", at: u64 = 0 }
+
+priv fn words_of(text: str) -> Words { Words { text: text.clone() } }
+priv fn words_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+priv fn words_skip(mut w: Words) { while w.at < w.text.len() && words_blank(w.text.byte(w.at)) { w.at += 1 } }
+priv fn words_done(mut w: Words) -> bool {
+    words_skip(mut w)
+    w.at >= w.text.len()
+}
+priv fn words_next(mut w: Words) -> Option<str> {
+    if words_done(mut w) { return .None }
+    let from = w.at
+    while w.at < w.text.len() && !words_blank(w.text.byte(w.at)) { w.at += 1 }
+    let word: str = w.text[from..w.at].clone()
+    .Some(move word)
+}
+priv fn words_rest(mut w: Words) -> str {
+    if words_done(mut w) { return "" }
+    let from = w.at
+    let to = w.text.len()
+    while to > from && words_blank(w.text.byte(to - 1)) { to -= 1 }
+    w.at = w.text.len()
+    w.text[from..to].clone()
+}
+
+priv fn words_device(mut w: Words) -> u32 {
+    let words = w.text.trim().split(" ")
+    let n = words.len()
+    if n < 3 || words[n - 2] != "by" { return 0 }
+    let device = std.num.parse_u64(words[n - 1]) ?? std.u64.MAX
+    if device > std.u32.MAX.to_u64() { return 0 }
+    w.text = std.text.join(words.slice(0, n - 2), " ")
+    device.to_u32()
+}
+priv fn words_need(mut w: Words, what: str) -> str fails { Script.Error } {
+    let .Some(word) = words_next(mut w) else { fail Script.Error { reason: "expected $what" } }
+    word
+}
+priv fn words_number(word: str, what: str) -> f32 fails { Script.Error } {
+    let value = std.num.parse_f32(word) ?? std.f32.NAN
+    if !value.is_finite() { fail Script.Error { reason: "expected $what, found `$word`" } }
+    value
+}
+priv fn words_float(mut w: Words, what: str) -> f32 fails { Script.Error } {
+    let word = words_need(mut w, what)?
+    words_number(word, what)?
+}
+priv fn words_float_or(mut w: Words, what: str, otherwise: f32) -> f32 fails { Script.Error } {
+    let .Some(word) = words_next(mut w) else { return otherwise }
+    words_number(word, what)?
+}
+priv fn words_count(mut w: Words, what: str, most: u64) -> u64 fails { Script.Error } {
+    let word = words_need(mut w, what)?
+    let value = std.num.parse_u64(word) ?? std.u64.MAX
+    if value > most { fail Script.Error { reason: "expected $what of at most $most, found `$word`" } }
+    value
+}
+priv fn words_text(mut w: Words) -> str fails { Script.Error } {
+    let rest = words_rest(mut w)
+    if !rest.starts_with("\"") { return move rest }
+    std.json.decode<str>(rest) catch { std.json.Bad { .. } => fail Script.Error { reason: "the quoted text isn't a JSON string" } }
+}
+priv fn words_finish(mut w: Words) fails { Script.Error } {
+    if words_next(mut w) is .Some(word) { fail Script.Error { reason: "`$word` is one word too many" } }
+}
+priv fn words_vec2(mut w: Words) -> bitey.Vec2 fails { Script.Error } {
+    bitey.Vec2 { x: words_float(mut w, "x")?, y: words_float(mut w, "y")? }
+}
+
+priv fn words_listed(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if names.len() == 2 { " or " } else if i + 1 == names.len() { ", or " } else { ", " }) }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+priv fn words_pick<T: std.Copy>(mut w: Words, choices: [(str, T)]) -> T fails { Script.Error } {
+    let names: Vec<str> = [choices[k].0.clone() for k in 0..choices.len()]
+    let what = words_listed(names)
+    let word = words_need(mut w, what)?
+    for k in 0..choices.len() { if choices[k].0 == word { return choices[k].1 } }
+    fail Script.Error { reason: "expected $what, found `$word`" }
+}
+priv fn word_for<T: std.Eq>(choices: [(str, T)], value: T) -> str {
+    for k in 0..choices.len() { if choices[k].1 == value { return choices[k].0.clone() } }
+    ""
+}

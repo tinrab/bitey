@@ -1,0 +1,88 @@
+namespace picking.many_pointers
+
+const COLORS: [u32; 4] = [0xE4572E, 0xF3A712, 0x5FB36A, 0x3A86C8]
+const PAD: bitey.PointerId = bitey.PointerId.Custom { id: 1 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub pucks: bitey.Column<bitey.Color>
+    pub hover: bitey.Hover
+    pub steered: bitey.Vec2 = bitey.Vec2 { x: 1000.0, y: 250.0 }
+}
+
+fn finger(id: u64, frame: u64, from: bitey.Vec2, to: bitey.Vec2, mut out: Vec<bitey.Event>) {
+    let start = id * 6
+    if frame < start || frame > start + 40 { return }
+    let at = from.lerp(to, (frame - start).to_f32() / 40.0)
+    let phase: bitey.TouchPhase = if frame == start { .Down } else { .Moved }
+    out.push(.Touch { id, phase, at, by: if frame == start { bitey.Vec2 {} } else { to.sub(from).scaled(1.0 / 40.0) }, force: 1.0 })
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let image = s.assets.images.add(picking.kit.piece(0))
+        for k in 0u64..4 {
+            let color = bitey.Color.hex(COLORS[k])
+            let puck = bitey.render.Sprite { image, size: bitey.Vec2.splat(170.0), color, order: k.to_f32() }
+            let i = w.spawn_sprite(puck, bitey.Transform.new(k.to_f32() * 240.0 - 360.0, 110.0, 0.0))
+            w.pucks.insert(i, color)
+        }
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let out: Vec<bitey.Event> = []
+        for k in 0u64..3 {
+            let from = show.spot(s.options, bitey.Vec3 { x: k.to_f32() * 240.0 - 360.0, y: 110.0 })
+            finger(k, frame, from, from.add(bitey.Vec2 { x: 60.0 - k.to_f32() * 40.0, y: 130.0 + k.to_f32() * 60.0 }), mut out)
+        }
+        if frame == 4 {
+            out.push(bitey.Event.key_down(bitey.Key.SPACE))
+            out.push(bitey.Event.key_down(bitey.Key.DOWN))
+        }
+        out
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let input = w.engine.input
+        let by = input.move_keys(bitey.Key.DOWN, bitey.Key.LEFT, bitey.Key.UP, bitey.Key.RIGHT).scaled(4.0)
+        let key = bitey.Key.SPACE
+        if input.pressed(key) { w.hover.add(bitey.PointerStep { mark: bitey.PointerMark { pointer: PAD, does: .Down, at: w.steered } }) }
+        w.steered = w.steered.add(by)
+        w.hover.add(bitey.PointerStep { mark: bitey.PointerMark { pointer: PAD, at: w.steered, by } })
+        if input.released(key) { w.hover.add(bitey.PointerStep { mark: bitey.PointerMark { pointer: PAD, does: .Up, at: w.steered } }) }
+        s.point(mut w.hover, mut w.engine, w.scene)
+        for e in w.hover.events {
+            let .Some(i) = e.on else { continue }
+            if e.kind != .Drag || !w.pucks.has(i) { continue }
+            w.engine.transforms.edit(i) { mut t => t.translation = t.translation.add(bitey.Vec3 { x: e.by.x, y: -e.by.y }) }
+        }
+        for i in w.pucks.rows() {
+            let .Some(color) = w.pucks.get(i) else { continue }
+            let held = w.hover.is_held(i)
+            w.scene.sprites.edit(i) { mut sprite => sprite.color = if held { bitey.Color.WHITE } else { color.to_owned() } }
+        }
+        for p in w.hover.pointers {
+            if p.rays.len() == 0 { continue }
+            let size: f32 = if p.held.len() > 0 { 100.0 } else { 40.0 }
+            w.scene.lines.circle(
+                p.rays[0].ray.origin.xy().extend(0.0),
+                bitey.Vec3.Z,
+                size,
+                bitey.Color.hex(if p.id == PAD { 0xFFD166 } else { 0xDCE4F0 }),
+            )
+        }
+        for l in mut w.scene.lines.all {
+            l.width = 4.0
+            l.on_top = true
+        }
+        s.note("${w.hover.pointers.len()} pointers")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            help: "Every finger, the mouse, and a pointer steered by the arrows and Space drag at the same time"
+            ..show.flat("Many pointers")
+        },
+    )
+}

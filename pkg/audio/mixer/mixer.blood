@@ -1,0 +1,318 @@
+namespace bitey.audio
+
+priv const MOST_ORDERS: u64 = 20000
+
+@derive(Default) priv struct Face {
+    generation: u32 = 0
+    alive: bool = false
+    fades_out: Option<u64> = .None
+    sound: bitey.Handle<Sound> = bitey.Handle {}
+    volume: f32 = 1.0
+    speed: f32 = 1.0
+    pan: f32 = 0.0
+    looped: bool = false
+    paused: bool = false
+    muted: bool = false
+    place: Place = Place {}
+}
+
+@derive(Copy) priv struct BusStop { starts: u64, frames: u64 }
+@derive(Copy, Default) priv struct BusFace { volume: f32 = 1.0, paused: bool = false, stopped: Option<BusStop> = .None }
+
+pub struct Mixer {
+    pub rules: Rules = Rules {}
+    pub ended: Vec<Voice> = []
+    priv faces: Vec<Face> = []
+    priv buses: Vec<BusFace> = [BusFace {}, BusFace {}]
+    priv starts: u64 = 0
+    priv crowd: u64 = MOST_ORDERS
+    priv post: Post = Post {}
+    priv track: Voice = Voice {}
+    priv home: bitey.IVec3 = bitey.IVec3 {}
+    priv told: Rules = Rules {}
+    priv report: Report = Report {}
+    priv now: u64 = 0
+    priv core: Vec<Core> = []
+    priv wanted: Vec<bitey.Handle<Sound>> = []
+    priv sent: Vec<bitey.Handle<Sound>> = []
+}
+
+pub fn Mixer.new() -> Mixer { Mixer {} }
+
+priv fn Mixer.tell(mut m: Mixer, move o: Order) {
+    if m.post.orders.len() >= m.crowd {
+        m.post.orders = orders_squeezed(m.post.orders)
+        m.crowd = std.num.max(m.post.orders.len() * 2, MOST_ORDERS)
+    }
+    m.post.orders.push(move o)
+}
+priv fn Mixer.change(mut m: Mixer, voice: Voice, move change: VoiceChange) { m.tell(.Voice { voice, change: move change }) }
+priv fn Mixer.change_bus(mut m: Mixer, bus: Bus, move change: BusChange) { m.tell(.Bus { bus, change: move change }) }
+
+pub fn Mixer.is_playing(m: Mixer, v: Voice) -> bool {
+    let i = v.index.to_u64()
+    i < m.faces.len() && m.faces[i].alive && m.faces[i].generation == v.generation
+}
+
+pub fn Mixer.voices(m: Mixer) -> u64 {
+    let n: u64 = 0
+    for f in m.faces { if f.alive { n += 1 } }
+    n
+}
+
+priv fn mixer_face(mut m: Mixer) -> Option<Voice> {
+    for i in 0..m.faces.len() {
+        if m.faces[i].alive { continue }
+        let generation = if m.faces[i].generation == std.u32.MAX { 1 } else { m.faces[i].generation + 1 }
+        m.faces[i] = Face { generation, alive: true }
+        m.starts += 1
+        return .Some(Voice { index: i.to_u32(), generation })
+    }
+    if m.faces.len() >= std.num.max(m.rules.most, 16) * 4 { return .None }
+    m.faces.push(Face { generation: 1, alive: true })
+    m.starts += 1
+    .Some(Voice { index: (m.faces.len() - 1).to_u32(), generation: 1 })
+}
+
+priv fn mixer_want(mut m: Mixer, h: bitey.Handle<Sound>) { if !m.wanted.contains(h) && !m.sent.contains(h) { m.wanted.push(h) } }
+
+priv fn mixer_start(mut m: Mixer, move p: Play, curved: bool, kept: bool) -> Voice {
+    let .Some(v) = mixer_face(mut m) else { return Voice {} }
+    m.faces[v.index].sound = p.sound
+    m.faces[v.index].place = Place { voice: v, at: p.start, low: p.start }
+    mixer_dress(mut m, v, p)
+    if p.made.is_none() { mixer_want(mut m, p.sound) }
+    m.tell(.Play { voice: v, play: move p, curved, kept })
+    v
+}
+
+priv fn mixer_dress(mut m: Mixer, v: Voice, p: Play) {
+    m.faces[v.index].volume = p.volume
+    m.faces[v.index].speed = p.speed
+    m.faces[v.index].pan = p.pan
+    m.faces[v.index].looped = p.looped
+}
+
+pub fn Mixer.play(mut m: Mixer, move p: Play) -> Voice { mixer_start(mut m, move p, false, false) }
+
+pub fn Mixer.open(mut m: Mixer, move p: Play, channels: u32, rate: u32) -> Voice {
+    let .Some(v) = mixer_face(mut m) else { return Voice {} }
+    mixer_dress(mut m, v, p)
+    m.tell(.Open { voice: v, play: move p, channels, rate })
+    v
+}
+
+pub fn Mixer.feed(mut m: Mixer, v: Voice, move samples: Vec<f32>) {
+    if m.is_playing(v) { m.post.food.push(Food { voice: v, samples: move samples }) }
+}
+
+pub fn Mixer.finish(mut m: Mixer, v: Voice) { if m.is_playing(v) { m.post.food.push(Food { voice: v, last: true }) } }
+
+pub fn Mixer.waiting(m: Mixer, v: Voice) -> f32 { if m.is_playing(v) { m.faces[v.index].place.waiting } else { 0.0 } }
+
+priv fn mixer_stop(mut m: Mixer, v: Voice, seconds: f32, curved: bool) {
+    if !m.is_playing(v) { return }
+    let frames = frames_of(seconds)
+    if m.faces[v.index].fades_out is .Some(old) { if old <= frames { return } }
+    m.faces[v.index].fades_out = .Some(frames)
+    m.change(v, .Stop { frames, curved })
+}
+
+pub fn Mixer.stop(mut m: Mixer, v: Voice, seconds: f32 = 0.0) { mixer_stop(mut m, v, seconds, false) }
+
+pub fn Mixer.set_volume(mut m: Mixer, v: Voice, volume: f32, seconds: f32 = 0.0) {
+    if !m.is_playing(v) { return }
+    m.faces[v.index].volume = volume
+    if !m.faces[v.index].muted { m.change(v, .Volume { to: volume, frames: frames_of(seconds) }) }
+}
+pub fn Mixer.volume(m: Mixer, v: Voice) -> f32 { if m.is_playing(v) { m.faces[v.index].volume } else { 0.0 } }
+
+priv fn mixer_mute(mut m: Mixer, v: Voice, muted: bool) {
+    if !m.is_playing(v) || m.faces[v.index].muted == muted { return }
+    m.faces[v.index].muted = muted
+    m.change(v, .Volume { to: if muted { 0.0 } else { m.faces[v.index].volume }, frames: 0 })
+}
+pub fn Mixer.mute(mut m: Mixer, v: Voice) { mixer_mute(mut m, v, true) }
+pub fn Mixer.unmute(mut m: Mixer, v: Voice) { mixer_mute(mut m, v, false) }
+pub fn Mixer.is_muted(m: Mixer, v: Voice) -> bool { m.is_playing(v) && m.faces[v.index].muted }
+
+priv fn mixer_pause(mut m: Mixer, v: Voice, paused: bool) {
+    if !m.is_playing(v) { return }
+    m.faces[v.index].paused = paused
+    m.change(v, .Paused(paused))
+}
+pub fn Mixer.pause(mut m: Mixer, v: Voice) { mixer_pause(mut m, v, true) }
+pub fn Mixer.resume(mut m: Mixer, v: Voice) { mixer_pause(mut m, v, false) }
+pub fn Mixer.is_paused(m: Mixer, v: Voice) -> bool { m.is_playing(v) && m.faces[v.index].paused }
+
+pub fn Mixer.set_speed(mut m: Mixer, v: Voice, speed: f32) {
+    if !m.is_playing(v) { return }
+    m.faces[v.index].speed = speed
+    m.change(v, .Speed(speed))
+}
+pub fn Mixer.speed(m: Mixer, v: Voice) -> f32 { if m.is_playing(v) { m.faces[v.index].speed } else { 0.0 } }
+
+pub fn Mixer.set_pan(mut m: Mixer, v: Voice, pan: f32) {
+    if !m.is_playing(v) { return }
+    m.faces[v.index].pan = pan
+    m.change(v, .Pan(pan))
+}
+pub fn Mixer.pan(m: Mixer, v: Voice) -> f32 { if m.is_playing(v) { m.faces[v.index].pan } else { 0.0 } }
+
+pub fn Mixer.set_looped(mut m: Mixer, v: Voice, looped: bool) {
+    if !m.is_playing(v) { return }
+    m.faces[v.index].looped = looped
+    m.change(v, .Looped(looped))
+}
+pub fn Mixer.is_looped(m: Mixer, v: Voice) -> bool { m.is_playing(v) && m.faces[v.index].looped }
+
+pub fn Mixer.set_position(mut m: Mixer, v: Voice, at: bitey.Vec3) { if m.is_playing(v) { m.change(v, .Position(at)) } }
+pub fn Mixer.set_lowpass(mut m: Mixer, v: Voice, hertz: Option<f32>) { if m.is_playing(v) { m.change(v, .Lowpass(hertz)) } }
+pub fn Mixer.set_values(mut m: Mixer, v: Voice, values: [f32; 8]) { if m.is_playing(v) { m.change(v, .Values(values)) } }
+
+pub fn Mixer.seek(mut m: Mixer, v: Voice, seconds: f64) {
+    if !m.is_playing(v) { return }
+    m.faces[v.index].place = Place { voice: v, at: seconds, low: seconds }
+    m.change(v, .Seek(seconds))
+}
+
+pub fn Mixer.add_bus(mut m: Mixer, parent: Bus) -> Bus {
+    m.tell(.AddBus { parent })
+    m.buses.push(BusFace {})
+    Bus { index: (m.buses.len() - 1).to_u32() }
+}
+
+priv fn mixer_has(m: Mixer, bus: Bus) -> bool { bus.index.to_u64() < m.buses.len() }
+
+pub fn Mixer.stop_bus(mut m: Mixer, bus: Bus, seconds: f32 = 0.0) {
+    if !mixer_has(m, bus) { return }
+    let frames = frames_of(seconds)
+    let starts = m.starts
+    if m.buses[bus.index].stopped is .Some(old) { if old.starts == starts && old.frames <= frames { return } }
+    m.buses[bus.index].stopped = .Some(BusStop { starts, frames })
+    m.tell(.StopBus { bus, frames })
+}
+
+pub fn Mixer.set_bus_volume(mut m: Mixer, bus: Bus, volume: f32, seconds: f32 = 0.0) {
+    if !mixer_has(m, bus) { return }
+    m.buses[bus.index].volume = volume
+    m.change_bus(bus, .Volume { to: volume, frames: frames_of(seconds) })
+}
+pub fn Mixer.bus_volume(m: Mixer, bus: Bus) -> f32 { if mixer_has(m, bus) { m.buses[bus.index].volume } else { 0.0 } }
+
+priv fn mixer_pause_bus(mut m: Mixer, bus: Bus, paused: bool) {
+    if !mixer_has(m, bus) { return }
+    m.buses[bus.index].paused = paused
+    m.change_bus(bus, .Paused(paused))
+}
+pub fn Mixer.pause_bus(mut m: Mixer, bus: Bus) { mixer_pause_bus(mut m, bus, true) }
+pub fn Mixer.resume_bus(mut m: Mixer, bus: Bus) { mixer_pause_bus(mut m, bus, false) }
+pub fn Mixer.is_bus_paused(m: Mixer, bus: Bus) -> bool { mixer_has(m, bus) && m.buses[bus.index].paused }
+
+pub fn Mixer.set_bus_lowpass(mut m: Mixer, bus: Bus, hertz: Option<f32>) { m.change_bus(bus, .Lowpass(hertz)) }
+pub fn Mixer.set_bus_highpass(mut m: Mixer, bus: Bus, hertz: Option<f32>) { m.change_bus(bus, .Highpass(hertz)) }
+pub fn Mixer.set_bus_reverb(mut m: Mixer, bus: Bus, reverb: Option<Reverb>) { m.change_bus(bus, .Reverb(reverb)) }
+pub fn Mixer.set_bus_echo(mut m: Mixer, bus: Bus, echo: Option<Echo>) { m.change_bus(bus, .Echo(echo)) }
+pub fn Mixer.set_bus_duck(mut m: Mixer, bus: Bus, duck: Option<Duck>) { m.change_bus(bus, .Duck(duck)) }
+
+pub fn Mixer.set_listener(mut m: Mixer, ears: Listener) { m.tell(.Listen { ears }) }
+
+pub fn Mixer.follow(mut m: Mixer, origin: bitey.Origin) {
+    if m.home == origin.cell { return }
+    let by = origin.between(origin.cell, m.home)
+    m.home = origin.cell
+    m.tell(.Shift { by })
+}
+
+pub fn Mixer.play_music(mut m: Mixer, move p: Play, seconds: f32) -> Voice {
+    let old = m.track
+    let going = m.is_playing(old) && m.faces[old.index].fades_out.is_none()
+    if going && m.faces[old.index].sound == p.sound { return old }
+    m.stop_music(seconds)
+    let fade_in = if going { seconds } else { p.fade_in }
+    let bus = if p.bus == Bus.MASTER { Bus.MUSIC } else { p.bus }
+    let v = mixer_start(mut m, Play { bus, fade_in, priority: 255, ..move p }, going && seconds > 0.0, true)
+    m.track = v
+    v
+}
+
+pub fn Mixer.stop_music(mut m: Mixer, seconds: f32 = 0.0) {
+    let old = m.track
+    m.track = Voice {}
+    mixer_stop(mut m, old, seconds, true)
+}
+
+pub fn Mixer.mixed_at(m: Mixer, v: Voice) -> f32 { if m.is_playing(v) { m.faces[v.index].place.at.to_f32() } else { 0.0 } }
+
+pub fn Mixer.heard_at(m: Mixer, v: Voice, clock: Option<u64> = .None) -> f32 {
+    if !m.is_playing(v) { return 0.0 }
+    let p = m.faces[v.index].place
+    let back = m.report.mixed.to_f64() - m.frames_heard(clock).to_f64()
+    let at = p.at - back * p.pace
+    if at < p.low { at = if p.span > 0.0 { p.low + p.span - (p.low - at) % p.span } else { p.low } }
+    at.to_f32()
+}
+
+pub fn Mixer.frames_mixed(m: Mixer) -> u64 { m.report.mixed }
+
+pub fn Mixer.frames_heard(m: Mixer, clock: Option<u64> = .None) -> u64 {
+    let now = clock ?? m.now
+    let since = if now == 0 || m.report.clock == 0 { 0.0 } else { (now.to_f64() - m.report.clock.to_f64()) * FRAMES_PER_NANOSECOND }
+    let at = std.num.min(m.report.heard + since, m.report.mixed.to_f64())
+    if at > 0.0 { at.to_u64() } else { 0 }
+}
+
+pub fn Mixer.renew(mut m: Mixer, h: bitey.Handle<Sound>) {
+    if m.core.len() > 0 { core_renew(mut m.core[0], h) }
+    for i in 0..m.sent.len() {
+        if m.sent[i] == h {
+            let _ = m.sent.swap_remove(i) ?? bitey.Handle {}
+            m.wanted.push(h)
+            return
+        }
+    }
+}
+
+priv fn mixer_rules(mut m: Mixer) {
+    let rules = m.rules
+    if rules == m.told { return }
+    m.told = rules
+    m.tell(.Rules { rules })
+}
+
+priv fn mixer_learn(mut m: Mixer) {
+    m.ended.clear()
+    for v in m.report.ended {
+        if m.faces[v.index].generation == v.generation && m.faces[v.index].alive {
+            m.faces[v.index].alive = false
+            m.ended.push(v)
+        }
+    }
+    m.report.ended.clear()
+    for p in m.report.places { if m.faces[p.voice.index].generation == p.voice.generation { m.faces[p.voice.index].place = p } }
+}
+
+priv fn mixer_core(mut m: Mixer) {
+    mixer_rules(mut m)
+    if m.core.is_empty() { m.core.push(core_new()) }
+    for o in m.post.orders { core_order(mut m.core[0], o) }
+    m.post.orders.clear()
+    if m.post.food.len() > 0 { core_feed(mut m.core[0], std.mem.take(mut m.post.food)) }
+    m.wanted.clear()
+}
+
+pub fn Mixer.mix<M: Maker>(mut m: Mixer, mut out: [f32], find: bitey.Handle<Sound> -> Option<view Sound>) {
+    mixer_core(mut m)
+    core_mix<M>(mut m.core[0], mut out, find)
+    core_report(mut m.core[0], 0, mut m.report)
+    mixer_learn(mut m)
+}
+
+pub fn Mixer.pump<M: Maker>(mut m: Mixer, find: bitey.Handle<Sound> -> Option<view Sound>) needs { Speaker, std.sys.Clock } {
+    Speaker.wake()
+    mixer_core(mut m)
+    core_fill<M>(mut m.core[0], find)
+    m.now = std.sys.Clock.now()
+    core_report(mut m.core[0], m.now, mut m.report)
+    mixer_learn(mut m)
+}

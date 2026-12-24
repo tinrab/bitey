@@ -1,0 +1,59 @@
+namespace bitey.content
+
+priv const DRAWING_MOST: f32 = 8192.0
+
+priv fn drawing_number(text: str) -> f32 {
+    let v = (std.num.parse_f64(text) ?? 0.0).to_f32()
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+priv fn drawing_sides(size: bitey.Vec2, label: str) -> bitey.Vec2 {
+    let wide: f32 = 0.0
+    let high: f32 = 0.0
+    let scale: f32 = 0.0
+    for part in label.split(",") {
+        if part.starts_with("width=") { wide = drawing_number(part[6..part.len()]) }
+        if part.starts_with("height=") { high = drawing_number(part[7..part.len()]) }
+        if part.starts_with("scale=") { scale = drawing_number(part[6..part.len()]) }
+    }
+    if wide > 0.0 && high > 0.0 { return size.scaled(std.f32.min(wide / size.x, high / size.y)) }
+    if wide > 0.0 { return size.scaled(wide / size.x) }
+    if high > 0.0 { return size.scaled(high / size.y) }
+    if scale > 0.0 { return size.scaled(scale) }
+    size.scaled(std.f32.min(1.0, DRAWING_MOST / size.max_element()))
+}
+
+priv fn drawing_image(bytes: [u8], path: str) -> Image fails { Image.Error } {
+    let d = try { parse_svg(bytes)? } catch { e => fail image_malformed(path, e.message()) }
+    let label = label_of(path)
+    for part in label.split(",") {
+        if !part.starts_with("id=") { continue }
+        let .Some(i) = d.find(part[3..part.len()]) else {
+            fail image_malformed(path, "the drawing has no element '${part[3..part.len()]}'")
+        }
+        let own = d.alone(i)
+        d = move own
+    }
+    if !d.size.is_finite() || !(d.size.x > 0.0) || !(d.size.y > 0.0) { fail image_malformed(path, "the drawing has no size") }
+    let sides = drawing_sides(d.size, label)
+    if !sides.is_finite() || sides.max_element() > DRAWING_MOST {
+        fail image_too_large(path, std.f32.min(sides.x, 1.0e9).to_u64(), std.f32.min(sides.y, 1.0e9).to_u64())
+    }
+    let width = std.f32.max((sides.x - 0.01).ceil(), 1.0).to_u32()
+    let height = std.f32.max((sides.y - 0.01).ceil(), 1.0).to_u32()
+    let out = d.picture(width, height)
+    if label_has(label, "flat") { return out }
+    let levels = image_mip_count(width, height)
+    for m in 1..levels {
+        let level = d.picture(std.num.max(width >> m, 1), std.num.max(height >> m, 1))
+        out.bytes.push_bytes(level.bytes)
+    }
+    out.mips = levels
+    out
+}
+
+impl Format for Drawing {
+    fn decode(mut from: Reader) -> Drawing fails { FormatError } {
+        try { parse_svg(from.bytes())? } catch { e => fail FormatError { text: "'${from.path}': ${e.message()}" } }
+    }
+}

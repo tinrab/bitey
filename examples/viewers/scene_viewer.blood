@@ -1,0 +1,183 @@
+namespace viewers.scene_viewer
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub model: bitey.Handle<bitey.content.Model>
+    pub root: u64 = 0
+    pub orbit: Orbit
+    pub shown: Shown
+}
+@derive(Copy, Default) pub struct Orbit {
+    pub center: bitey.Vec3 = bitey.Vec3 {}
+    pub far: f32 = 0.0
+    pub yaw: f32 = 0.5
+    pub pitch: f32 = 0.3
+    pub least: f32 = 0.1
+    pub placed: bool = false
+}
+pub struct Shown {
+    pub clips: Vec<str> = []
+    pub clip: u32 = 0
+    pub playing: bool = true
+    pub speed: f32 = 1.0
+    pub bounds: bool = false
+    pub wires: bool = false
+    pub shadows: bool = true
+    pub sun: f32 = 0.8
+    pub name: str = ""
+    pub about: str = ""
+}
+struct Shapes { first: u64, title: str, names: Vec<str> }
+impl Default for Shown { fn default() -> Shown { Shown {} } }
+
+pub fn World.take(mut w: World, mut s: show.Stage, path: str, move loaded: bitey.content.Loaded) {
+    w.shown.name = std.path.file_name(path) ?? path.clone()
+    let triangles: u64 = 0
+    for mesh in loaded.meshes { triangles += mesh.indices.len() / 3 }
+    w.shown.about = "${loaded.model.nodes.len()} nodes, ${loaded.meshes.len()} meshes, ${loaded.materials.len()} materials, $triangles triangles"
+    for clip in loaded.clips { w.shown.clips.push(if clip.name.len() > 0 { clip.name.clone() } else { "clip ${w.shown.clips.len() + 1}" }) }
+    w.model = s.assets.add_model(path, move loaded)
+    let .Some(root) = bitey.render.spawn_model(mut w.engine, mut w.scene, s.assets, w.model, bitey.Transform {}) else { return }
+    w.root = root
+    w.start_clip(s)
+}
+
+priv fn World.shapes(w: World, assets: bitey.content.World) -> Vec<Shapes> {
+    let out: Vec<Shapes> = []
+    let .Some(model) = assets.models.get(w.model) else { return out }
+    let .Some(rig) = w.scene.rigs.get(w.root) else { return out }
+    for m in rig.meshes {
+        if m.morphs == 0 { continue }
+        let .Some(row) = w.engine.entities.row(m.entity) else { continue }
+        let .Some(shown) = w.scene.meshes.get(row) else { continue }
+        let .Some(mesh) = assets.meshes.get(shown.mesh) else { continue }
+        let names: Vec<str> = []
+        for k in 0..m.morphs.to_u64() {
+            names.push(if mesh.morphs[k].name.len() > 0 { mesh.morphs[k].name.clone() } else { "shape ${k + 1}" })
+        }
+        out.push(Shapes { first: rig.first_weight[m.node].to_u64(), title: model.nodes[m.node].name.clone(), names: move names })
+    }
+    out
+}
+
+priv fn World.start_clip(mut w: World, s: show.Stage) {
+    let .Some(model) = s.assets.models.get(w.model) else { return }
+    if w.shown.clip.to_u64() < model.clips.len() { w.scene.players.insert(w.root, bitey.render.Player.of(model.clips[w.shown.clip])) }
+}
+
+priv fn World.frame_all(mut w: World, s: show.Stage) {
+    let low = bitey.Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY }
+    let high = low.scaled(-1.0)
+    for i in w.scene.meshes.rows().with(w.engine.globals) {
+        let (.Some(shown), .Some(at)) = (w.scene.meshes.get(i), w.engine.globals.get(i)) else { continue }
+        let .Some(mesh) = s.assets.meshes.get(shown.mesh) else { continue }
+        let box = mesh.bounds.transformed(at.affine)
+        low = low.min(box.min)
+        high = high.max(box.max)
+    }
+    if low.x > high.x { return }
+    let size = high.sub(low).length()
+    w.orbit.placed = true
+    w.orbit.center = low.add(high).scaled(0.5)
+    w.orbit.far = size * 1.3
+    w.orbit.least = size * 0.05
+}
+
+impl show.Example for World {
+    fn frame(mut w: World, mut s: show.Stage) {
+        if !w.orbit.placed && w.engine.time.frame > 1 { w.frame_all(s) }
+        let input = w.engine.input
+        if input.button_held(bitey.Button.LEFT) {
+            w.orbit.yaw -= input.fresh.pointer_by.x * 0.008
+            w.orbit.pitch = std.num.clamp(w.orbit.pitch + input.fresh.pointer_by.y * 0.008, -1.5, 1.5)
+        }
+        w.orbit.far = std.num.max(w.orbit.far * std.f32.exp(-input.fresh.wheel.y * 0.12), w.orbit.least)
+        let turn = bitey.Quat.from_rotation_y(w.orbit.yaw).mul(bitey.Quat.from_rotation_x(-w.orbit.pitch))
+        let eye = w.orbit.center.add(turn.rotate(bitey.Vec3 { z: w.orbit.far }))
+        w.engine.transforms.insert(s.eye, bitey.Transform.from_translation(eye).looking_at(w.orbit.center, bitey.Vec3.UP))
+        let from = w.orbit.center.add(bitey.Vec3 { x: w.shown.sun.sin() * 3.0, y: 5.0, z: w.shown.sun.cos() * 3.0 })
+        w.engine.transforms.insert(s.sun, bitey.Transform.from_translation(from).looking_at(w.orbit.center, bitey.Vec3.UP))
+        let shadows = w.shown.shadows
+        w.scene.lights.edit(s.sun) { mut sun => sun.shadows = shadows }
+        let playing = w.shown.playing
+        let speed = w.shown.speed
+        w.scene.players.edit(w.root) { mut p =>
+            p.paused = !playing
+            p.speed = speed
+        }
+        w.scene.settings.wireframe.show = if w.shown.wires { .Always } else { .Never }
+        if w.shown.bounds { bitey.render.show_bounds(w.engine, mut w.scene, s.assets, .Tight, bitey.Color.hex(0xF3A712)) }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let theme = s.ui.theme
+        let shapes = w.shapes(s.assets)
+        let (starts, frames) = (false, false)
+        s.ui.pin(
+            1,
+            bitey.Vec2 { x: 1.0 },
+            bitey.Vec2 { x: -16.0, y: 16.0 },
+            .Col,
+            bitey.ui.Box { w: .Fixed(280.0), gap: 10.0, ..theme.panel() },
+        ) { u =>
+            u.heading(w.shown.name)
+            u.text(w.shown.about, bitey.text.Style { wrap: true, ..theme.muted() })
+            if w.shown.clips.len() > 0 {
+                u.divider()
+                u.dropdown(1, bitey.ui.numbered(w.shown.clips), mut w.shown.clip)
+                if u.changed() { starts = true }
+                u.toggle("Play", mut w.shown.playing)
+                u.slider(3, mut w.shown.speed, bitey.ui.Range.new(0.0, 3.0))
+            }
+            let rigs = w.scene.rigs.on(w.root)
+            for one in shapes {
+                u.divider()
+                u.text("Shapes of ${one.title}", theme.muted())
+                for k in 0..one.names.len() {
+                    let weight = rigs[0].weights[one.first + k]
+                    u.row(1000 + one.first + k, w: bitey.ui.FILL, gap: 8.0, align: .Center) { u =>
+                        u.text(one.names[k], theme.body(), bitey.ui.FILL)
+                        u.slider(1, mut weight, bitey.ui.Range.new(0.0, 1.0), length: .Fixed(150.0))
+                    }
+                    rigs[0].weights[one.first + k] = weight
+                }
+            }
+            u.divider()
+            u.text("Direction of the sun", theme.muted())
+            u.slider(4, mut w.shown.sun, bitey.ui.Range.new(-3.14, 3.14))
+            u.checkbox("Shadows", mut w.shown.shadows)
+            u.checkbox("Bounds", mut w.shown.bounds)
+            u.checkbox("Wireframe", mut w.shown.wires)
+            if u.button("Show all of it") { frames = true }
+        }
+        if starts { w.start_clip(s) }
+        if frames { w.frame_all(s) }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let path = "a toy made in code"
+    for one in std.os.args() { if one.ends_with(".glb") || one.ends_with(".gltf") { path = one.clone() } }
+    let loaded = try {
+        let bytes = if path.ends_with("code") { viewers.toy() } else { std.sys.Fs.read(path)? }
+        bitey.content.decode_model(bytes, std.path.file_name(path) ?? path, std.path.parent(path) ?? "")?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("can't read $path: ${kind.message()}")
+            return 1
+        }
+        e => {
+            std.sys.Stdio.eprintln("can't use $path: ${e.message()}")
+            return 1
+        }
+    }
+    for text in loaded.warnings { std.sys.Stdio.eprintln(text) }
+    let g = show.open(World.default(), show.Options { help: "Drag to look around, the wheel moves closer", ..show.solid("Scene viewer") })
+    g.l.w.take(mut g.l.stage, path, move loaded)
+    bitey.app.beside() {
+        while g.next() {
+            g.draw()
+        }
+    }
+    g.close()
+}

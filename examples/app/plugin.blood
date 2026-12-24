@@ -1,0 +1,91 @@
+namespace app.plugin.beacon
+
+@derive(Copy, Default) pub struct Settings { pub every: f64 = 1.0, pub strength: u32 = 1 }
+@derive(Copy) pub struct Flash { pub strength: u32, pub number: u64 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub settings: Settings
+    pub timer: bitey.Timer = bitey.Timer.repeating(1.0)
+    pub flashes: bitey.Events<Flash>
+    pub count: Count
+    pub drift: Drift
+}
+@derive(Copy, Default) pub struct Count { pub flashes: u64 = 0 }
+
+@derive(bitey.System)
+pub fn shine(settings: Settings, mut timer: bitey.Timer, mut count: Count, mut flashes: bitey.Events<Flash>, time: bitey.Time) {
+    timer.length = settings.every
+    if !timer.tick(time.delta) { return }
+    count.flashes += 1
+    flashes.send(Flash { strength: settings.strength, number: count.flashes })
+}
+
+@derive(Copy, Default) pub struct Drift { pub at: f32 = 0.0 }
+@derive(bitey.System) pub fn drift(mut drift: Drift, time: bitey.Time) { drift.at += time.delta }
+
+@derive(bitey.Systems)
+pub service Systems {
+    fn world(mut beacon: World, time: bitey.Time)
+    @bitey.add(call: drift) fn drift(p: drift.Inputs)
+    @bitey.add(call: shine) fn shine(p: shine.Inputs)
+}
+
+namespace app.plugin
+
+@derive(Default) pub struct Ship { pub seen: Vec<u64> = [], pub warned: Vec<u64> = [], pub fog: u32 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub beacon: app.plugin.beacon.World
+    pub buoy: app.plugin.beacon.World
+    pub ship: Ship
+}
+
+@derive(bitey.System)
+pub fn look(mut ship: Ship, flashes: bitey.Events<app.plugin.beacon.Flash>) {
+    for flash in flashes.now { ship.seen.push(flash.number * flash.strength.to_u64()) }
+}
+@derive(bitey.System)
+pub fn beware(mut ship: Ship, flashes: bitey.Events<app.plugin.beacon.Flash>) {
+    for flash in flashes.now { ship.warned.push(flash.number) }
+}
+@derive(bitey.System)
+pub fn thicken(mut ship: Ship, mut settings: app.plugin.beacon.Settings) {
+    ship.fog += 1
+    settings.strength = 1 + ship.fog / 64
+}
+@derive(bitey.Systems)
+pub service Tick {
+    fn world(mut w: World)
+    @bitey.include(
+        run: app.plugin.beacon.Systems.run,
+        plan: app.plugin.beacon.Systems.plan,
+        lent: app.plugin.beacon.Systems.lent,
+        at: "beacon",
+    )
+    fn beacon(mut beacon: app.plugin.beacon.World, time: bitey.Time)
+    @bitey.include(
+        run: app.plugin.beacon.Systems.run,
+        plan: app.plugin.beacon.Systems.plan,
+        lent: app.plugin.beacon.Systems.lent,
+        at: "buoy",
+    )
+    fn buoy(mut buoy: app.plugin.beacon.World, time: bitey.Time)
+    @bitey.add(call: look, at: "beacon") fn look(p: look.Inputs)
+    @bitey.add(call: beware, at: "buoy") fn beware(p: beware.Inputs)
+    @bitey.add(call: thicken, at: "buoy", before: "buoy/shine", after: "buoy/drift") fn thicken(p: thicken.Inputs)
+    @bitey.reaps fn reap(mut w: World)
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    let w = World.default()
+    w.beacon.settings = app.plugin.beacon.Settings { every: 0.5, strength: 10 }
+    for _ in 0..180 {
+        bitey.step_frame(mut w.engine, bitey.TICK, [])
+        while bitey.begin_tick(mut w.engine) { Tick.step(mut w) }
+    }
+    show.print("systems: ${std.text.join([e.name.clone() for e in Tick.entries()], ", ")}")
+    show.print(
+        "the ship saw ${w.ship.seen} from the beacon, and ${w.ship.warned} from the buoy, now of strength ${w.buoy.settings.strength}",
+    )
+}

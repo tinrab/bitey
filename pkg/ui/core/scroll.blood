@@ -1,0 +1,132 @@
+namespace bitey.ui
+
+@derive(Copy) priv struct ScrollStep { goal: bitey.Vec2, scroll: bitey.Vec2 }
+
+priv fn scroll_step(
+    u: Ui,
+    id: Id,
+    t: State,
+    most: bitey.Vec2,
+    view: bitey.Vec2,
+    content: bitey.Vec2,
+    place: u32,
+    mirrored: bool,
+) -> ScrollStep {
+    let goal = t.goal
+    let scroll = t.scroll
+    for e in u.input.turned {
+        if e.id == id {
+            goal.x += e.by.x
+            goal.y += e.by.y
+        }
+    }
+    let grabbed = u.input.down_on[1]
+    if grabbed != Id.NONE && (grabbed == part_of(id, .BarY) || grabbed == part_of(id, .BarX)) {
+        let moved = ui_turn_back(u, place, u.input.moved)
+        if grabbed == part_of(id, .BarY) {
+            goal.y += moved.y * most.y / std.f32.max(view.y - bar_length(view.y, content.y), 1.0)
+            scroll.y = goal.y
+        } else {
+            goal.x += (if mirrored { -moved.x } else { moved.x }) * most.x / std.f32.max(view.x - bar_length(view.x, content.x), 1.0)
+            scroll.x = goal.x
+        }
+    }
+    goal.x = std.f32.clamp(goal.x, 0.0, most.x)
+    goal.y = std.f32.clamp(goal.y, 0.0, most.y)
+    scroll.x = std.f32.clamp(ui_toward(u, scroll.x, goal.x, 0.15), 0.0, most.x)
+    scroll.y = std.f32.clamp(ui_toward(u, scroll.y, goal.y, 0.15), 0.0, most.y)
+    ScrollStep { goal, scroll }
+}
+
+pub fn Ui.scroll_ahead(u: Ui, id: Id) -> Scrolled {
+    let .Some(s) = ui_find(u, id) else { return Scrolled {} }
+    let t = u.table[s].clone()
+    if t.view.y <= 0.0 { return Scrolled { at: t.scroll, view: t.view, content: t.content } }
+    let most = bitey.Vec2 { x: std.f32.max(t.content.x - t.view.x, 0.0), y: std.f32.max(t.content.y - t.view.y, 0.0) }
+    Scrolled { at: scroll_step(u, id, t, most, t.view, t.content, t.place, t.mirrored).scroll, view: t.view, content: t.content }
+}
+
+priv fn ui_scrolling(mut u: Ui, n: Node, w: f32, h: f32) -> State {
+    let row = n.flow is .Row
+    let s = ui_slot(mut u, n.id)
+    let t = u.table[s].clone()
+    let content = bitey.Vec2 { x: if row { n.main } else { n.cross }, y: if row { n.cross } else { n.main } }
+    if n.flags & SCROLL_X == 0 { content.x = w }
+    if n.flags & SCROLL == 0 { content.y = h }
+    let most = bitey.Vec2 { x: std.f32.max(content.x - w, 0.0), y: std.f32.max(content.y - h, 0.0) }
+    if n.flags & STICK != 0 {
+        let before = std.f32.max(t.content.y - t.view.y, 0.0)
+        if t.goal.y >= before - 1.0 { t.goal.y = most.y }
+        if t.view.y == 0.0 { t.scroll.y = most.y }
+    }
+    let next = scroll_step(u, n.id, t, most, bitey.Vec2 { x: w, y: h }, content, ui_place_of(u, n.clip), n.flags & NODE_MIRROR != 0)
+    t.goal = next.goal
+    t.scroll = next.scroll
+    if t.scroll != t.goal { u.moving = true }
+    t.content = content
+    t.view = bitey.Vec2 { x: w, y: h }
+    u.table[s] = t.clone()
+    t
+}
+
+@inline priv fn bar_length(view: f32, content: f32) -> f32 {
+    if content <= view { return view }
+    std.f32.min(std.f32.max(view * view / content, BAR_LEAST), view)
+}
+
+priv fn bar_room(n: Node, w: f32, h: f32) -> bitey.Vec2 {
+    let row = n.flow is .Row
+    let wide = if row { n.main } else { n.cross }
+    let tall = if row { n.cross } else { n.main }
+    let side = std.f32.max(BAR_ROOM - n.right, 0.0)
+    let under = std.f32.max(BAR_ROOM - n.bottom, 0.0)
+    let down = n.flags & SCROLL != 0 && tall > h + 0.5
+    let across = n.flags & SCROLL_X != 0 && wide > w - (if down { side } else { 0.0 }) + 0.5
+    if across && !down { down = n.flags & SCROLL != 0 && tall > h - under + 0.5 }
+    bitey.Vec2 { x: if down { side } else { 0.0 }, y: if across { under } else { 0.0 } }
+}
+
+priv fn ui_overflowed(u: Ui, id: Id) -> bool {
+    if ui_find(u, id) is .Some(s) { u.table[s].content.y > u.table[s].view.y + 0.5 } else { false }
+}
+
+priv fn ui_bar_under(u: Ui, n: Node) -> f32 {
+    if n.flags & SCROLL_X == 0 || n.flags & NO_BARS != 0 || !(n.hl is .Fit) { return 0.0 }
+    let .Some(s) = ui_find(u, n.id) else { return 0.0 }
+    if u.table[s].content.x > u.table[s].view.x + 0.5 { std.f32.max(BAR_ROOM - n.bottom, 0.0) } else { 0.0 }
+}
+
+priv fn bar_rect(n: Node, t: State, down: bool) -> bitey.Rect {
+    let x1 = n.x + n.w
+    let y1 = n.y + n.h
+    if down {
+        if t.content.y <= t.view.y + 0.5 { return bitey.Rect {} }
+        let long = bar_length(t.view.y, t.content.y)
+        let y = n.y + n.top + (t.view.y - long) * t.scroll.y / (t.content.y - t.view.y)
+        bitey.Rect { min: bitey.Vec2 { x: x1 - BAR_WIDE - BAR_EDGE, y }, max: bitey.Vec2 { x: x1 - BAR_EDGE, y: y + long } }
+    } else {
+        if t.content.x <= t.view.x + 0.5 { return bitey.Rect {} }
+        let long = bar_length(t.view.x, t.content.x)
+        let x = n.x + n.left + (t.view.x - long) * t.scroll.x / (t.content.x - t.view.x)
+        bitey.Rect { min: bitey.Vec2 { x, y: y1 - BAR_WIDE - BAR_EDGE }, max: bitey.Vec2 { x: x + long, y: y1 - BAR_EDGE } }
+    }
+}
+
+const BAR_WIDE: f32 = 6.0
+const BAR_EDGE: f32 = 2.0
+const BAR_ROOM: f32 = 10.0
+const BAR_LEAST: f32 = 24.0
+
+pub fn Ui.scrolled(u: Ui, id: Id) -> Scrolled {
+    if ui_find(u, id) is .Some(s) {
+        let t = u.table[s].clone()
+        Scrolled { at: t.scroll, view: t.view, content: t.content }
+    } else {
+        Scrolled {}
+    }
+}
+
+pub fn Ui.scroll_to(mut u: Ui, id: Id, at: bitey.Vec2) {
+    let s = ui_slot(mut u, id)
+    u.table[s].goal = at
+}

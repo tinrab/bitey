@@ -1,0 +1,235 @@
+namespace bitey.host
+
+priv const BUS_CALL: u8 = 1
+priv const BUS_REPLY: u8 = 2
+priv const BUS_ERROR: u8 = 3
+priv const BUS_SIGNAL: u8 = 4
+priv const BUS_SILENT: u8 = 1
+priv const BUS_LARGEST: u64 = 16_777_216
+
+pub struct BusWriter { bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+@derive(Copy) pub struct BusMark { count: u64, start: u64 }
+
+fn BusWriter.align(mut w: BusWriter, to: u64) { while w.bytes.len() % to != 0 { w.bytes.push_byte(0) } }
+fn BusWriter.byte(mut w: BusWriter, v: u8) { w.bytes.push_byte(v) }
+fn BusWriter.u32(mut w: BusWriter, v: u32) {
+    w.align(4)
+    w.bytes.push_u32_le(v)
+}
+fn BusWriter.i32(mut w: BusWriter, v: i32) { w.u32(v.cast_unsigned()) }
+fn BusWriter.i16(mut w: BusWriter, v: i16) {
+    w.align(2)
+    w.bytes.push_u16_le((v.to_i32() & 0xFFFF).to_u16())
+}
+fn BusWriter.flag(mut w: BusWriter, v: bool) { w.u32(if v { 1 } else { 0 }) }
+fn BusWriter.f64(mut w: BusWriter, v: f64) {
+    w.align(8)
+    w.bytes.push_u64_le(v.to_bits())
+}
+fn BusWriter.text(mut w: BusWriter, v: str) {
+    let clean = v.replace("\0", " ")
+    w.u32(clean.len().to_u32())
+    w.bytes.push_str(clean)
+    w.bytes.push_byte(0)
+}
+fn BusWriter.kind(mut w: BusWriter, v: str) {
+    w.bytes.push_byte(v.len().to_u8())
+    w.bytes.push_str(v)
+    w.bytes.push_byte(0)
+}
+fn BusWriter.begin(mut w: BusWriter, align: u64) -> BusMark {
+    w.u32(0)
+    let count = w.bytes.len() - 4
+    w.align(align)
+    BusMark { count, start: w.bytes.len() }
+}
+fn BusWriter.finish(mut w: BusWriter, m: BusMark) {
+    let size = (w.bytes.len() - m.start).to_u32()
+    w.bytes.put_u32_le(m.count, size)
+}
+fn BusWriter.record(mut w: BusWriter) { w.align(8) }
+fn BusWriter.any_text(mut w: BusWriter, v: str) {
+    w.kind("s")
+    w.text(v)
+}
+fn BusWriter.any_i32(mut w: BusWriter, v: i32) {
+    w.kind("i")
+    w.i32(v)
+}
+fn BusWriter.any_f64(mut w: BusWriter, v: f64) {
+    w.kind("d")
+    w.f64(v)
+}
+fn BusWriter.nothing(mut w: BusWriter, align: u64) {
+    let m = w.begin(align)
+    w.finish(m)
+}
+
+pub struct BusReader { bytes: Vec<u8> = [], at: u64 = 0, big: bool = false, bad: bool = false }
+
+fn BusReader.align(mut r: BusReader, to: u64) {
+    while r.at % to != 0 { r.at += 1 }
+    if r.at > r.bytes.len() { r.bad = true }
+}
+fn BusReader.byte(mut r: BusReader) -> u8 {
+    if r.bad || r.at >= r.bytes.len() {
+        r.bad = true
+        return 0
+    }
+    let v = r.bytes[r.at]
+    r.at += 1
+    v
+}
+fn BusReader.word(mut r: BusReader, size: u64) -> u64 {
+    r.align(size)
+    if r.bad || r.at + size > r.bytes.len() {
+        r.bad = true
+        return 0
+    }
+    let at = r.at
+    r.at += size
+    match (size, r.big) {
+        (2, false) => std.bytes.load_u16_le(r.bytes, at).to_u64()
+        (2, true) => std.bytes.load_u16_be(r.bytes, at).to_u64()
+        (4, false) => std.bytes.load_u32_le(r.bytes, at).to_u64()
+        (4, true) => std.bytes.load_u32_be(r.bytes, at).to_u64()
+        (_, false) => std.bytes.load_u64_le(r.bytes, at)
+        (_, true) => std.bytes.load_u64_be(r.bytes, at)
+    }
+}
+fn BusReader.u32(mut r: BusReader) -> u32 { r.word(4).to_u32() }
+fn BusReader.i32(mut r: BusReader) -> i32 { r.u32().cast_signed() }
+fn BusReader.real(mut r: BusReader) -> f64 { f64.from_bits(r.word(8)) }
+fn BusReader.flag(mut r: BusReader) -> bool { r.word(4) != 0 }
+fn BusReader.chars(mut r: BusReader, size: u64) -> str {
+    if r.bad || r.at + size + 1 > r.bytes.len() {
+        r.bad = true
+        return ""
+    }
+    let part = r.bytes.view_of()[r.at..r.at + size].to_vec()
+    r.at += size + 1
+    std.text.from_utf8(part) ?? ""
+}
+fn BusReader.text(mut r: BusReader) -> str {
+    let size = r.u32().to_u64()
+    r.chars(size)
+}
+fn BusReader.kind(mut r: BusReader) -> str {
+    let size = r.byte().to_u64()
+    r.chars(size)
+}
+fn BusReader.any(mut r: BusReader) -> BusValue {
+    let kind = r.kind()
+    match kind {
+        "s" | "o" => .Text(r.text())
+        "g" => .Text(r.kind())
+        "u" => .Number(r.u32().to_f64())
+        "i" => .Number(r.i32().to_f64())
+        "d" => .Number(r.real())
+        "b" => .Flag(r.flag())
+        "y" => .Number(r.byte().to_f64())
+        "n" | "q" => .Number(r.word(2).to_f64())
+        "x" | "t" => .Number(r.word(8).to_f64())
+        _ => {
+            r.bad = true
+            .Nothing
+        }
+    }
+}
+
+pub enum BusValue { Nothing, Text(str), Number(f64), Flag(bool) }
+
+pub struct BusMessage {
+    what: u8 = 0
+    flags: u8 = 0
+    serial: u32 = 0
+    path: str = ""
+    interface: str = ""
+    member: str = ""
+    error: str = ""
+    answers: u32 = 0
+    from: str = ""
+    to: str = ""
+    kind: str = ""
+    body: BusReader = BusReader {}
+}
+
+priv fn bus_size(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 16 { return .None }
+    let r = BusReader { bytes: bytes[0..16].to_vec(), big: bytes[0] == 'B' }
+    r.at = 4
+    let body = r.u32().to_u64()
+    r.at = 12
+    let fields = r.u32().to_u64()
+    .Some((16 + fields + 7) / 8 * 8 + body)
+}
+
+priv fn bus_parse(bytes: [u8]) -> Option<BusMessage> {
+    let r = BusReader { bytes: bytes.to_vec(), big: bytes[0] == 'B' }
+    let _ = r.byte()
+    let out = BusMessage { what: r.byte(), flags: r.byte() }
+    let _ = r.byte()
+    let size = r.u32().to_u64()
+    out.serial = r.u32()
+    let fields = r.u32().to_u64()
+    let end = r.at + fields
+    while r.at < end && !r.bad {
+        r.align(8)
+        let code = r.byte()
+        let value = r.any()
+        match value {
+            .Text(text) => match code {
+                1 => out.path = text.clone()
+                2 => out.interface = text.clone()
+                3 => out.member = text.clone()
+                4 => out.error = text.clone()
+                6 => out.to = text.clone()
+                7 => out.from = text.clone()
+                8 => out.kind = text.clone()
+                _ => {}
+            }
+            .Number(n) => if code == 5 { out.answers = n.to_u32() }
+            _ => {}
+        }
+    }
+    r.align(8)
+    if r.bad || r.at + size > r.bytes.len() { return .None }
+    out.body = BusReader { bytes: r.bytes.view_of()[r.at..r.at + size].to_vec(), big: r.big }
+    .Some(move out)
+}
+
+priv fn bus_field(mut w: BusWriter, code: u8, kind: str, value: str) {
+    if value.len() == 0 { return }
+    w.record()
+    w.byte(code)
+    w.kind(kind)
+    if kind == "g" { w.kind(value) } else { w.text(value) }
+}
+
+priv fn bus_pack(m: BusMessage, body: BusWriter) -> Vec<u8> {
+    let w = BusWriter {}
+    w.byte('l')
+    w.byte(m.what)
+    w.byte(m.flags)
+    w.byte(1)
+    w.u32(body.bytes.len().to_u32())
+    w.u32(m.serial)
+    let fields = w.begin(8)
+    bus_field(mut w, 1, "o", m.path)
+    bus_field(mut w, 2, "s", m.interface)
+    bus_field(mut w, 3, "s", m.member)
+    bus_field(mut w, 4, "s", m.error)
+    if m.answers != 0 {
+        w.record()
+        w.byte(5)
+        w.kind("u")
+        w.u32(m.answers)
+    }
+    bus_field(mut w, 6, "s", m.to)
+    bus_field(mut w, 8, "g", m.kind)
+    w.finish(fields)
+    w.align(8)
+    w.bytes.push_bytes(body.bytes)
+    let BusWriter { bytes } = move w
+    std.bytes.Bytes.into_vec(move bytes)
+}

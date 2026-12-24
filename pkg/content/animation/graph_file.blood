@@ -1,0 +1,363 @@
+namespace bitey.content
+
+@derive(std.Json, Default) pub struct MaskFile { pub below: Vec<str> = [], pub nodes: Vec<str> = [], pub except: Vec<str> = [] }
+@derive(std.Json, Default) pub struct BlendFile {
+    pub kind: str = "clip"
+    pub clip: str = ""
+    pub additive: bool = false
+    pub from: f32 = 0.0
+    pub speed: f32 = 1.0
+    pub at: Vec<f32> = []
+    pub x: str = ""
+    pub y: str = ""
+    pub amount: f32 = 1.0
+    pub mask: Option<MaskFile> = .None
+    pub inputs: Vec<BlendFile> = []
+}
+@derive(std.Json, Default) pub struct ConditionFile {
+    pub parameter: str = ""
+    pub above: Option<f32> = .None
+    pub below: Option<f32> = .None
+    pub on: Option<bool> = .None
+    pub trigger: str = ""
+}
+@derive(std.Json, Default) pub struct ExitFile {
+    pub to: str = ""
+    pub when: Vec<ConditionFile> = []
+    pub after: Option<f32> = .None
+    pub fade: f32 = 0.2
+    pub matched: bool = false
+    pub restart: bool = false
+}
+@derive(std.Json, Default) pub struct StateFile {
+    pub name: str = ""
+    pub blend: BlendFile = BlendFile {}
+    pub speed: f32 = 1.0
+    pub looped: bool = true
+    pub exits: Vec<ExitFile> = []
+}
+@derive(std.Json, Default) pub struct LayerFile {
+    pub name: str = ""
+    pub weight: f32 = 1.0
+    pub additive: bool = false
+    pub mask: Option<MaskFile> = .None
+    pub start: str = ""
+    pub states: Vec<StateFile> = []
+    pub any: Vec<ExitFile> = []
+}
+@derive(std.Json, Default) pub struct ParameterFile { pub name: str = "", pub value: f32 = 0.0 }
+@derive(std.Json, Default) pub struct GraphFile { pub parameters: Vec<ParameterFile> = [], pub layers: Vec<LayerFile> = [] }
+
+@derive(std.Eq, std.Show) pub enum Graph.Error {
+    Clip { name: str }
+    Node { name: str }
+    State { name: str }
+    Parameter { name: str }
+    Kind { name: str }
+    Inputs { state: str, text: str }
+    Unnamed { text: str }
+}
+pub fn Graph.Error.message(e: Graph.Error) -> str {
+    match e {
+        .Clip { name } => "the model has no clip '$name'"
+        .Node { name } => "the model has no node '$name'"
+        .State { name } => "the layer has no state '$name'"
+        .Parameter { name } => "the graph has no parameter '$name'"
+        .Kind { name } => "no kind of blend is called '$name'; use clip, line, plane, directions, mix, or add"
+        .Inputs { state, text } => "the state '$state' $text"
+        .Unnamed { text } => "$text has no name, so it can't be written to a file"
+    }
+}
+
+pub fn GraphFile.build(file: GraphFile, mut w: World, model: bitey.Handle<Model>) -> Graph fails { Graph.Error } {
+    let graph = Graph {}
+    for p in file.parameters { graph.parameters.push(Parameter { name: p.name.clone(), value: p.value }) }
+    let bones: Vec<Bone> = []
+    let clips: Vec<bitey.Handle<Clip>> = []
+    if w.models.get(model) is .Some(m) {
+        bones = m.bones()
+        clips = m.clips.clone()
+    }
+    for from in file.layers {
+        let layer = GraphLayer {
+            name: from.name.clone()
+            weight: from.weight
+            additive: from.additive
+            mask: graph_mask(from.mask, bones)?
+        }
+        for s in from.states { layer.states.push(GraphState { name: s.name.clone(), speed: s.speed, looped: s.looped }) }
+        for k in 0..from.states.len() {
+            let blend = Blend {}
+            let _ = graph_blend(from.states[k].blend, from.states[k].name, graph, bones, clips, mut w, mut blend)?
+            layer.states[k].blend = move blend
+            layer.states[k].exits = graph_exits(from.states[k].exits, layer, graph)?
+        }
+        layer.any = graph_exits(from.any, layer, graph)?
+        if from.start.len() > 0 { layer.start = graph_state(layer, from.start)? }
+        graph.layers.push(move layer)
+    }
+    graph
+}
+
+priv fn graph_state(layer: GraphLayer, name: str) -> u32 fails { Graph.Error } {
+    let .Some(k) = layer.state(name) else { fail .State { name: name.clone() } }
+    k
+}
+priv fn graph_parameter(graph: Graph, name: str) -> Parameter.Id fails { Graph.Error } {
+    let .Some(id) = graph.parameter(name) else { fail .Parameter { name: name.clone() } }
+    id
+}
+priv fn graph_input(graph: Graph, name: str) -> Option<Parameter.Id> fails { Graph.Error } {
+    if name.len() == 0 { .None } else { .Some(graph_parameter(graph, name)?) }
+}
+
+priv fn graph_exits(from: Vec<ExitFile>, layer: GraphLayer, graph: Graph) -> Vec<Exit> fails { Graph.Error } {
+    let out: Vec<Exit> = []
+    for e in from {
+        let exit = Exit { to: graph_state(layer, e.to)?, after: e.after, fade: e.fade, matched: e.matched, restart: e.restart }
+        for c in e.when {
+            if c.trigger.len() > 0 {
+                exit.when.push(Condition { parameter: graph_parameter(graph, c.trigger)?, kind: .Trigger })
+                continue
+            }
+            if c.parameter.len() == 0 { fail .Parameter { name: "" } }
+            let parameter = graph_parameter(graph, c.parameter)?
+            if c.above is .Some(value) { exit.when.push(Condition { parameter, kind: .Above, value }) }
+            if c.below is .Some(value) { exit.when.push(Condition { parameter, kind: .Below, value }) }
+            if c.on is .Some(on) { exit.when.push(Condition { parameter, kind: if on { .On } else { .Off } }) }
+            if c.above is .None && c.below is .None && c.on is .None { exit.when.push(Condition { parameter }) }
+        }
+        out.push(move exit)
+    }
+    out
+}
+
+priv fn graph_mask(from: Option<MaskFile>, bones: Vec<Bone>) -> Vec<f32> fails { Graph.Error } {
+    let .Some(mask) = from else { return [] }
+    let out: Vec<f32> = Vec.filled(bones.len(), if mask.below.len() == 0 && mask.nodes.len() == 0 { 1.0 } else { 0.0 })
+    for name in mask.below { graph_paint(mut out, bones, name, true, 1.0)? }
+    for name in mask.nodes { graph_paint(mut out, bones, name, false, 1.0)? }
+    for name in mask.except { graph_paint(mut out, bones, name, true, 0.0)? }
+    out
+}
+priv fn graph_paint(mut out: Vec<f32>, bones: Vec<Bone>, name: str, below: bool, value: f32) fails { Graph.Error } {
+    let .Some(top) = bones.find_index({ b => b.name == name }) else { fail .Node { name: name.clone() } }
+    for i in 0..bones.len() { if i == top || (below && bone_within(bones, i, top)) { out[i] = value } }
+}
+
+priv fn graph_clip(from: BlendFile, clips: Vec<bitey.Handle<Clip>>, mut w: World) -> bitey.Handle<Clip> fails { Graph.Error } {
+    let found: bitey.Handle<Clip> = bitey.Handle {}
+    for h in clips { if w.clips.get(h) is .Some(c) { if c.name == from.clip && found.is_none() { found = h } } }
+    if found.is_none() { if w.clips.find(from.clip) is .Some(h) { if w.clips.ready(h) { found = h } } }
+    if found.is_none() { fail .Clip { name: from.clip.clone() } }
+    if !from.additive { return found }
+    let key = "additive/${found.id()}-${w.clips.version(found)}/${from.from}"
+    if w.clips.known(key) is .Some(h) { return h }
+    let change = Clip {}
+    if w.clips.get(found) is .Some(c) { change = c.additive(from.from) }
+    let groups: Vec<Group> = [w.work.group]
+    w.clips.put(key, move change, groups)
+}
+
+priv fn graph_blend(
+    from: BlendFile,
+    state: str,
+    graph: Graph,
+    bones: Vec<Bone>,
+    clips: Vec<bitey.Handle<Clip>>,
+    mut w: World,
+    mut out: Blend,
+) -> u32 fails { Graph.Error } {
+    let kind: BlendKind = match from.kind {
+        "clip" => .Clip
+        "line" => .Line
+        "plane" => .Plane
+        "directions" => .Directions
+        "mix" => .Mix
+        "add" => .Add
+        _ => fail .Kind { name: from.kind.clone() }
+    }
+    if kind is .Clip { return out.push(BlendNode { clip: graph_clip(from, clips, mut w)?, speed: from.speed }) }
+    if from.inputs.len() == 0 { fail .Inputs { state: state.clone(), text: "has a blend without inputs" } }
+    if (kind is .Mix | .Add) && from.inputs.len() != 2 {
+        fail .Inputs { state: state.clone(), text: "has a ${from.kind} with ${from.inputs.len()} inputs, and it takes two" }
+    }
+    let node = BlendNode {
+        kind
+        speed: from.speed
+        x: graph_input(graph, from.x)?
+        y: graph_input(graph, from.y)?
+        amount: from.amount
+        mask: graph_mask(from.mask, bones)?
+    }
+    for input in from.inputs {
+        let at = graph_blend(input, state, graph, bones, clips, mut w, mut out)?
+        node.inputs.push(
+            BlendInput {
+                node: at
+                at: bitey.Vec2 {
+                    x: if input.at.len() > 0 { input.at[0] } else { 0.0 }
+                    y: if input.at.len() > 1 { input.at[1] } else { 0.0 }
+                }
+            },
+        )
+    }
+    out.push(move node)
+}
+
+pub fn Graph.to_file(graph: Graph, w: World, model: bitey.Handle<Model>) -> GraphFile fails { Graph.Error } {
+    let file = GraphFile {}
+    for p in graph.parameters { file.parameters.push(ParameterFile { name: p.name.clone(), value: p.value }) }
+    let bones: Vec<Bone> = []
+    if w.models.get(model) is .Some(m) { bones = m.bones() }
+    for from in graph.layers {
+        let layer = LayerFile {
+            name: from.name.clone()
+            weight: from.weight
+            additive: from.additive
+            mask: graph_mask_file(from.mask, bones)?
+            any: graph_exits_file(from.any, from, graph)?
+        }
+        if from.start.to_u64() < from.states.len() { layer.start = from.states[from.start.to_u64()].name.clone() }
+        for s in from.states {
+            layer.states.push(
+                StateFile {
+                    name: s.name.clone()
+                    speed: s.speed
+                    looped: s.looped
+                    blend: graph_blend_file(s.blend, s.blend.root, w, graph, bones, 0)?
+                    exits: graph_exits_file(s.exits, from, graph)?
+                },
+            )
+        }
+        file.layers.push(move layer)
+    }
+    file
+}
+priv fn graph_name(graph: Graph, parameter: Option<Parameter.Id>) -> str {
+    let .Some(id) = parameter else { return "" }
+    if id.index.to_u64() < graph.parameters.len() { graph.parameters[id.index.to_u64()].name.clone() } else { "" }
+}
+priv fn graph_exits_file(from: Vec<Exit>, layer: GraphLayer, graph: Graph) -> Vec<ExitFile> fails { Graph.Error } {
+    let out: Vec<ExitFile> = []
+    for e in from {
+        if e.to.to_u64() >= layer.states.len() { fail .State { name: "${e.to}" } }
+        let exit = ExitFile {
+            to: layer.states[e.to.to_u64()].name.clone()
+            after: e.after
+            fade: e.fade
+            matched: e.matched
+            restart: e.restart
+        }
+        for c in e.when {
+            let name = graph_name(graph, .Some(c.parameter))
+            exit.when.push(match c.kind {
+                .Above => ConditionFile { parameter: name, above: .Some(c.value) }
+                .Below => ConditionFile { parameter: name, below: .Some(c.value) }
+                .On => ConditionFile { parameter: name, on: .Some(true) }
+                .Off => ConditionFile { parameter: name, on: .Some(false) }
+                .Trigger => ConditionFile { trigger: name }
+            })
+        }
+        out.push(move exit)
+    }
+    out
+}
+priv fn graph_mask_file(mask: Vec<f32>, bones: Vec<Bone>) -> Option<MaskFile> fails { Graph.Error } {
+    if mask.len() == 0 { return .None }
+    let file = MaskFile {}
+    for i in 0..std.num.min(mask.len(), bones.len()) {
+        if !(mask[i] > 0.0) { continue }
+        if bones[i].name.len() == 0 { fail .Unnamed { text: "node $i of the model" } }
+        file.nodes.push(bones[i].name.clone())
+    }
+    .Some(move file)
+}
+priv fn graph_blend_file(blend: Blend, at: u32, w: World, graph: Graph, bones: Vec<Bone>, depth: u32) -> BlendFile fails { Graph.Error } {
+    if at.to_u64() >= blend.nodes.len() || depth >= BLEND_DEPTH { return BlendFile {} }
+    let node: view BlendNode = blend.nodes[at.to_u64()]
+    let file = BlendFile {
+        speed: node.speed
+        amount: node.amount
+        x: graph_name(graph, node.x)
+        y: graph_name(graph, node.y)
+        mask: graph_mask_file(node.mask, bones)?
+    }
+    file.kind = match node.kind {
+        .Clip => "clip"
+        .Line => "line"
+        .Plane => "plane"
+        .Directions => "directions"
+        .Mix => "mix"
+        .Add => "add"
+    }
+    if node.kind is .Clip {
+        if w.clips.get(node.clip) is .Some(c) { file.clip = c.name.clone() }
+        if w.clips.path(node.clip).starts_with("additive/") { file.additive = true }
+        if file.clip.len() == 0 { file.clip = w.clips.path(node.clip) }
+        if file.clip.len() == 0 { fail .Unnamed { text: "a clip of the graph" } }
+        return file
+    }
+    for input in node.inputs {
+        let one = graph_blend_file(blend, input.node, w, graph, bones, depth + 1)?
+        match node.kind {
+            .Line => one.at = [input.at.x]
+            .Plane | .Directions => one.at = [input.at.x, input.at.y]
+            _ => {}
+        }
+        file.inputs.push(move one)
+    }
+    file
+}
+
+priv struct GraphLink {
+    pub graph: bitey.Handle<Graph> = bitey.Handle {}
+    pub text: bitey.Handle<Text> = bitey.Handle {}
+    pub model: bitey.Handle<Model> = bitey.Handle {}
+    pub built: u64 = 0
+}
+
+pub fn World.load_graph(mut w: World, path: str, model: bitey.Handle<Model>) -> bitey.Handle<Graph> {
+    let text = w.load_text(path)
+    let name = "$path#graph/${model.id()}"
+    if w.graphs.known(name) is .Some(h) { return h }
+    let groups: Vec<Group> = [w.work.group]
+    let graph = asset_reserve(mut w.graphs, name, groups)
+    w.work.links.push(GraphLink { graph, text, model })
+    w.settle_graphs()
+    graph
+}
+
+fn World.settle_graphs(mut w: World) {
+    if w.work.links.len() == 0 { return }
+    let links = std.mem.take(mut w.work.links)
+    for link in links {
+        if !w.graphs.has(link.graph) { continue }
+        let stamp = (w.texts.version(link.text).to_u64() << 32) | (w.models.version(link.model).to_u64() + 1)
+        let now = link.clone()
+        if link.built != stamp && w.texts.state(link.text) == State.Failed {
+            now.built = stamp
+            asset_fail(mut w.graphs, link.graph.index.to_u64(), "its file could not be read")
+        }
+        if link.built != stamp && w.texts.ready(link.text) && w.models.ready(link.model) {
+            now.built = stamp
+            let path = file_of(w.graphs.path(link.graph))
+            let found = try graph_from(mut w, link)
+            match move found {
+                .Ok(graph) => { let _ = w.graphs.set(link.graph, move graph) }
+                .Err(text) => {
+                    w.troubles.push("cannot load the graph '$path': ${text.text}")
+                    asset_fail(mut w.graphs, link.graph.index.to_u64(), text.text)
+                }
+            }
+        }
+        w.work.links.push(move now)
+    }
+}
+priv fn graph_from(mut w: World, link: GraphLink) -> Graph fails { FormatError } {
+    let file = try { w.parse<GraphFile>(link.text)? } catch {
+        Text.Error.NotReady => fail FormatError { text: "the file isn't there yet" }
+        Text.Error.Malformed { text } => fail FormatError { text }
+    }
+    try { file.build(mut w, link.model)? } catch { e => fail FormatError { text: e.message() } }
+}

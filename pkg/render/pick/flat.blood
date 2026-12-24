@@ -1,0 +1,287 @@
+namespace bitey.render
+
+@derive(Copy) pub struct Card {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub distance: f32 = 0.0
+    pub normal: bitey.Vec3 = bitey.Vec3 { z: 1.0 }
+}
+
+fn card_hit(ray: bitey.Ray, corner: bitey.Vec3, right: bitey.Vec3, up: bitey.Vec3) -> Option<Card> {
+    let normal = right.cross(up)
+    let slope = normal.dot(ray.direction)
+    if normal.length_squared() == 0.0 || slope == 0.0 { return .None }
+    let away = corner.sub(ray.origin)
+    let t = normal.dot(away) / slope
+    if !(t >= 0.0) { return .None }
+    let p = ray.at(t).sub(corner)
+    let k = 1.0 / normal.length_squared()
+    let x = p.cross(up).dot(normal) * k
+    let y = right.cross(p).dot(normal) * k
+    if !(x.is_finite() && y.is_finite()) { return .None }
+    .Some(Card { x, y, distance: t, normal: if slope > 0.0 { normal.neg().normalized() } else { normal.normalized() } })
+}
+
+pub fn sprite_axes(facing: Facing, right: bitey.Vec3, up: bitey.Vec3, view: View) -> (bitey.Vec3, bitey.Vec3) {
+    let m = view.world_to_view
+    let across = bitey.Vec3 { x: m.x.x, y: m.y.x, z: m.z.x }
+    let above = bitey.Vec3 { x: m.x.y, y: m.y.y, z: m.z.y }
+    let back = bitey.Vec3 { x: m.x.z, y: m.y.z, z: m.z.z }
+    match facing {
+        .Flat => (right, up)
+        .Camera => (across.scaled(right.length()), above.scaled(up.length()))
+        .Upright => {
+            let side = bitey.Vec3.UP.cross(back)
+            let way = if side.length() > 0.00001f32 { side.normalized() } else { across }
+            (way.scaled(right.length()), bitey.Vec3.UP.scaled(up.length()))
+        }
+    }
+}
+
+priv fn rect_at(r: bitey.Rect, x: f32, y: f32) -> bitey.Vec2 {
+    bitey.Vec2 { x: r.min.x + (r.max.x - r.min.x) * x, y: r.min.y + (r.max.y - r.min.y) * y }
+}
+
+priv fn slice_spot(at: f32, length: f32, e: SliceEdges, uv_first: f32, uv_last: f32, mode: SliceMode) -> (f32, bool) {
+    let distance = at * length
+    if distance < e.first { return (distance / e.first * uv_first, false) }
+    if distance > length - e.last { return (1.0 - (length - distance) / e.last * uv_last, false) }
+    let room = std.num.max(length - e.first - e.last, 0.000001)
+    let turns = (distance - e.first) / slice_pitch(room, e.pitch, mode)
+    (uv_first + bitey.fract(turns) * (1.0 - uv_first - uv_last), true)
+}
+
+fn sprite_uv(sprite: Sprite, row: SpriteRow, x: f32, y: f32, time: f32) -> Option<bitey.Vec2> {
+    let p = if sprite.turned { bitey.Vec2 { x: y, y: x } } else { bitey.Vec2 { x, y: 1.0 - y } }
+    if row.flags & ROW_FLIP_X != 0 { p.x = 1.0 - p.x }
+    if row.flags & ROW_FLIP_Y != 0 { p.y = 1.0 - p.y }
+    let more = sprite_more(sprite, 0)
+    if more.slice is .Some(n) {
+        let (across, down) = n.measured(more.size, row.uv)
+        let wide = std.num.max((row.uv.max.x - row.uv.min.x).abs(), 0.000001)
+        let high = std.num.max((row.uv.max.y - row.uv.min.y).abs(), 0.000001)
+        let (px, py) = (p.x * more.size.x, p.y * more.size.y)
+        let central = px >= across.first && px <= more.size.x - across.last && py >= down.first && py <= more.size.y - down.last
+        let mode = if central { n.center } else { n.edges }
+        let (u, middle_x) = slice_spot(p.x, more.size.x, across, n.uv.left / wide, n.uv.right / wide, mode)
+        let (v, middle_y) = slice_spot(p.y, more.size.y, down, n.uv.top / high, n.uv.bottom / high, mode)
+        if mode is .Hidden && (middle_x || middle_y) { return .None }
+        return .Some(rect_at(row.uv, u, v))
+    }
+    let moved = more.scroll.add(more.drift.scaled(time))
+    if more.repeat.x != 1.0 || more.repeat.y != 1.0 || moved.x != 0.0 || moved.y != 0.0 {
+        p = bitey.Vec2 { x: bitey.fract(p.x * more.repeat.x + moved.x), y: bitey.fract(p.y * more.repeat.y + moved.y) }
+    }
+    .Some(rect_at(row.uv, p.x, p.y))
+}
+
+fn clip_holds(engine: bitey.engine.World, scene: World, clip: bitey.Entity, point: bitey.Vec3) -> bool {
+    let next = clip
+    for _ in 0..8u32 {
+        if next.generation == 0 { return true }
+        let i = next.index.to_u64()
+        let .Some(found) = scene.clips.get(i) else { return true }
+        let c = found.to_owned()
+        let place = shown_at(engine, i, engine.time.overstep)
+        let p = place.inverse().point(bitey.Vec3 { x: point.x, y: point.y, z: place.at.z })
+        let half = bitey.Vec2 { x: c.size.x.abs() * 0.5, y: c.size.y.abs() * 0.5 }
+        let radius = std.num.min(c.radius, std.num.min(half.x, half.y))
+        let inside = match c.shape {
+            .Oval => (p.x * p.x) / (half.x * half.x) + (p.y * p.y) / (half.y * half.y) <= 1.0
+            .Box => {
+                let (x, y) = (p.x.abs() - half.x + radius, p.y.abs() - half.y + radius)
+                let corner = bitey.Vec2 { x: std.num.max(x, 0.0), y: std.num.max(y, 0.0) }
+                corner.length() + std.num.min(std.num.max(x, y), 0.0) <= radius
+            }
+        }
+        if inside && c.sweep < 1.0 { inside = bitey.fract(p.x.atan2(p.y) / std.f32.TAU + 1.0) < c.sweep }
+        if inside == c.outside { return false }
+        next = c.inside
+    }
+    true
+}
+
+priv fn sprite_hit(
+    p: Picker,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    i: u64,
+    sight: Sight,
+    who: PickWho,
+) -> Option<bitey.Hit> {
+    let .Some(sprite) = scene.sprites.get(i) else { return .None }
+    let at = shown_at(engine, i, engine.time.overstep)
+    let row = sprite_row(sprite, at, flat_visibility(scene, i), assets)
+    let (right, up) = sprite_axes(sprite.facing, row.right, row.up, sight.view)
+    let corner = at.at.add_scaled(right, -row.anchor.x).add_scaled(up, -row.anchor.y)
+    let .Some(card) = card_hit(sight.ray, corner, right, up) else { return .None }
+    if card.x < 0.0 || card.y < 0.0 || card.x > 1.0 || card.y > 1.0 || card.distance > sight.far { return .None }
+    let .Some(pointing) = pick_pointing(p, engine, scene, i, who) else { return .None }
+    let .Some(uv) = sprite_uv(sprite, row, card.x, card.y, engine.time.for_shaders()) else { return .None }
+    if !clip_holds(engine, scene, sprite.clip, sight.ray.at(card.distance)) { return .None }
+    let least = pointing.alpha ?? p.alpha
+    if least > 0.0 {
+        let alpha = sprite.color.a
+        if assets.images.get(sprite.image) is .Some(image) { alpha *= image_alpha(image, uv) }
+        if alpha < least { return .None }
+    }
+    .Some(
+        pick_mark(
+            bitey.Hit { entity: i, distance: card.distance, at: sight.ray.at(card.distance), normal: card.normal, uv, order: row.order },
+            sight,
+            pointing,
+        ),
+    )
+}
+
+priv fn tile_hit(
+    p: Picker,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    i: u64,
+    sight: Sight,
+    who: PickWho,
+) -> Option<bitey.Hit> {
+    let .Some(map) = scene.tile_maps.get(i) else { return .None }
+    let place = shown_at(engine, i, engine.time.overstep)
+    let .Some(card) = card_hit(sight.ray, place.at, place.x, place.y) else { return .None }
+    if card.distance > sight.far || card.x.abs() > 1.0e9 * map.tile_size.x || card.y.abs() > 1.0e9 * map.tile_size.y { return .None }
+    let .Some(pointing) = pick_pointing(p, engine, scene, i, who) else { return .None }
+    let point = bitey.Vec2 { x: card.x, y: card.y }
+    let least = pointing.alpha ?? p.alpha
+    let .Some((cell, index, uv)) = tile_under(map, assets, point, least, engine.time.elapsed) else { return .None }
+    if !clip_holds(engine, scene, map.clip, sight.ray.at(card.distance)) { return .None }
+    let order = if map.by_row { map.row_order_at(place, cell) } else { map.order }
+    .Some(
+        pick_mark(
+            bitey.Hit {
+                entity: i
+                distance: card.distance
+                at: sight.ray.at(card.distance)
+                normal: card.normal
+                uv
+                order
+                cell
+                part: index.to_u64()
+            },
+            sight,
+            pointing,
+        ),
+    )
+}
+
+priv fn text_hit(p: Picker, engine: bitey.engine.World, scene: World, k: u64, sight: Sight, who: PickWho) -> Option<bitey.Hit> {
+    let i = scene.letters.boxes[k].entity
+    let .Some(text) = scene.texts.get(i) else { return .None }
+    let place = shown_at(engine, i, engine.time.overstep)
+    let reach: f32 = 1.0
+    if text.pixels { reach = letter_reach(sight.view, SpriteRow { center: place.at }) }
+    let (right, up) = sprite_axes(text.facing, place.x.scaled(reach), place.y.scaled(reach), sight.view)
+    let area = scene.letters.boxes[k].area
+    let corner = place.at.add_scaled(right, area.min.x).add_scaled(up, area.min.y)
+    let .Some(card) = card_hit(sight.ray, corner, right.scaled(area.width()), up.scaled(area.height())) else { return .None }
+    if card.x < 0.0 || card.y < 0.0 || card.x > 1.0 || card.y > 1.0 || card.distance > sight.far { return .None }
+    let .Some(pointing) = pick_pointing(p, engine, scene, i, who) else { return .None }
+    let point = rect_at(area, card.x, card.y)
+    let part: u64 = 0
+    let line: u32 = 0
+    for q in scene.letters.boxes[k].parts {
+        if !q.area.contains(point) { continue }
+        part = q.span.to_u64()
+        line = q.line
+    }
+    let uv = bitey.Vec2 { x: card.x, y: 1.0 - card.y }
+    let cell = bitey.IVec2 { x: 0, y: line.to_i32() }
+    .Some(
+        pick_mark(
+            bitey.Hit {
+                entity: i
+                distance: card.distance
+                at: sight.ray.at(card.distance)
+                normal: card.normal
+                uv
+                part
+                cell
+                order: text.order
+                front: text.on_top
+            },
+            sight,
+            pointing,
+        ),
+    )
+}
+
+pub fn tile_under(
+    map: TileMap,
+    assets: bitey.content.World,
+    point: bitey.Vec2,
+    least: f32,
+    time: f64,
+) -> Option<(bitey.IVec2, u32, bitey.Vec2)> {
+    let cells: Vec<bitey.IVec2> = [map.tile_at(point)]
+    let tall = map.is_tall()
+    if tall {
+        let box = map.picture_box()
+        cells = map.tiles_in(bitey.Rect { min: point.sub(box.max), max: point.sub(box.min).add(map.tile_size) })
+        cells.sort_by { a, b => tile_front(map, a, b) }
+    }
+    for cell in cells {
+        let word = map.word(cell)
+        if word & bitey.content.TILE_INDEX == 0 { continue }
+        let area = map.picture_rect(cell)
+        let inside = bitey.Vec2 { x: (point.x - area.min.x) / area.width(), y: 1.0 - (point.y - area.min.y) / area.height() }
+        if tall && (inside.x < 0.0 || inside.y < 0.0 || inside.x > 1.0 || inside.y > 1.0) { continue }
+        let .Some(within) = tile_inside(map.shape, word, inside) else { continue }
+        let index = (word & bitey.content.TILE_INDEX) - 1
+        let shown = index
+        for m in map.motions { if m.tile == index { shown = m.at(time * map.speed.to_f64()) } }
+        let uv = rect_at(map.sheet.uv(shown), within.x, within.y)
+        if least > 0.0 {
+            let alpha = map.color.a * map.color_at(cell).a
+            if assets.images.get(map.image) is .Some(image) { alpha *= image_alpha(image, uv) }
+            if alpha < least { continue }
+        }
+        return .Some((cell, index, uv))
+    }
+    .None
+}
+
+priv fn tile_front(map: TileMap, a: bitey.IVec2, b: bitey.IVec2) -> std.Ordering {
+    let (low, high) = (map.rect(a).min, map.rect(b).min)
+    if low.y < high.y {
+        std.Ordering.Less
+    } else if low.y > high.y {
+        std.Ordering.Greater
+    } else if high.x < low.x {
+        std.Ordering.Less
+    } else if high.x > low.x {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn tile_inside(shape: bitey.content.TileShape, word: u32, at: bitey.Vec2) -> Option<bitey.Vec2> {
+    let six = shape is .HexPointy | .HexFlat
+    let p = at
+    if six && word & (bitey.content.TILE_TURN | bitey.content.TILE_THIRD) != 0 {
+        let turns: f32 = (
+            if word & bitey.content.TILE_TURN != 0 { 1.0 } else { 0.0 }
+        ) + if word & bitey.content.TILE_THIRD != 0 { 2.0f32 } else {
+            0.0
+        }
+        let angle = turns * std.f32.TAU / 6.0
+        let scale = if shape is .HexFlat { bitey.Vec2 { x: 1.0, y: 0.8660254 } } else { bitey.Vec2 { x: 0.8660254, y: 1.0 } }
+        let q = at.sub(bitey.Vec2.splat(0.5)).mul(scale)
+        p = bitey.Vec2 {
+            x: q.x * angle.cos() + q.y * angle.sin()
+            y: q.y * angle.cos() - q.x * angle.sin()
+        }.div(scale).add(bitey.Vec2.splat(0.5))
+        if p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0 { return .None }
+    }
+    if word & bitey.content.TILE_FLIP_X != 0 { p.x = 1.0 - p.x }
+    if word & bitey.content.TILE_FLIP_Y != 0 { p.y = 1.0 - p.y }
+    .Some(if !six && word & bitey.content.TILE_TURN != 0 { bitey.Vec2 { x: p.y, y: p.x } } else { p })
+}

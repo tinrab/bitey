@@ -1,0 +1,123 @@
+namespace bitey.render
+
+const WORDS_LETTER: u32 = 1
+const WORDS_JOINED: u32 = 2
+const WORDS_PIXELS: u32 = 4
+const WORDS_ON_TOP: u32 = 8
+const WORDS_COLORS: u32 = 16
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct TextShadow {
+    pub offset: bitey.Vec2 = bitey.Vec2 { x: 0.05, y: -0.06 }
+    pub color: bitey.Color = bitey.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.6 }
+    pub soft: f32 = 0.0
+}
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct TextOutline {
+    pub color: bitey.Color = bitey.Color { r: 0.0, g: 0.0, b: 0.0 }
+    pub width: f32 = 0.05
+}
+
+@derive(std.Eq, Default, std.Json, std.Show) pub struct Text {
+    pub text: str = ""
+    pub spans: Vec<bitey.text.Span> = []
+    pub size: f32 = 1.0
+    pub color: bitey.Color = bitey.Color {}
+    pub font: bitey.text.Font = .Regular
+    pub face: bitey.text.Face = bitey.text.Face {}
+    pub block: bitey.text.Block = bitey.text.Block {}
+    pub width: Option<f32> = .None
+    pub height: Option<f32> = .None
+    pub anchor: bitey.Vec2 = bitey.Vec2 { x: 0.5, y: 0.5 }
+    pub grow: f32 = 0.0
+    pub line_color: Option<bitey.Color> = .None
+    pub shadow: Option<TextShadow> = .None
+    pub outline: Option<TextOutline> = .None
+    pub background: Option<bitey.Color> = .None
+    pub padding: bitey.Vec2 = bitey.Vec2 { x: 0.3, y: 0.1 }
+    pub letters: Option<u32> = .None
+    pub order: f32 = 0.0
+    pub facing: Facing = .Flat
+    pub pixels: bool = false
+    pub on_top: bool = false
+    pub lit: bool = false
+}
+
+pub struct TextAsk { pub text: Text = Text {}, pub at: bitey.Affine3 = bitey.Affine3 {}, pub layers: u32 = 1 }
+@derive(Copy) pub struct TextPart { pub span: u32 = 0, pub line: u32 = 0, pub area: bitey.Rect = bitey.Rect {} }
+pub struct TextBox { pub entity: u64 = 0, pub area: bitey.Rect = bitey.Rect {}, pub parts: Vec<TextPart> = [] }
+@derive(Copy) pub struct LetterOwner { pub entity: Option<u64> = .None, pub end: u64 = 0 }
+@derive(Default) pub struct Letters {
+    pub owners: Vec<LetterOwner> = []
+    pub asked: Vec<TextAsk> = []
+    pub rows: Vec<SpriteRow> = []
+    pub boxes: Vec<TextBox> = []
+    pub hidden: HiddenSet = HiddenSet.new()
+}
+
+pub fn Text.new(text: str, size: f32, color: bitey.Color) -> Text {
+    let own = ""
+    own.push(text)
+    Text { text: move own, size, color }
+}
+
+pub fn Text.label(text: str, pixels: f32, color: bitey.Color) -> Text {
+    Text { facing: .Camera, pixels: true, on_top: true, ..Text.new(text, pixels, color) }
+}
+
+pub fn Text.to_camera(text: str, size: f32, color: bitey.Color) -> Text { Text { facing: .Camera, ..Text.new(text, size, color) } }
+
+pub fn Text.from_spans(move spans: Vec<bitey.text.Span>, size: f32, color: bitey.Color) -> Text {
+    Text { spans: move spans, size, color }
+}
+
+pub fn Text.keep(text: Text, mut fonts: bitey.text.Fonts) -> u32 {
+    fonts.keep_apart(
+        text.text,
+        text.spans,
+        bitey.text.Style { size: text.size, font: text.font, face: text.face, block: text.block },
+        text.width,
+        text.height,
+    )
+}
+
+pub fn Text.measure(text: Text, mut fonts: bitey.text.Fonts) -> bitey.Vec2 {
+    let i = text.keep(mut fonts)
+    let laid: view bitey.text.Laid = fonts.kept(i)
+    let k = text.size / bitey.text.FIELD_SMALL
+    bitey.Vec2 { x: laid.width * k, y: laid.height * k }
+}
+
+pub fn Letters.write(mut l: Letters, move text: Text, at: bitey.Affine3) { l.asked.push(TextAsk { text: move text, at }) }
+
+pub fn Letters.write_flat(mut l: Letters, move text: Text, at: bitey.Vec2) {
+    l.write(move text, bitey.Affine3.from_translation(at.extend(0.0)))
+}
+
+pub fn Letters.write_at(mut l: Letters, move text: Text, at: bitey.Vec3) { l.write(move text, bitey.Affine3.from_translation(at)) }
+
+pub fn Letters.clear(mut l: Letters) {
+    l.asked.clear()
+    l.rows.clear()
+    l.owners.clear()
+    l.boxes.clear()
+}
+
+priv fn letter_unit(v: f32) -> u32 { (std.f32.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+priv fn letter_flags(row: SpriteRow) -> u32 {
+    if row.words == 0 { return 0 }
+    let flags: u32 = 0
+    if row.words & WORDS_LETTER != 0 { flags |= ROW_LETTER }
+    if row.words & WORDS_PIXELS != 0 { flags |= ROW_LETTER_PIXELS }
+    if row.words & WORDS_ON_TOP != 0 { flags |= ROW_LETTER_ON_TOP }
+    if row.words & WORDS_COLORS != 0 { flags |= ROW_LETTER_COLORS }
+    flags | (letter_unit(row.grow / (bitey.text.LETTER_REACH * 2.0) + 0.5) << 16) | (
+        letter_unit(row.soft / bitey.text.LETTER_REACH) << 24
+    )
+}
+
+priv fn letter_reach(view: View, row: SpriteRow) -> f32 {
+    let w = view.world_to_clip.transform(bitey.Vec4 { x: row.center.x, y: row.center.y, z: row.center.z, w: 1.0 }).w
+    let up = (view.view_to_clip.y.y * view.height.to_f32()).abs()
+    if w <= 0.0 || up <= 0.0 { 0.0 } else { 2.0 * w / up }
+}

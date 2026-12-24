@@ -1,0 +1,281 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum PathStep {
+    Move { to: Vec2 }
+    Line { to: Vec2 }
+    Quad { via: Vec2, to: Vec2 }
+    Cubic { a: Vec2, b: Vec2, to: Vec2 }
+    Close
+}
+
+@derive(std.Eq, Default, std.Json, std.Show) pub struct Path { pub steps: Vec<PathStep> = [] }
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum ArcSweep { ShortClockwise, ShortCounter, LongClockwise, LongCounter }
+@derive(Copy, std.Eq, std.Json, std.Show) pub struct Arc {
+    pub radius: Vec2
+    pub turn: f32 = 0.0
+    pub sweep: ArcSweep = ArcSweep.ShortClockwise
+    pub to: Vec2
+}
+
+@derive(std.Eq, Default, std.Json, std.Show) pub struct Outline { pub points: Vec<Vec2> = [], pub closed: bool = false }
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Path.Error { Unexpected { at: u64 }, Unfinished }
+
+priv const PATH_BEND: f32 = 0.5522847
+
+pub fn Path.is_empty(p: Path) -> bool { p.steps.is_empty() }
+
+pub fn Path.end(p: Path) -> Vec2 {
+    let i = p.steps.len()
+    while i > 0 {
+        i -= 1
+        match p.steps[i] {
+            .Move { to } => return to
+            .Line { to } => return to
+            .Quad { to, .. } => return to
+            .Cubic { to, .. } => return to
+            .Close => {
+                while i > 0 {
+                    i -= 1
+                    if p.steps[i] is .Move { to } { return to }
+                }
+            }
+        }
+    }
+    Vec2 {}
+}
+
+priv fn path_start(mut p: Path) {
+    let open = false
+    if p.steps.len() > 0 { open = p.steps[p.steps.len() - 1] != .Close }
+    if !open {
+        let at = p.end()
+        p.steps.push(.Move { to: at })
+    }
+}
+
+pub fn Path.move_to(mut p: Path, to: Vec2) { p.steps.push(.Move { to }) }
+
+pub fn Path.line_to(mut p: Path, to: Vec2) {
+    path_start(mut p)
+    p.steps.push(.Line { to })
+}
+
+pub fn Path.quad_to(mut p: Path, via: Vec2, to: Vec2) {
+    path_start(mut p)
+    p.steps.push(.Quad { via, to })
+}
+
+pub fn Path.cubic_to(mut p: Path, a: Vec2, b: Vec2, to: Vec2) {
+    path_start(mut p)
+    p.steps.push(.Cubic { a, b, to })
+}
+
+pub fn Path.close(mut p: Path) {
+    if p.steps.is_empty() || p.steps[p.steps.len() - 1] == .Close { return }
+    p.steps.push(.Close)
+}
+
+pub fn Path.arc(mut p: Path, center: Vec2, radius: Vec2, from: f32, to: f32) {
+    let first = center.add(Vec2.from_angle(from).mul(radius))
+    let open = p.steps.len() > 0 && p.steps[p.steps.len() - 1] != .Close
+    if open { p.line_to(first) } else { p.move_to(first) }
+    path_sweep(mut p, center, Vec2 { x: radius.x }, Vec2 { y: radius.y }, from, to)
+}
+
+priv fn path_sweep(mut p: Path, center: Vec2, x: Vec2, y: Vec2, from: f32, to: f32) {
+    let sweep = to - from
+    if !sweep.is_finite() || sweep == 0.0 { return }
+    let parts = std.num.clamp((sweep.abs() / 1.5708f32).ceil(), 1.0, 4096.0).to_u32()
+    let step = sweep / parts.to_f32()
+    let pull = 4.0 / 3.0 * (step * 0.25).tan()
+    for i in 0..parts {
+        let a = Vec2.from_angle(from + step * i.to_f32())
+        let b = Vec2.from_angle(from + step * (i + 1).to_f32())
+        let u = a.add_scaled(a.perp(), pull)
+        let v = b.add_scaled(b.perp(), -pull)
+        p.steps.push(.Cubic {
+            a: center.add_scaled(x, u.x).add_scaled(y, u.y)
+            b: center.add_scaled(x, v.x).add_scaled(y, v.y)
+            to: center.add_scaled(x, b.x).add_scaled(y, b.y)
+        })
+    }
+}
+
+pub fn Path.arc_to(mut p: Path, arc: Arc) {
+    let to = arc.to
+    let turn = arc.turn
+    let long = arc.sweep is .LongClockwise | .LongCounter
+    let clockwise = arc.sweep is .ShortClockwise | .LongClockwise
+    path_start(mut p)
+    let from = p.end()
+    let rx = arc.radius.x.abs()
+    let ry = arc.radius.y.abs()
+    if from == to { return }
+    if rx < 0.0000001f32 || ry < 0.0000001f32 {
+        p.steps.push(.Line { to })
+        return
+    }
+    let half = from.sub(to).scaled(0.5).rotated(-turn)
+    let need = (half.x / rx) * (half.x / rx) + (half.y / ry) * (half.y / ry)
+    if need > 1.0 {
+        rx *= need.sqrt()
+        ry *= need.sqrt()
+    }
+    let k = rx * rx * half.y * half.y + ry * ry * half.x * half.x
+    let far = if k > 0.0 { std.f32.max((rx * rx * ry * ry - k) / k, 0.0).sqrt() } else { 0.0 }
+    if long == clockwise { far = -far }
+    let c = Vec2 { x: far * rx * half.y / ry, y: -far * ry * half.x / rx }
+    let center = c.rotated(turn).add(from.lerp(to, 0.5))
+    let a = Vec2 { x: (half.x - c.x) / rx, y: (half.y - c.y) / ry }.angle()
+    let b = Vec2 { x: (-half.x - c.x) / rx, y: (-half.y - c.y) / ry }.angle()
+    let sweep = b - a
+    if clockwise && sweep < 0.0 { sweep += std.f32.TAU }
+    if !clockwise && sweep > 0.0 { sweep -= std.f32.TAU }
+    let x = Vec2.from_angle(turn)
+    path_sweep(mut p, center, x.scaled(rx), x.perp().scaled(ry), a, a + sweep)
+}
+
+pub fn Path.polyline(mut p: Path, points: [Vec2]) {
+    if points.len() == 0 { return }
+    p.move_to(points[0])
+    for i in 1..points.len() { p.steps.push(.Line { to: points[i] }) }
+}
+
+pub fn Path.polygon(mut p: Path, points: [Vec2]) {
+    if points.len() == 0 { return }
+    p.polyline(points)
+    p.close()
+}
+
+pub fn Path.rect(mut p: Path, r: Rect) { p.polygon([r.min, Vec2 { x: r.max.x, y: r.min.y }, r.max, Vec2 { x: r.min.x, y: r.max.y }]) }
+
+pub fn Path.rounded(mut p: Path, r: Rect, radius: f32) { p.rounded_corners(r, [radius, radius, radius, radius]) }
+
+pub fn Path.rounded_corners(mut p: Path, r: Rect, radii: [f32; 4]) {
+    let most = std.f32.max(std.f32.min(r.width(), r.height()) * 0.5, 0.0)
+    let k = [0.0f32; 4]
+    for i in 0..4 { k[i] = std.f32.max(std.f32.min(radii[i], most), 0.0) }
+    let lo = r.min
+    let hi = r.max
+    let bend = 1.0 - PATH_BEND
+    p.move_to(Vec2 { x: lo.x + k[0], y: lo.y })
+    p.line_to(Vec2 { x: hi.x - k[1], y: lo.y })
+    if k[1] > 0.0 {
+        p.cubic_to(Vec2 { x: hi.x - k[1] * bend, y: lo.y }, Vec2 { x: hi.x, y: lo.y + k[1] * bend }, Vec2 { x: hi.x, y: lo.y + k[1] })
+    }
+    p.line_to(Vec2 { x: hi.x, y: hi.y - k[2] })
+    if k[2] > 0.0 {
+        p.cubic_to(Vec2 { x: hi.x, y: hi.y - k[2] * bend }, Vec2 { x: hi.x - k[2] * bend, y: hi.y }, Vec2 { x: hi.x - k[2], y: hi.y })
+    }
+    p.line_to(Vec2 { x: lo.x + k[3], y: hi.y })
+    if k[3] > 0.0 {
+        p.cubic_to(Vec2 { x: lo.x + k[3] * bend, y: hi.y }, Vec2 { x: lo.x, y: hi.y - k[3] * bend }, Vec2 { x: lo.x, y: hi.y - k[3] })
+    }
+    p.line_to(Vec2 { x: lo.x, y: lo.y + k[0] })
+    if k[0] > 0.0 {
+        p.cubic_to(Vec2 { x: lo.x, y: lo.y + k[0] * bend }, Vec2 { x: lo.x + k[0] * bend, y: lo.y }, Vec2 { x: lo.x + k[0], y: lo.y })
+    }
+    p.close()
+}
+
+pub fn Path.ellipse(mut p: Path, center: Vec2, radius: Vec2) {
+    p.move_to(Vec2 { x: center.x + radius.x, y: center.y })
+    path_sweep(mut p, center, Vec2 { x: radius.x }, Vec2 { y: radius.y }, 0.0, std.f32.TAU)
+    p.close()
+}
+
+pub fn Path.circle(mut p: Path, center: Vec2, radius: f32) { p.ellipse(center, Vec2.splat(radius)) }
+
+pub fn Path.hole(mut p: Path, center: Vec2, radius: f32) {
+    p.move_to(Vec2 { x: center.x + radius, y: center.y })
+    path_sweep(mut p, center, Vec2 { x: radius }, Vec2 { y: radius }, 0.0, -std.f32.TAU)
+    p.close()
+}
+
+pub fn Path.ring(mut p: Path, r: Ring) {
+    p.circle(r.center, r.outer)
+    p.hole(r.center, r.inner)
+}
+
+pub fn Path.sector(mut p: Path, s: Sector) {
+    let half = arc_spread(s.spread) * 0.5
+    p.move_to(s.center)
+    p.arc(s.center, Vec2.splat(s.radius), s.facing - half, s.facing + half)
+    p.close()
+}
+
+pub fn Path.cap(mut p: Path, c: CircleCap) {
+    let half = arc_spread(c.spread) * 0.5
+    p.move_to(c.center.add_scaled(Vec2.from_angle(c.facing - half), c.radius))
+    path_sweep(mut p, c.center, Vec2 { x: c.radius }, Vec2 { y: c.radius }, c.facing - half, c.facing + half)
+    p.close()
+}
+
+pub fn Path.regular(mut p: Path, r: RegularPolygon) { p.polygon(r.points()) }
+
+pub fn Path.star(mut p: Path, s: Star) { p.polygon(s.points()) }
+
+pub fn Path.capsule(mut p: Path, c: Capsule2) {
+    let way = c.b.sub(c.a)
+    let angle = if way.length_squared() > 0.0 { way.angle() } else { 0.0 }
+    let quarter = std.f32.HALF_PI
+    let (x, y) = (Vec2 { x: c.radius }, Vec2 { y: c.radius })
+    p.move_to(c.a.add_scaled(Vec2.from_angle(angle + quarter), c.radius))
+    path_sweep(mut p, c.a, x, y, angle + quarter, angle + quarter * 3.0)
+    p.line_to(c.b.add_scaled(Vec2.from_angle(angle - quarter), c.radius))
+    path_sweep(mut p, c.b, x, y, angle - quarter, angle + quarter)
+    p.close()
+}
+
+pub fn Path.curve_through(mut p: Path, points: [Vec2]) { path_curve(mut p, points, false) }
+
+pub fn Path.loop_through(mut p: Path, points: [Vec2]) { path_curve(mut p, points, true) }
+
+priv fn path_curve(mut p: Path, points: [Vec2], closed: bool) {
+    let n = points.len()
+    if n < 2 { return }
+    p.move_to(points[0])
+    for i in 0..edge_count(n, closed) {
+        let b = points[i]
+        let c = points[(i + 1) % n]
+        let a = if i > 0 { points[i - 1] } else if closed { points[n - 1] } else { b }
+        let d = if i + 2 < n { points[i + 2] } else if closed { points[(i + 2) % n] } else { c }
+        p.steps.push(.Cubic { a: b.add_scaled(c.sub(a), 1.0 / 6.0), b: c.add_scaled(d.sub(b), -1.0 / 6.0), to: c })
+    }
+    if closed { p.close() }
+}
+
+pub fn Path.of(points: [Vec2]) -> Path {
+    let p = Path {}
+    p.polygon(points)
+    p
+}
+
+pub fn Path.add(mut p: Path, other: Path, at: Affine2) {
+    p.steps.reserve(other.steps.len())
+    for step in other.steps {
+        let moved: PathStep = match step {
+            .Move { to } => PathStep.Move { to: at.point(to) }
+            .Line { to } => PathStep.Line { to: at.point(to) }
+            .Quad { via, to } => PathStep.Quad { via: at.point(via), to: at.point(to) }
+            .Cubic { a, b, to } => PathStep.Cubic { a: at.point(a), b: at.point(b), to: at.point(to) }
+            .Close => PathStep.Close
+        }
+        p.steps.push(moved)
+    }
+}
+
+pub fn Path.transformed(p: Path, at: Affine2) -> Path {
+    let out = Path {}
+    out.add(p, at)
+    out
+}
+
+pub fn Path.Error.message(e: Path.Error) -> str {
+    match e {
+        .Unexpected { at } => "the path has an unexpected character at $at"
+        .Unfinished => "the path ends in the middle of a command"
+    }
+}

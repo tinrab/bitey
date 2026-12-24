@@ -1,0 +1,395 @@
+namespace bitey.ui
+
+@derive(std.Eq, std.Json) pub struct GraphPort { pub name: str = "", pub kind: u32 = 0, pub color: u32 = 0 }
+@derive(std.Json) pub struct GraphNode {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub w: f32 = 180.0
+    pub color: u32 = 0
+    pub inputs: Vec<GraphPort> = []
+    pub outputs: Vec<GraphPort> = []
+}
+@derive(Copy, std.Eq, std.Json, std.Show) pub struct GraphLink {
+    pub from: u64 = 0
+    pub output: u32 = 0
+    pub to: u64 = 0
+    pub input: u32 = 0
+}
+@derive(Copy, std.Eq, std.Json, std.Show) pub struct GraphWire { pub node: u64 = 0, pub port: u32 = 0, pub output: bool = true }
+
+@derive(Default) pub struct NodeGraph {
+    pub nodes: Vec<GraphNode> = []
+    pub links: Vec<GraphLink> = []
+    pub picked: Vec<u64> = []
+    pub shift: bitey.Vec2 = bitey.Vec2 {}
+    pub zoom: f32 = 1.0
+    pub least: f32 = 0.25
+    pub most: f32 = 2.5
+    pub grid: f32 = 24.0
+    pub snap: bool = false
+    pub read_only: bool = false
+    pub wire: Option<GraphWire> = .None
+    pub frame: Option<bitey.Vec2> = .None
+    pub canvas: Id = Id {}
+    pub head: f32 = 28.0
+    pub row: f32 = 24.0
+    news: GraphNews = GraphNews {}
+    drop: bool = false
+}
+
+@derive(Copy) pub struct GraphNews {
+    pub linked: Option<GraphLink> = .None
+    pub cut: Option<GraphLink> = .None
+    pub moved: bool = false
+    pub picked: bool = false
+    pub removed: bool = false
+}
+
+pub fn NodeGraph.find(g: NodeGraph, id: u64) -> Option<u64> {
+    for i in 0..g.nodes.len() { if g.nodes[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn NodeGraph.port(g: NodeGraph, w: GraphWire) -> Option<bitey.Vec2> {
+    let .Some(i) = g.find(w.node) else { return .None }
+    let count = if w.output { g.nodes[i].outputs.len() } else { g.nodes[i].inputs.len() }
+    if w.port.to_u64() >= count { return .None }
+    let at = g.nodes[i].at
+    .Some(bitey.Vec2 { x: at.x + if w.output { g.nodes[i].w } else { 0.0 }, y: at.y + g.head + (w.port.to_f32() + 0.5) * g.row })
+}
+
+priv fn NodeGraph.port_of(g: NodeGraph, w: GraphWire) -> GraphPort {
+    let .Some(i) = g.find(w.node) else { return GraphPort {} }
+    let p = w.port.to_u64()
+    if w.output {
+        if p < g.nodes[i].outputs.len() { g.nodes[i].outputs[p].clone() } else { GraphPort {} }
+    } else if p < g.nodes[i].inputs.len() {
+        g.nodes[i].inputs[p].clone()
+    } else {
+        GraphPort {}
+    }
+}
+
+pub fn NodeGraph.reaches(g: NodeGraph, from: u64, to: u64) -> bool {
+    let work: Vec<u64> = [from]
+    let k: u64 = 0
+    while k < work.len() {
+        let id = work[k]
+        if id == to { return true }
+        for l in g.links { if l.from == id && !work.contains(l.to) { work.push(l.to) } }
+        k += 1
+    }
+    false
+}
+
+pub fn NodeGraph.fits(g: NodeGraph, l: GraphLink) -> bool {
+    let from = GraphWire { node: l.from, port: l.output }
+    let to = GraphWire { node: l.to, port: l.input, output: false }
+    if g.port(from) is .None || g.port(to) is .None { return false }
+    g.port_of(from).kind == g.port_of(to).kind && !g.reaches(l.to, l.from)
+}
+
+pub fn NodeGraph.link(mut g: NodeGraph, l: GraphLink) -> bool {
+    if !g.fits(l) { return false }
+    g.links.retain { o => o.to != l.to || o.input != l.input }
+    g.links.push(l)
+    true
+}
+
+pub fn NodeGraph.remove(mut g: NodeGraph, id: u64) {
+    g.nodes.retain { n => n.id != id }
+    g.links.retain { l => l.from != id && l.to != id }
+    g.picked.retain { p => p != id }
+}
+
+pub fn NodeGraph.show_all(mut g: NodeGraph, view: bitey.Vec2) {
+    if g.nodes.is_empty() || view.x <= 0.0 || view.y <= 0.0 { return }
+    let low = g.nodes[0].at
+    let high = low
+    for n in g.nodes {
+        let rows = std.num.max(n.inputs.len(), n.outputs.len()).to_f32()
+        low = bitey.Vec2 { x: std.f32.min(low.x, n.at.x), y: std.f32.min(low.y, n.at.y) }
+        high = bitey.Vec2 { x: std.f32.max(high.x, n.at.x + n.w), y: std.f32.max(high.y, n.at.y + g.head + rows * g.row) }
+    }
+    let room = std.f32.min(view.x / (high.x - low.x + 80.0), view.y / (high.y - low.y + 80.0))
+    g.zoom = std.f32.clamp(std.f32.min(room, 1.0), g.least, g.most)
+    g.shift = bitey.Vec2 { x: view.x * 0.5 - (low.x + high.x) * 0.5 * g.zoom, y: view.y * 0.5 - (low.y + high.y) * 0.5 * g.zoom }
+}
+
+priv fn graph_curve(mut u: Ui, a: bitey.Vec2, b: bitey.Vec2, width: f32, color: u32) {
+    let bend = std.f32.max((b.x - a.x).abs() * 0.5, std.f32.min((b.y - a.y).abs() * 0.5 + 20.0, 60.0))
+    let points: Vec<bitey.Vec2> = Vec.with_capacity(25)
+    for k in 0..25u32 {
+        let t = k.to_f32() / 24.0
+        let s = 1.0 - t
+        let x = s * s * s * a.x + 3.0 * s * s * t * (a.x + bend) + 3.0 * s * t * t * (b.x - bend) + t * t * t * b.x
+        points.push(bitey.Vec2 { x, y: a.y * (s * s * s + 3.0 * s * s * t) + b.y * (3.0 * s * t * t + t * t * t) })
+    }
+    u.curve_at(points, width, color)
+}
+
+priv fn graph_view(mut u: Ui, mut g: NodeGraph, touch: Touch) {
+    if touch.wheel.y != 0.0 {
+        let next = std.f32.clamp(g.zoom * std.f32.pow(1.15f32, touch.wheel.y), g.least, g.most)
+        let by = next / g.zoom
+        g.shift = bitey.Vec2 { x: touch.at.x - (touch.at.x - g.shift.x) * by, y: touch.at.y - (touch.at.y - g.shift.y) * by }
+        g.zoom = next
+        u.moving = true
+    }
+    if touch.pressed {
+        g.frame = if u.mods.shift { .Some(g.inside(touch.at)) } else { .None }
+        if !u.mods.shift && !u.mods.command() && g.picked.len() > 0 {
+            g.picked.clear()
+            g.news.picked = true
+        }
+    }
+    if touch.held && touch.dragging && g.frame is .None {
+        g.shift = bitey.Vec2 { x: g.shift.x + touch.drag.x, y: g.shift.y + touch.drag.y }
+    }
+    if g.frame is .Some(from) {
+        let to = g.inside(touch.at)
+        let at = bitey.Rect {
+            min: bitey.Vec2 { x: std.f32.min(from.x, to.x), y: std.f32.min(from.y, to.y) }
+            max: bitey.Vec2 { x: std.f32.max(from.x, to.x), y: std.f32.max(from.y, to.y) }
+        }
+        for n in g.nodes {
+            let tall = g.head + std.num.max(n.inputs.len(), n.outputs.len()).to_f32() * g.row
+            let inside = n.at.x < at.max.x && n.at.x + n.w > at.min.x && n.at.y < at.max.y && n.at.y + tall > at.min.y
+            if inside && !g.picked.contains(n.id) {
+                g.picked.push(n.id)
+                g.news.picked = true
+            }
+        }
+        if !touch.held { g.frame = .None }
+    }
+}
+
+pub fn NodeGraph.inside(g: NodeGraph, p: bitey.Vec2) -> bitey.Vec2 {
+    bitey.Vec2 { x: (p.x - g.shift.x) / g.zoom, y: (p.y - g.shift.y) / g.zoom }
+}
+
+priv fn graph_keys(mut u: Ui, mut g: NodeGraph, view: bitey.Vec2) {
+    u.claim_key(g.canvas, bitey.Key.DELETE)
+    u.claim_key(g.canvas, bitey.Key.BACKSPACE)
+    u.claim_key(g.canvas, bitey.Key.HOME)
+    u.claim_command(g.canvas, bitey.Key.A)
+    if !u.is_focused(g.canvas) { return }
+    if u.take_key(bitey.Key.HOME) { g.show_all(view) }
+    if u.take_command(bitey.Key.A) {
+        g.picked = [n.id for n in g.nodes]
+        g.news.picked = true
+    }
+    let gone = u.take_key(bitey.Key.DELETE)
+    if u.take_key(bitey.Key.BACKSPACE) { gone = true }
+    if !gone || g.read_only || g.picked.is_empty() { return }
+    let all = std.mem.take(mut g.picked)
+    for id in all { g.remove(id) }
+    g.news.removed = true
+}
+
+priv fn graph_begin(mut u: Ui, key: u64, mut g: NodeGraph, b: Box) {
+    let frame = if b.look.is_none() { tool_frame(u, u.is_focused(g.canvas)) } else { b.look.steady() }
+    g.news = GraphNews {}
+    g.head = u.theme.control
+    g.row = u.theme.row
+    let touch = u.open(key, .Stack, Box { look: frame, ..b }, Flags { bits: SENSE | CLIP | BLOCK | WHEEL | FOCUS | GRAB })
+    g.canvas = touch.id
+    let view = touch.rect.size()
+    u.claim(touch.id, Claims { bits: CLAIM_DRAG_X | CLAIM_DRAG_Y })
+    if u.reading { u.describe(touch.id, .Chart, "", "${g.nodes.len()} nodes, ${g.links.len()} links") }
+    graph_view(mut u, mut g, touch)
+    graph_keys(mut u, mut g, view)
+    g.drop = g.wire is .Some(_) && u.input.down_on[1] == bitey.ui.Id.NONE
+    graph_grid(mut u, g, view)
+    let _ = u.open_at(1, bitey.Rect.sized(bitey.Vec2.new(0.0, 0.0), bitey.Vec2.new(view.x, view.y)), .Stack, Box {})
+    u.warp(Warp { shift: g.shift, scale: bitey.Vec2 { x: g.zoom, y: g.zoom }, pivot: bitey.Vec2 {} })
+    for l in g.links {
+        let from = GraphWire { node: l.from, port: l.output }
+        if g.port(from) is .Some(a) && g.port(GraphWire { node: l.to, port: l.input, output: false }) is .Some(z) {
+            let lit = g.picked.contains(l.from) || g.picked.contains(l.to)
+            graph_curve(mut u, a, z, if lit { 3.5 } else { 2.5 }, graph_ink(g.port_of(from), u.theme))
+        }
+    }
+}
+
+priv fn graph_ink(p: GraphPort, theme: Theme) -> u32 { if p.color != 0 { p.color } else { theme.palette.muted } }
+
+priv fn graph_grid(mut u: Ui, g: NodeGraph, view: bitey.Vec2) {
+    if g.grid <= 0.0 { return }
+    let pitch = g.grid * g.zoom
+    while pitch < 14.0 { pitch *= 4.0 }
+    let color = packed_fade(u.theme.palette.text, 0.06)
+    let x = g.shift.x - std.f32.floor(g.shift.x / pitch) * pitch
+    while x < view.x {
+        u.color_at(bitey.Rect.sized(bitey.Vec2.new(x.round(), 0.0), bitey.Vec2.new(1.0, view.y)), color)
+        x += pitch
+    }
+    let y = g.shift.y - std.f32.floor(g.shift.y / pitch) * pitch
+    while y < view.y {
+        u.color_at(bitey.Rect.sized(bitey.Vec2.new(0.0, y.round()), bitey.Vec2.new(view.x, 1.0)), color)
+        y += pitch
+    }
+}
+
+priv fn graph_node(mut u: Ui, mut g: NodeGraph, i: u64) {
+    let id = g.nodes[i].id
+    let at = g.nodes[i].at
+    let picked = g.picked.contains(id)
+    let back = u.look(
+        bitey.render.QuadLook {
+            fill: u.theme.palette.raised
+            border: if picked { u.theme.palette.accent } else { u.theme.palette.edge }
+            width: if picked { 2.0 } else { 1.0 }
+            radius: 8.0
+            shadow: u.theme.palette.shadow
+            shadow_size: 12.0
+            shadow_offset: bitey.Vec2 { y: 4.0 }
+        },
+    )
+    let _ = ui_float(mut u, id, at, .Col, Box { w: .Fixed(g.nodes[i].w), look: back }, BLOCK)
+    u.describe(u.current(), .Group, g.nodes[i].name, "")
+    let tint = if g.nodes[i].color != 0 { packed_lerp(u.theme.palette.raised, g.nodes[i].color, 0.35) } else { u.theme.palette.panel }
+    let head = u.look(bitey.render.QuadLook { fill: tint, corners: .Some(bitey.render.Corners.top(7.0)) })
+    let edge = if picked { 2.0 } else { 1.0 }
+    let t = u.open(1, .Row, Box { w: FILL, h: .Fixed(g.head), left: 10.0, right: 10.0, align: .Center }, Flags { bits: SENSE | GRAB })
+    u.rect_at(bitey.Rect.sized(bitey.Vec2.new(edge, edge), bitey.Vec2.new(g.nodes[i].w - edge * 2.0, g.head - edge)), head)
+    u.text(g.nodes[i].name, bitey.text.Style { font: .Bold, block: bitey.text.Block { ellipsis: true }, ..u.theme.tool() })
+    u.end()
+    u.claim(t.id, Claims { bits: CLAIM_DRAG_X | CLAIM_DRAG_Y })
+    if t.pressed {
+        let more = u.mods.shift || u.mods.command()
+        if more && picked { g.picked.retain { p => p != id } } else if !picked {
+            if !more { g.picked.clear() }
+            g.picked.push(id)
+        }
+        g.news.picked = true
+    }
+    if t.held && t.dragging && !g.read_only {
+        for n in mut g.nodes { if g.picked.contains(n.id) { n.at = bitey.Vec2 { x: n.at.x + t.drag.x, y: n.at.y + t.drag.y } } }
+        g.news.moved = true
+    }
+    if t.released && g.snap && g.grid > 0.0 {
+        for n in mut g.nodes {
+            if g.picked.contains(n.id) {
+                n.at = bitey.Vec2 { x: (n.at.x / g.grid).round() * g.grid, y: (n.at.y / g.grid).round() * g.grid }
+            }
+        }
+    }
+    let rows = std.num.max(g.nodes[i].inputs.len(), g.nodes[i].outputs.len())
+    for k in 0..rows {
+        let _ = ui_open(mut u, 10 + k, .Row, Box { w: FILL, h: .Fixed(g.row), left: 14.0, right: 14.0, align: .Center }, 0)
+        if k < g.nodes[i].inputs.len() { u.text(g.nodes[i].inputs[k].name, u.theme.tool_quiet()) }
+        u.space()
+        if k < g.nodes[i].outputs.len() { u.text(g.nodes[i].outputs[k].name, u.theme.tool_quiet()) }
+        u.end()
+    }
+    for k in 0..g.nodes[i].inputs.len() { graph_port(mut u, mut g, GraphWire { node: id, port: k.to_u32(), output: false }, at) }
+    for k in 0..g.nodes[i].outputs.len() { graph_port(mut u, mut g, GraphWire { node: id, port: k.to_u32() }, at) }
+}
+
+priv fn graph_port(mut u: Ui, mut g: NodeGraph, w: GraphWire, at: bitey.Vec2) {
+    let .Some(p) = g.port(w) else { return }
+    let ink = graph_ink(g.port_of(w), u.theme)
+    let linked = false
+    for l in g.links {
+        if (w.output && l.from == w.node && l.output == w.port) || (!w.output && l.to == w.node && l.input == w.port) { linked = true }
+    }
+    let key = (if w.output { 5000u64 } else { 1000u64 }) + w.port.to_u64()
+    let t = u.open_at(
+        key,
+        bitey.Rect.sized(bitey.Vec2.new(p.x - at.x - 9.0, p.y - at.y - 9.0), bitey.Vec2.new(18.0, 18.0)),
+        .Stack,
+        Box {},
+        Flags { bits: SENSE | GRAB },
+    )
+    u.claim(t.id, Claims { bits: CLAIM_DRAG_X | CLAIM_DRAG_Y })
+    let size: f32 = if t.hot || t.held { 13.0 } else { 10.0 }
+    let dot = u.look(
+        bitey.render.QuadLook { fill: if linked || t.hot { ink } else { u.theme.palette.raised }, border: ink, width: 2.0, radius: 7.0 },
+    )
+    u.rect_at(bitey.Rect.sized(bitey.Vec2.new(9.0 - size * 0.5, 9.0 - size * 0.5), bitey.Vec2.new(size, size)), dot)
+    u.end()
+    if !t.pressed || g.read_only { return }
+    g.wire = .Some(w)
+    if w.output { return }
+    for l in g.links { if l.to == w.node && l.input == w.port { g.news.cut = .Some(l) } }
+    if g.news.cut is .Some(l) {
+        g.links.retain { o => o != l }
+        g.wire = .Some(GraphWire { node: l.from, port: l.output })
+    }
+}
+
+priv fn graph_link_of(w: GraphWire, other: GraphWire) -> GraphLink {
+    if w.output {
+        GraphLink { from: w.node, output: w.port, to: other.node, input: other.port }
+    } else {
+        GraphLink { from: other.node, output: other.port, to: w.node, input: w.port }
+    }
+}
+
+priv fn graph_near(g: NodeGraph, w: GraphWire, at: bitey.Vec2) -> Option<GraphWire> {
+    let best: Option<GraphWire> = .None
+    let far = 22.0 / std.f32.min(g.zoom, 1.0)
+    for n in g.nodes {
+        for k in 0..(if w.output { n.inputs.len() } else { n.outputs.len() }) {
+            let other = GraphWire { node: n.id, port: k.to_u32(), output: !w.output }
+            if g.port(other) is .Some(p) {
+                let away = bitey.Vec2 { x: p.x - at.x, y: p.y - at.y }.length()
+                if away < far && g.fits(graph_link_of(w, other)) {
+                    far = away
+                    best = .Some(other)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn graph_end(mut u: Ui, mut g: NodeGraph) -> GraphNews {
+    if g.wire is .Some(w) {
+        let at = g.inside(u.local(g.canvas, u.pointer))
+        let near = graph_near(g, w, at)
+        let to = if near is .Some(o) { g.port(o) ?? at } else { at }
+        if g.port(w) is .Some(from) {
+            let ink = graph_ink(g.port_of(w), u.theme)
+            if w.output { graph_curve(mut u, from, to, 3.0, ink) } else { graph_curve(mut u, to, from, 3.0, ink) }
+        }
+        u.moving = true
+        if g.drop {
+            if near is .Some(o) {
+                let l = graph_link_of(w, o)
+                if g.link(l) { g.news.linked = .Some(l) }
+            }
+            g.wire = .None
+        }
+    }
+    u.end()
+    if g.frame is .Some(from) {
+        let a = bitey.Vec2 { x: from.x * g.zoom + g.shift.x, y: from.y * g.zoom + g.shift.y }
+        let b = u.local(g.canvas, u.pointer)
+        let box = u.look(
+            bitey.render.QuadLook { fill: packed_fade(u.theme.palette.accent, 0.14), border: u.theme.palette.accent, width: 1.0 },
+        )
+        u.rect_at(
+            bitey.Rect.sized(
+                bitey.Vec2.new(std.f32.min(a.x, b.x), std.f32.min(a.y, b.y)),
+                bitey.Vec2.new((a.x - b.x).abs(), (a.y - b.y).abs()),
+            ),
+            box,
+        )
+    }
+    u.end()
+    g.news
+}
+
+pub fn Ui.node_graph(mut u: Ui, key: u64, mut g: NodeGraph, b: Box = Box {}, body: (mut Ui, u64) -> ()) -> GraphNews {
+    graph_begin(mut u, key, mut g, b)
+    for i in 0..g.nodes.len() {
+        let id = g.nodes[i].id
+        graph_node(mut u, mut g, i)
+        body(mut u, id)
+        u.end()
+    }
+    graph_end(mut u, mut g)
+}

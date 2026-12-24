@@ -1,0 +1,328 @@
+namespace bitey.content
+
+priv const GLTF_BUDGET: u64 = 268_435_456
+priv const GLTF_EMPTY: u64 = 1_048_576
+priv const GLTF_EMPTY_PER_BYTE: u64 = 64
+
+@derive(Copy) priv struct GltfView { priv buffer: u64 = 0, priv offset: u64 = 0, priv length: u64 = 0, priv stride: u64 = 0 }
+@derive(Copy) priv struct GltfSpan { priv view: u64 = 0, priv offset: u64 = 0, priv component: u64 = 5126 }
+@derive(Copy) priv struct GltfAccessor {
+    priv span: Option<GltfSpan> = .None
+    priv normalized: bool = false
+    priv component: u64 = 5126
+    priv width: u64 = 1
+    priv count: u64 = 0
+    priv changed: u64 = 0
+    priv places: GltfSpan = GltfSpan {}
+    priv values: GltfSpan = GltfSpan {}
+}
+priv struct GltfData {
+    priv buffers: Vec<Vec<u8>> = []
+    priv views: Vec<GltfView> = []
+    priv accessors: Vec<GltfAccessor> = []
+    priv reads: ImageReads = ImageReads {}
+    priv left: u64 = GLTF_BUDGET
+    priv unpacked: u64 = 0
+    priv empty: u64 = GLTF_EMPTY
+}
+
+priv fn gltf_size(component: u64) -> u64 fails { Model.Error } {
+    match component {
+        5120 | 5121 => 1
+        5122 | 5123 => 2
+        5125 | 5126 => 4
+        _ => fail .Malformed { text: "no component type $component" }
+    }
+}
+
+priv fn gltf_width(kind: str) -> u64 fails { Model.Error } {
+    match kind {
+        "SCALAR" => 1
+        "VEC2" => 2
+        "VEC3" => 3
+        "VEC4" | "MAT2" => 4
+        "MAT3" => 9
+        "MAT4" => 16
+        _ => fail .Malformed { text: "no accessor type '$kind'" }
+    }
+}
+
+priv fn gltf_inline(uri: str) -> Option<Vec<u8>> fails { Model.Error } {
+    if !uri.starts_with("data:") { return .None }
+    let comma = try { uri.find(",")? } catch { NotFound { .. } => fail .Malformed { text: "a data uri has no data" } }
+    let body: [u8] = uri[comma + 1..]
+    let bytes = try {
+        if uri[0..comma].ends_with(";base64") {
+            if body.len() % 4 == 0 { std.enc.base64_decode_vec(body, .Standard)? } else { std.enc.base64_decode_vec(body, .StandardNoPad)? }
+        } else { std.enc.percent_decode_bytes(body)? }
+    } catch { std.Malformed { .. } => fail .Malformed { text: "a data uri does not decode" } }
+    .Some(move bytes)
+}
+
+priv fn gltf_beside(path: str, uri: str) -> str fails { Model.Error } {
+    let plain = ""
+    try {
+        std.enc.push_percent_decode(mut plain, uri)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { text: "the uri '$uri' does not decode" }
+    }
+    let folder = std.path.parent(inside_of(path)) ?? ""
+    let outside = plain.starts_with("/") || plain.contains(":") || plain.contains("\0")
+    let found = if outside { Option<str>.None } else { clean_path(in_source(source_of(path), std.path.join(folder, plain))) }
+    let .Some(clean) = found else { fail .Malformed { text: "the uri '$plain' leaves the asset folder" } }
+    clean
+}
+
+priv fn gltf_buffers(doc: std.json.DocNode, binary: [u8], mut from: Reader, mut data: GltfData) fails { Model.Error } {
+    let .Some(list) = gltf_list(doc, "buffers")? else { return }
+    let gone: Option<str> = .None
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let length = gltf_need(item, "byteLength")?
+        let uri = gltf_text(item, "uri")
+        if uri.len() == 0 && gltf_is_fallback(item) {
+            data.buffers.push([])
+            continue
+        }
+        if uri.len() == 0 {
+            if data.buffers.len() != 0 || binary.len() < length { fail .Malformed { text: "buffer ${data.buffers.len()} has no data" } }
+            data.empty += length * GLTF_EMPTY_PER_BYTE
+            data.buffers.push(binary[0..length].to_vec())
+            continue
+        }
+        let inline = gltf_inline(uri)?
+        let place = if inline is .None { gltf_beside(from.path, uri)? } else { "" }
+        let held = if inline is .None { from.find_place(place) } else { move inline }
+        let .Some(bytes) = move held else {
+            if gone is .None { gone = .Some(place) }
+            data.buffers.push([])
+            continue
+        }
+        if bytes.len() < length { fail .Malformed { text: "buffer ${data.buffers.len()} holds ${bytes.len()} of $length bytes" } }
+        data.empty += bytes.len() * GLTF_EMPTY_PER_BYTE
+        data.buffers.push(move bytes)
+    }
+    if gone is .Some(path) { fail .Missing { path: path.clone() } }
+}
+
+priv fn gltf_is_fallback(buffer: std.json.DocNode) -> bool {
+    for name in ["KHR_meshopt_compression", "EXT_meshopt_compression"] {
+        let buffer_all = gltf_extensions(buffer)
+        if json_get(buffer_all, name) is .Some(e) { return gltf_flag(e, "fallback") }
+    }
+    false
+}
+
+priv fn gltf_unpacked_view(from: std.json.DocNode, view: GltfView, n: u64, mut data: GltfData) -> GltfView fails { Model.Error } {
+    let source = gltf_need(from, "buffer")?
+    let offset = gltf_count(from, "byteOffset", 0)?
+    let length = gltf_need(from, "byteLength")?
+    let stride = gltf_need(from, "byteStride")?
+    let count = gltf_need(from, "count")?
+    if source >= data.buffers.len() { fail .Malformed { text: "the compressed buffer view $n names no buffer" } }
+    let size = data.buffers[source].len()
+    if offset > size || length > size - offset { fail .Malformed { text: "the compressed buffer view $n leaves its buffer" } }
+    let unpacked = count * stride
+    if stride > 256 || unpacked < view.length {
+        fail .Malformed { text: "the compressed buffer view $n holds $count elements of $stride bytes for ${view.length} bytes" }
+    }
+    if unpacked > data.left { fail .Unsupported { text: "it unpacks to too much data" } }
+    data.left -= unpacked
+    let bytes = data.buffers[source].slice(offset, offset + length)
+    data.buffers.push(meshopt_unpack(bytes, gltf_text(from, "mode"), gltf_text(from, "filter"), count, stride)?)
+    data.unpacked += 1
+    GltfView { buffer: data.buffers.len() - 1, length: view.length, stride: view.stride }
+}
+
+priv fn gltf_views(doc: std.json.DocNode, mut data: GltfData) fails { Model.Error } {
+    let .Some(list) = gltf_list(doc, "bufferViews")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let view = GltfView {
+            buffer: gltf_need(item, "buffer")?
+            offset: gltf_count(item, "byteOffset", 0)?
+            length: gltf_need(item, "byteLength")?
+            stride: gltf_count(item, "byteStride", 0)?
+        }
+        let n = data.views.len()
+        let item_all = gltf_extensions(item)
+        let packed = json_get(item_all, "KHR_meshopt_compression")
+        if packed is .None { packed = json_get(item_all, "EXT_meshopt_compression") }
+        if packed is .Some(from) {
+            data.views.push(gltf_unpacked_view(from, view, n, mut data)?)
+            continue
+        }
+        if view.buffer >= data.buffers.len() - data.unpacked { fail .Malformed { text: "buffer view $n names no buffer" } }
+        let size = data.buffers[view.buffer].len()
+        if view.offset > size || view.length > size - view.offset { fail .Malformed { text: "buffer view $n leaves its buffer" } }
+        if view.stride > 65535 { fail .Malformed { text: "buffer view $n has a stride of ${view.stride}" } }
+        data.views.push(view)
+    }
+}
+
+priv fn gltf_accessors(doc: std.json.DocNode, mut data: GltfData) fails { Model.Error } {
+    let .Some(list) = gltf_list(doc, "accessors")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let component = gltf_need(item, "componentType")?
+        gltf_size(component)?
+        let a = GltfAccessor {
+            component
+            normalized: gltf_flag(item, "normalized")
+            width: gltf_width(gltf_text(item, "type"))?
+            count: gltf_need(item, "count")?
+        }
+        if gltf_index(item, "bufferView")? is .Some(view) {
+            a.span = .Some(GltfSpan { view, offset: gltf_count(item, "byteOffset", 0)?, component })
+        }
+        if json_get(item, "sparse") is .Some(sparse) {
+            a.changed = gltf_need(sparse, "count")?
+            let places = json_get(sparse, "indices")
+            let values = json_get(sparse, "values")
+            let .Some(p) = places else { fail .Malformed { text: "a sparse accessor has no indices" } }
+            let .Some(v) = values else { fail .Malformed { text: "a sparse accessor has no values" } }
+            a.places = GltfSpan {
+                view: gltf_need(p, "bufferView")?
+                offset: gltf_count(p, "byteOffset", 0)?
+                component: gltf_need(p, "componentType")?
+            }
+            a.values = GltfSpan { view: gltf_need(v, "bufferView")?, offset: gltf_count(v, "byteOffset", 0)?, component }
+            if a.changed > a.count { fail .Malformed { text: "a sparse accessor changes more than it has" } }
+        }
+        data.accessors.push(a)
+    }
+}
+
+priv fn gltf_place(data: GltfData, span: GltfSpan, width: u64, count: u64) -> (u64, u64) fails { Model.Error } {
+    if span.view >= data.views.len() { fail .Malformed { text: "an accessor names no buffer view" } }
+    let view = data.views[span.view]
+    let element = gltf_size(span.component)? * width
+    let stride = if view.stride == 0 { element } else { view.stride }
+    if stride < element { fail .Malformed { text: "a stride of $stride is less than an element of $element" } }
+    if count > 0 && (span.offset > view.length || (count - 1) * stride + element > view.length - span.offset) {
+        fail .Malformed { text: "an accessor leaves buffer view ${span.view}" }
+    }
+    (view.offset + span.offset, stride)
+}
+
+priv fn gltf_component(bytes: [u8], at: u64, component: u64, normalized: bool) -> f32 {
+    let value: f32 = match component {
+        5120 => bytes[at].to_i8().to_f32()
+        5121 => bytes[at].to_f32()
+        5122 => std.bytes.load_i16_le(bytes, at).to_f32()
+        5123 => std.bytes.load_u16_le(bytes, at).to_f32()
+        5125 => std.bytes.load_u32_le(bytes, at).to_f32()
+        _ => std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+    }
+    if !normalized { return value }
+    match component {
+        5120 => std.f32.max(value / 127.0, -1.0)
+        5121 => value / 255.0
+        5122 => std.f32.max(value / 32767.0, -1.0)
+        5123 => value / 65535.0
+        _ => value
+    }
+}
+
+priv fn gltf_whole_component(bytes: [u8], at: u64, component: u64) -> u32 fails { Model.Error } {
+    match component {
+        5121 => bytes[at].to_u32()
+        5123 => std.bytes.load_u16_le(bytes, at).to_u32()
+        5125 => std.bytes.load_u32_le(bytes, at)
+        _ => fail .Malformed { text: "indices can't have component type $component" }
+    }
+}
+
+priv fn gltf_accessor(mut data: GltfData, index: u64) -> GltfAccessor fails { Model.Error } {
+    if index >= data.accessors.len() { fail .Malformed { text: "there is no accessor $index" } }
+    let a = data.accessors[index]
+    let cost = (a.count + a.changed) * a.width
+    if cost > data.left { fail .Unsupported { text: "it unpacks to too much data" } }
+    data.left -= cost
+    if a.span is .Some(span) { let _ = gltf_place(data, span, a.width, a.count)? } else {
+        if cost > data.empty { fail .Unsupported { text: "accessor $index is empty and too large for this file" } }
+        data.empty -= cost
+    }
+    a
+}
+
+priv fn gltf_places(data: GltfData, a: GltfAccessor) -> Vec<u32> fails { Model.Error } {
+    let out: Vec<u32> = []
+    if a.changed == 0 { return out }
+    let place = gltf_place(data, a.places, 1, a.changed)?
+    let bytes: [u8] = data.buffers[data.views[a.places.view].buffer]
+    for i in 0..a.changed {
+        let target = gltf_whole_component(bytes, place.0 + i * place.1, a.places.component)?
+        if target >= a.count { fail .Malformed { text: "a sparse accessor changes element $target of ${a.count}" } }
+        out.push(target)
+    }
+    out
+}
+
+priv fn gltf_floats(mut data: GltfData, index: u64, width: u64) -> Vec<f32> fails { Model.Error } {
+    let a = gltf_accessor(mut data, index)?
+    if width != 0 && a.width != width { fail .Malformed { text: "accessor $index holds ${a.width} numbers per element, not $width" } }
+    if a.width == 9 && gltf_size(a.component)? < 4 { fail .Unsupported { text: "accessor $index holds packed matrices" } }
+    let out: Vec<f32> = Vec.with_capacity(a.count * a.width)
+    if a.span is .Some(span) {
+        let place = gltf_place(data, span, a.width, a.count)?
+        let bytes: [u8] = data.buffers[data.views[span.view].buffer]
+        let size = gltf_size(a.component)?
+        for i in 0..a.count {
+            let at = place.0 + i * place.1
+            if a.component == 5126 {
+                for c in 0..a.width { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, at + c * 4))) }
+            } else {
+                for c in 0..a.width { out.push(gltf_component(bytes, at + c * size, a.component, a.normalized)) }
+            }
+        }
+    } else {
+        for _ in 0..a.count * a.width { out.push(0.0) }
+    }
+    let places = gltf_places(data, a)?
+    if places.len() > 0 {
+        let place = gltf_place(data, a.values, a.width, a.changed)?
+        let bytes: [u8] = data.buffers[data.views[a.values.view].buffer]
+        let size = gltf_size(a.component)?
+        for i in 0..places.len() {
+            let at = place.0 + i * place.1
+            for c in 0..a.width { out[places[i].to_u64() * a.width + c] = gltf_component(bytes, at + c * size, a.component, a.normalized) }
+        }
+    }
+    for value in out { if !std.f32.is_finite(value) { fail .Malformed { text: "accessor $index holds a number that is not finite" } } }
+    out
+}
+
+priv fn gltf_wholes(mut data: GltfData, index: u64, width: u64) -> Vec<u32> fails { Model.Error } {
+    let a = gltf_accessor(mut data, index)?
+    if a.width != width { fail .Malformed { text: "accessor $index holds ${a.width} numbers per element, not $width" } }
+    let out: Vec<u32> = Vec.with_capacity(a.count * width)
+    let size = gltf_size(a.component)?
+    if a.span is .Some(span) {
+        let place = gltf_place(data, span, width, a.count)?
+        let bytes: [u8] = data.buffers[data.views[span.view].buffer]
+        for i in 0..a.count {
+            for c in 0..width { out.push(gltf_whole_component(bytes, place.0 + i * place.1 + c * size, a.component)?) }
+        }
+    } else {
+        for _ in 0..a.count * width { out.push(0) }
+    }
+    let places = gltf_places(data, a)?
+    if places.len() > 0 {
+        let place = gltf_place(data, a.values, width, a.changed)?
+        let bytes: [u8] = data.buffers[data.views[a.values.view].buffer]
+        for i in 0..places.len() {
+            for c in 0..width {
+                out[places[i].to_u64() * width + c] = gltf_whole_component(bytes, place.0 + i * place.1 + c * size, a.component)?
+            }
+        }
+    }
+    out
+}
+
+priv fn gltf_vec3s(mut data: GltfData, index: u64) -> Vec<bitey.Vec3> fails { Model.Error } {
+    let flat = gltf_floats(mut data, index, 3)?
+    let out: Vec<bitey.Vec3> = Vec.with_capacity(flat.len() / 3)
+    for i in 0..flat.len() / 3 { out.push(bitey.Vec3 { x: flat[i * 3], y: flat[i * 3 + 1], z: flat[i * 3 + 2] }) }
+    out
+}

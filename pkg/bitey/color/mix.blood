@@ -1,0 +1,109 @@
+namespace bitey
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Mix {
+    @std.Default(default) Oklab
+    Srgb
+    Linear
+    Oklch
+    OklchLong
+    Hsl
+    HslLong
+    Hsv
+    HsvLong
+}
+
+priv fn color_polar(c: Color, how: Mix) -> (Vec3, bool) {
+    match how {
+        .Hsl | .HslLong => {
+            let v = c.to_hsl()
+            (v, v.y > 0.00001f32)
+        }
+        .Hsv | .HsvLong => {
+            let v = c.to_hsv()
+            (v, v.y > 0.00001f32)
+        }
+        _ => {
+            let v = c.to_oklch()
+            (Vec3 { x: v.z, y: v.y, z: v.x }, v.y > 0.0004f32)
+        }
+    }
+}
+
+priv fn color_from_polar(v: Vec3, how: Mix) -> Color {
+    match how {
+        .Hsl | .HslLong => Color.hsl(v.x, v.y, v.z)
+        .Hsv | .HsvLong => Color.hsv(v.x, v.y, v.z)
+        _ => Color.oklch(v.z, v.y, v.x)
+    }
+}
+
+pub fn Color.mix(a: Color, b: Color, t: f32, how: Mix) -> Color {
+    let alpha = a.a + (b.a - a.a) * t
+    if alpha <= 0.0 { return Color.CLEAR }
+    let k = if a.a == b.a { t } else { t * b.a / alpha }
+    if how is .Oklab {
+        let v = a.to_oklab().lerp(b.to_oklab(), k)
+        return Color.oklab(v.x, v.y, v.z).lit_only().with_alpha(alpha)
+    }
+    if how is .Linear { return a.lerp(b, k).with_alpha(alpha) }
+    if how is .Srgb {
+        let v = a.to_srgb().lerp(b.to_srgb(), k)
+        return Color.srgba(v.x, v.y, v.z, alpha)
+    }
+    let (from, from_hue) = color_polar(a, how)
+    let (to, to_hue) = color_polar(b, how)
+    if !from_hue { from.x = to.x }
+    if !to_hue { to.x = from.x }
+    let turn = to.x - from.x
+    turn -= 360.0 * std.f32.round(turn / 360.0)
+    if how is .OklchLong | .HslLong | .HsvLong { turn += if turn <= 0.0 { 360.0 } else { -360.0 } }
+    let v = from.lerp(to, k)
+    color_from_polar(Vec3 { x: from.x + turn * k, ..v }, how).lit_only().with_alpha(alpha)
+}
+
+pub fn Color.over(ink: Color, under: Color) -> Color {
+    let kept = under.a * (1.0 - ink.a)
+    let a = kept + ink.a
+    if a <= 0.0 { return ink.with_alpha(0.0) }
+    Color { r: (under.r * kept + ink.r * ink.a) / a, g: (under.g * kept + ink.g * ink.a) / a, b: (under.b * kept + ink.b * ink.a) / a, a }
+}
+
+@inline
+pub fn Color.lit_only(c: Color) -> Color { Color { r: math_max(c.r, 0.0), g: math_max(c.g, 0.0), b: math_max(c.b, 0.0), a: c.a } }
+
+@derive(std.Eq, Default, std.Json) pub struct Ramp { pub keys: Keys<Color> = Keys<Color> {}, pub mix: Mix = Mix.Oklab }
+
+pub fn Ramp.of(pairs: [(f32, Color)]) -> Ramp { Ramp { keys: Keys.of(pairs) } }
+pub fn Ramp.even(colors: [Color]) -> Ramp { Ramp { keys: Keys.even(colors) } }
+pub fn Ramp.with(move r: Ramp, mix: Mix) -> Ramp {
+    r.mix = mix
+    move r
+}
+
+pub fn Ramp.at(r: Ramp, t: f32) -> Color {
+    let n = r.keys.all.len()
+    if n == 0 { return Color.WHITE }
+    let (i, part) = r.keys.span(t)
+    if part <= 0.0 { return r.keys.all[i].value }
+    r.keys.all[i].value.mix(r.keys.all[i + 1].value, r.keys.all[i].ease.at(part), r.mix)
+}
+
+pub fn Ramp.between(r: Ramp, lo: f32, hi: f32, x: f32) -> Color {
+    r.at(lerp(r.keys.start(), r.keys.end(), saturate(inverse_lerp(lo, hi, x))))
+}
+
+pub fn Ramp.table(r: Ramp, count: u64) -> Vec<Color> {
+    let out: Vec<Color> = Vec.with_capacity(count)
+    let last = if count > 1 { (count - 1).to_f32() } else { 1.0f32 }
+    for i in 0..count { out.push(r.at(lerp(r.keys.start(), r.keys.end(), i.to_f32() / last))) }
+    out
+}
+
+pub fn Ramp.heat() -> Ramp {
+    Ramp.even(
+        [Color.hex(0x0B0924), Color.hex(0x4B1168), Color.hex(0xA52C60), Color.hex(0xE8603C), Color.hex(0xF9B233), Color.hex(0xFCF6C0)],
+    )
+}
+pub fn Ramp.rainbow() -> Ramp {
+    Ramp { keys: Keys.of([(0.0, Color.oklch(0.75, 0.13, 0.0)), (1.0, Color.oklch(0.75, 0.13, 359.9))]), mix: .OklchLong }
+}

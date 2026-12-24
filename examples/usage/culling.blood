@@ -1,0 +1,139 @@
+namespace usage.culling
+
+@derive(Copy, Default) pub struct Thing { pub half: bitey.Vec3 = bitey.Vec3 {}, pub spin: f32 = 0.0, pub seen: bool = false }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub things: bitey.Column<Thing>
+    pub bright: Vec<bitey.Handle<bitey.content.Material>> = []
+    pub gray: bitey.Handle<bitey.content.Material>
+    pub eye: u64 = 0
+    pub yaw: f32 = 0.0
+    pub at: bitey.Vec3 = bitey.Vec3 { x: 0.0, y: 1.2, z: 0.0 }
+    pub turns: bool = true
+    pub boxes: bool = true
+    pub seen: u64 = 0
+}
+
+const WATCHED: bitey.render.Camera = bitey.render.Camera {
+    projection: .Perspective { fov_y: 0.8, near: 0.6 }
+    viewport: .Some(bitey.Rect { min: bitey.Vec2 { x: 0.665, y: 0.64 }, max: bitey.Vec2 { x: 0.985, y: 0.96 } })
+    order: 1
+    clear: .Some(bitey.Color { r: 0.03, g: 0.05, b: 0.08 })
+}
+
+fn world_box(engine: bitey.engine.World, i: u64, thing: Thing) -> bitey.Aabb {
+    let t = if engine.transforms.get(i) is .Some(at) { bitey.Affine3.from_transform(at) } else { bitey.Affine3 {} }
+    bitey.Aabb { min: thing.half.neg(), max: thing.half }.transformed(t)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let floor = s.assets.meshes.add(bitey.content.Mesh.plane(60.0, 1))
+        let ground = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x2A3442), roughness: 0.6 })
+        let _ = w.spawn_mesh(floor, ground, bitey.Transform {})
+        w.gray = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x59636F), roughness: 0.6 })
+        for color in [0xFF6B5Au32, 0xFFC145, 0x3EC6A8, 0x5AA9FF, 0xC78BFF] {
+            w.bright.push(s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(color), roughness: 0.6 }))
+        }
+        let meshes = [
+            s.assets.meshes.add(bitey.content.Mesh.cube(1.0)),
+            s.assets.meshes.add(bitey.content.Mesh.sphere(0.6, 16, 24)),
+            s.assets.meshes.add(bitey.content.Mesh.cone(0.6, 1.4, 20)),
+            s.assets.meshes.add(bitey.content.Mesh.torus(0.55, 0.2, 12, 24)),
+        ]
+        let halves: [bitey.Vec3; 4] = [
+            bitey.Vec3 { x: 0.5, y: 0.5, z: 0.5 },
+            bitey.Vec3 { x: 0.6, y: 0.6, z: 0.6 },
+            bitey.Vec3 { x: 0.6, y: 0.7, z: 0.6 },
+            bitey.Vec3 { x: 0.75, y: 0.2, z: 0.75 },
+        ]
+        for k in 0..150 {
+            let angle = k.to_f32() * bitey.GOLDEN_ANGLE
+            let reach = 2.6 + 1.05 * k.to_f32().sqrt()
+            let kind = k % 4
+            let at = bitey.Transform.new(angle.cos() * reach, 0.8 + 0.4 * w.engine.random.f32(), angle.sin() * reach).with_scale(
+                bitey.Vec3.splat(w.engine.random.range(0.5, 0.95)),
+            )
+            let i = bitey.render.spawn_mesh(mut w.engine, mut w.scene, meshes[kind], w.gray, at)
+            w.things.insert(i, Thing { half: halves[kind], spin: w.engine.random.range(-1.5, 1.5) })
+        }
+        w.eye = w.engine.entities.spawn()
+        w.scene.cameras.insert(w.eye, WATCHED.clone())
+        w.engine.transforms.insert(w.eye, bitey.Transform {})
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let input = w.engine.input
+        let dt = w.engine.time.delta
+        for i in w.things.rows() {
+            let .Some(thing) = w.things.get(i) else { continue }
+            w.engine.transforms.edit(i) { mut t => t.rotation = bitey.Quat.from_rotation_y(thing.spin * dt).mul(t.rotation).normalized() }
+        }
+        let turn = input.axis(bitey.Key.RIGHT, bitey.Key.LEFT)
+        if turn != 0.0 { w.turns = false }
+        w.yaw += (if w.turns { 0.35 } else { turn * 1.6 }) * dt
+        let look = bitey.Quat.from_rotation_y(w.yaw)
+        let step = input.axis(bitey.Key.DOWN, bitey.Key.UP)
+        w.at = w.at.add_scaled(look.rotate(bitey.Vec3 { x: 0.0, y: 0.0, z: -1.0 }), step * 5.0 * dt)
+        w.engine.transforms.insert(w.eye, bitey.Transform.from_translation(w.at).with_rotation(look))
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.SPACE) { w.turns = !w.turns }
+        if w.engine.input.pressed(bitey.Key.B) { w.boxes = !w.boxes }
+        let place = bitey.render.shown_at(w.engine, w.eye, w.engine.time.overstep)
+        let view = WATCHED.view(place, w.engine.window.now.pixels)
+        w.seen = 0
+        for i in w.things.rows() {
+            let .Some(thing) = w.things.get(i) else { continue }
+            let area = world_box(w.engine, i, thing)
+            let seen = view.frustum.sees_box(area)
+            if seen { w.seen += 1 }
+            let coat = if seen { w.bright[i % w.bright.len()] } else { w.gray }
+            if seen != thing.seen {
+                w.scene.meshes.edit(i) { mut m => m.material = coat }
+                w.things.edit(i) { mut t => t.seen = seen }
+            }
+            if w.boxes { w.scene.lines.box(area, if seen { bitey.Color.hex(0x9CFFB0) } else { bitey.Color.hex(0x8A4B52) }) }
+        }
+        let first = w.scene.lines.all.len()
+        w.scene.lines.frustum(view.clip_to_world, 14.0, bitey.Color.hex(0xFFE27A))
+        for k in first..w.scene.lines.all.len() {
+            w.scene.lines.all[k].width = 3.0
+            w.scene.lines.all[k].layers = 1
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.panel("Seen by the small camera") { s =>
+            s.ui.text(
+                "${w.seen} of ${w.things.count()} drawn",
+                bitey.text.Style { size: 24.0, font: .Bold, color: s.ui.theme.palette.good },
+            )
+            s.ui.text("${w.things.count() - w.seen} skipped", bitey.text.Style { size: 18.0, color: s.ui.theme.palette.danger })
+            s.ui.toggle("Turn by itself (Space)", mut w.turns)
+            s.ui.toggle("Bounding boxes (B)", mut w.boxes)
+        }
+        let size = s.ui.size
+        let frame = s.ui.look(bitey.render.QuadLook { border: bitey.ui.ink(0xFFE27A), width: 2.0 })
+        s.ui.rect_at(
+            bitey.Rect {
+                min: bitey.Vec2 { x: size.x * 0.665, y: size.y * 0.64 }
+                max: bitey.Vec2 { x: size.x * 0.985, y: size.y * 0.96 }
+            },
+            frame,
+        )
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let view = show.View.Solid { eye: bitey.Vec3 { x: 3.0, y: 17.0, z: 17.0 }, target: bitey.Vec3 { x: 3.0, y: 0.0, z: 1.5 } }
+    show.run<World>(
+        show.Options {
+            view
+            fly: true
+            clear: bitey.Color.hex(0x141A24)
+            help: "Arrows drive the small camera. Hold the right button to look around, WASD flies."
+            ..show.solid("What a camera sees")
+        },
+    )
+}

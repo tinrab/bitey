@@ -1,0 +1,77 @@
+namespace picking.tile_picking
+
+const COLORS: [u32; 4] = [0x3A7D54, 0x4C8FB8, 0xC9A35B, 0x7A808C]
+const SIDE: f32 = 56.0
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub map: u64 = 0
+    pub hover: bitey.Hover
+}
+
+fn tiles() -> bitey.content.Image {
+    let image = bitey.content.Image.new(128, 32, .Rgba8Srgb)
+    for y in 0u32..32 {
+        for x in 0u32..128 {
+            let (u, v) = (x % 32, y)
+            let edge = u == 0 || v == 0 || u == 31 || v == 31
+            let color = bitey.Color.hex(COLORS[(x / 32).to_u64()])
+            let grain = ((u * 7 + v * 13) % 11).to_f32() * 0.006
+            image.set_pixel(x, y, if edge { color.darker(0.05) } else { color.lighter(grain) })
+        }
+    }
+    image
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let image = s.assets.images.add(tiles())
+        let map = bitey.render.TileMap.new(
+            image,
+            bitey.content.Sheet.new(bitey.UVec2 { x: 128, y: 32 }, bitey.UVec2.splat(32)),
+            bitey.Vec2.splat(SIDE),
+        )
+        map.crisp = true
+        for y in 0i32 - 5..5 {
+            for x in 0i32 - 8..8 {
+                let far = (x * x + y * y * 2).to_f32() + ((x * 5 + y * 3) % 7).abs().to_f32() * 2.0
+                if far < 66.0 {
+                    map.set(bitey.IVec2 { x, y }, if far < 12.0 { 3 } else if far < 30.0 { 0 } else if far < 44.0 { 2 } else { 1 })
+                }
+            }
+        }
+        w.map = w.engine.entities.spawn()
+        w.engine.transforms.insert(w.map, bitey.Transform.IDENTITY.with_rotation(bitey.Quat.from_rotation_z(0.12)))
+        w.scene.tile_maps.insert(w.map, map)
+        w.scene.pointing.insert(w.map, bitey.render.Pointing { cursor: .Some(.Cross) })
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let a = show.spot(s.options, bitey.Vec3 { x: -300.0, y: 90.0 })
+        let b = show.spot(s.options, bitey.Vec3 { x: 190.0, y: 60.0 })
+        show.glide(frame, [show.stop(0, a, true), show.stop(40, b, false), show.stop(55, b.add(bitey.Vec2 { x: 20.0, y: 130.0 }), false)])
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        s.point(mut w.hover, mut w.engine, w.scene)
+        let held = w.hover.is_held(w.map)
+        let .Some(p) = w.hover.pointer(.Mouse) else { return }
+        if p.hits.len() == 0 { return }
+        let hit = p.hits[0]
+        w.scene.tile_maps.edit(w.map) { mut m => if held { m.set(hit.cell, 1) } }
+        let .Some(map) = w.scene.tile_maps.get(w.map) else { return }
+        let .Some(at) = w.engine.globals.get(w.map) else { return }
+        let area = map.rect(hit.cell)
+        let corners = [area.min, bitey.Vec2 { x: area.max.x, y: area.min.y }, area.max, bitey.Vec2 { x: area.min.x, y: area.max.y }]
+        let edge: Vec<bitey.Vec3> = [at.affine.point(corners[k].extend(1.0)) for k in 0u64..4]
+        w.scene.lines.ring(edge, bitey.Color.WHITE)
+        for l in mut w.scene.lines.all {
+            l.width = 5.0
+            l.on_top = true
+        }
+        s.note("tile ${hit.cell.x}, ${hit.cell.y}")
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { pointer: true, help: "Point at a tile, and hold the button to flood it", ..show.flat("Tile picking") })
+}

@@ -1,0 +1,176 @@
+namespace skirmish.units
+
+@derive(bitey.System)
+pub fn obey(
+    commands: bitey.Events<Command>,
+    entities: bitey.Entities,
+    mut orders: bitey.Column<Order>,
+    mut diggers: bitey.Column<Digger>,
+    mut stock: Stock,
+    mut queue: Queue,
+    mut cues: bitey.Events<Cue>,
+) {
+    for command in commands.now {
+        match command {
+            .Give { who, order } => {
+                let k: u64 = 0
+                for e in who {
+                    let .Some(i) = entities.row(e) else { continue }
+                    let own = orders.on(i)
+                    if own.len() == 0 { continue }
+                    let place = scatter(k, 0.95)
+                    k += 1
+                    own[0] = match order {
+                        .Move { to } => .Move { to: skirmish.land.inside(to.add(place), 1.0) }
+                        .March { to } => .March { to: skirmish.land.inside(to.add(place), 1.0) }
+                        .Dig { at } => if diggers.has(i) { .Dig { at: skirmish.land.inside(at.add(place), 2.0) } } else {
+                            .March { to: skirmish.land.inside(at.add(place), 1.0) }
+                        }
+                        .Attack { who } => .Attack { who }
+                        .Idle => .Idle
+                    }
+                    diggers.edit(i) { mut digger => digger.unloading = digger.load >= digger.most }
+                }
+            }
+            .Train { kind } => {
+                if stock.ore < kind.cost() || queue.kinds.len() >= 6 {
+                    cues.send(Cue { noise: .Denied })
+                    continue
+                }
+                stock.ore -= kind.cost()
+                if queue.kinds.len() == 0 { stock.left = kind.seconds() }
+                queue.kinds.push(kind)
+            }
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn train(mut units: World, mut engine: bitey.engine.World, ground: skirmish.land.Ground) {
+    if units.queue.kinds.len() == 0 { return }
+    units.stock.left -= engine.time.delta
+    if units.stock.left > 0.0 { return }
+    let .Some((_, home)) = home_of(units.units, engine.transforms, engine.entities, .Base) else { return }
+    let kind = units.queue.kinds[0]
+    units.queue.kinds.drop_front(1)
+    if units.queue.kinds.len() > 0 { units.stock.left = units.queue.kinds[0].seconds() }
+    let at = home.add(bitey.Vec2 { x: engine.random.range(-1.5, 1.5), y: 3.4 })
+    let _ = spawn_unit(mut units, mut engine, ground, kind, .Blue, at)
+    units.cues.send(Cue { noise: .Trained, at: .Some(ground.on(at)) })
+}
+
+@derive(bitey.System)
+pub fn raid(mut units: World, mut engine: bitey.engine.World, ground: skirmish.land.Ground) {
+    if units.waves.number >= units.waves.last { return }
+    units.waves.left -= engine.time.delta
+    if units.waves.left > 0.0 { return }
+    let .Some((_, camp)) = home_of(units.units, engine.transforms, engine.entities, .Camp) else { return }
+    let .Some((_, base)) = home_of(units.units, engine.transforms, engine.entities, .Base) else { return }
+    units.waves.number += 1
+    units.waves.left = units.waves.every
+    for k in 0..(units.waves.number + 2).to_u64() {
+        let gate = if units.waves.number == 1 { camp.lerp(base, 0.62) } else { camp.add(base.sub(camp).normalized().scaled(5.0)) }
+        let at = gate.add(scatter(k, 1.0))
+        let who = spawn_unit(mut units, mut engine, ground, .Raider, .Red, at)
+        units.orders.insert(who.index.to_u64(), .March { to: base.add(scatter(k, 1.0)) })
+    }
+    units.cues.send(Cue { noise: .Alarm })
+}
+
+@derive(bitey.System)
+pub fn follow(
+    mut orders: bitey.Column<Order>,
+    mut motions: bitey.Column<Motion>,
+    units: bitey.Column<Unit>,
+    weapons: bitey.Column<Weapon>,
+    diggers: bitey.Column<Digger>,
+    transforms: bitey.Column<bitey.Transform>,
+    entities: bitey.Entities,
+) {
+    let home = home_of(units, transforms, entities, .Base)
+    for i in orders.rows().with(motions).with(transforms) {
+        let order = orders.on(i)
+        let motion = motions.on(i)
+        let .Some(t) = transforms.get(i) else { continue }
+        let at = t.translation.xz()
+        let target: Option<bitey.Entity> = if weapons.get(i) is .Some(w) { w.target } else { .None }
+        let goal: Option<bitey.Vec2> = match order[0] {
+            .Idle => .None
+            .Move { to } => .Some(to)
+            .March { to } => if target is .Some(_) { .None } else { .Some(to) }
+            .Attack { who } => match entities.row(who) {
+                .Some(row) => if target == .Some(who) { .None } else if transforms.get(row) is .Some(there) {
+                    .Some(there.translation.xz())
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+            .Dig { at: site } => {
+                let unloading = if diggers.get(i) is .Some(d) { d.unloading } else { false }
+                if !unloading { .Some(site) } else if home is .Some((_, base)) { .Some(base) } else { .None }
+            }
+        }
+        if order[0] is .Attack { who } && entities.row(who) is .None { order[0] = .Idle }
+        motion[0].moving = false
+        if goal is .Some(to) {
+            motion[0].goal = to
+            let left = at.distance(to)
+            let crowded = left < 1.6 && motion[0].push.length() > 0.2
+            motion[0].moving = left > 0.3
+            if (left <= 0.3 || crowded) && order[0] is .Move { .. } | .March { .. } {
+                order[0] = .Idle
+                motion[0].moving = false
+            }
+        } else if target is .Some(who) && entities.row(who) is .Some(row) && transforms.get(row) is .Some(there) {
+            let toward = there.translation.xz().sub(at)
+            motion[0].facing = bitey.lerp_angle(motion[0].facing, std.f32.atan2(-toward.x, -toward.y), 0.25)
+        }
+    }
+}
+
+@derive(bitey.System)
+pub fn dig(
+    mut diggers: bitey.Column<Digger>,
+    mut orders: bitey.Column<Order>,
+    mut ground: skirmish.land.Ground,
+    mut stock: Stock,
+    units: bitey.Column<Unit>,
+    mut transforms: bitey.Column<bitey.Transform>,
+    mut entities: bitey.Entities,
+    mut looks: bitey.Column<Look>,
+    mut lives: bitey.Column<Life>,
+    mut cues: bitey.Events<Cue>,
+    time: bitey.Time,
+) {
+    let home = home_of(units, transforms, entities, .Base)
+    for i in diggers.rows().with(orders).with(transforms) {
+        let .Some(t) = transforms.get(i) else { continue }
+        let place = t.translation
+        let digger = diggers.on(i)
+        let order = orders.on(i)
+        let .Dig { at: site } = order[0] else { continue }
+        if digger[0].unloading {
+            let .Some((_, base)) = home else { continue }
+            if place.xz().distance(base) > 3.4 { continue }
+            stock.ore += digger[0].load
+            stock.mined += digger[0].load
+            digger[0].load = 0.0
+            digger[0].unloading = false
+            cues.send(Cue { noise: .Unload, at: .Some(place) })
+            continue
+        }
+        if place.xz().distance(site) > 0.9 { continue }
+        let haul = ground.dig(site, 1.9, 0.55 * time.delta)
+        digger[0].load += haul.ore * 1.4 + haul.soil * 0.06
+        if haul.soil < 0.01 * time.delta { order[0] = if ground.next_site(site, 12.0) is .Some(next) { .Dig { at: next } } else { .Idle } }
+        if digger[0].load >= digger[0].most {
+            digger[0].load = digger[0].most
+            digger[0].unloading = true
+        }
+        if (time.tick + i * 7) % 24 == 0 {
+            cues.send(Cue { noise: .Dig, at: .Some(place) })
+            spawn_effect(mut entities, mut transforms, mut looks, mut lives, .Dust, bitey.Transform.from_translation(ground.on(site)), 0.8)
+        }
+    }
+}

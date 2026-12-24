@@ -1,0 +1,267 @@
+namespace bitey.render
+
+const SKIN_GROUP: u32 = 64
+const SKIN_GROUPS_WIDE: u32 = 65535
+const MORPH_VALUES: u64 = 9
+
+@derive(Copy) pub struct MorphSpan {
+    pub generation: u32 = 0
+    pub version: u32 = 0
+    pub first: u32 = 0
+    pub values: u32 = 0
+    pub morphs: u32 = 0
+}
+
+pub struct Skinning {
+    pub joints: bitey.gpu.Pool = bitey.gpu.Pool.new("joints", bitey.gpu.BufferUsage.STORAGE)
+    pub morphs: bitey.gpu.Pool = bitey.gpu.Pool.new("morphs", bitey.gpu.BufferUsage.STORAGE)
+    pub jobs: bitey.gpu.Pool = bitey.gpu.Pool.new("skin jobs", bitey.gpu.BufferUsage.STORAGE)
+    pub tasks: bitey.gpu.Pool = bitey.gpu.Pool.new("skin tasks", bitey.gpu.BufferUsage.STORAGE)
+    pub morph_ranges: bitey.gpu.Ranges = bitey.gpu.Ranges {}
+    pub morph_spans: Map<u32, MorphSpan> = Map.new()
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub bound: [bitey.gpu.BufferId; 7] = [bitey.gpu.BufferId {}; 7]
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub groups: u32 = 0
+    pub turn: u64 = 1
+    pub done: Vec<SkinDone> = []
+}
+@derive(Copy) pub struct SkinDone {
+    pub turn: u64 = 0
+    pub print: u64 = 0
+    pub row: u32 = 0
+    pub first_vertex: u32 = 0
+    pub source: u32 = 0
+    pub generation: u32 = 0
+    pub version: u32 = 0
+    pub still: bool = false
+}
+
+fn Skinning.new(mut _core: Core) -> Skinning { Skinning {} }
+
+fn skin_slots() -> Vec<bitey.gpu.Slot> {
+    let slots: Vec<bitey.gpu.Slot> = [.Storage { writable: true }]
+    for _ in 0..5 { slots.push(.Storage { writable: false }) }
+    slots.push(.Storage { writable: true })
+    slots
+}
+
+priv fn Skinning.span_of(
+    mut s: Skinning,
+    mesh: u32,
+    info: MeshInfo,
+    assets: bitey.content.World,
+) -> Option<MorphSpan> needs { bitey.gpu.Gpu } {
+    let old = s.morph_spans.lookup(mesh) ?? MorphSpan {}
+    if old.generation == info.generation && old.version == info.version { return .Some(old) }
+    let .Some(from) = assets.meshes.at(mesh.to_u64()) else { return .None }
+    let _ = s.morph_ranges.release(old.first, old.values)
+    let words: Vec<u32> = []
+    for morph in from.morphs {
+        for v in 0..info.vertices.to_u64() {
+            let position = if v < morph.positions.len() { morph.positions[v] } else { bitey.Vec3 {} }
+            let normal = if v < morph.normals.len() { morph.normals[v] } else { bitey.Vec3 {} }
+            let tangent = if v < morph.tangents.len() { morph.tangents[v] } else { bitey.Vec3 {} }
+            for x in [position.x, position.y, position.z, normal.x, normal.y, normal.z, tangent.x, tangent.y, tangent.z] {
+                words.push(x.to_bits())
+            }
+        }
+    }
+    let values = words.len().to_u32()
+    let span = MorphSpan {
+        generation: info.generation
+        version: info.version
+        first: s.morph_ranges.alloc(values)
+        values
+        morphs: from.morphs.len().to_u32()
+    }
+    let _ = s.morphs.write(span.first.to_u64(), words)
+    s.morph_spans.insert(mesh, span)
+    .Some(span)
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct SkinJobRow {
+    pub source: u32
+    pub output: u32
+    pub vertices: u32
+    pub first_skin: u32
+    pub first_joint: u32
+    pub joints: u32
+    pub first_morph: u32
+    pub first_active: u32
+    pub active_count: u32
+    pub influences: u32
+    pub first_before: u32
+    pub before: u32
+}
+
+fn joint_words(joints: [bitey.Affine3]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(joints.len() * 12)
+    for j in joints { bitey.gpu.push_affine(mut out, j) }
+    out
+}
+
+fn Skinning.prepare(
+    mut s: Skinning,
+    mut core: Core,
+    frame: Frame,
+    assets: bitey.content.World,
+    mut before: Before,
+) needs { bitey.gpu.Gpu } {
+    s.groups = 0
+    s.turn += 1
+    if frame.skinned.len() == 0 { return }
+    s.pipeline = core.compute("bitey::skin", [], bitey.gpu.ComputeDesc { label: "skin", entry: "skin_compute", groups: [skin_slots()] })
+    let rows: Vec<bitey.Affine3> = []
+    let jobs: Vec<SkinJobRow> = []
+    let starts: Vec<u32> = []
+    let active: Vec<u32> = []
+    let count: u32 = 0
+    for item in frame.skinned {
+        let skinned = item.skinned
+        let instance = frame.instances[item.entity.to_u64()]
+        let source = core.mesh_row(instance.mesh)
+        let .Some(row) = core.own_mesh(instance, frame) else { continue }
+        let from = core.geometry.mesh_infos[source.to_u64()]
+        let to = core.geometry.mesh_infos[row.to_u64()]
+        if s.pipeline.is_none() {
+            animation_own_bounds(mut core, row, skinned.bounds)
+            continue
+        }
+        let at = item.entity.to_u64()
+        while s.done.len() <= at { s.done.push(SkinDone {}) }
+        let now = SkinDone {
+            turn: s.turn
+            print: skinned.print
+            row
+            first_vertex: to.first_vertex
+            source: source
+            generation: from.generation
+            version: from.version
+        }
+        let old = s.done[at]
+        s.done[at] = now
+        let still = old.turn + 1 == now.turn
+            && old.print == now.print
+            && old.row == now.row
+            && old.first_vertex == now.first_vertex
+            && old.source == now.source
+            && old.generation == now.generation
+            && old.version == now.version
+        s.done[at].still = still
+        if still && (old.still || !before.tracking) && before.rests(item.entity, to.first_vertex) { continue }
+        animation_own_bounds(mut core, row, skinned.bounds)
+        let words = from.vertices * std.num.max(from.influences, 2) / 2
+        let joints = if from.skins >= words && from.skins > 0 && (skinned.first_joint + skinned.joints).to_u64() <= frame.joints.len() {
+            skinned.joints
+        } else {
+            0
+        }
+        let first_active = active.len() / 2
+        let first_morph: u32 = 0
+        if skinned.weights > 0 && (skinned.first_weight + skinned.weights).to_u64() <= frame.weights.len() {
+            if s.span_of(instance.mesh, from, assets) is .Some(span) {
+                first_morph = span.first
+                for k in 0..std.num.min(skinned.weights, span.morphs) {
+                    let weight = frame.weights[(skinned.first_weight + k).to_u64()]
+                    if weight != 0.0 && std.f32.is_finite(weight) {
+                        active.push(k)
+                        active.push(weight.to_bits())
+                    }
+                }
+            }
+        }
+        let first_joint = rows.len().to_u32()
+        for k in 0..joints { rows.push(frame.joints[(skinned.first_joint + k).to_u64()]) }
+        let job = jobs.len().to_u32()
+        let kept = before.keep(item.entity, to.first_vertex, from.vertices)
+        jobs.push(SkinJobRow {
+            source: from.first_vertex
+            output: to.first_vertex
+            vertices: from.vertices
+            first_skin: from.first_skin
+            first_joint
+            joints
+            first_morph
+            first_active: first_active.to_u32()
+            active_count: (active.len() / 2 - first_active).to_u32()
+            influences: from.influences
+            first_before: kept.first
+            before: kept.mode
+        })
+        for part in 0..((from.vertices + SKIN_GROUP - 1) / SKIN_GROUP) {
+            starts.push(job)
+            starts.push(part)
+            count += 1
+        }
+    }
+    if count == 0 { return }
+    for job in mut jobs { job.first_active += count + 1 }
+    let tasks: Vec<u32> = [count, 0]
+    tasks.append_copy(starts)
+    tasks.append_copy(active)
+    let words = joint_words(rows)
+    if words.len() == 0 { words = [0, 0, 0, 0] }
+    let _ = s.joints.write(0, words)
+    let _ = s.jobs.write(0, bitey.gpu.rows_of(jobs))
+    let _ = s.tasks.write(0, tasks)
+    let _ = s.morphs.reserve(MORPH_VALUES)
+    let _ = core.geometry.skin.reserve(bitey.content.SKIN_WORDS)
+    let _ = before.positions.reserve(std.num.max(before.ranges.end.to_u64() * 3, 3))
+    s.bind(core, before)
+    s.groups = count
+}
+
+priv fn animation_own_bounds(mut core: Core, row: u32, bounds: bitey.Aabb) {
+    let (center, half) = (bounds.center(), bounds.half())
+    let radius = half.length()
+    if !(radius > 0.0) || !std.f32.is_finite(radius) { return }
+    core.geometry.meshes.set(
+        row.to_u64() * MESH_WORDS,
+        [
+            center.x.to_bits(),
+            center.y.to_bits(),
+            center.z.to_bits(),
+            radius.to_bits(),
+            half.x.to_bits(),
+            half.y.to_bits(),
+            half.z.to_bits(),
+        ],
+    )
+}
+
+priv fn Skinning.bind(mut s: Skinning, core: Core, before: Before) needs { bitey.gpu.Gpu } {
+    let now: [bitey.gpu.BufferId; 7] = [
+        core.geometry.vertices.id,
+        core.geometry.skin.id,
+        s.joints.id,
+        s.morphs.id,
+        s.jobs.id,
+        s.tasks.id,
+        before.positions.id,
+    ]
+    if s.group.is_some() && now == s.bound { return }
+    regroup(mut s.group, bitey.gpu.GroupDesc {
+        label: "skin"
+        slots: skin_slots()
+        bindings: [
+            core.geometry.vertices.binding(),
+            core.geometry.skin.binding(),
+            s.joints.binding(),
+            s.morphs.binding(),
+            s.jobs.binding(),
+            s.tasks.binding(),
+            before.positions.binding(),
+        ]
+    })
+    s.bound = now
+}
+
+fn Skinning.record(s: Skinning, _core: Core, mut out: Vec<bitey.gpu.Command>) {
+    if s.groups == 0 { return }
+    out.push(.BeginCompute { label: "skin" })
+    out.push(.SetPipeline(s.pipeline))
+    out.push(.SetGroup { index: 0, id: s.group })
+    out.push(.Dispatch { x: std.num.min(s.groups, SKIN_GROUPS_WIDE), y: (s.groups + SKIN_GROUPS_WIDE - 1) / SKIN_GROUPS_WIDE, z: 1 })
+    out.push(.EndCompute)
+}

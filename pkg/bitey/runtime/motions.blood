@@ -1,0 +1,137 @@
+namespace bitey
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Way {
+    DownLeft
+    Down
+    DownRight
+    Left
+    @std.Default(default) Rest
+    Right
+    UpLeft
+    Up
+    UpRight
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Facing {
+    @std.Default(default) Right
+    Left
+}
+pub const Way.ALL: [Way; 9] = [.DownLeft, .Down, .DownRight, .Left, .Rest, .Right, .UpLeft, .Up, .UpRight]
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct MotionPart { pub way: Way = .Rest, pub hold: u16 = 0 }
+@derive(std.Eq, Default, std.Json, std.Show) pub struct Motion {
+    pub strokes: Vec<MotionPart> = []
+    pub presses: u32 = 0
+    pub gap: u16 = 10
+    pub late: u16 = 8
+}
+@derive(Copy, Default, std.Json) pub struct MotionMark { pub tick: u64 = 0, pub way: Way = .Rest, pub presses: u32 = 0 }
+@derive(Default) pub struct MotionLog { pub marks: Vec<MotionMark> = [], pub now: u64 = 0, pub kept: u64 = 120, pub used: u64 = 0 }
+
+pub fn Motion.of(ways: str, presses: u32) -> Motion {
+    let out = Motion { presses }
+    for i in 0..ways.len() {
+        let b = ways.byte(i)
+        if b >= '1' && b <= '9' { out.strokes.push(MotionPart { way: Way.ALL[(b - '1').to_u64()] }) }
+    }
+    out
+}
+pub fn Motion.charged(way: Way, ticks: u16, then: str, presses: u32) -> Motion {
+    let rest = Motion.of(then, presses)
+    let strokes: Vec<MotionPart> = [MotionPart { way, hold: ticks }]
+    for s in rest.strokes { strokes.push(s) }
+    Motion { strokes: move strokes, presses }
+}
+
+pub fn Way.of(toward: Vec2) -> Way {
+    if toward.length_squared() < 0.16 { return .Rest }
+    let turn = (std.f32.atan2(toward.y, toward.x) / 0.785_398_2).round().to_i32()
+    match turn {
+        0 => .Right
+        1 => .UpRight
+        2 => .Up
+        3 => .UpLeft
+        -1 => .DownRight
+        -2 => .Down
+        -3 => .DownLeft
+        _ => .Left
+    }
+}
+pub fn Way.mirrored(way: Way) -> Way {
+    match way {
+        .DownLeft => .DownRight
+        .DownRight => .DownLeft
+        .Left => .Right
+        .Right => .Left
+        .UpLeft => .UpRight
+        .UpRight => .UpLeft
+        _ => way
+    }
+}
+priv fn way_in(way: Way, wanted: Way) -> bool {
+    if way == wanted { return true }
+    match wanted {
+        .Down => way == .DownLeft || way == .DownRight
+        .Left => way == .DownLeft || way == .UpLeft
+        .Right => way == .DownRight || way == .UpRight
+        .Up => way == .UpLeft || way == .UpRight
+        _ => false
+    }
+}
+
+pub fn MotionLog.note(mut l: MotionLog, tick: u64, toward: Vec2, presses: u32) {
+    let way = Way.of(toward)
+    l.now = tick
+    let n = l.marks.len()
+    if n == 0 || l.marks[n - 1].way != way || presses != 0 { l.marks.push(MotionMark { tick, way, presses }) }
+    let old: u64 = 0
+    while old + 1 < l.marks.len() && l.marks[old + 1].tick + l.kept < tick { old += 1 }
+    if old > 0 { l.marks.drop_front(old) }
+}
+pub fn MotionLog.clear(mut l: MotionLog) { l.marks.clear() }
+
+pub fn MotionLog.done(l: MotionLog, m: Motion, facing: Facing) -> bool {
+    let n = l.marks.len()
+    if n == 0 { return false }
+    let at = n
+    let end = l.now
+    if m.presses != 0 {
+        let last = l.marks[n - 1]
+        if last.tick != l.now || last.presses & m.presses != m.presses { return false }
+    } else if l.marks[n - 1].tick != l.now {
+        return false
+    }
+    let gap = m.late.to_u64()
+    let left = m.strokes.len()
+    while left > 0 {
+        let stroke = m.strokes[left - 1]
+        let wanted = if facing == .Left { stroke.way.mirrored() } else { stroke.way }
+        let found = false
+        while at > 0 && !found {
+            at -= 1
+            let mark = l.marks[at]
+            let until = if at + 1 < n { l.marks[at + 1].tick } else { l.now }
+            if until + gap < end || mark.tick < l.used { return false }
+            let fits = if stroke.hold > 0 { way_in(mark.way, wanted) } else { mark.way == wanted }
+            if !fits { continue }
+            let since = mark.tick
+            if stroke.hold > 0 {
+                while at > 0 && way_in(l.marks[at - 1].way, wanted) {
+                    at -= 1
+                    since = l.marks[at].tick
+                }
+                if since + stroke.hold.to_u64() > until { continue }
+            }
+            found = true
+            end = since
+        }
+        if !found { return false }
+        gap = m.gap.to_u64()
+        left -= 1
+    }
+    true
+}
+pub fn MotionLog.take(mut l: MotionLog, m: Motion, facing: Facing) -> bool {
+    if !l.done(m, facing) { return false }
+    l.used = l.now
+    true
+}

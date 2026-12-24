@@ -1,0 +1,193 @@
+namespace bitey.content
+
+priv const IMAGE_ENCODE_STEPS: u64 = 16384
+priv const IMAGE_HALF_MAX: f32 = 65504.0
+
+priv fn image_decode_table(format: ImageFormat) -> Vec<f32> {
+    if format != ImageFormat.Rgba8Srgb { return [] }
+    Vec.from_fn(256) { i => bitey.srgb_to_linear(i.to_f32() / 255.0f32) }
+}
+
+priv fn image_encode_table(format: ImageFormat) -> Vec<u8> {
+    if format != ImageFormat.Rgba8Srgb { return [] }
+    let steps = IMAGE_ENCODE_STEPS.to_f32()
+    Vec.from_fn(IMAGE_ENCODE_STEPS + 1) { i => image_unorm8(bitey.linear_to_srgb(i.to_f32() / steps)) }
+}
+
+priv fn image_unorm8(x: f32) -> u8 {
+    if !(x > 0.0) { return 0 }
+    if x >= 1.0 { return 255 }
+    (x * 255.0 + 0.5).to_u8()
+}
+
+priv fn image_unorm16(x: f32) -> u16 {
+    if !(x > 0.0) { return 0 }
+    if x >= 1.0 { return 65535 }
+    (x * 65535.0 + 0.5).to_u16()
+}
+
+priv fn image_encode_srgb(x: f32, table: [u8]) -> u8 {
+    if !(x > 0.0) { return 0 }
+    if x >= 1.0 { return 255 }
+    if table.len() == 0 { return image_unorm8(bitey.linear_to_srgb(x)) }
+    table[(x * 16384.0 + 0.5).to_u64()]
+}
+
+priv fn image_to_half(x: f32) -> u16 {
+    if x != x { return 0 }
+    std.num.min<f32>(std.num.max<f32>(x, -IMAGE_HALF_MAX), IMAGE_HALF_MAX).to_f16().to_bits()
+}
+
+priv fn image_from_half(bits: u16) -> f32 { std.f16.from_bits(bits).to_f32() }
+
+priv fn image_small_float(x: f32, shift: u32, top: u32) -> u32 {
+    if !(x > 0.0) { return 0 }
+    let half = image_to_half(x).to_u32()
+    std.num.min<u32>((half + (1u32 << (shift - 1))) >> shift, top)
+}
+
+priv fn image_pack_rg11b10(r: f32, g: f32, b: f32) -> u32 {
+    image_small_float(r, 4, 0x7bf) | (image_small_float(g, 4, 0x7bf) << 11) | (image_small_float(b, 5, 0x3df) << 22)
+}
+
+priv fn image_load_row(src: [u8], format: ImageFormat, table: [f32], count: u64, mut out: [f32]) {
+    match format {
+        .R8 => {
+            for i in 0..count {
+                out[i * 4] = src[i].to_f32() / 255.0
+                out[i * 4 + 1] = 0.0
+                out[i * 4 + 2] = 0.0
+                out[i * 4 + 3] = 1.0
+            }
+        }
+        .Rg8 => {
+            for i in 0..count {
+                out[i * 4] = src[i * 2].to_f32() / 255.0
+                out[i * 4 + 1] = src[i * 2 + 1].to_f32() / 255.0
+                out[i * 4 + 2] = 0.0
+                out[i * 4 + 3] = 1.0
+            }
+        }
+        .R16 | .Rg16 | .Rgba16 | .R16Float | .Rg16Float => {
+            let parts = format.block_bytes() / 2
+            for i in 0..count {
+                for c in 0..4u64 {
+                    if c >= parts {
+                        out[i * 4 + c] = if c == 3 { 1.0 } else { 0.0 }
+                        continue
+                    }
+                    let bits = std.bytes.load_u16_le(src, (i * parts + c) * 2)
+                    out[i * 4 + c] = if format.is_wide() { bits.to_f32() / 65535.0 } else { image_from_half(bits) }
+                }
+            }
+        }
+        .R32Float => {
+            for i in 0..count {
+                out[i * 4] = std.f32.from_bits(std.bytes.load_u32_le(src, i * 4))
+                out[i * 4 + 1] = 0.0
+                out[i * 4 + 2] = 0.0
+                out[i * 4 + 3] = 1.0
+            }
+        }
+        .Rgba8Srgb => {
+            for i in 0..count {
+                out[i * 4] = table[src[i * 4].to_u64()]
+                out[i * 4 + 1] = table[src[i * 4 + 1].to_u64()]
+                out[i * 4 + 2] = table[src[i * 4 + 2].to_u64()]
+                out[i * 4 + 3] = src[i * 4 + 3].to_f32() / 255.0
+            }
+        }
+        .Rgba8 => {
+            for i in 0..count * 4 { out[i] = src[i].to_f32() / 255.0 }
+        }
+        .Rgba16Float => {
+            for i in 0..count * 4 { out[i] = image_from_half(std.bytes.load_u16_le(src, i * 2)) }
+        }
+        .Rgba32Float => {
+            for i in 0..count * 4 { out[i] = std.f32.from_bits(std.bytes.load_u32_le(src, i * 4)) }
+        }
+        .Rg11b10Float => {
+            for i in 0..count {
+                let packed = std.bytes.load_u32_le(src, i * 4)
+                out[i * 4] = image_from_half(((packed & 0x7ff) << 4).to_u16())
+                out[i * 4 + 1] = image_from_half((((packed >> 11) & 0x7ff) << 4).to_u16())
+                out[i * 4 + 2] = image_from_half(((packed >> 22) << 5).to_u16())
+                out[i * 4 + 3] = 1.0
+            }
+        }
+        _ => {
+            for i in 0..count * 4 { out[i] = 0.0 }
+        }
+    }
+}
+
+priv fn image_store_row(src: [f32], format: ImageFormat, table: [u8], count: u64, mut out: [u8]) {
+    match format {
+        .R8 => {
+            for i in 0..count { out[i] = image_unorm8(src[i * 4]) }
+        }
+        .Rg8 => {
+            for i in 0..count {
+                out[i * 2] = image_unorm8(src[i * 4])
+                out[i * 2 + 1] = image_unorm8(src[i * 4 + 1])
+            }
+        }
+        .R16 | .Rg16 | .Rgba16 | .R16Float | .Rg16Float => {
+            let parts = format.block_bytes() / 2
+            for i in 0..count {
+                for c in 0..parts {
+                    let value = src[i * 4 + c]
+                    std.bytes.store_u16_le_slice(
+                        mut out,
+                        (i * parts + c) * 2,
+                        if format.is_wide() { image_unorm16(value) } else { image_to_half(value) },
+                    )
+                }
+            }
+        }
+        .R32Float => {
+            for i in 0..count { std.bytes.store_u32_le_slice(mut out, i * 4, src[i * 4].to_bits()) }
+        }
+        .Rgba8Srgb => {
+            for i in 0..count {
+                out[i * 4] = image_encode_srgb(src[i * 4], table)
+                out[i * 4 + 1] = image_encode_srgb(src[i * 4 + 1], table)
+                out[i * 4 + 2] = image_encode_srgb(src[i * 4 + 2], table)
+                out[i * 4 + 3] = image_unorm8(src[i * 4 + 3])
+            }
+        }
+        .Rgba8 => {
+            for i in 0..count * 4 { out[i] = image_unorm8(src[i]) }
+        }
+        .Rgba16Float => {
+            for i in 0..count * 4 { std.bytes.store_u16_le_slice(mut out, i * 2, image_to_half(src[i])) }
+        }
+        .Rgba32Float => {
+            for i in 0..count * 4 { std.bytes.store_u32_le_slice(mut out, i * 4, src[i].to_bits()) }
+        }
+        .Rg11b10Float => {
+            for i in 0..count {
+                std.bytes.store_u32_le_slice(mut out, i * 4, image_pack_rg11b10(src[i * 4], src[i * 4 + 1], src[i * 4 + 2]))
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn image_weigh_row(mut row: [f32], count: u64) {
+    for i in 0..count {
+        let weight = row[i * 4 + 3] + 0.001f32
+        row[i * 4] *= weight
+        row[i * 4 + 1] *= weight
+        row[i * 4 + 2] *= weight
+    }
+}
+
+priv fn image_unweigh_row(mut row: [f32], count: u64) {
+    for i in 0..count {
+        let weight = 1.0f32 / std.num.max<f32>(row[i * 4 + 3] + 0.001f32, 0.0001f32)
+        row[i * 4] *= weight
+        row[i * 4 + 1] *= weight
+        row[i * 4 + 2] *= weight
+    }
+}

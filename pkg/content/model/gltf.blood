@@ -1,0 +1,396 @@
+namespace bitey.content
+
+priv const GLB_MAGIC: u32 = 0x4654_6C67
+priv const GLB_JSON: u32 = 0x4E4F_534A
+priv const GLB_BINARY: u32 = 0x004E_4942
+
+priv struct GltfMesh {
+    priv name: str = ""
+    priv extras: str = ""
+    priv extensions: str = ""
+    priv weights: Vec<f32> = []
+    priv parts: Vec<ModelPart> = []
+    priv morphs: u64 = 0
+    priv top_joint: Option<u32> = .None
+}
+
+@derive(Copy) priv struct GlbChunks { priv text_from: u64 = 0, priv text_to: u64 = 0, priv binary_from: u64 = 0, priv binary_to: u64 = 0 }
+
+priv fn glb_chunks(bytes: [u8]) -> GlbChunks fails { Model.Error } {
+    if bytes.len() < 12 { fail .Malformed { text: "the file ends in its header" } }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != 2 { fail .Unsupported { text: "it is GLB version $version, not 2" } }
+    let end = std.num.min<u64>(std.bytes.load_u32_le(bytes, 8).to_u64(), bytes.len())
+    let out = GlbChunks {}
+    let at: u64 = 12
+    while at + 8 <= end {
+        let size = std.bytes.load_u32_le(bytes, at).to_u64()
+        let kind = std.bytes.load_u32_le(bytes, at + 4)
+        let from = at + 8
+        if size > end - from { fail .Malformed { text: "a chunk is longer than the file" } }
+        if kind == GLB_JSON && out.text_to == 0 {
+            out.text_from = from
+            out.text_to = from + size
+        }
+        if kind == GLB_BINARY && out.binary_to == 0 {
+            out.binary_from = from
+            out.binary_to = from + size
+        }
+        at = from + (size + 3) / 4 * 4
+    }
+    if out.text_to == 0 { fail .Malformed { text: "the file has no scene chunk" } }
+    out
+}
+
+priv struct GltfFile {
+    priv meshes: Vec<GltfMesh> = []
+    priv lights: Vec<ModelLight> = []
+    priv cameras: Vec<ModelCamera> = []
+    priv joints: Vec<Vec<u32>> = []
+    priv variants: Vec<str> = []
+}
+
+struct GltfWork {
+    path: str = ""
+    options: ModelOptions = ModelOptions {}
+    data: GltfData = GltfData {}
+    file: GltfFile = GltfFile {}
+    pictures: GltfPictures = GltfPictures {}
+    coats: Vec<GltfCoat> = []
+    warnings: Vec<str> = []
+}
+
+pub fn decode_model(
+    bytes: [u8],
+    path: str,
+    root: str,
+    options: ModelOptions = ModelOptions {},
+) -> Loaded needs { std.sys.Fs } fails { Model.Error } {
+    let from = Reader.over(path, bytes.to_vec())
+    loop {
+        let read = try model_read(mut from, options, ImageReads {})
+        if from.fetch(root) { continue }
+        match move read {
+            .Ok(found) => { return move found }
+            .Err(e) => { fail e }
+        }
+    }
+}
+
+priv fn model_read(mut from: Reader, options: ModelOptions, reads: ImageReads) -> Loaded fails { Model.Error } {
+    let own = from.own
+    let bytes = std.mem.take(mut from.found[own].bytes)
+    let read = try gltf_read(bytes, mut from, options, reads)
+    from.found[own].bytes = move bytes
+    match move read {
+        .Ok(found) => move found
+        .Err(e) => fail e
+    }
+}
+
+priv fn gltf_read(bytes: [u8], mut from: Reader, options: ModelOptions, reads: ImageReads) -> Loaded fails { Model.Error } {
+    let chunks = GlbChunks { text_to: bytes.len() }
+    if bytes.len() >= 4 && std.bytes.load_u32_le(bytes, 0) == GLB_MAGIC { chunks = glb_chunks(bytes)? } else {
+        if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { chunks.text_from = 3 }
+    }
+    if !std.f32.is_finite(options.scale) || !(options.scale > 0.0) {
+        fail .Unsupported { text: "a scale of ${options.scale} can't be used" }
+    }
+    let parsed = try { std.json.Doc.parse_bytes(bytes[chunks.text_from..chunks.text_to])? } catch {
+        e => fail .Malformed { text: "its json is broken: ${e.format()}" }
+    }
+    gltf_load(parsed.root(), bytes[chunks.binary_from..chunks.binary_to], mut from, options, reads)?
+}
+
+priv fn gltf_check(doc: std.json.DocNode) fails { Model.Error } {
+    if !doc.is_object() { fail .Malformed { text: "it is not a glTF file" } }
+    let .Some(asset) = json_get(doc, "asset") else { fail .Malformed { text: "it is not a glTF file" } }
+    let version = gltf_text(asset, "version")
+    if !version.starts_with("2.") { fail .Unsupported { text: "it is glTF version '$version', not 2" } }
+}
+
+priv fn gltf_weights(n: std.json.DocNode, morphs: u64) -> Vec<f32> fails { Model.Error } {
+    let out: Vec<f32> = []
+    if gltf_list(n, "weights")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(item) { out.push(gltf_real(item, "weights")?) }
+    }
+    if out.len() > morphs { out.truncate(morphs) }
+    while out.len() < morphs { out.push(0.0) }
+    out
+}
+
+priv fn gltf_names(doc: std.json.DocNode) -> Vec<str> fails { Model.Error } {
+    let out: Vec<str> = []
+    let doc_all = gltf_extensions(doc)
+    let .Some(holder) = json_get(doc_all, "KHR_materials_variants") else { return out }
+    let .Some(list) = gltf_list(holder, "variants")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) { out.push(gltf_text(item, "name")) }
+    out
+}
+
+priv fn gltf_variants(
+    n: std.json.DocNode,
+    plain: bitey.Handle<Material>,
+    count: u64,
+    coats: Vec<GltfCoat>,
+    mut coat: GltfCoat,
+    mut warnings: Vec<str>,
+) -> Vec<bitey.Handle<Material>> fails { Model.Error } {
+    let out: Vec<bitey.Handle<Material>> = []
+    let n_all = gltf_extensions(n)
+    let .Some(holder) = json_get(n_all, "KHR_materials_variants") else { return out }
+    let .Some(list) = gltf_list(holder, "mappings")? else { return out }
+    for _ in 0..count { out.push(plain) }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let index = gltf_need(item, "material")?
+        if index >= coats.len() { fail .Malformed { text: "a variant names material $index of ${coats.len()}" } }
+        if coats[index].second != coat.second && coats[index].second != 1 {
+            warnings.push("a variant uses other UV sets than the material of its part")
+        }
+        if coats[index].bumpy { coat.bumpy = true }
+        for variant in gltf_indices(item, "variants", count)? { out[variant] = bitey.Handle { index: index.to_u32(), generation: 1 } }
+    }
+    out
+}
+
+fn GltfWork.mesh(mut w: GltfWork, n: std.json.DocNode, mut out: Loaded) -> GltfMesh fails { Model.Error } {
+    let mesh = GltfMesh { name: gltf_text(n, "name"), extras: gltf_raw(n, "extras"), extensions: gltf_rest(n) }
+    let names: Vec<str> = []
+    if json_get(n, "extras") is .Some(extras) {
+        if extras.is_object() && gltf_list(extras, "targetNames")? is .Some(list) {
+            let it = list.elems()
+            while it.next(list) is .Some(item) { names.push(item.as_str() ?? "") }
+        }
+    }
+    let .Some(list) = gltf_list(n, "primitives")? else { return mesh }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        if !w.options.meshes { break }
+        let coat = GltfCoat {}
+        let material: bitey.Handle<Material> = bitey.Handle {}
+        let wears: Vec<bitey.Handle<Material>> = []
+        if w.options.materials {
+            if gltf_index(item, "material")? is .Some(index) {
+                if index >= w.coats.len() { fail .Malformed { text: "a part names material $index of ${w.coats.len()}" } }
+                coat = w.coats[index]
+                material = bitey.Handle { index: index.to_u32(), generation: 1 }
+            }
+            wears = gltf_variants(item, material, w.file.variants.len(), w.coats, mut coat, mut w.warnings)?
+        }
+        match move gltf_primitive(item, mut w.data, coat, names, mut w.warnings)? {
+            .Some(piece) => {
+                let found = move piece
+                mesh.morphs = std.num.max<u64>(mesh.morphs, found.mesh.morphs.len())
+                if found.top_joint is .Some(top) { mesh.top_joint = .Some(std.num.max<u32>(top, mesh.top_joint ?? 0)) }
+                mesh.parts.push(
+                    ModelPart { mesh: bitey.Handle { index: out.meshes.len().to_u32(), generation: 1 }, material, variants: move wears },
+                )
+                out.meshes.push(move found.mesh)
+            }
+            .None => {}
+        }
+    }
+    mesh.weights = gltf_weights(n, mesh.morphs)?
+    mesh
+}
+
+fn GltfWork.attach(mut w: GltfWork, n: std.json.DocNode, here: u64, mut node: ModelNode) fails { Model.Error } {
+    if w.options.lights {
+        let n_all = gltf_extensions(n)
+        if json_get(n_all, "KHR_lights_punctual") is .Some(holder) {
+            if gltf_index(holder, "light")? is .Some(at) {
+                if at >= w.file.lights.len() { fail .Malformed { text: "node $here names light $at of ${w.file.lights.len()}" } }
+                node.light = .Some(w.file.lights[at].clone())
+            }
+        }
+    }
+    if w.options.cameras {
+        if gltf_index(n, "camera")? is .Some(at) {
+            if at >= w.file.cameras.len() { fail .Malformed { text: "node $here names camera $at of ${w.file.cameras.len()}" } }
+            node.camera = .Some(w.file.cameras[at].clone())
+        }
+    }
+    if w.options.meshes { node.instances = gltf_instances(n, mut w.data, mut w.warnings)? }
+}
+
+fn GltfWork.node(
+    mut w: GltfWork,
+    n: std.json.DocNode,
+    here: u64,
+    shown: bool,
+    skins: Vec<Skin>,
+    tree: GltfTree,
+) -> (ModelNode, u64) fails { Model.Error } {
+    let node = ModelNode {
+        name: gltf_text(n, "name")
+        extras: gltf_raw(n, "extras")
+        extensions: gltf_rest(n)
+        transform: gltf_transform(n)?
+    }
+    let n_all = gltf_extensions(n)
+    if json_get(n_all, "KHR_node_visibility") is .Some(seen) {
+        if json_get(seen, "visible") is .Some(on) { node.visible = on.as_bool() ?? true }
+    }
+    if shown { w.attach(n, here, mut node)? }
+    let used = gltf_index(n, "mesh")?
+    let .Some(m) = used else { return (move node, 0) }
+    if m >= w.file.meshes.len() { fail .Malformed { text: "node $here names mesh $m of ${w.file.meshes.len()}" } }
+    let morphs = w.file.meshes[m].morphs
+    if !shown { return (move node, morphs) }
+    node.parts = w.file.meshes[m].parts.clone()
+    node.mesh_name = w.file.meshes[m].name.clone()
+    node.mesh_extras = w.file.meshes[m].extras.clone()
+    node.mesh_extensions = w.file.meshes[m].extensions.clone()
+    node.weights = if json_get(n, "weights") is .Some(_) { gltf_weights(n, morphs)? } else { w.file.meshes[m].weights.clone() }
+    if gltf_index(n, "skin")? is .Some(from) {
+        if from >= tree.skins.len() { fail .Malformed { text: "node $here names skin $from of ${tree.skins.len()}" } }
+        if tree.skins[from] is .Some(skin) {
+            let size = skins[skin].joints.len()
+            if w.file.meshes[m].top_joint is .Some(top) {
+                if top >= size { fail .Malformed { text: "mesh $m uses joint $top of $size" } }
+                node.skin = .Some(skin)
+            }
+        }
+    }
+    (move node, morphs)
+}
+
+fn GltfWork.scene(mut w: GltfWork, doc: std.json.DocNode, chosen: u64) -> LoadedScene fails { Model.Error } {
+    let out = LoadedScene {}
+    let found = gltf_list(doc, "nodes")?
+    let .Some(nodes) = found else { return out }
+    let tree = gltf_tree(doc, chosen, w.file.joints, w.options)?
+    let model = Model { skins: gltf_skins(doc, w.file.joints, tree, mut w.data)?, variants: w.file.variants.clone() }
+    if gltf_list(doc, "scenes")? is .Some(list) {
+        if list.at(chosen) is .Some(scene) {
+            model.name = gltf_text(scene, "name")
+            model.extras = gltf_raw(scene, "extras")
+            model.extensions = gltf_rest(scene)
+        }
+    }
+    let sorted: Vec<ModelNode> = []
+    let morphs: Vec<u64> = []
+    for _ in tree.order {
+        sorted.push(ModelNode {})
+        morphs.push(0)
+    }
+    let top: Option<u32> = if tree.top > 0 { .Some(0) } else { .None }
+    if tree.top > 0 {
+        sorted[0].transform = bitey.Transform {
+            rotation: if w.options.turned { bitey.Quat { y: 1.0, w: 0.0 } } else { bitey.Quat {} }
+            scale: bitey.Vec3 { x: w.options.scale, y: w.options.scale, z: w.options.scale }
+        }
+    }
+    let it = nodes.elems()
+    let index: u64 = 0
+    while it.next(nodes) is .Some(item) {
+        let here = index
+        index += 1
+        let .Some(place) = tree.places[here] else { continue }
+        let (node, count) = w.node(item, here, place.to_u64() < tree.shown, model.skins, tree)?
+        node.parent = if tree.parents[here] is .Some(parent) { tree.places[parent] } else { top }
+        morphs[place] = count
+        sorted[place] = move node
+    }
+    model.nodes = move sorted
+    if w.options.clips { out.clips = w.clips(doc, tree, morphs)? }
+    out.model = move model
+    out
+}
+
+priv fn gltf_load(
+    doc: std.json.DocNode,
+    binary: [u8],
+    mut from: Reader,
+    options: ModelOptions,
+    reads: ImageReads,
+) -> Loaded fails { Model.Error } {
+    gltf_check(doc)?
+    let w = GltfWork { path: from.path.clone(), options: options.clone(), data: GltfData { reads } }
+    gltf_check_extensions(doc, options, mut w.warnings)?
+    gltf_buffers(doc, binary, mut from, mut w.data)?
+    gltf_views(doc, mut w.data)?
+    gltf_accessors(doc, mut w.data)?
+    let out = Loaded {}
+    if options.materials {
+        w.pictures.textures = gltf_textures(doc, options)?
+        if gltf_list(doc, "materials")? is .Some(list) {
+            let it = list.elems()
+            while it.next(list) is .Some(item) {
+                let (material, coat) = w.material(doc, item)?
+                out.materials.push(move material)
+                w.coats.push(coat)
+            }
+        }
+        out.images = std.mem.take(mut w.pictures.images)
+    }
+    w.file = GltfFile { lights: gltf_lights(doc, options)?, cameras: gltf_cameras(doc, options)?, variants: gltf_names(doc)? }
+    if gltf_list(doc, "meshes")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(item) {
+            let mesh = w.mesh(item, mut out)?
+            w.file.meshes.push(move mesh)
+        }
+    }
+    let raw = gltf_rest(doc)
+    let notes = gltf_raw(doc, "extras")
+    let found = gltf_list(doc, "nodes")?
+    let .Some(nodes) = found else {
+        gltf_loose(w.file.meshes, mut out)
+        out.model.variants = w.file.variants.clone()
+        out.model.extensions = raw
+        out.model.extras = notes
+        out.warnings = std.mem.take(mut w.warnings)
+        return out
+    }
+    w.file.joints = gltf_joints(doc, nodes.len())?
+    let count: u64 = if gltf_list(doc, "scenes")? is .Some(list) { std.num.max<u64>(list.len(), 1) } else { 1 }
+    let main = gltf_count(doc, "scene", 0)?
+    if main >= count { fail .Malformed { text: "there is no scene $main" } }
+    out.scene = main.to_u32()
+    let first = w.scene(doc, main)?
+    out.warnings = std.mem.take(mut w.warnings)
+    if options.scenes && count > 1 {
+        for k in 0..count {
+            if k == main {
+                out.scenes.push(LoadedScene {})
+                continue
+            }
+            let one = w.scene(doc, k)?
+            one.clips.retain { c => c.tracks.len() > 0 }
+            for i in 0..one.clips.len() { one.model.clips.push(bitey.Handle { index: i.to_u32(), generation: 1 }) }
+            out.scenes.push(move one)
+        }
+    } else if count > 1 {
+        out.warnings.push("${count - 1} other scenes were left out")
+    }
+    let LoadedScene { model, clips } = move first
+    out.model = move model
+    out.clips = move clips
+    if raw.len() > 0 { out.model.extensions = raw }
+    if notes.len() > 0 { out.model.extras = notes }
+    for i in 0..out.clips.len() { out.model.clips.push(bitey.Handle { index: i.to_u32(), generation: 1 }) }
+    for one in mut out.scenes {
+        one.model.extensions = out.model.extensions.clone()
+        if one.model.extras.len() == 0 { one.model.extras = out.model.extras.clone() }
+    }
+    out
+}
+
+priv fn gltf_loose(meshes: Vec<GltfMesh>, mut out: Loaded) {
+    for mesh in meshes {
+        out.model.nodes.push(
+            ModelNode {
+                name: mesh.name.clone()
+                mesh_name: mesh.name.clone()
+                mesh_extras: mesh.extras.clone()
+                mesh_extensions: mesh.extensions.clone()
+                parts: mesh.parts.clone()
+                weights: mesh.weights.clone()
+            },
+        )
+    }
+}

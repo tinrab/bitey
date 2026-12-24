@@ -1,0 +1,209 @@
+namespace bitey.content
+
+pub struct Used { priv names: Vec<str> = [], priv marks: Vec<Vec<u32>> = [] }
+pub fn Used.new() -> Used { Used {} }
+priv fn used_known(u: Used, kind: str) -> u64 {
+    for i in 0..u.names.len() { if u.names[i] == kind { return i } }
+    u.names.len()
+}
+priv fn used_place(mut u: Used, kind: str) -> u64 {
+    let k = used_known(u, kind)
+    if k < u.names.len() { return k }
+    let name = ""
+    name.push(kind)
+    u.names.push(move name)
+    u.marks.push([])
+    k
+}
+priv fn used_has(u: Used, k: u64, index: u64, generation: u32) -> bool {
+    k < u.marks.len() && index < u.marks[k].len() && u.marks[k][index] == generation
+}
+pub fn Used.keep<T: bitey.Linked>(mut u: Used, h: bitey.Handle<T>) {
+    if h.generation == 0 { return }
+    let k = used_place(mut u, bitey.Linked.link_kind<T>())
+    while u.marks[k].len() <= h.index { u.marks[k].push(0) }
+    u.marks[k][h.index] = h.generation
+}
+pub fn Used.holds<T: bitey.Linked>(u: Used, h: bitey.Handle<T>) -> bool {
+    used_has(u, used_known(u, bitey.Linked.link_kind<T>()), h.index.to_u64(), h.generation)
+}
+
+@derive(Copy) pub struct RefersAttrs { pub skip: bool = false }
+
+@deriver(
+    bitey.content.derive_refers,
+    attrs: bitey.content.RefersAttrs,
+    uses: [bitey.Handle, bitey.Events, bitey.Late, bitey.FrameEvents],
+)
+pub trait Refers { fn refer(x: Self, mut used: Used) }
+
+impl<T: bitey.Linked> Refers for bitey.Handle<T> { fn refer(x: Self, mut used: Used) { used.keep(x) } }
+impl<T: Refers> Refers for Option<T> { fn refer(x: Self, mut used: Used) { if x is .Some(v) { Refers.refer<T>(v, mut used) } } }
+impl<T: Refers> Refers for Vec<T> { fn refer(x: Self, mut used: Used) { for v in x { Refers.refer<T>(v, mut used) } } }
+impl<T: Refers> Refers for bitey.Sparse<T> {
+    fn refer(x: Self, mut used: Used) { for p in x.pages { for v in p.at { Refers.refer<T>(v, mut used) } } }
+}
+impl<T: Refers> Refers for bitey.Maybe<T> { fn refer(x: Self, mut used: Used) { if x.get() is .Some(v) { Refers.refer<T>(v, mut used) } } }
+impl<T: Refers> Refers for bitey.Column<T> {
+    fn refer(x: Self, mut used: Used) { for i in x.rows() { if x.get(i) is .Some(v) { Refers.refer<T>(v, mut used) } } }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_refers(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { refers_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+priv fn refers_inside(s: std.meta.Schema, ty: std.meta.Ty, handle: std.meta.Def, passing: Vec<u64>, mut seen: Vec<u64>) -> bool {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Named { def, args } => {
+            if def.id == handle.id { return true }
+            if passing.contains(def.id) { return false }
+            for a in args { if refers_inside(s, a, handle, passing, mut seen) { return true } }
+            if seen.contains(def.id) { return false }
+            seen.push(def.id)
+            match std.meta.def_info(s, def).shape {
+                std.meta.DefShape.Struct { fields, .. } => {
+                    for f in fields { if refers_inside(s, f.ty, handle, passing, mut seen) { return true } }
+                }
+                std.meta.DefShape.Enum { variants, .. } => {
+                    for v in variants { for f in v.fields { if refers_inside(s, f.ty, handle, passing, mut seen) { return true } } }
+                }
+                _ => {}
+            }
+            false
+        }
+        std.meta.TyNode.Slice { elem } => refers_inside(s, elem, handle, passing, mut seen)
+        std.meta.TyNode.Array { elem, .. } => refers_inside(s, elem, handle, passing, mut seen)
+        std.meta.TyNode.Buf { elem } => refers_inside(s, elem, handle, passing, mut seen)
+        std.meta.TyNode.Tuple { items } => {
+            for t in items { if refers_inside(s, t, handle, passing, mut seen) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+priv fn refers_takes(s: std.meta.Schema, f: std.meta.Field, handle: std.meta.Def, passing: Vec<u64>) -> bool fails { std.meta.Refused } {
+    if std.meta.attr_bool(f.attrs, "skip")? { return false }
+    if std.meta.ty_node(s, f.ty) is std.meta.TyNode.Named { def, .. } && passing.contains(def.id) { return false }
+    let seen: Vec<u64> = []
+    if !refers_inside(s, f.ty, handle, passing, mut seen) { return false }
+    if std.meta.has_impl(s, f.ty) { return true }
+    fail std.meta.Refused {
+        field: f.name.clone()
+        reason: "it holds handles of assets, so its type needs `@derive(bitey.content.Refers)`, or the field `@bitey.content.Refers(skip: true)`"
+    }
+}
+priv fn refers_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let handle = std.meta.declared_use(s, "bitey.Handle")?
+    let passing: Vec<u64> = [
+        std.meta.declared_use(s, "bitey.Events")?.id,
+        std.meta.declared_use(s, "bitey.Late")?.id,
+        std.meta.declared_use(s, "bitey.FrameEvents")?.id,
+    ]
+    let me = s.trait_def
+    let b = std.meta.builder(s)
+    let (x, used) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let steps: Vec<std.meta.Expr> = []
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { fields, .. } => {
+            for f in fields {
+                if !refers_takes(s, f, handle, passing)? { continue }
+                let name = f.name.clone()
+                steps.push(quote { $me.refer::<$(f.ty)>($x.$(name), mut $used) })
+            }
+        }
+        std.meta.DefShape.Enum { variants, .. } => {
+            let arms: Vec<std.meta.MatchArm> = []
+            for v in variants {
+                let inner: Vec<std.meta.Expr> = []
+                for f in v.fields {
+                    if !refers_takes(s, f, handle, passing)? { continue }
+                    let value = std.meta.local(mut b, "v_".concat(f.name))
+                    inner.push(quote { $me.refer::<$(f.ty)>($value, mut $used) })
+                }
+                let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "v_", v.fields)
+                let body = std.meta.block_stmts(mut b, inner)
+                arms.push(std.meta.arm(mut b, pat, body))
+            }
+            steps.push(quote { match $x { ..$arms } })
+        }
+        _ => fail std.meta.Refused { field: "", reason: "only a struct, an enum, or a world can refer to assets" }
+    }
+    std.meta.emit(b, [std.meta.ImplFn { name: "refer", overflow: .Default, body: std.meta.block_stmts(mut b, steps) }])
+}
+
+priv fn used_lives<T>(a: Assets<T>, u: Used, k: u64, i: u64) -> bool {
+    if !a.items[i].used { return false }
+    if a.items[i].state == State.Loading || a.items[i].idle == 0 { return true }
+    for g in a.items[i].groups { if g != Group.Counted { return true } }
+    used_has(u, k, i, a.items[i].generation)
+}
+priv fn used_sweep<T>(mut a: Assets<T>, u: Used, k: u64, most: u32) -> u64 {
+    let gone: u64 = 0
+    for i in 0..a.items.len() {
+        if !a.items[i].used || !a.items[i].groups.contains(Group.Counted) || a.items[i].state == State.Loading { continue }
+        if used_has(u, k, i, a.items[i].generation) {
+            a.items[i].idle = 0
+            continue
+        }
+        a.items[i].idle += 1
+        if a.items[i].idle <= most { continue }
+        group_leave(mut a.items[i].groups, Group.Counted)
+        a.items[i].idle = 0
+        if a.items[i].groups.len() > 0 { continue }
+        let h = a.handle_at(i)
+        if a.remove(h) { gone += 1 }
+    }
+    gone
+}
+priv fn used_store<T: bitey.Linked>(u: Used, _a: Assets<T>) -> u64 { used_known(u, bitey.Linked.link_kind<T>()) }
+priv fn used_follow(w: World, mut u: Used) {
+    let k = used_store(u, w.tiles)
+    for i in 0..w.tiles.items.len() {
+        if !used_lives(w.tiles, u, k, i) { continue }
+        let .Some(file) = w.tiles.at(i) else { continue }
+        for set in file.sets { u.keep(set.image) }
+        for layer in file.layers { u.keep(layer.image) }
+    }
+    let k = used_store(u, w.frames)
+    for i in 0..w.frames.items.len() {
+        if !used_lives(w.frames, u, k, i) { continue }
+        if w.frames.at(i) is .Some(frames) { u.keep(frames.image) }
+    }
+    let k = used_store(u, w.models)
+    for i in 0..w.models.items.len() {
+        if !used_lives(w.models, u, k, i) { continue }
+        if w.models.at(i) is .Some(model) { for scene in model.scenes { u.keep(scene.model) } }
+    }
+    let k = used_store(u, w.models)
+    for i in 0..w.models.items.len() {
+        if !used_lives(w.models, u, k, i) { continue }
+        let .Some(model) = w.models.at(i) else { continue }
+        for node in model.nodes { for part in node.parts {
+            u.keep(part.mesh)
+            u.keep(part.material)
+            for h in part.variants { u.keep(h) }
+        } }
+        for h in model.clips { u.keep(h) }
+    }
+    let k = used_store(u, w.graphs)
+    for i in 0..w.graphs.items.len() {
+        if !used_lives(w.graphs, u, k, i) { continue }
+        if w.graphs.at(i) is .Some(graph) { Refers.refer(graph, mut u) }
+    }
+    let k = used_store(u, w.materials)
+    for i in 0..w.materials.items.len() {
+        if !used_lives(w.materials, u, k, i) { continue }
+        if w.materials.at(i) is .Some(material) { Refers.refer(material, mut u) }
+    }
+}
+pub fn World.release_unused(mut w: World, move used: Used) -> u64 {
+    let u = move used
+    used_follow(w, mut u)
+    let c = Chore { task: .Sweep, used: move u, idle_most: w.idle_most }
+    Stock.tend(mut w, mut c)
+    c.count
+}
+pub fn World.release_unused_custom<T: bitey.Linked>(w: World, mut store: Assets<T>, used: Used) -> u64 {
+    let k = used_known(used, bitey.Linked.link_kind<T>())
+    used_sweep(mut store, used, k, w.idle_most)
+}

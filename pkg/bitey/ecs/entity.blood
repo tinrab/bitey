@@ -1,0 +1,87 @@
+namespace bitey
+
+@derive(Copy, std.Eq, std.Hash, Default) pub struct Entity { pub index: u32 = 0, pub generation: u32 = 0 }
+@derive(Default) pub struct Entities {
+    priv generations: Vec<u32> = []
+    priv alive: Vec<u64> = []
+    priv free: Vec<Vec<u32>> = []
+    priv home: Vec<u32> = []
+    priv dying: Vec<u64> = []
+    priv resting: Vec<u32> = []
+    pub doomed: Vec<u64> = []
+    pub strays: Vec<bitey.Stray> = []
+}
+pub const MOST_GROUPS: u64 = 1024
+
+pub fn Entities.new() -> Entities { Entities {} }
+pub fn Entities.spawn(mut s: Entities) -> u64 { s.spawn_in(0) }
+pub fn Entities.spawn_in(mut s: Entities, group: u64) -> u64 requires group < MOST_GROUPS {
+    while s.free.len() <= group { s.free.push([]) }
+    if s.free[group].len() == 0 {
+        let first = s.home.len() * bitey.PAGE
+        s.home.push(group.to_u32())
+        for _ in 0..bitey.WORDS {
+            s.alive.push(0)
+            s.dying.push(0)
+        }
+        for k in 0..bitey.PAGE {
+            s.generations.push(1)
+            s.free[group].push((first + bitey.PAGE - 1 - k).to_u32())
+        }
+    }
+    let i = (s.free[group].pop() catch { NotFound { .. } => 0 }).to_u64()
+    s.alive[i / 64] |= 1u64 << (i % 64)
+    i
+}
+pub fn Entities.row(s: Entities, e: bitey.Entity) -> Option<u64> {
+    let i = e.index.to_u64()
+    if bitey.holds(s.alive, i) && s.generations[i] == e.generation && !bitey.holds(s.dying, i) { .Some(i) } else { .None }
+}
+pub fn Entities.at(s: Entities, i: u64) -> bitey.Entity { bitey.Entity { index: i.to_u32(), generation: s.generations[i] } }
+pub fn Entities.despawn(mut s: Entities, i: u64) { let _ = s.try_despawn(i) }
+pub fn Entities.try_despawn(mut s: Entities, i: u64) -> bool {
+    if !bitey.holds(s.alive, i) || bitey.holds(s.dying, i) { return false }
+    s.dying[i / 64] |= 1u64 << (i % 64)
+    s.doomed.push(i)
+    true
+}
+pub fn Entities.retire(mut s: Entities, i: u64) {
+    bitey.unset(mut s.alive, i)
+    bitey.unset(mut s.dying, i)
+    s.generations[i] = if s.generations[i] == 0xFFFF_FFFF { 1 } else { s.generations[i] + 1 }
+    s.resting.push(i.to_u32())
+}
+pub fn Entities.release(mut s: Entities) {
+    for i in s.resting { s.free[s.home[i.to_u64() / bitey.PAGE].to_u64()].push(i) }
+    s.resting.clear()
+}
+pub fn Entities.alive_view(s: Entities) -> [u64] { s.alive.view_of() }
+@inline pub fn Entities.living_word(s: Entities, w: u64) -> u64 {
+    if w < s.alive.len() { s.alive[w] & (s.dying[w] ^ std.u64.MAX) } else { 0 }
+}
+pub fn Entities.living(s: Entities) -> bitey.Rows {
+    bitey.Rows.of([s.living_word(w) for w in 0..s.alive.len()], [w.to_u32() for w in 0..s.alive.len()])
+}
+pub fn Entities.is_alive(s: Entities, i: u64) -> bool { bitey.holds(s.alive, i) && !bitey.holds(s.dying, i) }
+pub fn Entities.rows(s: Entities) -> bitey.Rows { bitey.Rows.flat(s.alive) }
+pub fn Entities.count(s: Entities) -> u64 {
+    let n: u64 = 0
+    for w in s.alive { n += w.popcount() }
+    n
+}
+pub fn Entities.group(s: Entities, i: u64) -> u64 {
+    let p = i / bitey.PAGE
+    if p < s.home.len() { s.home[p].to_u64() } else { 0 }
+}
+pub fn Entities.slots(s: Entities) -> u64 { s.home.len() * bitey.PAGE }
+pub fn Entities.clear(mut s: Entities) {
+    s.doomed.clear()
+    for i in s.rows() { s.retire(i) }
+    s.release()
+}
+impl bitey.World for Entities {
+    fn trade(mut s: Self, mut entities: Entities) { std.mem.swap(mut s, mut entities) }
+    fn clear(mut s: Self) { s.clear() }
+}
+
+@derive(std.Json) pub struct Name { pub text: str }

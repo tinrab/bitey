@@ -1,0 +1,138 @@
+namespace bitey.tools
+
+@derive(Copy, std.Eq, std.Json) pub struct FreeKeys {
+    pub forward: bitey.Key = bitey.Key.W
+    pub back: bitey.Key = bitey.Key.S
+    pub left: bitey.Key = bitey.Key.A
+    pub right: bitey.Key = bitey.Key.D
+    pub up: bitey.Key = bitey.Key.E
+    pub down: bitey.Key = bitey.Key.Q
+    pub fast: bitey.Key = bitey.Key.LEFT_SHIFT
+    pub look: bitey.Button = bitey.Button.RIGHT
+    pub pan: bitey.Button = bitey.Button.MIDDLE
+    pub grab: bitey.Key = bitey.Key.M
+    pub view_top: bitey.Key = bitey.Key.NUMPAD_7
+    pub view_right: bitey.Key = bitey.Key.NUMPAD_3
+    pub view_front: bitey.Key = bitey.Key.NUMPAD_1
+    pub view_opposite: bitey.Key = bitey.Key.LEFT_CONTROL
+}
+pub struct FreeCamera {
+    pub on: bool = true
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub velocity: bitey.Vec3 = bitey.Vec3 {}
+    pub speed: f32 = 6.0
+    pub slowest: f32 = 0.05
+    pub fastest: f32 = 2000.0
+    pub boost: f32 = 4.0
+    pub sensitivity: f32 = 0.0025
+    pub pad_sensitivity: f32 = 2.5
+    pub drag: f32 = 14.0
+    pub always_look: bool = false
+    pub own_up: bool = false
+    pub face_speed: f32 = 9.0
+    pub keys: FreeKeys = FreeKeys {}
+    pub held: bool = false
+    priv goal: Option<bitey.Vec2> = .None
+}
+const STEEPEST: f32 = 1.5533
+const LOWEST: f32 = -1.5533
+
+pub fn FreeCamera.new(from: bitey.Transform) -> FreeCamera {
+    let c = FreeCamera {}
+    c.place(from)
+    c
+}
+pub fn FreeCamera.place(mut c: FreeCamera, from: bitey.Transform) {
+    let forward = from.forward()
+    c.at = from.translation
+    c.yaw = (-forward.x).atan2(-forward.z)
+    c.pitch = std.num.clamp(forward.y, -1.0, 1.0).asin()
+    c.stop()
+}
+pub fn FreeCamera.stop(mut c: FreeCamera) {
+    c.velocity = bitey.Vec3 {}
+    c.goal = .None
+}
+pub fn FreeCamera.face(mut c: FreeCamera, direction: bitey.Vec3) {
+    let flat = (direction.x * direction.x + direction.z * direction.z).sqrt()
+    if flat == 0.0 && direction.y == 0.0 { return }
+    c.goal = .Some(
+        bitey.Vec2 {
+            x: if flat > 0.0001 { (-direction.x).atan2(-direction.z) } else { c.yaw }
+            y: std.num.clamp(direction.y.atan2(flat), -STEEPEST, STEEPEST)
+        },
+    )
+}
+pub fn FreeCamera.faces(c: FreeCamera) -> bool { c.goal.is_some() }
+pub fn FreeCamera.aim(mut c: FreeCamera, target: bitey.Vec3) {
+    let d = target.sub(c.at)
+    let flat = (d.x * d.x + d.z * d.z).sqrt()
+    if flat == 0.0 && d.y == 0.0 { return }
+    if flat > 0.0 { c.yaw = (-d.x).atan2(-d.z) }
+    c.pitch = std.num.clamp(d.y.atan2(flat), -STEEPEST, STEEPEST)
+}
+pub fn FreeCamera.rotation(c: FreeCamera) -> bitey.Quat { bitey.Quat.from_euler_yxz(c.yaw, c.pitch, 0.0) }
+pub fn FreeCamera.transform(c: FreeCamera) -> bitey.Transform { bitey.Transform.from_translation(c.at).with_rotation(c.rotation()) }
+pub fn FreeCamera.holds_pointer(c: FreeCamera) -> bool { c.held }
+
+pub fn FreeCamera.update(mut c: FreeCamera, engine: bitey.engine.World) { c.steer(engine.input, engine.time.real_delta) }
+pub fn FreeCamera.steer(mut c: FreeCamera, input: bitey.Input, seconds: f32) {
+    c.held = false
+    if !c.on || !(seconds >= 0.0) { return }
+    let span = std.num.min(seconds, 0.25)
+    let stick = input.pad(0)
+    if input.pressed(c.keys.grab) { c.always_look = !c.always_look }
+    c.held = c.always_look || input.button_held(c.keys.look) || input.button_held(c.keys.pan)
+    let side: f32 = if input.held(c.keys.view_opposite) { -1.0 } else { 1.0 }
+    if input.pressed(c.keys.view_top) { c.face(bitey.Vec3 { y: -side }) }
+    if input.pressed(c.keys.view_right) { c.face(bitey.Vec3 { x: -side }) }
+    if input.pressed(c.keys.view_front) { c.face(bitey.Vec3 { z: -side }) }
+    let looks = (c.always_look || input.button_held(c.keys.look)) && input.fresh.pointer_by.length_squared() > 0.0
+    if looks || stick.right().length_squared() > 0.0 { c.goal = .None }
+    if c.goal is .Some(goal) {
+        let turn = bitey.wrap_angle(goal.x - c.yaw)
+        let part = if c.face_speed > 0.0 { 1.0 - (-c.face_speed * span).exp() } else { 1.0 }
+        c.yaw += turn * part
+        c.pitch += (goal.y - c.pitch) * part
+        if turn.abs() + (goal.y - c.pitch).abs() < 0.001 {
+            c.yaw = goal.x
+            c.pitch = goal.y
+            c.goal = .None
+        }
+    }
+    if c.always_look || input.button_held(c.keys.look) {
+        c.yaw -= input.fresh.pointer_by.x * c.sensitivity
+        c.pitch -= input.fresh.pointer_by.y * c.sensitivity
+    }
+    c.yaw -= stick.right().x * c.pad_sensitivity * span
+    c.pitch += stick.right().y * c.pad_sensitivity * span
+    c.pitch = std.num.clamp(c.pitch, -STEEPEST, STEEPEST)
+    c.yaw = bitey.wrap_angle(c.yaw)
+    if input.fresh.wheel.y != 0.0 { c.speed = std.num.clamp(c.speed * (input.fresh.wheel.y * 0.18).exp(), c.slowest, c.fastest) }
+    let turn = c.rotation()
+    let wish = turn.rotate(
+        bitey.Vec3 {
+            x: input.axis(c.keys.left, c.keys.right) + stick.left().x
+            z: input.axis(c.keys.forward, c.keys.back) - stick.left().y
+        },
+    )
+    wish = wish.add_scaled(if c.own_up { turn.up() } else { bitey.Vec3.UP }, input.axis(c.keys.down, c.keys.up))
+    if input.button_held(c.keys.pan) {
+        let reach = c.speed * c.sensitivity
+        c.at = c.at.add(turn.right().scaled(-input.fresh.pointer_by.x * reach)).add(turn.up().scaled(input.fresh.pointer_by.y * reach))
+    }
+    let long = wish.length()
+    if long > 1.0 { wish = wish.scaled(1.0 / long) }
+    let speed = if input.held(c.keys.fast) { c.speed * c.boost } else { c.speed }
+    let goal = wish.scaled(speed)
+    let keep = (-c.drag * span).exp()
+    let before = c.velocity
+    c.velocity = goal.add(before.sub(goal).scaled(keep))
+    let slid = if c.drag > 0.0 { before.sub(goal).scaled((1.0 - keep) / c.drag) } else { bitey.Vec3 {} }
+    c.at = c.at.add(goal.scaled(span)).add(slid)
+    if long == 0.0 && c.velocity.length_squared() < 0.000001 { c.velocity = bitey.Vec3 {} }
+}
+
+pub fn FreeCamera.show(c: FreeCamera, mut engine: bitey.engine.World, eye: u64) { engine.transforms.insert(eye, c.transform()) }

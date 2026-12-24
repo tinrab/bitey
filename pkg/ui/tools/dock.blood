@@ -1,0 +1,401 @@
+namespace bitey.ui
+
+const DOCK_NONE: u32 = 0xFFFF_FFFF
+
+@derive(Copy, std.Eq, std.Show, std.Json) pub enum DockSide { Center, Left, Right, Top, Bottom }
+@derive(Copy, std.Eq, std.Show, std.Json) pub enum DockKind { Unused, Tabs, Row, Col }
+@derive(Copy, std.Eq, std.Show) pub enum Dock.Error { Malformed, Broken }
+
+@derive(std.Json) pub struct DockNode {
+    pub kind: DockKind = .Unused
+    parent: u32 = DOCK_NONE
+    first: u32 = DOCK_NONE
+    second: u32 = DOCK_NONE
+    pub share: f32 = 0.5
+    pub tabs: Vec<str> = []
+    pub active: u32 = 0
+    pub stays: bool = false
+    pub at: bitey.Rect = bitey.Rect {}
+}
+
+@derive(Copy, std.Json) pub struct DockFloat { pub node: u32 = 0, pub at: bitey.Rect = bitey.Rect {} }
+
+@derive(std.Json) pub struct Dock {
+    pub nodes: Vec<DockNode> = []
+    pub root: u32 = 0
+    pub floats: Vec<DockFloat> = []
+    pub least: f32 = 60.0
+    pub bar: f32 = 4.0
+    pub title: f32 = 18.0
+}
+
+@derive(Copy, std.Eq, std.Show) pub struct DockTarget {
+    pub node: u32 = 0
+    pub side: DockSide = .Center
+    pub index: Option<u32> = .None
+    pub share: f32 = 0.5
+    pub preview: bitey.Rect = bitey.Rect {}
+}
+
+priv fn dock_box(x0: f32, y0: f32, x1: f32, y1: f32) -> bitey.Rect {
+    bitey.Rect { min: bitey.Vec2 { x: x0, y: y0 }, max: bitey.Vec2 { x: x1, y: y1 } }
+}
+
+pub fn Dock.new(move tabs: Vec<str>) -> Dock { Dock { nodes: [DockNode { kind: .Tabs, tabs: move tabs }] } }
+
+priv fn dock_add(mut d: Dock, move node: DockNode) -> u32 {
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].kind is .Unused {
+            d.nodes[i] = move node
+            return i.to_u32()
+        }
+    }
+    d.nodes.push(move node)
+    (d.nodes.len() - 1).to_u32()
+}
+
+priv fn dock_swap_child(mut d: Dock, parent: u32, old: u32, new: u32) {
+    d.nodes[new].parent = parent
+    if parent != DOCK_NONE {
+        if d.nodes[parent].first == old { d.nodes[parent].first = new } else { d.nodes[parent].second = new }
+        return
+    }
+    if d.root == old {
+        d.root = new
+        return
+    }
+    for i in 0..d.floats.len() { if d.floats[i].node == old { d.floats[i].node = new } }
+}
+
+pub fn Dock.find(d: Dock, name: str) -> Option<u32> {
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].kind is .Tabs && d.nodes[i].tabs.contains(name) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn Dock.shown(d: Dock, name: str) -> bool {
+    let .Some(node) = d.find(name) else { return false }
+    let active = d.nodes[node].active
+    d.nodes[node].tabs[active] == name
+}
+
+pub fn Dock.focus(mut d: Dock, name: str) -> bool {
+    let .Some(node) = d.find(name) else { return false }
+    for i in 0..d.nodes[node].tabs.len() { if d.nodes[node].tabs[i] == name { d.nodes[node].active = i.to_u32() } }
+    d.raise(node)
+    true
+}
+
+pub fn Dock.top_of(d: Dock, node: u32) -> u32 {
+    let at = node
+    while d.nodes[at].parent != DOCK_NONE { at = d.nodes[at].parent }
+    at
+}
+
+pub fn Dock.raise(mut d: Dock, node: u32) {
+    let top = d.top_of(node)
+    let from = d.floats.len()
+    for i in 0..d.floats.len() { if d.floats[i].node == top { from = i } }
+    if from >= d.floats.len() { return }
+    let moved = d.floats[from]
+    while from + 1 < d.floats.len() {
+        let next = d.floats[from + 1]
+        d.floats[from] = next
+        from += 1
+    }
+    d.floats[from] = moved
+}
+
+pub fn Dock.split(mut d: Dock, node: u32, side: DockSide, share: f32, move tabs: Vec<str>) -> u32 {
+    if side is .Center {
+        for t in tabs { d.nodes[node].tabs.push(t.clone()) }
+        d.nodes[node].active = (d.nodes[node].tabs.len() - 1).to_u32()
+        return node
+    }
+    let parent = d.nodes[node].parent
+    let leaf = dock_add(mut d, DockNode { kind: .Tabs, tabs: move tabs })
+    let before = side is .Left | .Top
+    let kind: DockKind = if side is .Left | .Right { .Row } else { .Col }
+    let part = std.num.clamp(share, 0.05, 0.95)
+    let joint = dock_add(mut d, DockNode {
+        kind, share: if before { part } else { 1.0 - part }
+        first: if before { leaf } else { node }, second: if before { node } else { leaf }
+    })
+    dock_swap_child(mut d, parent, node, joint)
+    d.nodes[leaf].parent = joint
+    d.nodes[node].parent = joint
+    leaf
+}
+
+pub fn Dock.beside(mut d: Dock, name: str, side: DockSide, share: f32, move tabs: Vec<str>) -> bool {
+    let .Some(node) = d.find(name) else { return false }
+    let _ = d.split(node, side, share, move tabs)
+    true
+}
+
+pub fn Dock.hold(mut d: Dock, name: str, on: bool) -> bool {
+    let .Some(node) = d.find(name) else { return false }
+    d.nodes[node].stays = on
+    true
+}
+
+priv fn dock_collapse(mut d: Dock, leaf: u32) {
+    if d.nodes[leaf].stays { return }
+    let parent = d.nodes[leaf].parent
+    if parent == DOCK_NONE {
+        if leaf == d.root { return }
+        d.floats.retain { f => f.node != leaf }
+        d.nodes[leaf] = DockNode {}
+        return
+    }
+    let sibling = if d.nodes[parent].first == leaf { d.nodes[parent].second } else { d.nodes[parent].first }
+    let above = d.nodes[parent].parent
+    dock_swap_child(mut d, above, parent, sibling)
+    d.nodes[leaf] = DockNode {}
+    d.nodes[parent] = DockNode {}
+}
+
+pub fn Dock.close(mut d: Dock, name: str) -> bool {
+    let .Some(node) = d.find(name) else { return false }
+    let was = d.nodes[node].active
+    let index: u32 = 0
+    for i in 0..d.nodes[node].tabs.len() { if d.nodes[node].tabs[i] == name { index = i.to_u32() } }
+    let _ = d.nodes[node].tabs.try_remove(index.to_u64())
+    let left = d.nodes[node].tabs.len().to_u32()
+    if left == 0 {
+        d.nodes[node].active = 0
+        dock_collapse(mut d, node)
+        return true
+    }
+    d.nodes[node].active = if index < was || was == left { was - 1 } else { was }
+    true
+}
+
+pub fn Dock.drop_on(mut d: Dock, name: str, target: DockTarget) -> bool {
+    let node = target.node
+    if node.to_u64() >= d.nodes.len() || d.nodes[node].kind is .Unused { return false }
+    if target.side is .Center && !(d.nodes[node].kind is .Tabs) { return false }
+    let from = d.find(name)
+    if from is .Some(source) && source == node {
+        if !(target.side is .Center) && d.nodes[node].tabs.len() == 1 { return false }
+        if target.side is .Center {
+            let old: u64 = 0
+            for i in 0..d.nodes[node].tabs.len() { if d.nodes[node].tabs[i] == name { old = i } }
+            let last = d.nodes[node].tabs.len() - 1
+            let to = if target.index is .Some(i) { i.to_u64() } else { last }
+            if target.index.is_some() && to > old { to -= 1 }
+            to = std.num.min(to, last)
+            let _ = d.nodes[node].tabs.try_remove(old)
+            try { d.nodes[node].tabs.insert(to, name.clone())? } catch { NotFound { .. } => return false }
+            d.nodes[node].active = to.to_u32()
+            return true
+        }
+    }
+    if from is .Some(_) { let _ = d.close(name) }
+    if d.nodes[node].kind is .Unused { node = d.root }
+    if target.side is .Center {
+        let to = if target.index is .Some(i) { std.num.min(i.to_u64(), d.nodes[node].tabs.len()) } else { d.nodes[node].tabs.len() }
+        try { d.nodes[node].tabs.insert(to, name.clone())? } catch { NotFound { .. } => return false }
+        d.nodes[node].active = to.to_u32()
+    } else {
+        let _ = d.split(node, target.side, target.share, [name.clone()])
+    }
+    true
+}
+
+pub fn Dock.float(mut d: Dock, name: str, at: bitey.Rect) {
+    if d.find(name) is .Some(node) {
+        if d.nodes[node].parent == DOCK_NONE && node != d.root && d.nodes[node].tabs.len() == 1 {
+            for i in 0..d.floats.len() { if d.floats[i].node == node { d.floats[i].at = at } }
+            d.raise(node)
+            return
+        }
+        let _ = d.close(name)
+    }
+    let node = dock_add(mut d, DockNode { kind: .Tabs, tabs: [name.clone()] })
+    d.floats.push(DockFloat { node, at })
+}
+
+pub fn Dock.keep(mut d: Dock, names: Vec<str>) {
+    let gone: Vec<str> = []
+    for n in d.nodes { for t in n.tabs { if !names.contains(t) { gone.push(t.clone()) } } }
+    for t in gone { let _ = d.close(t) }
+    for name in names {
+        if d.find(name) is .Some(_) { continue }
+        let at = d.root
+        while !(d.nodes[at].kind is .Tabs) { at = d.nodes[at].second }
+        d.nodes[at].tabs.push(name.clone())
+    }
+}
+
+pub fn Dock.layout(mut d: Dock, area: bitey.Rect) {
+    let work: Vec<DockFloat> = [DockFloat { node: d.root, at: area }]
+    let least = d.least
+    let title = d.title
+    for f in mut d.floats {
+        let wide = std.num.max(f.at.width(), least)
+        let tall = std.num.max(f.at.height(), least)
+        let x = std.num.max(std.num.min(f.at.min.x, area.max.x - 40.0), area.min.x - wide + 40.0)
+        let y = std.num.max(std.num.min(f.at.min.y, area.max.y - title), area.min.y)
+        f.at = bitey.Rect.sized(bitey.Vec2.new(x, y), bitey.Vec2.new(wide, tall))
+        work.push(DockFloat { node: f.node, at: dock_box(x, y + title, x + wide, y + tall) })
+    }
+    while work.try_pop() is .Some(w) {
+        d.nodes[w.node].at = w.at
+        let kind = d.nodes[w.node].kind
+        let first = d.nodes[w.node].first
+        let second = d.nodes[w.node].second
+        let share = d.nodes[w.node].share
+        if kind is .Row {
+            let cut = dock_cut(w.at.min.x, w.at.max.x, share, d.bar, d.least)
+            work.push(DockFloat { node: first, at: dock_box(w.at.min.x, w.at.min.y, cut, w.at.max.y) })
+            work.push(DockFloat { node: second, at: dock_box(cut + d.bar, w.at.min.y, std.num.max(w.at.max.x, cut + d.bar), w.at.max.y) })
+        } else if kind is .Col {
+            let cut = dock_cut(w.at.min.y, w.at.max.y, share, d.bar, d.least)
+            work.push(DockFloat { node: first, at: dock_box(w.at.min.x, w.at.min.y, w.at.max.x, cut) })
+            work.push(DockFloat { node: second, at: dock_box(w.at.min.x, cut + d.bar, w.at.max.x, std.num.max(w.at.max.y, cut + d.bar)) })
+        }
+    }
+}
+
+priv fn dock_cut(lo: f32, hi: f32, share: f32, bar: f32, least: f32) -> f32 {
+    let room = std.num.max(hi - lo - bar, 0.0)
+    let edge = std.num.min(least, room * 0.5)
+    (lo + std.num.clamp(room * share, edge, room - edge)).round()
+}
+
+pub fn Dock.splitter(d: Dock, node: u32) -> bitey.Rect {
+    let n = d.nodes[node].at
+    if d.nodes[node].kind is .Row {
+        let a = d.nodes[d.nodes[node].first].at.max.x
+        return dock_box(a, n.min.y, a + d.bar, n.max.y)
+    }
+    let a = d.nodes[d.nodes[node].first].at.max.y
+    dock_box(n.min.x, a, n.max.x, a + d.bar)
+}
+
+pub fn Dock.drag_splitter(mut d: Dock, node: u32, point: bitey.Vec2) {
+    let at = d.nodes[node].at
+    let row = d.nodes[node].kind is .Row
+    let lo = if row { at.min.x } else { at.min.y }
+    let hi = if row { at.max.x } else { at.max.y }
+    let p = if row { point.x } else { point.y }
+    let room = hi - lo - d.bar
+    if room <= 0.0 { return }
+    let edge = std.num.min(d.least, room * 0.5)
+    d.nodes[node].share = std.num.clamp(p - lo - d.bar * 0.5, edge, room - edge) / room
+}
+
+pub fn Dock.float_at(d: Dock, point: bitey.Vec2) -> Option<u32> {
+    let i = d.floats.len()
+    while i > 0 {
+        i -= 1
+        if d.floats[i].at.contains(point) { return .Some(d.floats[i].node) }
+    }
+    .None
+}
+
+priv fn dock_half(at: bitey.Rect, side: DockSide, part: f32) -> bitey.Rect {
+    let w = at.width() * part
+    let h = at.height() * part
+    match side {
+        .Center => at
+        .Left => dock_box(at.min.x, at.min.y, at.min.x + w, at.max.y)
+        .Right => dock_box(at.max.x - w, at.min.y, at.max.x, at.max.y)
+        .Top => dock_box(at.min.x, at.min.y, at.max.x, at.min.y + h)
+        .Bottom => dock_box(at.min.x, at.max.y - h, at.max.x, at.max.y)
+    }
+}
+
+priv fn dock_edge(at: bitey.Rect, p: bitey.Vec2, band_x: f32, band_y: f32) -> DockSide {
+    let left = (p.x - at.min.x) / std.num.max(band_x, 1.0)
+    let right = (at.max.x - p.x) / std.num.max(band_x, 1.0)
+    let top = (p.y - at.min.y) / std.num.max(band_y, 1.0)
+    let bottom = (at.max.y - p.y) / std.num.max(band_y, 1.0)
+    let near = std.num.min(std.num.min(left, right), std.num.min(top, bottom))
+    if near >= 1.0 { return .Center }
+    if near == left { return .Left }
+    if near == right { return .Right }
+    if near == top { .Top } else { .Bottom }
+}
+
+pub fn Dock.target_at(d: Dock, name: str, point: bitey.Vec2) -> Option<DockTarget> {
+    let source = d.find(name)
+    let alone = if source is .Some(s) { d.nodes[s].tabs.len() == 1 && d.nodes[s].parent == DOCK_NONE && s != d.root } else { false }
+    let top = d.root
+    let i = d.floats.len()
+    while i > 0 {
+        i -= 1
+        let own = alone && source is .Some(s) && s == d.floats[i].node
+        if !own && d.floats[i].at.contains(point) {
+            top = d.floats[i].node
+            break
+        }
+    }
+    let whole = d.nodes[top].at
+    if !whole.contains(point) { return .None }
+    if top == d.root && !(d.nodes[top].kind is .Tabs) {
+        let rim = dock_edge(whole, point, 12.0, 12.0)
+        if !(rim is .Center) { return .Some(DockTarget { node: top, side: rim, share: 0.25, preview: dock_half(whole, rim, 0.25) }) }
+    }
+    let node = top
+    while !(d.nodes[node].kind is .Tabs) {
+        let first = d.nodes[node].first
+        let second = d.nodes[node].second
+        if d.nodes[first].at.contains(point) {
+            node = first
+        } else if d.nodes[second].at.contains(point) {
+            node = second
+        } else {
+            return .None
+        }
+    }
+    let at = d.nodes[node].at
+    let side = if d.nodes[node].tabs.len() == 0 { DockSide.Center } else { dock_edge(at, point, at.width() * 0.25, at.height() * 0.25) }
+    if source is .Some(s) && s == node && d.nodes[node].tabs.len() == 1 { return .Some(DockTarget { node, side: .Center, preview: at }) }
+    .Some(DockTarget { node, side, preview: dock_half(at, side, 0.5) })
+}
+
+pub fn Dock.save(d: Dock) -> str { std.json.encode(d) }
+
+pub fn Dock.load(text: str) -> Dock fails { Dock.Error } {
+    let d: Dock = try { std.json.decode<Dock>(text)? } catch { std.json.Bad { .. } => fail .Malformed }
+    let seen: Vec<bool> = Vec.filled(d.nodes.len(), false)
+    let work: Vec<u32> = [d.root]
+    let tops: Vec<u32> = [d.root]
+    for f in d.floats {
+        work.push(f.node)
+        tops.push(f.node)
+    }
+    for t in tops { if t.to_u64() >= d.nodes.len() || d.nodes[t].parent != DOCK_NONE { fail .Broken } }
+    while work.try_pop() is .Some(at) {
+        if at.to_u64() >= d.nodes.len() || seen[at] { fail .Broken }
+        seen[at] = true
+        let count = d.nodes[at].tabs.len()
+        match d.nodes[at].kind {
+            .Unused => fail .Broken
+            .Tabs => {
+                if count == 0 && at != d.root { fail .Broken }
+                if d.nodes[at].active.to_u64() >= count { d.nodes[at].active = 0 }
+            }
+            .Row | .Col => {
+                let first = d.nodes[at].first
+                let second = d.nodes[at].second
+                if first.to_u64() >= d.nodes.len() || second.to_u64() >= d.nodes.len() { fail .Broken }
+                if d.nodes[first].parent != at || d.nodes[second].parent != at { fail .Broken }
+                let share = d.nodes[at].share
+                d.nodes[at].share = if share > 0.02 && share < 0.98 { share } else { 0.5 }
+                work.push(first)
+                work.push(second)
+            }
+        }
+    }
+    for i in 0..seen.len() { if !seen[i] { d.nodes[i] = DockNode {} } }
+    let names: Set<str> = Set.new()
+    for n in d.nodes { for t in n.tabs { if !names.insert(t.clone()) { fail .Broken } } }
+    d.least = if d.least > 8.0 && d.least < 1000.0 { d.least } else { 60.0 }
+    d.bar = if d.bar > 0.0 && d.bar < 40.0 { d.bar } else { 4.0 }
+    d.title = if d.title > 4.0 && d.title < 80.0 { d.title } else { 18.0 }
+    d
+}

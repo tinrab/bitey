@@ -1,0 +1,390 @@
+namespace bitey.gpu
+
+pub struct RecordedBuffer { pub desc: BufferDesc, pub words: Vec<u32> = [], pub writes: u64 = 0 }
+pub struct TextureWrite { pub at: TextureRegion, pub bytes: Vec<u8> }
+pub struct RecordedTexture { pub desc: TextureDesc, pub writes: Vec<TextureWrite> = [] }
+pub enum PipelineDesc { Render { desc: RenderDesc }, Compute { desc: ComputeDesc }, Mesh { desc: MeshDesc } }
+pub struct RecordedRayMesh { pub desc: RayMeshDesc, pub builds: u64 = 0 }
+pub struct RecordedScene { pub desc: SceneDesc, pub instances: Vec<RayInstance> = [], pub builds: u64 = 0 }
+
+@derive(Default) pub struct Recording {
+    pub buffers: Table<BufferId, RecordedBuffer> = Table {}
+    pub textures: Table<TextureId, RecordedTexture> = Table {}
+    pub samplers: Table<SamplerId, SamplerDesc> = Table {}
+    pub groups: Table<GroupId, GroupDesc> = Table {}
+    pub pipelines: Table<PipelineId, PipelineDesc> = Table {}
+    pub ray_meshes: Table<RayMeshId, RecordedRayMesh> = Table {}
+    pub scenes: Table<SceneId, RecordedScene> = Table {}
+    pub times: Vec<u64> = []
+    pub reads: Vec<Vec<u8>> = []
+    pub submits: Vec<Vec<Command>> = []
+    pub errors: Vec<str> = []
+    pub presents: u64 = 0
+    pub surface: Option<TextureId> = .None
+    pub sides: Vec<RecordedSide> = []
+}
+@derive(Copy) pub struct RecordedSide { pub window: bitey.WindowId, pub texture: TextureId, pub width: u32, pub height: u32 }
+
+pub service Recorder {
+    fn recording() -> Recording
+    fn clear_submits()
+}
+
+priv const RECORD_WIDTH: u32 = 1280
+priv const RECORD_HEIGHT: u32 = 720
+
+pub layer Gpu.Record: Gpu, Recorder {
+    let state: std.sync.Shared<std.sync.Mutex<Recording>> = std.sync.Shared.new_mutex<Recording>(Recording {})
+    fn recording() -> Recording { loop { if (state.try_with_mutex { mut r => r.clone() }) is .Some(got) { return move got } } }
+    fn clear_submits() { bitey.locked(state) { mut r => r.submits.clear() } }
+    fn limits() -> Limits { Limits {} }
+    fn create_buffer(desc: BufferDesc) -> BufferId { bitey.locked(state) { mut r => record_buffer(mut r, desc) } }
+    fn create_texture(desc: TextureDesc) -> TextureId { bitey.locked(state) { mut r => record_texture(mut r, desc) } }
+    fn create_sampler(desc: SamplerDesc) -> SamplerId { bitey.locked(state) { mut r => r.samplers.add(desc) } }
+    fn create_group(desc: GroupDesc) -> GroupId { bitey.locked(state) { mut r => record_group(mut r, desc) } }
+    fn create_render(desc: RenderDesc) -> Result<PipelineId, Error> {
+        if render_refusal(desc) is .Some(text) { return .Err(.Refused { text: move text }) }
+        .Ok(bitey.locked(state) { mut r => r.pipelines.add(.Render { desc: desc.clone() }) })
+    }
+    fn create_compute(desc: ComputeDesc) -> Result<PipelineId, Error> {
+        if compute_refusal(desc) is .Some(text) { return .Err(.Refused { text: move text }) }
+        .Ok(bitey.locked(state) { mut r => r.pipelines.add(.Compute { desc: desc.clone() }) })
+    }
+    fn create_mesh(desc: MeshDesc) -> Result<PipelineId, Error> {
+        if mesh_refusal(desc) is .Some(text) { return .Err(.Refused { text: move text }) }
+        .Ok(bitey.locked(state) { mut r => r.pipelines.add(.Mesh { desc: desc.clone() }) })
+    }
+    fn pipeline_state(id: PipelineId, waits: bool) -> PipelineState {
+        bitey.locked(state) { mut r => if r.pipelines.has(id) { .Ready } else { .Gone } }
+    }
+    fn create_ray_mesh(desc: RayMeshDesc) -> RayMeshId { bitey.locked(state) { mut r => record_ray_mesh(mut r, desc) } }
+    fn create_scene(desc: SceneDesc) -> SceneId { bitey.locked(state) { mut r => record_scene(mut r, desc) } }
+    fn write_buffer(id: BufferId, offset: u64, words: [u32]) { bitey.locked(state) { mut r => record_write(mut r, id, offset, words) } }
+    fn write_texture(id: TextureId, at: TextureRegion, bytes: [u8]) {
+        bitey.locked(state) { mut r => record_pixels(mut r, id, TextureWrite { at, bytes: bytes.to_vec() }) }
+    }
+    fn release_buffer(id: BufferId) {
+        bitey.locked(state) { mut r =>
+            if r.buffers.has(id) { r.buffers.remove(id) } else { r.errors.push("release_buffer: stale buffer ${id.index}") }
+        }
+    }
+    fn release_texture(id: TextureId) {
+        bitey.locked(state) { mut r =>
+            if r.textures.has(id) { r.textures.remove(id) } else { r.errors.push("release_texture: stale texture ${id.index}") }
+        }
+    }
+    fn release_group(id: GroupId) {
+        bitey.locked(state) { mut r =>
+            if r.groups.has(id) { r.groups.remove(id) } else { r.errors.push("release_group: stale group ${id.index}") }
+        }
+    }
+    fn release_pipeline(id: PipelineId) {
+        bitey.locked(state) { mut r =>
+            if r.pipelines.has(id) { r.pipelines.remove(id) } else { r.errors.push("release_pipeline: stale pipeline ${id.index}") }
+        }
+    }
+    fn release_ray_mesh(id: RayMeshId) {
+        bitey.locked(state) { mut r =>
+            if r.ray_meshes.has(id) { r.ray_meshes.remove(id) } else { r.errors.push("release_ray_mesh: stale ray mesh ${id.index}") }
+        }
+    }
+    fn release_scene(id: SceneId) {
+        bitey.locked(state) { mut r =>
+            if r.scenes.has(id) { r.scenes.remove(id) } else { r.errors.push("release_scene: stale scene ${id.index}") }
+        }
+    }
+    fn acquire() -> Surface { bitey.locked(state) { mut r => record_acquire(mut r) } }
+    fn acquire_window(window: bitey.WindowId, size: bitey.UVec2) -> Surface {
+        bitey.locked(state) { mut r => record_acquire_window(mut r, window, size) }
+    }
+    fn submit(commands: [Command]) { bitey.locked(state) { mut r => record_submit(mut r, commands) } }
+    fn finish(mut commands: Vec<Command>, shows: bool) {
+        bitey.locked(state) { mut r =>
+            record_submit(mut r, commands)
+            if shows { r.presents += 1 }
+        }
+    }
+    fn read_buffer(id: BufferId, offset: u64, size: u64) -> Vec<u8> {
+        loop { if (state.try_with_mutex { mut r => recorded_bytes(mut r, id, offset, size) }) is .Some(got) { return move got } }
+    }
+    fn read_texture(id: TextureId, mip: u32, layer: u32) -> Vec<u8> {
+        loop { if (state.try_with_mutex { mut r => recorded_pixels(mut r, id, mip, layer) }) is .Some(got) { return move got } }
+    }
+    fn ask_buffer(id: BufferId, offset: u64, size: u64) -> ReadId {
+        bitey.locked(state) { mut r =>
+            let bytes = recorded_bytes(mut r, id, offset, size)
+            record_ask(mut r, move bytes)
+        }
+    }
+    fn ask_texture(id: TextureId, mip: u32, layer: u32) -> ReadId {
+        bitey.locked(state) { mut r =>
+            let bytes = recorded_pixels(mut r, id, mip, layer)
+            record_ask(mut r, move bytes)
+        }
+    }
+    fn answer(id: ReadId) -> Option<Vec<u8>> {
+        loop { if (state.try_with_mutex { mut r => recorded_answer(mut r, id) }) is .Some(got) { return .Some(move got) } }
+    }
+    fn timestamps() -> Vec<u64> { loop { if (state.try_with_mutex { mut r => r.times.clone() }) is .Some(got) { return move got } } }
+    fn errors() -> Vec<str> { loop { if (state.try_with_mutex { mut r => std.mem.take(mut r.errors) }) is .Some(got) { return move got } } }
+}
+
+priv fn record_buffer(mut r: Recording, desc: BufferDesc) -> BufferId {
+    if desc.size == 0 || desc.size % 4 != 0 {
+        r.errors.push("create_buffer ${desc.label}: size ${desc.size} is not a positive multiple of 4")
+    }
+    r.buffers.add(RecordedBuffer { desc: desc.clone(), words: Vec.filled((desc.size + 3) / 4, 0u32) })
+}
+
+priv fn record_texture(mut r: Recording, desc: TextureDesc) -> TextureId {
+    if desc.width == 0 || desc.height == 0 || desc.layers == 0 { r.errors.push("create_texture ${desc.label}: an empty texture") }
+    if desc.mips == 0 || desc.mips > mip_count(desc.width, desc.height) {
+        r.errors.push("create_texture ${desc.label}: ${desc.mips} mips do not fit ${desc.width} by ${desc.height}")
+    }
+    if !(desc.samples is (1 | 2 | 4 | 8)) { r.errors.push("create_texture ${desc.label}: ${desc.samples} samples") }
+    if desc.samples > 1 && (desc.mips > 1 || desc.layers > 1 || desc.shape != .D2) {
+        r.errors.push("create_texture ${desc.label}: a texture with samples has one mip and one layer")
+    }
+    let made = desc.clone()
+    if desc.shape is (.Cube | .CubeArray) { made.layers = std.num.max(desc.layers, 6) }
+    r.textures.add(RecordedTexture { desc: made })
+}
+
+priv fn record_group(mut r: Recording, desc: GroupDesc) -> GroupId {
+    if desc.slots.len() != desc.bindings.len() {
+        r.errors.push("create_group ${desc.label}: ${desc.slots.len()} slots and ${desc.bindings.len()} bindings")
+    }
+    for i in 0..std.num.min(desc.slots.len(), desc.bindings.len()) {
+        let problem = binding_problem(r, desc.slots[i], desc.bindings[i])
+        if !problem.is_empty() { r.errors.push("create_group ${desc.label}: binding $i: $problem") }
+    }
+    r.groups.add(desc.clone())
+}
+
+priv fn binding_problem(r: Recording, slot: Slot, binding: Binding) -> str {
+    match binding {
+        .Buffer { id, offset, size } => {
+            if !(slot is (.Uniform | .UniformAt | .Storage { .. } | .Read { .. })) { return "a buffer in a slot of another kind" }
+            if !r.buffers.has(id) { return "stale buffer ${id.index}" }
+            let buffer: view RecordedBuffer = r.buffers.rows[id.index]
+            let made = if slot is (.Uniform | .UniformAt) { buffer.desc.usage.uniform } else { buffer.desc.usage.storage }
+            if !made { return "buffer ${buffer.desc.label} was made for another use" }
+            if offset % 256 != 0 { return "offset $offset is not a multiple of 256" }
+            if size == 0 || offset + size > buffer.desc.size {
+                return "bytes $offset to ${offset + size} are outside buffer ${buffer.desc.label}"
+            }
+            ""
+        }
+        .Texture { id, mip, layer } => {
+            if !(slot is (.Texture { .. } | .Numbers { .. } | .Samples { .. } | .Writable { .. } | .ReadWrite { .. } | .Atomic { .. })) {
+                return "a texture in a slot of another kind"
+            }
+            if !r.textures.has(id) { return "stale texture ${id.index}" }
+            let texture: view RecordedTexture = r.textures.rows[id.index]
+            let usage = texture.desc.usage
+            let made = if slot is .Atomic {
+                ..
+            } {
+                usage.atomic
+            } else if slot is (.Writable { .. } | .ReadWrite { .. }) {
+                usage.writable
+            } else {
+                usage.sampled
+            }
+            if !made { return "texture ${texture.desc.label} was made for another use" }
+            if (slot is .Samples { .. }) != (texture.desc.samples > 1) {
+                return "texture ${texture.desc.label} has ${texture.desc.samples} samples"
+            }
+            if (mip ?? 0) >= texture.desc.mips || (layer ?? 0) >= texture.desc.layers {
+                return "a mip or layer outside texture ${texture.desc.label}"
+            }
+            ""
+        }
+        .Textures { ids } => {
+            let .Textures { count } = slot else { return "textures in a slot of another kind" }
+            if ids.len() > count.to_u64() { return "${ids.len()} textures in an array of $count" }
+            for id in ids {
+                if !r.textures.has(id) { return "stale texture ${id.index}" }
+            }
+            ""
+        }
+        .Scene { id } => {
+            if !(slot is (.Scene | .SceneVertices)) { return "a scene in a slot of another kind" }
+            if !r.scenes.has(id) { return "stale scene ${id.index}" }
+            ""
+        }
+        .Samplers { ids } => {
+            let .Samplers { count } = slot else { return "samplers in a slot of another kind" }
+            if ids.len() != count.to_u64() { return "${ids.len()} samplers in an array of $count" }
+            for id in ids {
+                if !r.samplers.has(id) { return "stale sampler ${id.index}" }
+            }
+            ""
+        }
+        .Sampler { id } => {
+            if !(slot is .Sampler { .. }) { return "a sampler in a slot of another kind" }
+            if !r.samplers.has(id) { return "stale sampler ${id.index}" }
+            ""
+        }
+    }
+}
+
+priv fn render_refusal(desc: RenderDesc) -> Option<str> {
+    if desc.binary.len() > 0 { return .None }
+    if !desc.source.contains("fn ${desc.vertex}(") { return .Some("${desc.label}: no vertex function ${desc.vertex}") }
+    if desc.fragment is .Some(fragment) {
+        if desc.fragment_binary.len() == 0 && !desc.source.contains("fn $fragment(") {
+            return .Some("${desc.label}: no fragment function $fragment")
+        }
+    }
+    .None
+}
+
+priv fn compute_refusal(desc: ComputeDesc) -> Option<str> {
+    if desc.binary.len() == 0 && !desc.source.contains("fn ${desc.entry}(") {
+        return .Some("${desc.label}: no compute function ${desc.entry}")
+    }
+    .None
+}
+
+priv fn mesh_refusal(desc: MeshDesc) -> Option<str> {
+    if !desc.source.contains("fn ${desc.mesh}(") { return .Some("${desc.label}: no mesh function ${desc.mesh}") }
+    if desc.task is .Some(task) {
+        if !desc.source.contains("fn $task(") { return .Some("${desc.label}: no task function $task") }
+    }
+    if desc.fragment is .Some(fragment) {
+        if !desc.source.contains("fn $fragment(") { return .Some("${desc.label}: no fragment function $fragment") }
+    }
+    .None
+}
+
+priv fn record_ray_mesh(mut r: Recording, desc: RayMeshDesc) -> RayMeshId {
+    if desc.parts.len() == 0 { r.errors.push("create_ray_mesh ${desc.label}: no parts") }
+    if desc.compact && desc.updates { r.errors.push("create_ray_mesh ${desc.label}: a mesh that is updated can't be compact") }
+    for part in desc.parts {
+        if part.vertices == 0 || part.indices % 3 != 0 || (part.indices == 0 && part.vertices % 3 != 0) {
+            r.errors.push("create_ray_mesh ${desc.label}: a part that is not whole triangles")
+        }
+    }
+    r.ray_meshes.add(RecordedRayMesh { desc: desc.clone() })
+}
+
+priv fn record_scene(mut r: Recording, desc: SceneDesc) -> SceneId {
+    r.scenes.add(RecordedScene { desc: desc.clone() })
+}
+
+priv fn record_write(mut r: Recording, id: BufferId, offset: u64, words: [u32]) {
+    if !r.buffers.has(id) {
+        r.errors.push("write_buffer: stale buffer ${id.index}")
+        return
+    }
+    if offset % 4 != 0 || offset / 4 + words.len() > r.buffers.rows[id.index].words.len() {
+        let label = r.buffers.rows[id.index].desc.label.clone()
+        r.errors.push("write_buffer: ${words.len() * 4} bytes at $offset do not fit buffer $label")
+        return
+    }
+    copy_words(mut r.buffers.rows[id.index].words, offset / 4, words)
+    r.buffers.rows[id.index].writes += 1
+}
+
+priv fn record_pixels(mut r: Recording, id: TextureId, write: TextureWrite) {
+    if !r.textures.has(id) {
+        r.errors.push("write_texture: stale texture ${id.index}")
+        return
+    }
+    let at = write.at
+    let desc = r.textures.rows[id.index].desc.clone()
+    let wide = level_size(desc.width, at.mip).to_u64()
+    let high = level_size(desc.height, at.mip).to_u64()
+    let (across, down) = desc.format.block()
+    let wanted = desc.format.level_bytes(at.width, at.height)
+    let inside = at.mip < desc.mips
+        && at.layer < desc.layers
+        && at.x.to_u64() + at.width.to_u64() <= round_up(wide, across.to_u64())
+        && at.y.to_u64() + at.height.to_u64() <= round_up(high, down.to_u64())
+    if !inside {
+        r.errors.push("write_texture: a write outside texture ${desc.label}")
+    } else if at.x % across != 0 || at.y % down != 0 {
+        r.errors.push("write_texture: a write to ${desc.label} splits a block")
+    } else if write.bytes.len() != wanted {
+        r.errors.push("write_texture: ${write.bytes.len()} bytes where ${desc.label} needs $wanted")
+    } else {
+        r.textures.rows[id.index].writes.push(write.clone())
+    }
+}
+
+priv fn record_acquire(mut r: Recording) -> Surface {
+    let texture = r.surface ?? record_texture(
+        mut r,
+        TextureDesc {
+            label: "surface"
+            width: RECORD_WIDTH
+            height: RECORD_HEIGHT
+            format: .Bgra8Srgb
+            usage: TextureUsage { target: true, copied: true }
+        },
+    )
+    r.surface = .Some(texture)
+    Surface { texture, format: .Bgra8Srgb, width: RECORD_WIDTH, height: RECORD_HEIGHT, ready: true }
+}
+
+priv fn record_acquire_window(mut r: Recording, window: bitey.WindowId, size: bitey.UVec2) -> Surface {
+    if window.is_main() { return record_acquire(mut r) }
+    let (width, height) = (std.num.max(size.x, 1), std.num.max(size.y, 1))
+    let at = r.sides.len()
+    for k in 0..r.sides.len() { if r.sides[k].window == window { at = k } }
+    if at == r.sides.len() || r.sides[at].width != width || r.sides[at].height != height {
+        let texture = record_texture(
+            mut r,
+            TextureDesc { label: "side surface", width, height, format: .Bgra8Srgb, usage: TextureUsage { target: true, copied: true } },
+        )
+        let side = RecordedSide { window, texture, width, height }
+        if at == r.sides.len() { r.sides.push(side) } else { r.sides[at] = side }
+    }
+    Surface { texture: r.sides[at].texture, format: .Bgra8Srgb, width, height, ready: true }
+}
+
+priv fn record_ask(mut r: Recording, move bytes: Vec<u8>) -> ReadId {
+    r.reads.push(move bytes)
+    ReadId { index: r.reads.len().to_u32() }
+}
+
+priv fn recorded_answer(mut r: Recording, id: ReadId) -> Vec<u8> {
+    if id.index == 0 || id.index.to_u64() > r.reads.len() { return [] }
+    std.mem.take(mut r.reads[id.index.to_u64() - 1])
+}
+
+priv fn recorded_bytes(mut r: Recording, id: BufferId, offset: u64, size: u64) -> Vec<u8> {
+    if !r.buffers.has(id) || offset + size > r.buffers.rows[id.index].desc.size {
+        r.errors.push("read_buffer: $size bytes at $offset are not in buffer ${id.index}")
+        return zero_bytes(size)
+    }
+    let first = offset / 4
+    let last = (offset + size + 3) / 4
+    let all = bytes_of(r.buffers.rows[id.index].words.view_of()[first..last])
+    all.slice(offset % 4, offset % 4 + size)
+}
+
+priv fn recorded_pixels(mut r: Recording, id: TextureId, mip: u32, layer: u32) -> Vec<u8> {
+    if !r.textures.has(id) {
+        r.errors.push("read_texture: stale texture ${id.index}")
+        return []
+    }
+    let desc = r.textures.rows[id.index].desc.clone()
+    let row = desc.format.row_bytes(level_size(desc.width, mip))
+    let (_, down) = desc.format.block()
+    let out = zero_bytes(desc.format.level_bytes(level_size(desc.width, mip), level_size(desc.height, mip)))
+    for write in r.textures.rows[id.index].writes {
+        let at = write.at
+        if at.mip != mip || at.layer != layer { continue }
+        let piece = desc.format.row_bytes(at.width)
+        let left = desc.format.row_bytes(at.x)
+        for y in 0..desc.format.row_count(at.height) {
+            let to = (y + (at.y / down).to_u64()) * row + left
+            for i in 0..piece {
+                if to + i < out.len() && left + i < row { out[to + i] = write.bytes[y * piece + i] }
+            }
+        }
+    }
+    out
+}

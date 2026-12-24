@@ -1,0 +1,152 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum ToneMap {
+    Auto
+    Curve
+    None
+    Light
+    Neutral
+    Filmic
+    Agx
+    Aces
+    Reinhard
+    Luminance
+    Soft
+}
+
+@derive(Copy, std.Eq) pub struct TonemapKey {
+    pub target: EffectView
+    pub glow: bitey.gpu.TextureId
+    pub grades: bitey.gpu.BufferId
+    pub lenses: bitey.gpu.BufferId
+    pub exposure: bitey.gpu.BufferId
+}
+@derive(Copy, Default) pub struct TonemapMade {
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub direct: bool = false
+}
+@derive(Copy, std.Eq) pub struct TakeKey { pub from: bitey.gpu.TextureId, pub uniforms: bitey.gpu.BufferId }
+pub struct Tonemap {
+    pub views: Vec<ViewKept<TonemapKey, TonemapMade>> = []
+    pub takes: Vec<ViewKept<TakeKey, bitey.gpu.GroupId>> = []
+    pub grades: bitey.gpu.Arena = bitey.gpu.Arena.new("grading", bitey.gpu.BufferUsage.UNIFORM)
+    pub lenses: bitey.gpu.Arena = bitey.gpu.Arena.new("lenses", bitey.gpu.BufferUsage.UNIFORM)
+    pub copy: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+fn tonemap_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.SAMPLER,
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.Storage { writable: false },
+    ]
+}
+
+fn tone_flag(mode: ToneMap) -> Option<str> {
+    match mode {
+        .Auto | .Curve => .None
+        .None => .Some("PAINTED")
+        .Light => .Some("LIGHT")
+        .Neutral => .Some("NEUTRAL")
+        .Filmic => .Some("FILMIC")
+        .Agx => .Some("AGX")
+        .Aces => .Some("ACES")
+        .Reinhard => .Some("REINHARD")
+        .Luminance => .Some("LUMINANCE")
+        .Soft => .Some("SOFT")
+    }
+}
+
+fn Tonemap.new(mut core: Core) -> Tonemap { Tonemap {} }
+
+fn Tonemap.prepare(mut t: Tonemap, mut core: Core) needs { bitey.gpu.Gpu } {
+    fit_views(mut t.views, core.cameras)
+    fit_views(mut t.takes, core.cameras)
+    t.grades.clear()
+    t.lenses.clear()
+    for v in 0..core.cameras {
+        let _ = t.grades.push_row(core.views[v].grading.row())
+        let _ = t.lenses.push_row(core.look(v).lens.row(core.views[v]))
+    }
+    let _ = t.grades.upload()
+    let _ = t.lenses.upload()
+    for v in 0..core.cameras {
+        t.prepare_take(mut core, v)
+        let row = core.effects.rows[v]
+        let key = TonemapKey {
+            target: row.shown
+            glow: row.glow
+            grades: t.grades.id()
+            lenses: t.lenses.id()
+            exposure: row.exposure
+        }
+        if t.views[v].renews(key) { t.views[v].made.group = t.tonemap_group(core, v, key) }
+        let after = core.after(v)
+        let direct = !after.smooths && !after.finishes && !core.targets[v].hands_to_next
+        t.views[v].made.direct = direct
+        let format = if direct { core.targets[v].output_format } else { core.targets[v].ldr_format }
+        let blend: bitey.gpu.Blend = if direct { core.lays(v) } else { .Opaque }
+        t.views[v].made.pipeline = core.screen_with(
+            "bitey::tonemap",
+            "tonemap_fragment",
+            tonemap_slots(),
+            format,
+            blend,
+            tonemap_flags(core, v),
+        )
+    }
+}
+
+priv fn tonemap_flags(core: Core, v: u64) -> Vec<str> {
+    let flags: Vec<str> = []
+    if !grade_plain(core.views[v].grading) { flags.push("GRADE") }
+    if !lens_plain(core.look(v).lens) { flags.push("LENS") }
+    if tone_flag(core.targets[v].tone_map) is .Some(flag) { flags.push(flag) }
+    if core.targets[v].see_through { flags.push("SHEER") }
+    flags
+}
+
+priv fn Tonemap.prepare_take(mut t: Tonemap, mut core: Core, v: u64) needs { bitey.gpu.Gpu } {
+    let .Some(below) = core.targets[v].takes_from else {
+        t.takes[v].release()
+        return
+    }
+    let from = core.targets[below].ldr
+    t.copy = core.screen("bitey::bloom", "bloom_take", bloom_slots(), HDR, .Opaque)
+    if t.takes[v].renews(TakeKey { from, uniforms: core.effects.uniforms.id() }) {
+        t.takes[v].made = t.takes[v].parts.group(core.bloom_desc(v, bitey.gpu.Binding.texture(from)))
+    }
+}
+
+priv fn Tonemap.tonemap_group(mut t: Tonemap, core: Core, v: u64, key: TonemapKey) -> bitey.gpu.GroupId needs { bitey.gpu.Gpu } {
+    t.views[v].parts.group(bitey.gpu.GroupDesc {
+        label: "tonemap"
+        slots: tonemap_slots()
+        bindings: [
+            core.effects.uniform(key.target)
+            bitey.gpu.Binding.texture(key.target.color)
+            bitey.gpu.Binding.texture(key.glow)
+            bitey.gpu.Binding.sampler(core.clamp)
+            t.grades.row<GradeRow>(v)
+            t.lenses.row<LensRow>(v)
+            bitey.gpu.Binding.buffer(key.exposure, 16)
+        ]
+    })
+}
+
+fn Tonemap.take(t: Tonemap, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= t.takes.len() || !t.takes[view].on() { return }
+    effect_pass(mut out, "take over", bitey.gpu.Target { texture: core.targets[view].color }, t.copy, t.takes[view].made)
+}
+
+fn Tonemap.record(t: Tonemap, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= t.views.len() { return }
+    let made = t.views[view].made
+    if made.direct { core.begin_output(view, "tonemap", mut out) } else { core.begin_ldr(view, "tonemap", mut out) }
+    effect_draw(mut out, made.pipeline, made.group)
+}

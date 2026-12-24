@@ -1,0 +1,161 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Extrusion {
+    pub depth: f32 = 1.0
+    pub rule: bitey.FillRule = .Winding
+    pub tolerance: Option<f32> = .None
+    pub smooth: f32 = 0.6
+}
+
+pub fn Mesh.extrude(path: bitey.Path, how: Extrusion = Extrusion {}) -> Mesh {
+    let t = path.fill(how.rule, mesh_tolerance(path, how.tolerance))
+    let half = how.depth.abs() * 0.5
+    let m = Mesh.triangles(t)
+    let count = m.vertex_count()
+    let corners = m.indices.len()
+    for i in 0..count {
+        let v = m.vertex(i)
+        m.set_position(i, bitey.Vec3 { x: v.position.x, y: v.position.y, z: half })
+        m.push(
+            Vertex {
+                position: bitey.Vec3 { x: v.position.x, y: v.position.y, z: -half }
+                normal: bitey.Vec3 { z: -1.0 }
+                uv: bitey.Vec2 { x: 1.0 - v.uv.x, y: v.uv.y }
+                tangent: bitey.Vec4 { x: -1.0, w: 1.0 }
+            },
+        )
+    }
+    let first = count.to_u32()
+    for i in 0..corners / 3 { m.triangle(first + t.indices[i * 3], first + t.indices[i * 3 + 2], first + t.indices[i * 3 + 1]) }
+    let least = how.smooth.cos()
+    for rim in t.rims() { mesh_wall(mut m, t.points, rim, half, least) }
+    m.finish()
+    m
+}
+
+priv fn mesh_wall(mut m: Mesh, points: [bitey.Vec2], rim: [u32], half: f32, least: f32) {
+    let n = rim.len()
+    if n < 3 { return }
+    let outs: Vec<bitey.Vec2> = []
+    let whole: f32 = 0.0
+    for i in 0..n {
+        let way = points[rim[(i + 1) % n]].sub(points[rim[i]])
+        whole += way.length()
+        outs.push(way.normalized().perp().neg())
+    }
+    let far: f32 = 0.0
+    for i in 0..n {
+        let a = points[rim[i]]
+        let b = points[rim[(i + 1) % n]]
+        let own = outs[i]
+        let before = outs[(i + n - 1) % n]
+        let after = outs[(i + 1) % n]
+        let from = if own.dot(before) > least { own.add(before).normalized() } else { own }
+        let to = if own.dot(after) > least { own.add(after).normalized() } else { own }
+        let u = far / whole
+        far += a.distance(b)
+        let v = far / whole
+        let tangent = own.perp().extend(0.0).extend(1.0)
+        let p = m.push(Vertex { position: a.extend(half), normal: from.extend(0.0), uv: bitey.Vec2 { x: u }, tangent })
+        let q = m.push(Vertex { position: a.extend(-half), normal: from.extend(0.0), uv: bitey.Vec2 { x: u, y: 1.0 }, tangent })
+        let r = m.push(Vertex { position: b.extend(-half), normal: to.extend(0.0), uv: bitey.Vec2 { x: v, y: 1.0 }, tangent })
+        let s = m.push(Vertex { position: b.extend(half), normal: to.extend(0.0), uv: bitey.Vec2 { x: v }, tangent })
+        m.triangle(p, q, r)
+        m.triangle(p, r, s)
+    }
+}
+
+pub fn Mesh.lathe(profile: [bitey.Vec2], sectors: u32, smooth: f32) -> Mesh {
+    let m = Mesh {}
+    let n = profile.len()
+    if n < 2 { return m }
+    let outs: Vec<bitey.Vec2> = []
+    let whole: f32 = 0.0
+    for i in 1..n {
+        let way = profile[i].sub(profile[i - 1])
+        whole += way.length()
+        outs.push(way.normalized_or(bitey.Vec2 { y: -1.0 }).perp())
+    }
+    let least = smooth.cos()
+    let far: f32 = 0.0
+    for i in 0..n - 1 {
+        let own = outs[i]
+        let from = if i > 0 { if own.dot(outs[i - 1]) > least { own.add(outs[i - 1]).normalized() } else { own } } else { own }
+        let to = if i + 2 < n { if own.dot(outs[i + 1]) > least { own.add(outs[i + 1]).normalized() } else { own } } else { own }
+        let v = far / whole
+        far += profile[i].distance(profile[i + 1])
+        let rings: Vec<MeshRing> = [
+            MeshRing { radius: std.f32.max(profile[i].x, 0.0), y: profile[i].y, out: from.x, up: from.y, v },
+            MeshRing { radius: std.f32.max(profile[i + 1].x, 0.0), y: profile[i + 1].y, out: to.x, up: to.y, v: far / whole },
+        ]
+        mesh_lathe(mut m, rings, mesh_at_least(sectors, 3))
+    }
+    m.finish()
+    m
+}
+
+pub fn Mesh.tube(points: [bitey.Vec3], radius: f32, sides: u32, options: LineOptions = LineOptions {}) -> Mesh {
+    let closed = options.closed
+    let m = Mesh {}
+    let n = points.len()
+    if n < 2 { return m }
+    let around = mesh_at_least(sides, 3)
+    let rows = if closed { n + 1 } else { n }
+    let whole = std.f32.max(bitey.EvenPath.new(points).length(), std.f32.MIN_POSITIVE)
+    let side = bitey.Vec3 {}
+    let far: f32 = 0.0
+    for i in 0..rows {
+        let at = points[i % n]
+        let before = if i > 0 || closed { points[(i + n - 1) % n] } else { at }
+        let after = if i + 1 < n || closed { points[(i + 1) % n] } else { at }
+        let way = after.sub(before).normalized_or(bitey.Vec3.Y)
+        side = if i == 0 {
+            way.any_perpendicular().normalized()
+        } else {
+            side.add_scaled(way, -side.dot(way)).normalized_or(way.any_perpendicular())
+        }
+        let up = way.cross(side)
+        if i > 0 { far += at.distance(before) }
+        for k in 0..=around {
+            let turn = std.f32.sin_cos(k.to_f32() / around.to_f32() * std.f32.TAU)
+            let normal = side.scaled(turn.1).add_scaled(up, turn.0)
+            m.push(
+                Vertex {
+                    position: at.add_scaled(normal, radius)
+                    normal
+                    uv: bitey.Vec2 { x: k.to_f32() / around.to_f32(), y: far / whole }
+                    tangent: up.scaled(turn.1).add_scaled(side, -turn.0).extend(1.0)
+                },
+            )
+        }
+        if i == 0 { continue }
+        let low = (i.to_u32() - 1) * (around + 1)
+        let high = low + around + 1
+        for k in 0..around {
+            m.triangle(low + k, low + k + 1, high + k + 1)
+            m.triangle(low + k, high + k + 1, high + k)
+        }
+    }
+    if !closed { for end in [false, true] { mesh_tube_end(mut m, points, radius, around, end) } }
+    m.finish()
+    m
+}
+
+priv fn mesh_tube_end(mut m: Mesh, points: [bitey.Vec3], radius: f32, around: u32, end: bool) {
+    let n = points.len()
+    let at = if end { points[n - 1] } else { points[0] }
+    let normal = if end { at.sub(points[n - 2]) } else { at.sub(points[1]) }.normalized_or(bitey.Vec3.Y)
+    let ring = if end { (n.to_u32() - 1) * (around + 1) } else { 0 }
+    let center = m.push(Vertex { position: at, normal, uv: bitey.Vec2 { x: 0.5, y: 0.5 } })
+    for k in 0..around {
+        let turn = std.f32.sin_cos(k.to_f32() / around.to_f32() * std.f32.TAU)
+        m.push(
+            Vertex { position: m.position((ring + k).to_u64()), normal, uv: bitey.Vec2 { x: 0.5 + turn.1 * 0.5, y: 0.5 + turn.0 * 0.5 } },
+        )
+    }
+    for k in 0..around {
+        let a = center + 1 + k
+        let b = center + 1 + (k + 1) % around
+        if end { m.triangle(center, a, b) } else { m.triangle(center, b, a) }
+    }
+}

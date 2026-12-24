@@ -1,0 +1,75 @@
+namespace bitey.host
+
+pub enum PictureError {
+    Different { path: str, worst: u32, count: u64 }
+    Size { path: str, width: u32, height: u32 }
+    Unreadable { path: str }
+    Unwritable { path: str }
+}
+pub fn PictureError.message(e: PictureError) -> str {
+    match e {
+        .Different { path, worst, count } => "$path differs in $count values, by up to $worst, from build/pictures/$path; stored pictures belong to the software driver, which `just test` picks"
+        .Size { path, width, height } => "$path is $width by $height"
+        .Unreadable { path } => "$path can't be read"
+        .Unwritable { path } => "$path can't be written"
+    }
+}
+
+@derive(Copy, std.Eq, std.Show) pub struct PictureGap { pub worst: u32 = 0, pub count: u64 = 0 }
+
+pub fn picture_gap(a: [u8], b: [u8], tolerance: u32) -> PictureGap {
+    let gap = PictureGap {}
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        let by = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        gap.worst = std.num.max(gap.worst, by.to_u32())
+        if by.to_u32() > tolerance { gap.count += 1 }
+    }
+    gap.count += std.num.max(a.len(), b.len()) - shared
+    gap
+}
+
+pub fn save_picture(path: str, width: u32, height: u32, rgba: [u8]) needs { std.sys.Fs } fails { PictureError } {
+    let picture = image.Image { w: width, h: height, pixels: rgba.to_vec() }
+    let bytes = try { image.png_encode(picture)? } catch { _ => fail .Unwritable { path: path.clone() } }
+    let folder = std.path.parent(path) ?? "."
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write(path, bytes)?
+    } catch { _ => fail .Unwritable { path: path.clone() } }
+}
+
+pub fn matches_picture(
+    path: str,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    tolerance: u32,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try { match_picture(path, width, height, rgba, tolerance)? } catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        return false
+    } }
+    true
+}
+
+pub fn match_picture(
+    path: str,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    tolerance: u32,
+) needs { std.sys.Fs, std.sys.Env } fails { PictureError } {
+    if std.sys.Env.var("BITEY_WRITE_PICTURES").is_some() {
+        save_picture(path, width, height, rgba)?
+        return
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail .Unreadable { path: path.clone() } }
+    let stored = try { image.decode(bytes, image.Caps.default())? } catch { _ => fail .Unreadable { path: path.clone() } }
+    if stored.w != width || stored.h != height { fail .Size { path: path.clone(), width: stored.w, height: stored.h } }
+    let gap = picture_gap(stored.pixels, rgba, tolerance)
+    if gap.count > 0 {
+        save_picture("build/pictures/$path", width, height, rgba)?
+        fail .Different { path: path.clone(), worst: gap.worst, count: gap.count }
+    }
+}

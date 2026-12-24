@@ -1,0 +1,285 @@
+namespace bitey.text
+
+priv fn glyf_span(face: FaceView, glyph: u64) -> Option<FontTable> {
+    if glyph >= face.font.glyphs || face.font.glyf.size == 0 { return .None }
+    let loca = face.font.loca.at
+    let from = if face.font.long { font_u32(face.bytes, loca + glyph * 4) } else { font_u16(face.bytes, loca + glyph * 2) * 2 }
+    let to = if face.font.long { font_u32(face.bytes, loca + glyph * 4 + 4) } else { font_u16(face.bytes, loca + glyph * 2 + 2) * 2 }
+    if to <= from || to > face.font.glyf.size || to - from < 10 {
+        .None
+    } else {
+        .Some(FontTable { at: face.font.glyf.at + from, size: to - from })
+    }
+}
+
+priv fn glyf_phantoms(face: FaceView, glyph: u64, span: Option<FontTable>, mut points: Vec<bitey.Vec2>) {
+    let row = std.num.min(glyph, face.font.advances - 1)
+    let advance = font_u16(face.bytes, face.font.hmtx.at + row * 4).to_f32()
+    let side = if glyph < face.font.advances {
+        font_i16(face.bytes, face.font.hmtx.at + glyph * 4 + 2)
+    } else {
+        font_i16(face.bytes, face.font.hmtx.at + face.font.advances * 4 + (glyph - face.font.advances) * 2)
+    }
+    let left = (if span is .Some(s) { font_i16(face.bytes, s.at + 2) } else { 0.0 }) - side
+    points.push(bitey.Vec2 { x: left })
+    points.push(bitey.Vec2 { x: left + advance })
+    points.push(bitey.Vec2 {})
+    points.push(bitey.Vec2 {})
+}
+
+priv fn glyf_advance(face: FaceView, glyph: u64) -> f32 {
+    let points: Vec<bitey.Vec2> = []
+    let ends: Vec<u64> = []
+    let span = glyf_span(face, glyph)
+    if span is .Some(s) {
+        let at = s.at
+        let to = s.at + s.size
+        let contours = font_u16(face.bytes, at)
+        let count: u64 = 0
+        if contours >= 32768 {
+            let p = at + 10
+            loop {
+                let flags = font_u16(face.bytes, p)
+                let _ = glyf_part(face.bytes, mut p)
+                count += 1
+                if flags & 32 == 0 || p >= to || count > 4096 { break }
+            }
+        } else if contours > 0 { count = font_u16(face.bytes, at + 8 + contours * 2) + 1 }
+        points = Vec.filled(count, bitey.Vec2 {})
+        if contours > 0 && contours < 32768 {
+            for k in 0..contours { ends.push(font_u16(face.bytes, at + 10 + k * 2) + 1) }
+        } else {
+            for k in 0..count { ends.push(k + 1) }
+        }
+    }
+    let first = points.len()
+    glyf_phantoms(face, glyph, span, mut points)
+    for k in 0..4 { ends.push(first + k + 1) }
+    for e in mut ends { e = std.num.min(e, points.len()) }
+    vary_glyph(face.bytes, face.font.gvar, glyph, face.font.coords, ends, mut points)
+    points[first + 1].x - points[first].x
+}
+
+@derive(Copy) priv struct GlyfPart {
+    flags: u64 = 0
+    glyph: u64 = 0
+    at: bitey.Vec2 = bitey.Vec2 {}
+    to: u64 = 0
+    from: u64 = 0
+    m: bitey.Affine2 = bitey.Affine2 {}
+}
+
+priv fn glyf_part(d: [u8], mut p: u64) -> GlyfPart {
+    let flags = font_u16(d, p)
+    let part = GlyfPart { flags, glyph: font_u16(d, p + 2) }
+    p += 4
+    let words = flags & 1 != 0
+    if flags & 2 != 0 {
+        part.at.x = if words { font_i16(d, p) } else { font_i8(d, p) }
+        part.at.y = if words { font_i16(d, p + 2) } else { font_i8(d, p + 1) }
+    } else {
+        part.to = if words { font_u16(d, p) } else { font_u8(d, p) }
+        part.from = if words { font_u16(d, p + 2) } else { font_u8(d, p + 1) }
+    }
+    p += if words { 4 } else { 2 }
+    if flags & 8 != 0 {
+        part.m.x.x = font_f2(d, p)
+        part.m.y.y = part.m.x.x
+        p += 2
+    } else if flags & 64 != 0 {
+        part.m.x.x = font_f2(d, p)
+        part.m.y.y = font_f2(d, p + 2)
+        p += 4
+    } else if flags & 128 != 0 {
+        part.m.x = bitey.Vec2 { x: font_f2(d, p), y: font_f2(d, p + 2) }
+        part.m.y = bitey.Vec2 { x: font_f2(d, p + 4), y: font_f2(d, p + 6) }
+        p += 8
+    }
+    part
+}
+
+fn glyf_outline(face: FaceView, glyph: u32, m: bitey.Affine2, mut out: Vec<Edge>) -> bool {
+    let left: u64 = 100_000
+    let spots: Vec<bitey.Vec2> = []
+    glyf_draw(face, glyph.to_u64(), m, 0, mut left, mut spots, mut out)
+}
+
+priv fn glyf_draw(
+    face: FaceView,
+    glyph: u64,
+    m: bitey.Affine2,
+    depth: u32,
+    mut left: u64,
+    mut spots: Vec<bitey.Vec2>,
+    mut out: Vec<Edge>,
+) -> bool {
+    if glyph >= face.font.glyphs || depth > 6 { return false }
+    let .Some(span) = glyf_span(face, glyph) else { return true }
+    let at = span.at
+    let end = at + span.size
+    let contours = font_u16(face.bytes, at)
+    if contours >= 32768 { return glyf_composite(face, glyph, span, m, depth, mut left, mut spots, mut out) }
+    if contours == 0 { return true }
+    let list = at + 10
+    let count = font_u16(face.bytes, list + (contours - 1) * 2) + 1
+    if list + contours * 2 + 2 > end || count > left { return false }
+    left -= count
+    let p = list + contours * 2
+    p += 2 + font_u16(face.bytes, p)
+    let flags: Vec<u8> = Vec.with_capacity(count)
+    while flags.len() < count {
+        if p >= end { return false }
+        let flag = face.bytes[p]
+        p += 1
+        flags.push(flag)
+        if flag & 8 != 0 {
+            for _ in 0..std.num.min(font_u8(face.bytes, p), count - flags.len()) { flags.push(flag) }
+            p += 1
+        }
+    }
+    let points: Vec<bitey.Vec2> = Vec.filled(count, bitey.Vec2 {})
+    p = glyf_axis(face.bytes, p, flags, true, mut points)
+    p = glyf_axis(face.bytes, p, flags, false, mut points)
+    if p > end { return false }
+    let ends: Vec<u64> = []
+    let start: u64 = 0
+    for k in 0..contours {
+        let stop = font_u16(face.bytes, list + k * 2) + 1
+        if stop <= start || stop > count { return false }
+        ends.push(stop)
+        start = stop
+    }
+    if !face.font.coords.is_empty() {
+        glyf_phantoms(face, glyph, .Some(span), mut points)
+        let all = ends.clone()
+        for k in 0..4 { all.push(count + k + 1) }
+        vary_glyph(face.bytes, face.font.gvar, glyph, face.font.coords, all, mut points)
+        if depth == 0 {
+            let side = points[count].x
+            for i in 0..count { points[i].x -= side }
+        }
+    }
+    for i in 0..count {
+        points[i] = m.point(points[i])
+        spots.push(points[i])
+    }
+    start = 0
+    for stop in ends {
+        glyf_contour(points, flags, start, stop - start, mut out)
+        start = stop
+    }
+    true
+}
+
+priv fn glyf_axis(d: [u8], from: u64, flags: Vec<u8>, across: bool, mut out: Vec<bitey.Vec2>) -> u64 {
+    let short: u8 = if across { 2 } else { 4 }
+    let same: u8 = if across { 16 } else { 32 }
+    let p = from
+    let v: f32 = 0.0
+    for i in 0..flags.len() {
+        let flag = flags[i]
+        if flag & short != 0 {
+            let step = font_u8(d, p).to_f32()
+            v = if flag & same != 0 { v + step } else { v - step }
+            p += 1
+        } else if flag & same == 0 {
+            v += font_i16(d, p)
+            p += 2
+        }
+        if across { out[i].x = v } else { out[i].y = v }
+    }
+    p
+}
+
+priv fn glyf_contour(points: Vec<bitey.Vec2>, flags: Vec<u8>, start: u64, len: u64, mut out: Vec<Edge>) {
+    if len < 2 { return }
+    let first = start
+    let on = flags[start] & 1 != 0
+    let begin = points[start]
+    if !on {
+        let last = start + len - 1
+        if flags[last] & 1 != 0 {
+            first = last
+            begin = points[last]
+        } else { begin = begin.midpoint(points[last]) }
+    }
+    let shift: u64 = if on || first != start { 1 } else { 0 }
+    let at = begin
+    let i: u64 = 0
+    let steps = len - shift
+    let base = first - start + shift
+    while i < steps {
+        let j = start + (base + i) % len
+        if flags[j] & 1 != 0 {
+            text_line(at, points[j], mut out)
+            at = points[j]
+            i += 1
+            continue
+        }
+        let to = begin
+        let used: u64 = 1
+        if i + 1 < steps {
+            let k = start + (base + i + 1) % len
+            if flags[k] & 1 != 0 {
+                to = points[k]
+                used = 2
+            } else { to = points[j].midpoint(points[k]) }
+        }
+        text_curve(at, points[j], to, mut out)
+        at = to
+        i += used
+    }
+    text_line(at, begin, mut out)
+}
+
+priv fn glyf_composite(
+    face: FaceView,
+    glyph: u64,
+    span: FontTable,
+    m: bitey.Affine2,
+    depth: u32,
+    mut left: u64,
+    mut spots: Vec<bitey.Vec2>,
+    mut out: Vec<Edge>,
+) -> bool {
+    let parts: Vec<GlyfPart> = []
+    let places: Vec<bitey.Vec2> = []
+    let end = span.at + span.size
+    let p = span.at + 10
+    loop {
+        if p + 4 > end || left < 16 { return false }
+        left -= 16
+        let part = glyf_part(face.bytes, mut p)
+        parts.push(part)
+        places.push(part.at)
+        if part.flags & 32 == 0 { break }
+    }
+    let shift: f32 = 0.0
+    if !face.font.coords.is_empty() {
+        let count = parts.len()
+        glyf_phantoms(face, glyph, .Some(span), mut places)
+        let ends: Vec<u64> = [k + 1 for k in 0..count + 4]
+        vary_glyph(face.bytes, face.font.gvar, glyph, face.font.coords, ends, mut places)
+        if depth == 0 { shift = places[count].x }
+    }
+    let start = spots.len()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let before = spots.len()
+        let drawn = out.len()
+        let own_at = places[i]
+        if part.flags & 0x800 != 0 {
+            own_at.x *= part.m.x.length()
+            own_at.y *= part.m.y.length()
+        }
+        own_at.x -= shift
+        let whole = m.mul(bitey.Affine2 { at: own_at, ..part.m })
+        if !glyf_draw(face, part.glyph, whole, depth + 1, mut left, mut spots, mut out) { return false }
+        if part.flags & 2 == 0 && start + part.to < before && before + part.from < spots.len() {
+            let step = spots[start + part.to].sub(spots[before + part.from])
+            for k in before..spots.len() { spots[k] = spots[k].add(step) }
+            for k in drawn..out.len() { out[k] = Edge { a: out[k].a.add(step), b: out[k].b.add(step) } }
+        }
+    }
+    true
+}

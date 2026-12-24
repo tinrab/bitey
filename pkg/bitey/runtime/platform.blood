@@ -1,0 +1,121 @@
+namespace bitey
+
+pub service Platform {
+    fn poll() -> Vec<Event>
+    fn apply(window: Window)
+    fn clipboard() -> str
+    fn copy(text: str)
+    fn apply_windows(windows: Windows)
+    fn monitors() -> Vec<Monitor>
+    fn make_cursor(picture: CursorPicture) -> Option<CursorId>
+    fn drop_cursor(cursor: CursorId)
+    fn rumble(pad: PadId, rumble: Rumble)
+    fn show_access(window: WindowId, nodes: [AccessNode], said: [Said]) -> bool
+    fn make_icon(pictures: Vec<PixelPicture>) -> Option<IconId>
+    fn drop_icon(icon: IconId)
+    fn notify(window: WindowId, notice: Notice)
+    fn raise(window: WindowId)
+    fn warp(window: WindowId, at: Vec2)
+    fn ask_files(ask: FileAsk) -> Option<AskId>
+    fn clipboard_picture() -> Option<PixelPicture>
+    fn copy_picture(picture: PixelPicture)
+    fn key_label(key: Key) -> str
+    fn pads() -> Vec<PadInfo>
+    fn sticks() -> Vec<StickInfo>
+    fn light_pad(pad: PadId, color: Color)
+    fn sense_pad(pad: PadId, on: bool)
+    fn sense_device(on: bool) -> bool
+    fn force(stick: StickId, force: Force) -> bool
+    fn tell_devices_apart(on: bool)
+    fn usage() -> Usage { Usage {} }
+    fn wake() {}
+    fn machine() -> Machine { Machine {} }
+}
+
+pub layer bitey.Platform.Null: bitey.Platform {
+    let copied: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    let pictured: std.sync.Shared<std.sync.Mutex<Option<PixelPicture>>> = std.sync.Shared.new_mutex<Option<PixelPicture>>(.None)
+    let made: std.sync.Atomic<u32> = std.sync.Atomic.new(1u32)
+    fn poll() -> Vec<bitey.Event> { [] }
+    fn apply(_window: bitey.Window) {}
+    fn clipboard() -> str { platform_held(copied) }
+    fn copy(text: str) {
+        platform_put(copied, text)
+        platform_picture_clear(pictured)
+    }
+    fn apply_windows(_windows: Windows) {}
+    fn monitors() -> Vec<Monitor> { [stand_in_monitor()] }
+    fn make_cursor(picture: CursorPicture) -> Option<CursorId> {
+        if picture.is_whole() { .Some(CursorId { id: made.fetch_add(1, .Relaxed) }) } else { .None }
+    }
+    fn drop_cursor(_cursor: CursorId) {}
+    fn rumble(_pad: PadId, _rumble: Rumble) {}
+    fn show_access(_window: WindowId, _nodes: [AccessNode], _said: [Said]) -> bool { false }
+    fn make_icon(pictures: Vec<PixelPicture>) -> Option<IconId> {
+        if icon_is_whole(pictures) { .Some(IconId { id: made.fetch_add(1, .Relaxed) }) } else { .None }
+    }
+    fn drop_icon(_icon: IconId) {}
+    fn notify(_window: WindowId, _notice: Notice) {}
+    fn raise(_window: WindowId) {}
+    fn warp(_window: WindowId, _at: Vec2) {}
+    fn ask_files(_ask: FileAsk) -> Option<AskId> { .None }
+    fn clipboard_picture() -> Option<PixelPicture> { platform_picture(pictured) }
+    fn copy_picture(picture: PixelPicture) { platform_picture_put(pictured, copied, picture) }
+    fn key_label(_key: Key) -> str { "" }
+    fn pads() -> Vec<PadInfo> { [] }
+    fn sticks() -> Vec<StickInfo> { [] }
+    fn light_pad(_pad: PadId, _color: Color) {}
+    fn sense_pad(_pad: PadId, _on: bool) {}
+    fn sense_device(_on: bool) -> bool { false }
+    fn force(_stick: StickId, _force: Force) -> bool { false }
+    fn tell_devices_apart(_on: bool) {}
+}
+
+pub fn locked<T: std.Portable, R: std.Copy>(s: view std.sync.Shared<std.sync.Mutex<T>>, body: |mut T| -> R from { body }) -> R {
+    loop { if s.try_with_mutex(body) is .Some(r) { return r } }
+}
+
+priv fn platform_picture(shared: std.sync.Shared<std.sync.Mutex<Option<PixelPicture>>>) -> Option<PixelPicture> {
+    loop { if (shared.try_with_mutex { mut held => held.clone() }) is .Some(picture) { return move picture } }
+}
+priv fn platform_picture_clear(shared: std.sync.Shared<std.sync.Mutex<Option<PixelPicture>>>) {
+    locked(shared) { mut held => held = .None }
+}
+priv fn platform_picture_put(
+    shared: std.sync.Shared<std.sync.Mutex<Option<PixelPicture>>>,
+    text: std.sync.Shared<std.sync.Mutex<str>>,
+    picture: PixelPicture,
+) {
+    if !picture.is_whole() { return }
+    locked(shared) { mut held => held = .Some(picture.clone()) }
+    platform_put(text, "")
+}
+
+priv fn stand_in_monitor() -> Monitor {
+    let mode = VideoMode { size: UVec2 { x: 1920, y: 1080 }, hertz: 60.0 }
+    Monitor {
+        id: 1
+        name: "stand-in"
+        main: true
+        size: mode.size
+        hertz: 60.0
+        modes: [mode, VideoMode { size: UVec2 { x: 1280, y: 720 }, hertz: 60.0 }]
+    }
+}
+
+priv fn platform_put(shared: std.sync.Shared<std.sync.Mutex<str>>, text: str) {
+    locked(shared) { mut held => held = text.clone() }
+}
+priv fn platform_held(shared: std.sync.Shared<std.sync.Mutex<str>>) -> str {
+    loop { if (shared.try_with_mutex { mut held => held.clone() }) is .Some(text) { return move text } }
+}
+
+pub layer bitey.Platform.Script(frames: view Vec<Vec<bitey.Event>>): bitey.Platform needs { bitey.Platform } {
+    let next: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
+    fn poll() -> Vec<bitey.Event> {
+        let at = next.get()
+        next.set(at + 1)
+        if at < frames.len() { frames[at].clone() } else { [bitey.Event.Quit] }
+    }
+    ..
+}

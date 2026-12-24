@@ -1,0 +1,96 @@
+namespace overlays.gpu_times
+
+const ROWS: u64 = 12
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub names: Vec<str> = []
+    pub costs: Vec<f64> = []
+    pub total: f64 = 0.0
+    pub measured: bool = false
+    pub turns: bitey.Column<f32>
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(40.0, 1))
+        let _ = w.spawn_mesh(
+            ground,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x6B7A89), roughness: 0.6 }),
+            bitey.Transform {},
+        )
+        let knot = s.assets.meshes.add(bitey.content.Mesh.torus(0.6, 0.25, 32, 64))
+        for k in 0..100u64 {
+            let glow = if k % 9 == 0 { 3.0 } else { 0.0 }
+            let color = bitey.Color.oklch(0.7, 0.15, k.to_f32() * 23.0)
+            let paint = s.assets.materials.add(
+                bitey.content.Material {
+                    color
+                    roughness: 0.4
+                    emissive: bitey.Vec3 { x: color.r * glow, y: color.g * glow, z: color.b * glow }
+                },
+            )
+            let at = bitey.Transform.new((k % 10).to_f32() * 2.0 - 9.0, 1.0, (k / 10).to_f32() * -2.0 + 3.0)
+            w.turns.insert(w.spawn_mesh(knot, paint, at), 0.4 + (k % 7).to_f32() * 0.2)
+        }
+        w.scene.settings.look.bloom.strength = 0.2
+        w.scene.settings.look.occlusion.strength = 1.0
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) { r.times.on = true }
+    fn tick(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.B) {
+            w.scene.settings.look.bloom.strength = if w.scene.settings.look.bloom.strength > 0.0 { 0.0 } else { 0.2 }
+        }
+        if w.engine.input.pressed(bitey.Key.O) {
+            w.scene.settings.look.occlusion.strength = if w.scene.settings.look.occlusion.strength > 0.0 { 0.0 } else { 1.0 }
+        }
+        for i in w.turns.rows() {
+            let .Some(speed) = w.turns.get(i) else { continue }
+            let now = w.engine.time.elapsed.to_f32()
+            w.engine.transforms.edit(i) { mut t =>
+                t.rotation = bitey.Quat.from_euler_yxz(now * speed, 0.6, 0.0)
+            }
+        }
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        w.measured = r.core.limits.timestamps
+        w.names.clear()
+        w.costs.clear()
+        w.total = r.times.total()
+        for i in r.times.profile.slowest(ROWS) {
+            w.names.push(r.times.profile.rows[i].name.clone())
+            w.costs.push(r.times.profile.rows[i].series.average())
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note("B turns bloom on and off, and O occlusion")
+        let theme = s.ui.theme
+        s.ui.pin(
+            1,
+            bitey.Vec2 { x: 0.0, y: 0.5 },
+            bitey.Vec2 { x: 20.0, y: 0.0 },
+            .Col,
+            bitey.ui.Box { w: .Fixed(380.0), gap: 6.0, ..theme.panel() },
+        ) { u =>
+            u.heading("GPU time of each pass")
+            if !w.measured { u.label("This GPU has no clock for its passes") }
+            u.label("${std.text.fmt_f64_fixed(w.total, 2)} ms in all")
+            for k in 0..w.names.len() {
+                let share = if w.total > 0.0 { (w.costs[k] / w.total).to_f32() } else { 0.0 }
+                u.label("${std.text.fmt_f64_fixed(w.costs[k], 3)} ms  ${w.names[k]}")
+                u.progress(share)
+            }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 7.0, z: 12.0 }, target: bitey.Vec3 { z: -4.0 } }
+            drawn: 40
+            ..show.solid("GPU time of each pass")
+        },
+    )
+}

@@ -1,0 +1,180 @@
+namespace bitey.content
+
+@derive(Copy, Default) pub struct Cover {
+    pub translation: f32 = 0.0
+    pub rotation: f32 = 0.0
+    pub scale: f32 = 0.0
+    pub weights: f32 = 0.0
+    pub touched: u32 = 0
+}
+
+pub const MOVED: u32 = 1
+pub const TURNED: u32 = 2
+pub const SCALED: u32 = 4
+pub const WEIGHED: u32 = 8
+
+pub fn Channel.bit(c: Channel) -> u32 {
+    match c { .Translation => MOVED, .Rotation => TURNED, .Scale => SCALED, .Weights => WEIGHED, .Field | .Turn => 0 }
+}
+
+@derive(Default) pub struct PoseMix {
+    pub sums: Vec<bitey.Transform> = []
+    pub cover: Vec<Cover> = []
+    pub weights: Vec<f32> = []
+    pub touched: Vec<u32> = []
+}
+
+pub fn PoseMix.reset(mut mix: PoseMix, pose: Pose) {
+    mix.sums.clear()
+    mix.cover.clear()
+    mix.weights.clear()
+    mix.touched.clear()
+    for _ in 0..pose.locals.len() {
+        mix.sums.push(animation_nothing())
+        mix.cover.push(Cover {})
+        mix.touched.push(0)
+    }
+    for _ in 0..pose.weights.len() { mix.weights.push(0.0) }
+}
+
+priv fn animation_nothing() -> bitey.Transform {
+    bitey.Transform { rotation: bitey.Quat { w: 0.0 }, scale: bitey.Vec3 {} }
+}
+
+@inline pub fn mask_at(mask: [f32], node: u64) -> f32 {
+    if mask.len() == 0 { 1.0 } else if node < mask.len() { mask[node] } else { 0.0 }
+}
+
+pub fn Model.mask_below(model: Model, name: str) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(model.nodes.len(), 0.0)
+    for i in 0..model.nodes.len() {
+        let at = i
+        let steps: u64 = 0
+        while steps <= model.nodes.len() {
+            if model.nodes[at].name == name {
+                out[i] = 1.0
+                break
+            }
+            let .Some(up) = model.nodes[at].parent else { break }
+            if up.to_u64() >= model.nodes.len() { break }
+            at = up.to_u64()
+            steps += 1
+        }
+    }
+    out
+}
+
+pub fn PoseMix.gather(mut mix: PoseMix, pose: Pose, clip: Clip, time: f32, weight: f32, mask: [f32]) {
+    for track in clip.tracks {
+        let node = track.node.to_u64()
+        if node >= mix.sums.len() || !track.usable() { continue }
+        let share = mask_at(mask, node)
+        if !(share > 0.0) { continue }
+        mix.cover[node].touched |= track.channel.bit()
+        let w = weight * share
+        if !(w > 0.0) { continue }
+        let span = key_span(track.times, time)
+        match track.channel {
+            .Translation => {
+                mix.sums[node].translation = animation_sum(mix.sums[node].translation, track.vector(span), w)
+                mix.cover[node].translation += w
+            }
+            .Rotation => {
+                let turn = track.rotation(span)
+                let near = if mix.cover[node].rotation > 0.0 { mix.sums[node].rotation } else { pose.locals[node].rotation }
+                let signed = if near.dot(turn) < 0.0 { -w } else { w }
+                mix.sums[node].rotation = animation_mix(mix.sums[node].rotation, 1.0, turn, signed)
+                mix.cover[node].rotation += w
+            }
+            .Scale => {
+                mix.sums[node].scale = animation_sum(mix.sums[node].scale, track.vector(span), w)
+                mix.cover[node].scale += w
+            }
+            .Weights => {
+                let width = track.width()
+                let first = pose.first_weight[node].to_u64()
+                let room = pose.first_weight[node + 1].to_u64() - first
+                for k in 0..std.num.min(width, room) { mix.weights[first + k] += track.value(span, width, k) * w }
+                mix.cover[node].weights += w
+            }
+            .Field | .Turn => {}
+        }
+    }
+}
+
+@inline priv fn animation_sum(a: bitey.Vec3, b: bitey.Vec3, w: f32) -> bitey.Vec3 {
+    bitey.Vec3 { x: a.x + b.x * w, y: a.y + b.y * w, z: a.z + b.z * w }
+}
+@inline priv fn animation_settled(under: bitey.Vec3, sum: bitey.Vec3, keep: f32, amount: f32) -> bitey.Vec3 {
+    bitey.Vec3 { x: under.x * keep + sum.x * amount, y: under.y * keep + sum.y * amount, z: under.z * keep + sum.z * amount }
+}
+
+pub fn PoseMix.settle(mut mix: PoseMix, mut pose: Pose, amount: f32) {
+    for node in 0..mix.sums.len() {
+        let cover = mix.cover[node]
+        if cover.touched == 0 { continue }
+        let sum = mix.sums[node]
+        if cover.translation > 0.0 {
+            pose.locals[node].translation = animation_settled(
+                pose.locals[node].translation,
+                sum.translation,
+                1.0 - cover.translation * amount,
+                amount,
+            )
+        }
+        if cover.scale > 0.0 {
+            pose.locals[node].scale = animation_settled(pose.locals[node].scale, sum.scale, 1.0 - cover.scale * amount, amount)
+        }
+        if cover.rotation > 0.0 {
+            let under = pose.locals[node].rotation
+            let signed = if under.dot(sum.rotation) < 0.0 { -amount } else { amount }
+            pose.locals[node].rotation = animation_unit(animation_mix(under, 1.0 - cover.rotation * amount, sum.rotation, signed))
+        }
+        if cover.weights > 0.0 {
+            for k in pose.first_weight[node].to_u64()..pose.first_weight[node + 1].to_u64() {
+                pose.weights[k] = pose.weights[k] * (1.0 - cover.weights * amount) + mix.weights[k] * amount
+                mix.weights[k] = 0.0
+            }
+        }
+        mix.touched[node] |= cover.touched
+        mix.sums[node] = animation_nothing()
+        mix.cover[node] = Cover {}
+    }
+}
+
+pub fn PoseMix.add(mut mix: PoseMix, clip: Clip, time: f32, weight: f32, mask: [f32], mut pose: Pose) {
+    for track in clip.tracks {
+        let node = track.node.to_u64()
+        if node >= pose.locals.len() || !track.usable() { continue }
+        let share = mask_at(mask, node)
+        if !(share > 0.0) { continue }
+        mix.touched[node] |= track.channel.bit()
+        let w = weight * share
+        if w == 0.0 { continue }
+        let span = key_span(track.times, time)
+        match track.channel {
+            .Translation => pose.locals[node].translation = animation_sum(pose.locals[node].translation, track.vector(span), w)
+            .Rotation => {
+                let turn = track.rotation(span)
+                let part = animation_unit(animation_mix(bitey.Quat {}, 1.0 - w, turn, if turn.w < 0.0 { -w } else { w }))
+                pose.locals[node].rotation = animation_unit(pose.locals[node].rotation.mul(part))
+            }
+            .Scale => {
+                let by = track.vector(span)
+                let old = pose.locals[node].scale
+                pose.locals[node].scale = bitey.Vec3 {
+                    x: old.x * (1.0 + (by.x - 1.0) * w)
+                    y: old.y * (1.0 + (by.y - 1.0) * w)
+                    z: old.z * (1.0 + (by.z - 1.0) * w)
+                }
+            }
+            .Weights => {
+                let width = track.width()
+                let first = pose.first_weight[node].to_u64()
+                let room = pose.first_weight[node + 1].to_u64() - first
+                for k in 0..std.num.min(width, room) { pose.weights[first + k] += track.value(span, width, k) * w }
+            }
+            .Field | .Turn => {}
+        }
+    }
+}

@@ -1,0 +1,140 @@
+namespace bitey.content
+
+priv const SOURCE_MARK: str = "://"
+
+pub struct Source { pub name: str = "", pub folders: Vec<str> = [] }
+@derive(std.Json) pub struct HeldFile { pub path: str = "", pub bytes: Vec<u8> = [] }
+
+pub fn source_of(path: str) -> str {
+    let at = try { path.find(SOURCE_MARK)? } catch { NotFound { .. } => { return "" } }
+    path[0..at].clone()
+}
+priv fn inside_of(path: str) -> str {
+    let at = try { path.find(SOURCE_MARK)? } catch { NotFound { .. } => { return path.clone() } }
+    path[at + 3..].clone()
+}
+priv fn in_source(source: str, inside: str) -> str { if source.len() == 0 { inside.clone() } else { "$source$SOURCE_MARK$inside" } }
+priv fn is_far(folder: str) -> bool { folder.contains(SOURCE_MARK) }
+priv fn source_name_fits(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+pub fn World.add_source(mut w: World, name: str, folder: str) -> bool {
+    if !source_name_fits(name) {
+        w.troubles.push("'$name' can't name an asset source; use lower case letters, digits, '-' and '_'")
+        return false
+    }
+    for i in 0..w.sources.len() {
+        if w.sources[i].name == name {
+            w.sources[i].folders = [folder.clone()]
+            return true
+        }
+    }
+    w.sources.push(Source { name: name.clone(), folders: [folder.clone()] })
+    true
+}
+priv fn without_folder(all: Vec<str>, folder: str) -> Vec<str> { all.filter { l => l != folder } }
+pub fn World.add_layer(mut w: World, name: str, folder: str) -> bool {
+    if name.len() == 0 {
+        w.layers.retain { l => l != folder }
+        w.layers.push(folder.clone())
+        return true
+    }
+    for i in 0..w.sources.len() {
+        if w.sources[i].name != name { continue }
+        w.sources[i].folders = without_folder(w.sources[i].folders, folder)
+        w.sources[i].folders.push(folder.clone())
+        return true
+    }
+    w.add_source(name, folder)
+}
+pub fn World.drop_layer(mut w: World, name: str, folder: str) -> bool {
+    if name.len() == 0 {
+        let before = w.layers.len()
+        w.layers.retain { l => l != folder }
+        return w.layers.len() < before
+    }
+    for i in 0..w.sources.len() {
+        if w.sources[i].name != name || w.sources[i].folders.len() < 2 { continue }
+        let before = w.sources[i].folders.len()
+        w.sources[i].folders = without_folder(w.sources[i].folders, folder)
+        return w.sources[i].folders.len() < before
+    }
+    false
+}
+
+fn World.folders_of(w: World, path: str) -> Vec<str> {
+    let name = source_of(path)
+    if name.len() == 0 {
+        let all: Vec<str> = [w.root.clone()]
+        for l in w.layers { all.push(l.clone()) }
+        return all
+    }
+    for s in w.sources { if s.name == name { return s.folders.clone() } }
+    if name == "http" || name == "https" { return ["$name$SOURCE_MARK"] }
+    []
+}
+pub fn World.knows_source(w: World, path: str) -> bool {
+    let name = source_of(path)
+    if w.folders_of(path).len() > 0 { return true }
+    let start = "$name$SOURCE_MARK"
+    for h in w.held { if h.path.starts_with(start) { return true } }
+    false
+}
+pub fn World.file_for(w: World, path: str) -> Option<str> {
+    let .Some(clean) = clean_path(file_of(path)) else { return .None }
+    let folders = w.folders_of(clean)
+    let k = folders.len()
+    while k > 0 {
+        k -= 1
+        if is_far(folders[k]) || is_pack(folders[k]) { continue }
+        return .Some(std.path.join(folders[k], inside_of(clean)))
+    }
+    .None
+}
+
+pub fn World.embed(mut w: World, path: str, move bytes: Vec<u8>) -> bool {
+    let .Some(clean) = clean_path(file_of(path)) else {
+        w.troubles.push("cannot embed '$path': a path must stay inside its source")
+        return false
+    }
+    let _ = w.unembed(clean)
+    w.held.push(HeldFile { path: clean.clone(), bytes: move bytes })
+    let _ = w.reload(clean)
+    true
+}
+pub fn World.unembed(mut w: World, path: str) -> bool {
+    let .Some(clean) = clean_path(file_of(path)) else { return false }
+    let before = w.held.len()
+    w.held.retain { h => h.path != clean }
+    w.held.len() < before
+}
+pub fn World.embed_text(mut w: World, path: str, encoded: str) -> bool {
+    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)? } catch {
+        std.Malformed { .. } => {
+            w.troubles.push("cannot embed '$path': the text is not base64")
+            return false
+        }
+    }
+    w.embed(path, move bytes)
+}
+
+priv fn source_held(w: World, kind: Kind, path: str) -> Vec<HeldFile> {
+    let out: Vec<HeldFile> = []
+    if w.held.len() == 0 { return out }
+    let own = file_of(path)
+    let beside = "$own$IMPORT_ENDING"
+    let whole = kind is .Model | .Tiles | .Custom
+    let source = source_of(own)
+    for h in w.held {
+        let near = whole && source_of(h.path) == source
+        if h.path != own && h.path != beside && !near { continue }
+        out.push(HeldFile { path: h.path.clone(), bytes: h.bytes.clone() })
+    }
+    out
+}

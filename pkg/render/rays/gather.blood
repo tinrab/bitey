@@ -1,0 +1,353 @@
+namespace bitey.render
+
+priv const GATHER_GLASS: u32 = 1
+priv const GATHER_SKY_SHOWN: u32 = 2
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Gather {
+    pub bounces: u32 = 12
+    pub samples: u32 = 1
+    pub most: u32 = 4096
+    pub brightest: f32 = 0.0
+}
+@derive(Default) pub struct GatherView {
+    pub entity: Option<u64> = .None
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub view: u64 = 0
+    pub settings: Gather = Gather {}
+    pub done: u32 = 0
+    pub print: u64 = 0
+    pub surrounded: Option<EnvironmentKey> = .None
+    pub sums: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub params: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub shown: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub bound: Vec<u32> = []
+    pub paths: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub show: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+pub struct Gathering {
+    pub views: ViewStore<GatherView> = ViewStore {}
+    pub ready: bool = false
+    pub paths: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub show: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub lamps: bitey.gpu.Pool = bitey.gpu.Pool.new("lamps of things", bitey.gpu.BufferUsage.STORAGE)
+    pub lamp_print: u64 = 0
+}
+
+priv fn gather_path_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.Storage { writable: true },
+        bitey.gpu.Slot.Storage { writable: false },
+        .Texture { shape: .Cube, depth: false, filterable: true },
+        bitey.gpu.Slot.SAMPLER,
+    ]
+}
+priv fn gather_show_slots() -> Vec<bitey.gpu.Slot> {
+    [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.Storage { writable: false }, bitey.gpu.Slot.Uniform]
+}
+
+priv fn gather_mix(print: u64, word: u32) -> u64 { (print ^ word.to_u64()).wrapping_mul(0x0000_0100_0000_01B3) }
+
+pub fn Core.fit_gathers(mut c: Core, mut views: Vec<View>) {
+    for v in 0..views.len() {
+        if views[v].gather.is_none() { continue }
+        if views[v].debug.view != .None || views[v].draws != .Everything {
+            views[v].gather = .None
+            continue
+        }
+        if !c.has_wide_groups {
+            views[v].gather = .None
+            c.problem("a picture that gathers paths needs arrays of textures, which this gpu lacks; the camera draws as usual")
+            continue
+        }
+        if !c.can_trace() {
+            views[v].gather = .None
+            continue
+        }
+        views[v].rays = .None
+        views[v].reflections = .None
+        views[v].path = .Forward
+        views[v].sorted = .Distance
+        views[v].sharpness = .None
+        views[v].samples = .One
+    }
+}
+
+priv fn GatherView.release(mut g: GatherView) needs { bitey.gpu.Gpu } {
+    g.paths.release()
+    g.show.release()
+    for id in [g.sums, g.params, g.shown] { id.release() }
+}
+
+priv fn gather_view(view: View) -> GatherView needs { bitey.gpu.Gpu } {
+    let size = view.width.to_u64() * view.height.to_u64() * 16
+    let g = GatherView {
+        entity: view.entity
+        width: view.width
+        height: view.height
+        sums: bitey.gpu.Gpu.create_buffer(bitey.gpu.BufferDesc { label: "gathered light", size, usage: bitey.gpu.BufferUsage.STORAGE })
+        params: bitey.gpu.Gpu.create_buffer(
+            bitey.gpu.BufferDesc {
+                label: "gather params"
+                size: bitey.gpu.stride_bytes<GatherRow>()
+                usage: bitey.gpu.BufferUsage.UNIFORM
+            },
+        )
+        shown: bitey.gpu.Gpu.create_buffer(bitey.gpu.BufferDesc { label: "gather size", size: 16, usage: bitey.gpu.BufferUsage.UNIFORM })
+    }
+    bitey.gpu.Gpu.write_buffer(g.shown, 0, [view.width, view.height, 0, 0])
+    g
+}
+
+fn Gathering.start(mut g: Gathering, mut core: Core, mut scene: RayScene) needs { bitey.gpu.Gpu } {
+    g.views.begin()
+    for v in 0..core.cameras {
+        let view = core.views[v]
+        let found: Option<u32> = .None
+        if view.gather is .Some(settings) {
+            if view.width.to_u64() * view.height.to_u64() * 16 > core.limits.buffer {
+                core.problem("a picture that gathers paths is larger than one buffer of this gpu can hold; the camera draws as usual")
+            } else {
+                scene.wanted = true
+                found = .Some(g.take(v, view, settings))
+            }
+        }
+        g.views.of.push(found)
+    }
+    let gone = g.views.sweep()
+    for v in move gone { v.release() }
+}
+
+priv fn Gathering.take(mut g: Gathering, index: u64, view: View, settings: Gather) -> u32 needs { bitey.gpu.Gpu } {
+    let at = g.views.take(view.key()) ?? std.u64.MAX
+    if at == std.u64.MAX {
+        at = g.views.add(view.key(), gather_view(view))
+    } else if g.views.items[at].width != view.width || g.views.items[at].height != view.height {
+        g.views.items[at].release()
+        g.views.items[at] = gather_view(view)
+    }
+    if view.fresh || g.views.items[at].settings.bounces != settings.bounces || g.views.items[at].settings.brightest != settings.brightest {
+        g.views.items[at].done = 0
+    }
+    g.views.items[at].view = index
+    g.views.items[at].settings = settings
+    at.to_u32()
+}
+
+priv fn gather_scene_print(core: Core, frame: Frame, scene: RayScene, materials: MaterialRows) -> u64 {
+    let print: u64 = 0xCBF2_9CE4_8422_2325
+    for word in [materials.changes, scene.version, frame.poses_print, core.pipelines.epoch] {
+        print = gather_mix(print, (word & 0xFFFF_FFFF).to_u32())
+        print = gather_mix(print, (word >> 32).to_u32())
+    }
+    for place in scene.places {
+        let one = frame.instances[place.entity]
+        let at = one.pose(frame.views)
+        for v in [at.x.x, at.x.y, at.x.z, at.y.x, at.y.y, at.y.z, at.z.x, at.z.y, at.z.z, at.at.x, at.at.y, at.at.z] {
+            print = gather_mix(print, v.to_bits())
+        }
+        for word in [place.entity, place.mesh, one.material, one.flags, one.layers] { print = gather_mix(print, word) }
+    }
+    for word in scene.lights.words { print = gather_mix(print, word) }
+    print
+}
+
+priv fn gather_view_print(print: u64, view: View, look: Look) -> u64 {
+    let out = print
+    let words: Vec<u32> = []
+    bitey.gpu.push_matrix(mut words, view.world_to_clip)
+    let back = (view.clear ?? bitey.Color {})
+    let (lens, focus) = lens_of(view)
+    for v in [
+        look.ambient.r, look.ambient.g, look.ambient.b, look.environment.strength, look.environment.turn.x,
+        look.environment.turn.y, look.environment.turn.z, look.environment.turn.w, back.r, back.g, back.b,
+        view.exposure, lens, focus,
+    ] {
+        words.push(v.to_bits())
+    }
+    words.push(view.layers)
+    words.push(if look.show_environment { 1 } else { 0 })
+    for word in words { out = gather_mix(out, word) }
+    out
+}
+
+priv fn Gathering.sync_lamps(mut g: Gathering, frame: Frame, scene: RayScene) needs { bitey.gpu.Gpu } {
+    let words: Vec<u32> = Vec.filled(std.num.max(frame.instances.len(), 4), std.u32.MAX)
+    for key in scene.lights.slot_of.keys_view() {
+        if key & 1 == 0 || key >> 1 >= words.len() { continue }
+        if scene.lights.slot_of.lookup(key) is .Some(slot) { words[key >> 1] = slot }
+    }
+    let print: u64 = 0xCBF2_9CE4_8422_2325
+    for word in words { print = gather_mix(print, word) }
+    if print == g.lamp_print { return }
+    g.lamp_print = print
+    let _ = g.lamps.write(0, words)
+}
+
+fn has_glass(core: Core, frame: Frame, scene: RayScene) -> bool {
+    for place in scene.places { if core.material_infos[core.material_row(frame.instances[place.entity])].key.transmits { return true } }
+    false
+}
+
+fn has_films(core: Core, frame: Frame, scene: RayScene, kinds: Vec<bitey.content.Surface>) -> bool {
+    for place in scene.places {
+        let surface = core.material_infos[core.material_row(frame.instances[place.entity])].key.surface
+        if (kinds.any { k => k == surface }) { return true }
+    }
+    false
+}
+
+fn Gathering.prepare(
+    mut g: Gathering,
+    mut core: Core,
+    frame: Frame,
+    environment: Environment,
+    scene: RayScene,
+    materials: MaterialRows,
+) needs { bitey.gpu.Gpu } {
+    g.ready = false
+    if g.views.items.is_empty() || !scene.on { return }
+    let flags = scene.flags()
+    flags.push("LAYERS")
+    g.paths = core.compute(
+        "bitey::rays::gather",
+        flags,
+        bitey.gpu.ComputeDesc {
+            label: "gather paths"
+            entry: "gather_compute"
+            groups: [core.slots(), scene.slots(), gather_path_slots()]
+        },
+    )
+    g.show = core.screen("bitey::gather_show", "gather_fragment", gather_show_slots(), HDR, .Premultiplied)
+    if g.paths.is_none() || g.show.is_none() { return }
+    g.sync_lamps(frame, scene)
+    let print = gather_scene_print(core, frame, scene, materials)
+    let glass = has_glass(core, frame, scene) || has_films(core, frame, scene, [.Add, .Premultiplied, .Multiply])
+    let lamps = g.lamps.binding()
+    let of = g.lamps.id
+    g.ready = true
+    for one in mut g.views.items {
+        let v = one.view
+        let look = core.look(v)
+        let cube = environment.cube(v)
+        let now = gather_view_print(print, core.views[v], look)
+        let around = environment.built(v)
+        if now != one.print || around != one.surrounded { one.done = 0 }
+        one.print = now
+        one.surrounded = around
+        one.write(core.views[v], look, cube.is_some(), glass)
+        one.bind(core, cube ?? environment.dark, lamps, of)
+    }
+}
+
+priv fn GatherView.turns(g: GatherView) -> u32 {
+    std.num.min(std.num.clamp(g.settings.samples, 1, 64), std.num.max(g.settings.most, 1).saturating_sub(g.done))
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct GatherRow {
+    pub done: u32
+    pub turns: u32
+    pub bounces: u32
+    pub flags: u32
+    pub width: u32
+    pub height: u32
+    pub brightest: f32
+    pub strength: f32
+    pub ambient: bitey.Vec3
+    pub lens: f32
+    pub turn: bitey.Quat
+    pub back: bitey.Vec3
+    pub focus: f32
+}
+
+priv fn GatherView.write(g: GatherView, view: View, look: Look, sky: bool, glass: bool) needs { bitey.gpu.Gpu } {
+    let back = view.clear ?? bitey.Color.linear(0.0, 0.0, 0.0)
+    let (lens, focus) = lens_of(view)
+    let row = GatherRow {
+        done: g.done
+        turns: g.turns()
+        bounces: std.num.clamp(g.settings.bounces, 1, 64)
+        flags: (if glass { GATHER_GLASS } else { 0 }) | (if sky && look.show_environment { GATHER_SKY_SHOWN } else { 0 })
+        width: g.width
+        height: g.height
+        brightest: g.settings.brightest
+        strength: if sky { look.environment.strength } else { 0.0 }
+        ambient: bitey.Vec3 { x: look.ambient.r, y: look.ambient.g, z: look.ambient.b }
+        lens
+        turn: look.environment.turn.inverse()
+        back: bitey.Vec3 { x: back.r, y: back.g, z: back.b }
+        focus
+    }
+    bitey.gpu.Gpu.write_buffer(g.params, 0, bitey.gpu.words_of(row))
+}
+
+priv fn GatherView.bind(
+    mut g: GatherView,
+    core: Core,
+    cube: bitey.gpu.TextureId,
+    lamps: bitey.gpu.Binding,
+    of: bitey.gpu.BufferId,
+) needs { bitey.gpu.Gpu } {
+    let key: Vec<u32> = [
+        cube.index,
+        cube.generation,
+        of.index,
+        of.generation,
+        core.effects.uniforms.id().index,
+        core.effects.uniforms.id().generation,
+        g.view.to_u32(),
+    ]
+    if key == g.bound && g.paths.is_some() { return }
+    g.paths.release()
+    g.show.release()
+    g.bound = move key
+    let size = g.width.to_u64() * g.height.to_u64() * 16
+    let params: bitey.gpu.Binding = bitey.gpu.Binding.buffer(g.params, bitey.gpu.stride_bytes<GatherRow>())
+    let sums: bitey.gpu.Binding = bitey.gpu.Binding.buffer(g.sums, size)
+    let shown: bitey.gpu.Binding = bitey.gpu.Binding.buffer(g.shown, 16)
+    g.paths = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc {
+            label: "gather paths"
+            slots: gather_path_slots()
+            bindings: [params, sums.clone(), lamps.clone(), bitey.gpu.Binding.texture(cube), bitey.gpu.Binding.sampler(core.clamp)]
+        },
+    )
+    g.show = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc {
+            label: "gather show"
+            slots: gather_show_slots()
+            bindings: [core.effects.uniform(core.effects.rows[g.view].view), sums, shown]
+        },
+    )
+}
+
+fn Gathering.on(g: Gathering, view: u64) -> bool { g.ready && g.views.at(view).is_some() }
+
+fn Gathering.record(mut g: Gathering, core: Core, scene: RayScene, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if !g.on(view) { return }
+    let .Some(at) = g.views.at(view) else { return }
+    let turns = g.views.items[at].turns()
+    if turns > 0 {
+        out.push(.BeginCompute { label: "gather paths" })
+        out.push(.SetPipeline { id: g.paths })
+        core.use_view(view, mut out)
+        out.push(.SetGroup { index: 1, id: scene.group })
+        out.push(.SetGroup { index: 2, id: g.views.items[at].paths })
+        out.push(.Dispatch { x: (g.views.items[at].width + 7) / 8, y: (g.views.items[at].height + 7) / 8, z: 1 })
+        out.push(.EndCompute)
+        g.views.items[at].done += turns
+    }
+    effect_pass(
+        mut out,
+        "gathered light",
+        bitey.gpu.Target { texture: core.effects.rows[view].view.color },
+        g.show,
+        g.views.items[at].show,
+    )
+}
+
+pub fn Renderer.gathered(r: Renderer, camera: u64) -> u32 {
+    for g in r.gathering.views.items { if g.entity == .Some(camera) { return g.done } }
+    0
+}

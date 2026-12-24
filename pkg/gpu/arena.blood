@@ -1,0 +1,95 @@
+namespace bitey.gpu
+
+pub struct Arena {
+    pub pool: Pool
+    pub words: Vec<u32> = []
+    pub align: u64 = 64
+}
+
+pub fn Arena.new(label: str, usage: BufferUsage) -> Arena { Arena { pool: Pool.new(label, usage) } }
+pub fn Arena.id(a: Arena) -> BufferId { a.pool.id }
+pub fn Arena.clear(mut a: Arena) { a.words.clear() }
+pub fn Arena.push(mut a: Arena, words: [u32]) -> u64 {
+    pad(mut a.words, a.align)
+    let at = a.words.len()
+    copy_words(mut a.words, at, words)
+    at * 4
+}
+pub fn Arena.push_row<T: Row>(mut a: Arena, value: T) -> u64 {
+    pad(mut a.words, a.align)
+    let at = a.words.len()
+    Row.push_words(value, mut a.words)
+    at * 4
+}
+pub fn Arena.push_rows<T: Row>(mut a: Arena, values: [T]) -> u64 {
+    pad(mut a.words, a.align)
+    let at = a.words.len()
+    bitey.gpu.push_rows(values, mut a.words)
+    at * 4
+}
+pub fn Arena.upload(mut a: Arena) -> bool needs { Gpu } { a.pool.replace(a.words) }
+pub fn Arena.row_offset<T: Row>(a: Arena, index: u64) -> u64 { index * round_up(stride_words<T>(), a.align) * 4 }
+pub fn Arena.row<T: Row>(a: Arena, index: u64) -> Binding { a.binding(a.row_offset<T>(index), stride_bytes<T>()) }
+pub fn Arena.binding(a: Arena, offset: u64, size: u64) -> Binding { .Buffer { id: a.pool.id, offset, size } }
+
+pub struct Mirror {
+    pub pool: Pool
+    pub words: Vec<u32> = []
+    pub dirty: Vec<u64> = []
+}
+
+priv const MIRROR_BLOCK: u64 = 32
+priv const MIRROR_GAP: u64 = 32
+
+pub fn Mirror.new(label: str, usage: BufferUsage) -> Mirror { Mirror { pool: Pool.new(label, usage) } }
+
+pub fn Mirror.set(mut m: Mirror, offset: u64, words: [u32]) {
+    if words.len() == 0 { return }
+    copy_words(mut m.words, offset, words)
+    m.mark(offset, words.len())
+}
+
+pub fn Mirror.set_row<T: Row>(mut m: Mirror, index: u64, value: T) {
+    let stride = stride_words<T>()
+    write_row(mut m.words, index, value)
+    m.mark(index * stride, stride)
+}
+
+pub fn Mirror.mark(mut m: Mirror, offset: u64, count: u64) {
+    if count == 0 { return }
+    let last = (offset + count - 1) / MIRROR_BLOCK
+    for _ in m.dirty.len()..(last / 64 + 1) { m.dirty.push(0) }
+    for block in (offset / MIRROR_BLOCK)..=last { m.dirty[block / 64] = m.dirty[block / 64] | (1u64 << (block % 64)) }
+}
+
+pub fn Mirror.flush(mut m: Mirror) -> bool needs { Gpu } {
+    if m.pool.id.is_none() || m.words.len() > m.pool.capacity {
+        m.dirty.clear()
+        return m.pool.replace(m.words)
+    }
+    let start: u64 = 0
+    let end: u64 = 0
+    for w in 0..m.dirty.len() {
+        let bits = m.dirty[w]
+        while bits != 0 {
+            let block = w * 64 + bits.trailing_zeros()
+            bits = bits & (bits - 1)
+            if end == 0 {
+                start = block
+            } else if block > end + MIRROR_GAP {
+                mirror_send(m, start, end)
+                start = block
+            }
+            end = block + 1
+        }
+    }
+    if end > 0 { mirror_send(m, start, end) }
+    m.dirty.clear()
+    false
+}
+
+priv fn mirror_send(m: Mirror, start: u64, end: u64) needs { Gpu } {
+    let from = start * MIRROR_BLOCK
+    let to = std.num.min(end * MIRROR_BLOCK, m.words.len())
+    if from < to { Gpu.write_buffer(m.pool.id, from * 4, m.words.view_of()[from..to]) }
+}

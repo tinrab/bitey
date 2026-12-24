@@ -1,0 +1,227 @@
+namespace bitey.content
+
+@derive(Copy) priv struct KtxSample { channel: u32, bits: u32, low: u32 = 0, high: u32 = 0xFFFF_FFFF, same: bool = false }
+
+priv const KTX_ONE: u32 = 0x3F80_0000
+priv const KTX_MINUS: u32 = 0xBF80_0000
+
+priv fn ktx_code(f: ImageFormat) -> u32 {
+    match f {
+        .Rgba8 => 37
+        .Rgba8Srgb => 43
+        .AstcSrgb(tile) => ktx_code(.Astc(tile)) + 1
+        .Astc(tile) => {
+            let code: u32 = 157
+            for k in 0..14u32 { if KTX_TILES[k] == tile { code += k * 2 } }
+            code
+        }
+        _ => {
+            let code: u32 = 0
+            for k in 9..157u32 {
+                if ktx_layout(k) is .Some(found) && found.format == f && found.part == KtxPart.Same && found.kind == BlockKind.Plain {
+                    code = k
+                }
+            }
+            code
+        }
+    }
+}
+
+priv fn ktx_unit(f: ImageFormat) -> u32 {
+    match f {
+        .R16 | .Rg16 | .Rgba16 | .R16Float | .Rg16Float | .Rgba16Float => 2
+        .R32Float | .Rgba32Float | .Rg11b10Float => 4
+        _ => 1
+    }
+}
+
+priv fn ktx_model(f: ImageFormat) -> u8 {
+    match f {
+        .Bc1 | .Bc1Srgb => 128
+        .Bc2 | .Bc2Srgb => 129
+        .Bc3 | .Bc3Srgb => 130
+        .Bc4 => 131
+        .Bc5 => 132
+        .Bc6h => 133
+        .Bc7 | .Bc7Srgb => 134
+        _ => if f.is_etc2() { 161 } else if f.is_astc() { 162 } else { 1 }
+    }
+}
+
+priv fn ktx_channels(count: u32, bits: u32, float: bool, alpha: u32) -> Vec<KtxSample> {
+    let out: Vec<KtxSample> = []
+    for k in 0..count {
+        let channel = if k == 3 { alpha } else { k }
+        out.push(
+            if float {
+                KtxSample { channel: channel | 0xC0, bits, low: KTX_MINUS, high: KTX_ONE }
+            } else {
+                KtxSample { channel, bits, high: (1u32 << bits) - 1 }
+            },
+        )
+    }
+    out
+}
+
+priv fn ktx_samples(f: ImageFormat) -> Vec<KtxSample> {
+    let alpha: u32 = if f.is_srgb() { 0x1F } else { 0x0F }
+    match f {
+        .R8 => ktx_channels(1, 8, false, alpha)
+        .Rg8 => ktx_channels(2, 8, false, alpha)
+        .Rgba8 | .Rgba8Srgb => ktx_channels(4, 8, false, alpha)
+        .R16 => ktx_channels(1, 16, false, alpha)
+        .Rg16 => ktx_channels(2, 16, false, alpha)
+        .Rgba16 => ktx_channels(4, 16, false, alpha)
+        .R16Float => ktx_channels(1, 16, true, 15)
+        .Rg16Float => ktx_channels(2, 16, true, 15)
+        .Rgba16Float => ktx_channels(4, 16, true, 15)
+        .R32Float => ktx_channels(1, 32, true, 15)
+        .Rgba32Float => ktx_channels(4, 32, true, 15)
+        .Rg11b10Float => [
+            KtxSample { channel: 0x80, bits: 11, high: KTX_ONE },
+            KtxSample { channel: 0x81, bits: 11, high: KTX_ONE },
+            KtxSample { channel: 0x82, bits: 10, high: KTX_ONE },
+        ]
+        .Bc1 | .Bc1Srgb | .Bc4 | .EacR => [KtxSample { channel: 0, bits: 64 }]
+        .Bc2 | .Bc2Srgb | .Bc3 | .Bc3Srgb => [KtxSample { channel: alpha, bits: 64 }, KtxSample { channel: 0, bits: 64 }]
+        .Bc5 | .EacRg => [KtxSample { channel: 0, bits: 64 }, KtxSample { channel: 1, bits: 64 }]
+        .Bc6h => [KtxSample { channel: 0x80, bits: 128, high: KTX_ONE }]
+        .Etc2 | .Etc2Srgb => [KtxSample { channel: 2, bits: 64 }]
+        .Etc2Mask | .Etc2MaskSrgb => [KtxSample { channel: 2, bits: 64 }, KtxSample { channel: alpha, bits: 64, same: true }]
+        .Etc2Alpha | .Etc2AlphaSrgb => [KtxSample { channel: alpha, bits: 64 }, KtxSample { channel: 2, bits: 64 }]
+        _ => [KtxSample { channel: 0, bits: 128 }]
+    }
+}
+
+priv struct KtxShape {
+    code: u32 = 0
+    unit: u32 = 1
+    packing: u32 = 0
+    model: u8 = 1
+    srgb: bool = false
+    across: u32 = 1
+    down: u32 = 1
+    block: u8 = 0
+    step: u64 = 4
+    samples: Vec<KtxSample> = []
+}
+
+priv fn ktx_build(i: Image, shape: KtxShape, levels: [Vec<u8>], sizes: [u64]) -> Vec<u8> {
+    let table = 24 + shape.samples.len() * 16
+    let index = KTX_HEADER + i.mips.to_u64() * KTX_LEVEL
+    let step = shape.step
+    let next = (index + 4 + table + step - 1) / step * step
+    let faces: u32 = if i.cube { 6 } else { 1 }
+    let elements = i.layers / faces
+    let places: Vec<u64> = Vec.filled(i.mips.to_u64(), 0)
+    for back in 0..i.mips {
+        let mip = (i.mips - 1 - back).to_u64()
+        places[mip] = next
+        next = (next + levels[mip].len() + step - 1) / step * step
+    }
+    let out = std.bytes.Bytes.with_capacity(next)
+    for b in KTX_MAGIC { out.push_byte(b) }
+    for word in [
+        shape.code,
+        shape.unit,
+        i.width,
+        i.height,
+        if i.depth > 1 { i.depth } else { 0 },
+        if elements > 1 { elements } else { 0 },
+        faces,
+        i.mips,
+        shape.packing,
+        index.to_u32(),
+        (table + 4).to_u32(),
+        0,
+        0,
+    ] {
+        out.push_u32_le(word)
+    }
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    for mip in 0..i.mips.to_u64() {
+        out.push_u64_le(places[mip])
+        out.push_u64_le(levels[mip].len())
+        out.push_u64_le(sizes[mip])
+    }
+    out.push_u32_le((table + 4).to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(2 | (table.to_u32() << 16))
+    out.push_byte(shape.model)
+    out.push_byte(1)
+    out.push_byte(if shape.srgb { 2 } else { 1 })
+    out.push_byte(0)
+    out.push_bytes([(shape.across - 1).to_u8(), (shape.down - 1).to_u8(), 0, 0, shape.block, 0, 0, 0, 0, 0, 0, 0])
+    let bit: u32 = 0
+    for s in shape.samples {
+        out.push_u32_le((if s.same { 0 } else { bit }) | ((s.bits - 1) << 16) | (s.channel << 24))
+        out.push_u32_le(0)
+        out.push_u32_le(s.low)
+        out.push_u32_le(s.high)
+        if !s.same { bit += s.bits }
+    }
+    for back in 0..i.mips {
+        let mip = (i.mips - 1 - back).to_u64()
+        while out.len() < places[mip] { out.push_byte(0) }
+        out.push_bytes(levels[mip])
+    }
+    out.into_vec()
+}
+
+pub fn Image.to_ktx2(i: Image) -> Vec<u8> fails { Image.Error } {
+    image_check(i)?
+    let (across, down) = i.format.block()
+    let size = i.format.block_bytes()
+    let levels: Vec<Vec<u8>> = []
+    let sizes: Vec<u64> = []
+    for mip in 0..i.mips {
+        let ImageLevel { at, size: layer, .. } = i.level(mip)
+        let len = layer * image_slices(i.layers, i.depth, mip)
+        levels.push(i.bytes.slice(at, at + len))
+        sizes.push(len)
+    }
+    ktx_build(
+        i,
+        KtxShape {
+            code: ktx_code(i.format)
+            unit: ktx_unit(i.format)
+            model: ktx_model(i.format)
+            srgb: i.format.is_srgb()
+            across
+            down
+            block: size.to_u8()
+            step: std.num.max<u64>(size, 4)
+            samples: ktx_samples(i.format)
+        },
+        levels,
+        sizes,
+    )
+}
+
+pub fn Image.to_universal(i: Image) -> Vec<u8> fails { Image.Error } {
+    if i.format.is_float() { fail image_unsupported("", "a universal texture can't hold numbers above one") }
+    let plain = if i.format.is_compressed() { i.unpacked()? } else { i.clone() }
+    let srgb = plain.format.is_srgb()
+    let source = plain.converted(if srgb { .Rgba8Srgb } else { .Rgba8 })?
+    let tables = astc_tables()
+    let blocks = blocks_pack(source, .Bc7) { texels, mut out => uastc_store(uastc_encode(texels, tables, srgb), texels, mut out) }?
+    let levels: Vec<Vec<u8>> = []
+    let sizes: Vec<u64> = []
+    let scratch = std.compress.zstd.CompressScratch.new()
+    for mip in 0..blocks.mips {
+        let ImageLevel { at, size: layer, .. } = blocks.level(mip)
+        let len = layer * image_slices(blocks.layers, blocks.depth, mip)
+        let small: Vec<u8> = []
+        let _ = std.compress.zstd.compress_with_scratch_into(blocks.bytes.view_of()[at..at + len], mut scratch, mut small)
+        levels.push(move small)
+        sizes.push(len)
+    }
+    let channel: u32 = if source.has_alpha() { 3 } else { 0 }
+    ktx_build(
+        blocks,
+        KtxShape { packing: 2, model: 166, srgb, across: 4, down: 4, step: 1, samples: [KtxSample { channel, bits: 128 }] },
+        levels,
+        sizes,
+    )
+}

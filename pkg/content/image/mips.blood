@@ -1,0 +1,82 @@
+namespace bitey.content
+
+priv fn image_mip_taps(at: u64, side: u64) -> [f32; 3] {
+    if side <= 1 { return [1.0, 0.0, 0.0] }
+    if side % 2 == 0 { return [0.5, 0.5, 0.0] }
+    let half = side / 2
+    let whole = side.to_f32()
+    [(half - at).to_f32() / whole, half.to_f32() / whole, (at + 1).to_f32() / whole]
+}
+
+priv fn image_shrink_row(line: [f32], from: u64, to: u64, mut out: [f32]) {
+    if from == 1 {
+        for c in 0..4u64 { out[c] = line[c] }
+        return
+    }
+    if from % 2 == 0 {
+        for x in 0..to {
+            let a = x * 8
+            for c in 0..4u64 { out[x * 4 + c] = (line[a + c] + line[a + 4 + c]) * 0.5 }
+        }
+        return
+    }
+    for x in 0..to {
+        let taps = image_mip_taps(x, from)
+        let a = x * 8
+        for c in 0..4u64 { out[x * 4 + c] = line[a + c] * taps[0] + line[a + 4 + c] * taps[1] + line[a + 8 + c] * taps[2] }
+    }
+}
+
+pub fn Image.build_mips(mut i: Image) {
+    if i.format.is_compressed() || !i.is_valid() { return }
+    let format = i.format
+    let mips = image_mip_count(i.width, i.height, i.depth)
+    i.mips = mips
+    i.bytes.resize_u8(image_total_bytes(format, i.width, i.height, i.layers, mips, i.depth), 0)
+    if mips == 1 { return }
+    let decode = image_decode_table(format)
+    let encode = image_encode_table(format)
+    let weighted = format == ImageFormat.Rgba8Srgb
+    let full = i.width.to_u64()
+    let loaded: Vec<f32> = Vec.filled(full * 4, 0.0)
+    let line: Vec<f32> = Vec.filled(full * 4, 0.0)
+    let small: Vec<f32> = Vec.filled(full * 4, 0.0)
+    for mip in 1..mips {
+        let ImageLevel { at: from_offset, size: from_size, width: from_width, height: from_height } = i.level(mip - 1)
+        let ImageLevel { at: to_offset, size: to_size, width: to_width, height: to_height } = i.level(mip)
+        let from_row = format.row_bytes(from_width)
+        let to_row = format.row_bytes(to_width)
+        let values = from_width.to_u64() * 4
+        let from_deep = image_mip_side(i.depth, mip - 1).to_u64()
+        let deep = i.depth > 1
+        for slice in 0..image_slices(i.layers, i.depth, mip) {
+            let across: [f32; 3] = if deep { image_mip_taps(slice, from_deep) } else { [1.0, 0.0, 0.0] }
+            for y in 0..to_height.to_u64() {
+                let taps = image_mip_taps(y, from_height.to_u64())
+                for n in 0..values { line[n] = 0.0 }
+                for z in 0..3u64 {
+                    if across[z] == 0.0 { continue }
+                    let source = if deep { slice * 2 + z } else { slice }
+                    for tap in 0..3u64 {
+                        let share = taps[tap] * across[z]
+                        if share == 0.0 { continue }
+                        let at = from_offset + source * from_size + (y * 2 + tap) * from_row
+                        image_load_row(
+                            i.bytes.view_of()[at..at + from_row],
+                            format,
+                            decode.view_of(),
+                            from_width.to_u64(),
+                            mut loaded.view_of_mut(),
+                        )
+                        if weighted { image_weigh_row(mut loaded.view_of_mut(), from_width.to_u64()) }
+                        for n in 0..values { line[n] += loaded[n] * share }
+                    }
+                }
+                image_shrink_row(line.view_of(), from_width.to_u64(), to_width.to_u64(), mut small.view_of_mut())
+                if weighted { image_unweigh_row(mut small.view_of_mut(), to_width.to_u64()) }
+                let at = to_offset + slice * to_size + y * to_row
+                image_store_row(small.view_of(), format, encode.view_of(), to_width.to_u64(), mut i.bytes.slice_mut(at, at + to_row))
+            }
+        }
+    }
+}

@@ -1,0 +1,309 @@
+namespace bitey.render
+
+@derive(Copy) priv struct MaterialSeen {
+    generation: u32 = 0
+    version: u32 = 0
+    there: bool = false
+    images: bool = false
+    slots: [u32; 16] = [0; 16]
+    extra: bitey.gpu.Span = bitey.gpu.Span {}
+    layers: bitey.gpu.Span = bitey.gpu.Span {}
+}
+pub const LAYER_WORDS: u32 = 32
+@derive(Default) pub struct MaterialRows {
+    pub changes: u64 = 0
+    priv seen: Vec<MaterialSeen> = []
+    priv ranges: bitey.gpu.Ranges = bitey.gpu.Ranges {}
+}
+
+fn material_key(m: bitey.content.Material) -> BatchKey {
+    let key = BatchKey {
+        kind: m.kind.index
+        surface: m.surface
+        sides: m.sides
+        transmits: m.transmission > 0.0
+        layered: is_layered(m)
+        forward: m.forward
+        uv2: m.on_uv2 != bitey.content.ImageSet {}
+        placed: is_placed(m)
+    }
+    key.fogless = !m.fog && !key.is_blended()
+    key
+}
+
+fn is_layered(m: bitey.content.Material) -> bool {
+    if m.clearcoat > 0.0 || m.anisotropy != 0.0 || m.through > 0.0 { return true }
+    if m.height != 0.0 && m.height_image.is_some() { return true }
+    if m.specular_image.is_some() || m.specular_tint_image.is_some() { return true }
+    if m.specular_tint.r != 1.0 || m.specular_tint.g != 1.0 || m.specular_tint.b != 1.0 { return true }
+    m.transmission > 0.0 && (
+        m.ior != 1.5
+            || m.thickness is .Some(_)
+            || m.glass_depth > 0.0
+            || m.dispersion > 0.0
+            || m.transmission_image.is_some()
+            || m.thickness_image.is_some()
+    )
+}
+
+fn is_placed(m: bitey.content.Material) -> bool {
+    if m.places.len() > 0 { return true }
+    m.on_uv2 != bitey.content.ImageSet {
+        color: m.on_uv2.color
+        normal: m.on_uv2.normal
+        metallic_roughness: m.on_uv2.metallic_roughness
+        emissive: m.on_uv2.emissive
+        occlusion: m.on_uv2.occlusion
+    }
+}
+fn is_moved(m: bitey.content.Material) -> bool { m.uv != bitey.Affine2 {} || m.uv2 != bitey.Affine2 {} || is_placed(m) }
+
+priv fn push_places(mut out: Vec<u32>, m: bitey.content.Material) {
+    let (placed, second): (u32, u32) = (0, 0)
+    let words: Vec<u32> = []
+    for k in 0..bitey.content.TEXTURE_ROLES.len() {
+        let role = bitey.content.TEXTURE_ROLES[k]
+        let place = m.place(role)
+        if place.second { second |= 1u32 << k.to_u32() }
+        if place.uv == (if place.second { m.uv2 } else { m.uv }) { continue }
+        placed |= 1u32 << k.to_u32()
+        let a = place.uv.mul((if place.second { m.uv2 } else { m.uv }).inverse())
+        for x in [a.x.x, a.x.y, a.y.x, a.y.y, a.at.x, a.at.y] { words.push(x.to_bits()) }
+    }
+    out.push(placed)
+    out.push(second)
+    out.append_copy(words)
+}
+
+priv fn push_moves(mut out: Vec<u32>, m: bitey.content.Material) {
+    for a in [m.uv, m.uv2] {
+        for x in [a.x.x, a.x.y, a.y.x, a.y.y, a.at.x, a.at.y] { out.push(x.to_bits()) }
+    }
+}
+
+fn material_flags(m: bitey.content.Material) -> u32 {
+    let flags: u32 = match m.surface {
+        .Opaque => 0
+        .Mask => MaterialFlags.MASK
+        .Alpha => MaterialFlags.ALPHA
+        .Premultiplied => MaterialFlags.PREMULTIPLIED
+        .Add => MaterialFlags.ADD
+        .Multiply => MaterialFlags.MULTIPLY
+    }
+    if m.unlit { flags |= MaterialFlags.UNLIT }
+    if m.sides == .Both { flags |= MaterialFlags.DOUBLE_SIDED }
+    if !m.receives_shadows { flags |= MaterialFlags.NO_SHADOWS }
+    if !m.fog { flags |= MaterialFlags.NO_FOG }
+    if m.flip_normals { flags |= MaterialFlags.FLIP_NORMALS }
+    flags |= (bitey.saturate(m.steady_glow) * 255.0 + 0.5).to_u32() << 16
+    if is_layered(m) { flags |= MaterialFlags.LAYERED }
+    if is_moved(m) { flags |= MaterialFlags.MOVED }
+    if is_placed(m) { flags |= MaterialFlags.PLACED }
+    if m.on_uv2.color { flags |= MaterialFlags.COLOR_UV2 }
+    if m.on_uv2.normal { flags |= MaterialFlags.NORMAL_UV2 }
+    if m.on_uv2.metallic_roughness { flags |= MaterialFlags.METALLIC_ROUGHNESS_UV2 }
+    if m.on_uv2.emissive { flags |= MaterialFlags.EMISSIVE_UV2 }
+    if m.on_uv2.occlusion { flags |= MaterialFlags.OCCLUSION_UV2 }
+    flags
+}
+
+priv fn image_slot_of(mut core: Core, assets: bitey.content.World, image: bitey.Handle<bitey.content.Image>, fallback: u32) -> u32 {
+    if image.is_none() || !assets.images.has(image) { return fallback }
+    core.texture_slot_or(image, fallback)
+}
+
+priv fn image_slot_unless_failed(
+    mut core: Core,
+    assets: bitey.content.World,
+    image: bitey.Handle<bitey.content.Image>,
+    fallback: u32,
+) -> u32 {
+    if assets.images.state(image) == bitey.content.State.Failed { return fallback }
+    image_slot_of(mut core, assets, image, fallback)
+}
+
+priv fn material_slots(mut core: Core, assets: bitey.content.World, m: bitey.content.Material) -> [u32; 16] {
+    let slots: [u32; 16] = [WHITE_SLOT; 16]
+    slots[0] = image_slot_of(mut core, assets, m.color_image, WHITE_SLOT)
+    slots[1] = image_slot_unless_failed(mut core, assets, m.normal_image, FLAT_SLOT)
+    slots[2] = image_slot_unless_failed(mut core, assets, m.metallic_roughness_image, WHITE_SLOT)
+    slots[3] = image_slot_unless_failed(mut core, assets, m.emissive_image, WHITE_SLOT)
+    slots[4] = image_slot_unless_failed(mut core, assets, m.occlusion_image, WHITE_SLOT)
+    if !is_layered(m) { return slots }
+    slots[5] = image_slot_unless_failed(mut core, assets, m.clearcoat_image, WHITE_SLOT)
+    slots[6] = image_slot_unless_failed(mut core, assets, m.clearcoat_roughness_image, WHITE_SLOT)
+    slots[7] = image_slot_unless_failed(mut core, assets, m.clearcoat_normal_image, FLAT_SLOT)
+    slots[8] = image_slot_unless_failed(mut core, assets, m.anisotropy_image, WHITE_SLOT)
+    slots[9] = image_slot_unless_failed(mut core, assets, m.height_image, WHITE_SLOT)
+    slots[10] = image_slot_unless_failed(mut core, assets, m.specular_image, WHITE_SLOT)
+    slots[11] = image_slot_unless_failed(mut core, assets, m.specular_tint_image, WHITE_SLOT)
+    slots[12] = image_slot_unless_failed(mut core, assets, m.transmission_image, WHITE_SLOT)
+    slots[13] = image_slot_unless_failed(mut core, assets, m.thickness_image, WHITE_SLOT)
+    slots[14] = image_slot_unless_failed(mut core, assets, m.through_image, WHITE_SLOT)
+    slots[15] = image_slot_unless_failed(mut core, assets, m.through_tint_image, WHITE_SLOT)
+    slots
+}
+
+priv fn has_images(m: bitey.content.Material) -> bool {
+    let base = m.color_image.generation | m.normal_image.generation | m.metallic_roughness_image.generation | m.emissive_image.generation | m.occlusion_image.generation
+    let coat = m.clearcoat_image.generation | m.clearcoat_roughness_image.generation | m.clearcoat_normal_image.generation
+    let shine = m.anisotropy_image.generation | m.height_image.generation | m.specular_image.generation | m.specular_tint_image.generation
+    let through = m.transmission_image.generation | m.thickness_image.generation | m.through_image.generation | m.through_tint_image.generation
+    base | coat | shine | through != 0
+}
+
+priv const MATERIAL_FLAGS_WORD: u64 = 14
+
+fn push_material_row(mut out: Vec<u32>, m: bitey.content.Material, kind: u32, slots: [u32; 16], extra: u32, layers: u32) {
+    for v in [
+        m.color.r, m.color.g, m.color.b, m.color.a, m.emissive.x, m.emissive.y, m.emissive.z, m.metallic, m.roughness,
+        m.reflectance, m.normal_scale, m.occlusion, m.transmission, m.cutoff,
+    ] {
+        out.push(v.to_bits())
+    }
+    out.push(material_flags(m))
+    out.push(kind)
+    for i in 0..5 { out.push(slots[i]) }
+    out.push(extra)
+    out.push(layers)
+    out.push(m.depth_bias.to_bits())
+}
+
+priv fn absorbed(tint: f32, distance: f32) -> f32 {
+    if !(distance > 0.0) { return 0.0 }
+    0.0 - std.f32.clamp(tint, 0.0001, 1.0).ln() / distance
+}
+
+priv const HEIGHT_OCCLUSION: u32 = 0x8000_0000
+
+fn layer_words(m: bitey.content.Material, slots: [u32; 16]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let turn = std.f32.sin_cos(m.anisotropy_turn)
+    for v in [m.clearcoat, m.clearcoat_roughness, m.clearcoat_normal_scale] { out.push(v.to_bits()) }
+    for i in 5..8 { out.push(slots[i]) }
+    for v in [m.anisotropy, turn.1, turn.0] { out.push(v.to_bits()) }
+    out.push(slots[8])
+    let deep: f32 = if m.height_image.is_none() { 0.0 } else { m.height }
+    out.push(deep.to_bits())
+    out.push(std.num.clamp(m.height_steps, 1, 256) | (if m.parallax == .Occlusion { HEIGHT_OCCLUSION } else { 0 }))
+    out.push(slots[9])
+    for v in [m.specular_tint.r, m.specular_tint.g, m.specular_tint.b] { out.push(v.to_bits()) }
+    out.push(slots[10])
+    out.push(slots[11])
+    let thickness: f32 = match m.thickness { .Some(t) => std.f32.max(t, 0.0), .None => -1.0 }
+    let distance = m.glass_depth
+    for v in [
+        std.f32.max(m.ior, 1.0),
+        thickness,
+        absorbed(m.glass_tint.r, distance),
+        absorbed(m.glass_tint.g, distance),
+        absorbed(m.glass_tint.b, distance),
+        m.dispersion,
+    ] {
+        out.push(v.to_bits())
+    }
+    out.push(slots[12])
+    out.push(slots[13])
+    for v in [m.through, m.through_tint.r, m.through_tint.g, m.through_tint.b] { out.push(v.to_bits()) }
+    out.push(slots[14])
+    out.push(slots[15])
+    out
+}
+
+priv fn MaterialRows.put(mut r: MaterialRows, mut core: Core, held: bitey.gpu.Span, words: [u32], room: u32) -> bitey.gpu.Span {
+    let span = held
+    if held.count != room {
+        let _ = r.ranges.release(held.at, held.count)
+        span = bitey.gpu.Span { at: r.ranges.alloc(room), count: room }
+    }
+    if room == 0 { return span }
+    let all = words[0..std.num.min(words.len(), room.to_u64())].to_vec()
+    while all.len() < room.to_u64() { all.push(0) }
+    core.material_words.set(span.at.to_u64(), all)
+    span
+}
+
+priv fn kind_stride(kinds: Vec<MaterialKind>, kind: u32, words: u64) -> u32 {
+    if kind == 0 || kinds[kind].row.is_empty() { return 0 }
+    if kinds[kind].words > 0 { kinds[kind].words } else { words.to_u32() }
+}
+
+fn MaterialRows.forget(mut r: MaterialRows) { for seen in mut r.seen { seen.version = seen.version ^ 0x8000_0000 } }
+
+fn MaterialRows.sync(
+    mut r: MaterialRows,
+    mut core: Core,
+    assets: bitey.content.World,
+    kinds: Vec<MaterialKind>,
+    rooms: Vec<u32>,
+) needs { bitey.gpu.Gpu } {
+    let changed = false
+    if core.material_infos.is_empty() { core.material_infos.push(MaterialInfo { ready: true, solid: true }) }
+    let total = assets.materials.items.len()
+    while r.seen.len() < total { r.seen.push(MaterialSeen {}) }
+    while core.material_infos.len() < total + 1 { core.material_infos.push(MaterialInfo {}) }
+    for i in 0..total {
+        let seen = r.seen[i]
+        let generation = assets.materials.items[i].generation
+        let version = assets.materials.items[i].version
+        let same = seen.there && seen.generation == generation && seen.version == version
+        if same && !seen.images { continue }
+        let .Some(m) = assets.materials.at(i) else {
+            if seen.there {
+                let _ = r.ranges.release(seen.extra.at, seen.extra.count)
+                let _ = r.ranges.release(seen.layers.at, seen.layers.count)
+                r.seen[i] = MaterialSeen {}
+                core.material_infos[i + 1] = MaterialInfo {}
+            }
+            continue
+        }
+        let slots = material_slots(mut core, assets, m)
+        if same && slots == seen.slots { continue }
+        let key = material_key(m)
+        if key.kind.to_u64() >= kinds.len() {
+            core.problem("a material asks for kind ${m.kind.index}, which nobody added")
+            key.kind = 0
+        }
+        key = kinds[key.kind].fit(key)
+        if key.layered || key.fogless || !kinds[key.kind].can_defer() { key.forward = true }
+        let extra = r.put(mut core, seen.extra, m.extra, kind_stride(kinds, key.kind, m.extra.len()))
+        let more = if key.layered { layer_words(m, slots) } else { [] }
+        if is_moved(m) { push_moves(mut more, m) }
+        if key.placed { push_places(mut more, m) }
+        let layers = r.put(mut core, seen.layers, more, more.len().to_u32())
+        r.seen[i].generation = generation
+        r.seen[i].version = version
+        r.seen[i].there = true
+        r.seen[i].images = has_images(m)
+        r.seen[i].slots = slots
+        r.seen[i].extra = extra
+        r.seen[i].layers = layers
+        if core.binds_pictures {
+            let shown: Vec<u32> = [slot for slot in slots]
+            shown.append_copy(m.extra)
+            key.pictures = core.picture_set_in(0, shown, rooms[key.kind])
+        }
+        let row: Vec<u32> = []
+        push_material_row(
+            mut row,
+            m,
+            key.kind,
+            slots,
+            if extra.count > 0 { extra.at } else { 0 },
+            if layers.count > 0 { layers.at } else { 0 },
+        )
+        if key.sides == .Both { row[MATERIAL_FLAGS_WORD] |= MaterialFlags.DOUBLE_SIDED }
+        core.materials.set((i + 1) * MATERIAL_WORDS, row)
+        changed = true
+        core.material_infos[i + 1] = MaterialInfo {
+            ready: true
+            key
+            solid: material_solid(key, kinds[key.kind])
+            shown: [slots[0], slots[1], slots[2], slots[3], slots[4]]
+        }
+    }
+    if !changed { return }
+    r.changes += 1
+    if core.materials.flush() { core.stale = true }
+    if core.material_words.flush() { core.stale = true }
+}

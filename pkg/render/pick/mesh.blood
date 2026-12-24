@@ -1,0 +1,230 @@
+namespace bitey.render
+
+pub struct MeshLook {
+    pub sides: bitey.content.Sides = .Both
+    pub solid: bool = true
+    pub cutoff: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub image: bitey.Handle<bitey.content.Image> = bitey.Handle {}
+    pub uv: bitey.Affine2 = bitey.Affine2 {}
+}
+
+fn mesh_nearest(
+    mesh: bitey.content.Mesh,
+    moved: [bitey.Vec3],
+    look: MeshLook,
+    images: bitey.content.Assets<bitey.content.Image>,
+    ray: bitey.Ray,
+) -> Option<bitey.Hit> {
+    let best = bitey.Hit { entity: 0, distance: std.f32.INFINITY }
+    for t in 0..mesh.triangle_count() { mesh_triangle(mesh, moved, look, images, ray, t, mut best) }
+    if best.distance.is_finite() { .Some(best) } else { .None }
+}
+
+priv fn mesh_triangle(
+    mesh: bitey.content.Mesh,
+    moved: [bitey.Vec3],
+    look: MeshLook,
+    images: bitey.content.Assets<bitey.content.Image>,
+    ray: bitey.Ray,
+    t: u64,
+    mut best: bitey.Hit,
+) {
+    let (i, j, k) = (mesh.indices[t * 3].to_u64(), mesh.indices[t * 3 + 1].to_u64(), mesh.indices[t * 3 + 2].to_u64())
+    let count = mesh.vertex_count()
+    if i >= count || j >= count || k >= count { return }
+    let still = moved.len() == 0
+    let a = if still { mesh.position(i) } else { moved[i] }
+    let b = if still { mesh.position(j) } else { moved[j] }
+    let c = if still { mesh.position(k) } else { moved[k] }
+    let .Some(h) = ray.triangle(bitey.Triangle { a, b, c }) else { return }
+    if h.distance >= best.distance { return }
+    let normal = b.sub(a).cross(c.sub(a))
+    let back = normal.dot(ray.direction) > 0.0
+    if if back { look.sides is .Front } else { look.sides is .Back } { return }
+    let rest = 1.0 - h.u - h.v
+    let uv = mesh.uv(i).scaled(rest).add(mesh.uv(j).scaled(h.u)).add(mesh.uv(k).scaled(h.v))
+    if look.cutoff > 0.0 {
+        let alpha = look.opacity
+        if images.get(look.image) is .Some(image) { alpha *= image_alpha(image, look.uv.point(uv)) }
+        if alpha < look.cutoff { return }
+    }
+    best = bitey.Hit {
+        entity: 0
+        distance: h.distance,
+        normal: if back { normal.neg() } else { normal },
+        uv,
+        part: t,
+        weights: bitey.Vec3 { x: rest, y: h.u, z: h.v },
+        solid: look.solid
+    }
+}
+
+priv fn image_wrapped(x: f32, wrap: bitey.content.Wrap) -> f32 {
+    if !x.is_finite() { return 0.0 }
+    match wrap {
+        .Clamp | .Border { .. } => bitey.saturate(x)
+        .Mirror => {
+            let half = x * 0.5
+            1.0 - ((half - half.floor()) * 2.0 - 1.0).abs()
+        }
+        .Repeat => x - x.floor()
+    }
+}
+
+fn image_alpha(image: bitey.content.Image, uv: bitey.Vec2) -> f32 {
+    if image.format.is_compressed() || image.width == 0 || image.height == 0 { return 1.0 }
+    if image.wrap is .Border { color: edge } && (uv.x < 0.0 || uv.x >= 1.0) { return edge.color().a }
+    if (image.wrap_y ?? image.wrap) is .Border {
+        color: edge
+    } && (uv.y < 0.0 || uv.y >= 1.0) {
+        return (if image.wrap is .Border { color: first } { first } else { edge }).color().a
+    }
+    let across = image_wrapped(uv.x, image.wrap)
+    let down = image_wrapped(uv.y, image.wrap_y ?? image.wrap)
+    let x = std.num.min((across * image.width.to_f32()).to_u32(), image.width - 1)
+    let y = std.num.min((down * image.height.to_f32()).to_u32(), image.height - 1)
+    if image.bytes.len() == 0 { 1.0 } else { image.pixel(x, y).a }
+}
+
+priv fn skinned_positions(mesh: bitey.content.Mesh, skinned: Skinned, poses: Poses) -> Vec<bitey.Vec3> {
+    let count = mesh.vertex_count()
+    let out: Vec<bitey.Vec3> = Vec.with_capacity(count)
+    for v in 0..count { out.push(mesh.position(v)) }
+    let first_weight = skinned.first_weight.to_u64()
+    for k in 0..std.num.min(skinned.weights.to_u64(), mesh.morphs.len()) {
+        if first_weight + k >= poses.weights.len() { break }
+        let weight = poses.weights[first_weight + k]
+        if weight == 0.0 || !weight.is_finite() { continue }
+        for v in 0..std.num.min(count, mesh.morphs[k].positions.len()) { out[v] = out[v].add_scaled(mesh.morphs[k].positions[v], weight) }
+    }
+    let joints = skinned.joints.to_u64()
+    let first_joint = skinned.first_joint.to_u64()
+    if joints == 0 || first_joint + joints > poses.joints.len() || mesh.skin.len() < count * mesh.skin_stride() { return out }
+    let influences: u64 = if mesh.influences == 0 { 4 } else { mesh.influences.to_u64() }
+    for v in 0..count {
+        let whole: f32 = 0.0
+        let at = bitey.Vec3 {}
+        for k in 0..influences {
+            let share = mesh.skin_share(v, k)
+            if share.weight == 0.0 { continue }
+            let joint = std.num.min(share.joint.to_u64(), joints - 1)
+            at = at.add_scaled(poses.joints[first_joint + joint].point(out[v]), share.weight)
+            whole += share.weight
+        }
+        if whole > 0.0 { out[v] = at.scaled(1.0 / whole) }
+    }
+    out
+}
+
+pub fn Picker.look_of(
+    p: Picker,
+    assets: bitey.content.World,
+    material: bitey.Handle<bitey.content.Material>,
+    pointing: Pointing,
+) -> MeshLook {
+    let .Some(m) = assets.materials.get(material) else { return MeshLook { sides: if pointing.both_sides { .Both } else { .Front } } }
+    let look = MeshLook { sides: if pointing.both_sides { .Both } else { m.sides }, opacity: m.color.a, image: m.color_image, uv: m.uv }
+    match m.surface {
+        .Opaque => {}
+        .Mask => look.cutoff = m.cutoff
+        _ => {
+            look.solid = false
+            look.cutoff = pointing.alpha ?? p.alpha
+        }
+    }
+    if m.transmission > 0.0 { look.solid = false }
+    look
+}
+
+priv fn mesh_hit(
+    mut p: Picker,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    i: u64,
+    sight: Sight,
+    who: PickWho,
+) -> Option<bitey.Hit> {
+    let .Some(shown) = scene.meshes.get(i) else { return .None }
+    let t = engine.time.overstep
+    let handle = shown.mesh
+    let stands = false
+    if scene.pointing.get(i) is .Some(own) {
+        if assets.meshes.has(own.shape) {
+            handle = own.shape
+            stands = true
+        }
+    }
+    let .Some(mesh) = assets.meshes.get(handle) else { return .None }
+    let place = faced(shown_at(engine, i, t), shown.facing, sight.view.up, sight.view.back)
+    let ball = bitey.Sphere { center: mesh.bounds.center(), radius: mesh.bounds.half().length() }
+    let skinned = Skinned {}
+    if !stands { if scene.skinned.get(i) is .Some(s) { skinned = s.to_owned() } }
+    if skinned.joints > 0 || skinned.weights > 0 {
+        let size = skinned.bounds.half().length()
+        if size > 0.0 { ball = bitey.Sphere { center: skinned.bounds.center(), radius: size } }
+    } else {
+        skinned = Skinned {}
+    }
+    let thin = mesh.shape != .Triangles
+    let middle = place.point(ball.center)
+    let spare: f32 = 0.000001
+    if thin { spare = thin_reach(sight.view, middle, mesh.thickness, p.grip) * 2.0 + ball.radius * place.max_scale() }
+    if sight.ray.sphere(bitey.Sphere { center: middle, radius: ball.radius * place.max_scale() * 1.0001 + spare }) is .None {
+        return .None
+    }
+    if scene.ranges.get(i) is .Some(range) {
+        let center = range.center_of(engine, place.at)
+        if range_step(range.to_owned(), range_distance(sight.view, center)) == RANGE_GONE { return .None }
+    }
+    let .Some(pointing) = pick_pointing(p, engine, scene, i, who) else { return .None }
+    if thin {
+        let .Some(near) = thin_nearest(mesh, place, sight, p.grip) else { return .None }
+        if near.distance > sight.far { return .None }
+        return .Some(pick_mark(bitey.Hit { entity: i, order: shown.order, ..near }, sight, pointing))
+    }
+    let local = sight.ray.transformed(place.inverse())
+    let look = p.look_of(assets, shown.material, pointing)
+    if stands { look = MeshLook { sides: .Both, solid: look.solid } }
+    let found: Option<bitey.Hit> = .None
+    if skinned.joints > 0 || skinned.weights > 0 {
+        let moved = skinned_positions(mesh, skinned, scene.poses)
+        found = mesh_nearest(mesh, moved, look, assets.images, local)
+    } else if local.aabb(mesh.bounds) is .None {
+        return .None
+    } else if p.wants_tree(assets.meshes, handle, mesh) {
+        found = p.trees[handle.index].nearest(mesh, look, assets.images, local)
+    } else {
+        found = mesh_nearest(mesh, [], look, assets.images, local)
+    }
+    let .Some(hit) = found else { return .None }
+    if hit.distance > sight.far { return .None }
+    .Some(
+        pick_mark(
+            bitey.Hit {
+                entity: i
+                order: shown.order
+                at: sight.ray.at(hit.distance)
+                normal: place.normal(hit.normal).normalized()
+                ..hit
+            },
+            sight,
+            pointing,
+        ),
+    )
+}
+
+priv fn pick_mark(hit: bitey.Hit, sight: Sight, pointing: Pointing) -> bitey.Hit {
+    bitey.Hit { camera: sight.view.entity, camera_order: sight.view.order, hovers: pointing.hovers, blocks: pointing.blocks, ..hit }
+}
+
+pub fn World.pointing_of(scene: World, engine: bitey.engine.World, i: u64) -> Option<Pointing> {
+    let .Some(at) = engine.children.nearest(i, scene.pointing) else { return .None }
+    let found: Option<Pointing> = .None
+    if scene.pointing.get(at) is .Some(own) {
+        let mark = own.to_owned()
+        found = .Some(mark)
+    }
+    found
+}

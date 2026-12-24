@@ -1,0 +1,544 @@
+namespace bitey.host
+
+priv struct NotOpened { window: bitey.WindowId, reason: str }
+
+pub struct Seen {
+    main: Pane = Pane {}
+    sides: Vec<Pane> = []
+    failed: Vec<NotOpened> = []
+    applied: u32 = 0
+    icons: Icons = Icons {}
+    pens: Pens = Pens {}
+    asks: u32 = 0
+    booster: Booster = Booster {}
+    times: u32 = 0
+    over: bitey.WindowId = bitey.WindowId {}
+    limit: u32 = 0
+    due: u64 = 0
+    wait: f32 = 0.0
+    wait_focused: f32 = 0.0
+    hands: Hands = Hands {}
+    since: i64 = 0
+    asleep: bool = false
+    cursors: Cursors = Cursors {}
+}
+
+pub layer Sdl: bitey.Platform needs {
+    Shell,
+    Extra,
+    Titles,
+    UsageCalls,
+    Hardware,
+    NativeAccess,
+    sdl.Api,
+    sdl.Memory,
+    bitey.host.c.C,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let seen: std.sync.Mutex<Seen> = std.sync.Mutex.new<Seen>(Seen {})
+    let bridge: std.sync.Mutex<Option<Bridge>> = std.sync.Mutex.new<Option<Bridge>>(.Some(Bridge.new()))
+    defer bridge_end(move bridge)
+    defer native_leave(bridge)
+    defer release_seats(seen)
+    fn poll() -> Vec<bitey.Event> {
+        let s = seen_take(seen)
+        let b = bridge_take(bridge)
+        let out = s.collect(mut b)
+        bridge_put(bridge, move b)
+        seen_put(seen, move s)
+        out
+    }
+    fn apply(window: bitey.Window) { with_seen(seen) { mut s => s.apply_main(window) } }
+    fn apply_windows(windows: bitey.Windows) {
+        with_seen(seen) { mut s =>
+            s.apply_sides(windows)
+            s.show_cursor()
+        }
+    }
+    fn clipboard() -> str {
+        if Shell.window().is_none() { return "" }
+        let at = sdl.Api.get_clipboard_text()
+        let text = bitey.host.c.c_text(at)
+        if at != 0 { sdl.Api.free(at) }
+        text
+    }
+    fn copy(text: str) {
+        if Shell.window().is_some() { put_text(text) }
+    }
+    fn monitors() -> Vec<bitey.Monitor> { if Shell.window().is_some() { list_monitors() } else { [] } }
+    fn make_cursor(picture: bitey.CursorPicture) -> Option<bitey.CursorId> {
+        if Shell.window().is_none() { return .None }
+        with_seen(seen) { mut s => s.cursors.make(picture) }
+    }
+    fn drop_cursor(cursor: bitey.CursorId) { with_seen(seen) { mut s => s.cursors.drop_one(cursor) } }
+    fn make_icon(pictures: Vec<bitey.PixelPicture>) -> Option<bitey.IconId> { seen.with { mut s => s.icons.make(pictures.clone()) } }
+    fn drop_icon(icon: bitey.IconId) { seen.with { mut s => s.icons.drop_one(icon) } }
+    fn notify(window: bitey.WindowId, notice: bitey.Notice) {
+        if shell_find(window) is .Some(at) { let _ = sdl.Api.flash_window(at, flash_kind(notice)) }
+    }
+    fn raise(window: bitey.WindowId) {
+        if shell_find(window) is .Some(at) { let _ = sdl.Api.raise_window(at) }
+    }
+    fn warp(window: bitey.WindowId, at: bitey.Vec2) {
+        let .Some(found) = shell_find(window) else { return }
+        let units = measure(found).units
+        if at.x.is_finite() && at.y.is_finite() { sdl.Api.warp_mouse_in_window(found, at.x * units, at.y * units) }
+    }
+    fn ask_files(ask: bitey.FileAsk) -> Option<bitey.AskId> {
+        let over = shell_find(ask.window)
+        if over.is_none() { return .None }
+        let id = seen.with { mut s =>
+            {
+                s.asks += 1
+                s.asks
+            }
+        }
+        ask_open(ask, over, id)
+    }
+    fn clipboard_picture() -> Option<bitey.PixelPicture> { if Shell.window().is_some() { take_clip() } else { .None } }
+    fn copy_picture(picture: bitey.PixelPicture) { if Shell.window().is_some() { put_clip(picture) } }
+    fn usage() -> bitey.Usage { process_usage() }
+    fn wake() { wake_loop() }
+    fn machine() -> bitey.Machine { this_machine() }
+    fn rumble(pad: bitey.PadId, rumble: bitey.Rumble) { with_seen(seen) { mut s => s.hands.shake(pad, rumble) } }
+    fn key_label(key: bitey.Key) -> str { if Shell.window().is_none() { "" } else { key_shown(key) } }
+    fn pads() -> Vec<bitey.PadInfo> {
+        let all = seen.with { mut s => s.hands.pads.clone() }
+        let out: Vec<bitey.PadInfo> = []
+        for p in all { out.push(pad_info(p)) }
+        out
+    }
+    fn sticks() -> Vec<bitey.StickInfo> {
+        let all = seen.with { mut s => s.hands.sticks.clone() }
+        let out: Vec<bitey.StickInfo> = []
+        for p in all { out.push(stick_info(p)) }
+        out
+    }
+    fn light_pad(pad: bitey.PadId, color: bitey.Color) {
+        let all = seen.with { mut s => s.hands.pads.clone() }
+        for p in all {
+            if p.id.bits == pad.id {
+                let _ = sdl.Api.set_gamepad_led(p.handle, light_side(color.r), light_side(color.g), light_side(color.b))
+            }
+        }
+    }
+    fn sense_pad(pad: bitey.PadId, on: bool) {
+        let all = seen.with { mut s => s.hands.pads.clone() }
+        for p in all {
+            if p.id.bits != pad.id { continue }
+            for bits in 1i32..=6 {
+                let kind = sdl.SensorType { bits }
+                if sdl.Api.gamepad_has_sensor(p.handle, kind) { let _ = sdl.Api.set_gamepad_sensor_enabled(p.handle, kind, on) }
+            }
+        }
+    }
+    fn sense_device(on: bool) -> bool {
+        if Shell.window().is_none() { return false }
+        with_seen(seen) { mut s => s.hands.sense(on) }
+    }
+    fn force(stick: bitey.StickId, force: bitey.Force) -> bool {
+        with_seen(seen) { mut s => s.hands.feel(stick, force) }
+    }
+    fn tell_devices_apart(on: bool) {
+        let _ = sdl.Api.set_hint(c"SDL_WINDOWS_RAW_KEYBOARD", if on { c"1" } else { c"0" })
+    }
+    fn show_access(window: bitey.WindowId, nodes: [bitey.AccessNode], said: [bitey.Said]) -> bool {
+        if has_native_access() {
+            if Shell.window().is_none() || !native_reading() { return false }
+            let .Some(at) = shell_find(window) else { return true }
+            with_bridge(bridge) { mut b => b.native_show(seen_picture(seen, window, nodes), access_window(at), said) }
+            return true
+        }
+        with_bridge(bridge) { mut b =>
+            let reading = b.is_reading()
+            if reading {
+                b.show(seen_picture(seen, window, nodes), said)
+                b.serve()
+            }
+            reading
+        }
+    }
+}
+
+priv fn seen_take(seen: std.sync.Mutex<Seen>) -> Seen { seen.with { mut held => std.mem.replace(mut held, Seen {}) } }
+priv fn seen_put(seen: std.sync.Mutex<Seen>, move s: Seen) { seen.with { mut held => { held = move s } } }
+
+priv fn with_seen<T: ?Discard>(seen: std.sync.Mutex<Seen>, work: (mut Seen) -> T) -> T {
+    let s = seen_take(seen)
+    let out = work(mut s)
+    seen_put(seen, move s)
+    out
+}
+
+priv fn seen_picture(seen: std.sync.Mutex<Seen>, window: bitey.WindowId, nodes: [bitey.AccessNode]) -> AccessWindow needs { sdl.Api } {
+    with_seen(seen) { mut s => s.picture(window, nodes) }
+}
+
+priv fn with_bridge<T: ?Discard>(slot: std.sync.Mutex<Option<Bridge>>, work: (mut Bridge) -> T) -> T needs { std.sys.Net } {
+    let b = bridge_take(slot)
+    let out = work(mut b)
+    bridge_put(slot, move b)
+    out
+}
+
+priv fn bridge_take(slot: std.sync.Mutex<Option<Bridge>>) -> Bridge {
+    let held: Option<Bridge> = std.sync.Mutex.with<Option<Bridge>, Option<Bridge>>(
+        slot,
+        |mut cur: Option<Bridge>| -> Option<Bridge> { std.mem.replace<Option<Bridge>>(mut cur, Option.None) },
+    )
+    match move held {
+        .Some(b) => move b
+        .None => Bridge.new()
+    }
+}
+
+priv fn bridge_put(slot: std.sync.Mutex<Option<Bridge>>, move b: Bridge) needs { std.sys.Net } {
+    let next: Option<Bridge> = .Some(move b)
+    let old: Option<Bridge> = std.sync.Mutex.with<Option<Bridge>, Option<Bridge>>(slot, |mut cur: Option<Bridge>| -> Option<Bridge> {
+        let come: Option<Bridge> = std.mem.replace<Option<Bridge>>(mut next, Option.None)
+        std.mem.replace<Option<Bridge>>(mut cur, move come)
+    })
+    bridge_drop(move next)
+    bridge_drop(move old)
+}
+
+priv fn bridge_drop(move held: Option<Bridge>) needs { std.sys.Net } {
+    match move held {
+        .Some(b) => bridge_close(move b)
+        .None => {}
+    }
+}
+
+priv fn native_leave(slot: std.sync.Mutex<Option<Bridge>>) needs { NativeAccess, bitey.host.c.C, std.sys.Net } {
+    if !has_native_access() { return }
+    with_bridge(slot) { mut b => b.native_end() }
+}
+
+priv fn bridge_end(move slot: std.sync.Mutex<Option<Bridge>>) needs { std.sys.Net } {
+    bridge_drop(std.sync.Mutex.into_inner<Option<Bridge>>(move slot))
+}
+
+priv fn Seen.picture(s: Seen, window: bitey.WindowId, nodes: [bitey.AccessNode]) -> AccessWindow needs { sdl.Api } {
+    let out = AccessWindow { id: window, nodes: nodes.to_vec() }
+    let k = s.sides.len()
+    for i in 0..s.sides.len() { if s.sides[i].id == window { k = i } }
+    let main = window.is_main()
+    if !main && k == s.sides.len() { return out }
+    let p: view Pane = if main { s.main } else { s.sides[k] }
+    out.title = p.asked.title.clone()
+    out.active = p.focused
+    out.units = p.geometry.units
+    if !p.at.is_null() { out.at = window_place(p.at) }
+    out
+}
+
+priv fn real_window() -> bool needs { sdl.Api } {
+    let .Some(driver) = sdl.Api.get_current_video_driver() else { return false }
+    let name = driver.to_str() ?? ""
+    name == "wayland" || name == "x11"
+}
+
+priv fn light_side(v: f32) -> u8 { if v > 0.0 { (std.num.min(v, 1.0) * 255.0).round().to_u8() } else { 0 } }
+priv fn motor_power(v: f32) -> u16 { if v > 0.0 { (std.num.min(v, 1.0) * 65535.0).round().to_u16() } else { 0 } }
+priv fn motor_time(seconds: f32) -> u32 { if seconds > 0.0 { (std.num.min(seconds, 65.0) * 1000.0).round().to_u32() } else { 0 } }
+
+priv fn shell_find(window: bitey.WindowId) -> Option<sdl.Window> needs { Shell } {
+    if window.is_main() { Shell.window() } else { Shell.side(window) }
+}
+
+priv fn release_seats(seen: std.sync.Mutex<Seen>) needs { Shell, Extra, sdl.Api, bitey.host.c.C } {
+    let s = seen_take(seen)
+    s.booster.set(false)
+    if s.main.grip_memory != 0 { s.main.hold_grips([]) }
+    s.leave_sides([])
+    if Shell.window().is_none() { return }
+    s.hands.let_go()
+    s.cursors.release()
+}
+
+fn Seen.collect(
+    mut s: Seen,
+    mut b: Bridge,
+) -> Vec<bitey.Event> needs {
+    Shell,
+    NativeAccess,
+    sdl.Api,
+    sdl.Memory,
+    bitey.host.c.C,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Env,
+} {
+    let out: Vec<bitey.Event> = []
+    let .Some(at) = Shell.window() else {
+        out.push(.Quit)
+        return out
+    }
+    if !Shell.is_open() {
+        out.push(.Quit)
+        return out
+    }
+    s.main.at = at
+    if s.times != Shell.times() {
+        s.times = Shell.times()
+        s.main.told = false
+        s.hands.greet(mut out)
+    }
+    s.pace()
+    for f in s.failed { out.push(.Within { window: f.window, events: [bitey.Event.NotOpened { reason: f.reason.clone() }] }) }
+    s.failed.clear()
+    s.main.watch(mut out)
+    for p in mut s.sides { p.watch(mut out) }
+    s.since = std.num.min(std.sys.Clock.now(), 1u64 << 62).to_i64() - sdl.Api.get_ticks_ns().to_i64()
+    let shown = real_window()
+    step_access(mut b, shown)
+    s.pass_asks(mut b, mut out)
+    let ev = sdl.Event {}
+    if out.len() == 0 && s.main.recheck == 0 && s.wait > 0.0 {
+        let left = std.num.min(s.wait, 3600.0)
+        while left > 0.0 && out.len() == 0 {
+            let part = std.num.min(left, b.slice())
+            if sdl.Api.wait_event_timeout(mut ev, (part * 1000.0).ceil().to_i32()) {
+                s.take(ev, mut out)
+                break
+            }
+            left -= part
+            step_access(mut b, shown)
+            s.pass_asks(mut b, mut out)
+        }
+    }
+    while sdl.Api.poll_event(mut ev) { s.take(ev, mut out) }
+    s.pens.flush(mut out)
+    out
+}
+
+priv fn step_access(
+    mut b: Bridge,
+    shown: bool,
+) needs { Shell, NativeAccess, bitey.host.c.C, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Clock } {
+    if has_native_access() { b.native_step() } else { b.step(shown) }
+}
+
+priv fn Seen.pass_asks(s: Seen, mut b: Bridge, mut out: Vec<bitey.Event>) {
+    let asks = std.mem.take(mut b.tree.asks)
+    for a in asks {
+        let event: bitey.Event = .Asked { id: a.id, act: a.act.clone() }
+        if a.window.is_main() {
+            s.main.say(move event, mut out)
+            continue
+        }
+        for p in s.sides { if p.id == a.window { p.say(.Asked { id: a.id, act: a.act.clone() }, mut out) } }
+    }
+}
+
+fn Seen.take(mut s: Seen, ev: sdl.Event, mut out: Vec<bitey.Event>) needs { sdl.Api, sdl.Memory, bitey.host.c.C } {
+    if ev.type_() == sdl.EventType.EVENT_SENSOR_UPDATE.bits {
+        let e = ev.sensor()
+        for h in s.hands.sensors {
+            if h.id != e.which { continue }
+            if sensor_of(h.kind) is .Some(sensor) {
+                out.push(
+                    .Sensed { sensor, value: bitey.Vec3 { x: e.data[0], y: e.data[1], z: e.data[2] }, time: moment(s.since, e.timestamp) },
+                )
+            }
+        }
+        return
+    }
+    let from = sdl.Api.get_window_from_event(ev)
+    let side: Option<u64> = .None
+    if from is .Some(window) {
+        for k in 0..s.sides.len() { if s.sides[k].at == window { side = .Some(k) } }
+        if side.is_none() && window != s.main.at { return }
+    } else if named_window(ev) != 0 { return }
+    let kind = ev.type_()
+    if kind == sdl.EventType.EVENT_USER.bits {
+        if ask_answer(ev.user()) is .Some(a) {
+            if a.window.is_main() { out.push(a.event.clone()) } else { out.push(.Within { window: a.window, events: [a.event.clone()] }) }
+        }
+        return
+    }
+    if kind == sdl.EventType.EVENT_SYSTEM_THEME_CHANGED.bits {
+        let theme = system_theme()
+        s.main.say(.SystemTheme { theme }, mut out)
+        for p in s.sides { p.say(.SystemTheme { theme }, mut out) }
+        return
+    }
+    let around = if side is .Some(k) { s.sides[k].around() } else { s.main.around() }
+    around.since = s.since
+    if is_pen(kind) {
+        s.pens.hear(pen_news(ev, around.units), if side is .Some(k) { s.sides[k].id } else { bitey.WindowId.MAIN }, mut out)
+        return
+    }
+    let f = fold_event(ev, around)
+    if f.asleep is .Some(asleep) {
+        s.asleep = asleep
+        set_window_asleep(s.main.at, asleep)
+        if !asleep { s.main.told = false }
+    }
+    if f.pad_in is .Some(id) { s.hands.seat_pad(id, f.time, mut out) }
+    if f.pad_out is .Some(id) { s.hands.unseat_pad(id, f.time, mut out) }
+    if f.stick_in is .Some(id) { s.hands.seat_stick(id, f.time, mut out) }
+    if f.stick_out is .Some(id) { s.hands.unseat_stick(id, f.time, mut out) }
+    if f.hat is .Some(h) { if s.hands.has_stick(h.0) { tell_hat(h.0, h.1, h.2, f.time, mut out) } }
+    if f.event is .Some(e) {
+        let stick: Option<bitey.StickId> = match e {
+            .StickAxis { stick: id, .. } => .Some(id)
+            .StickButton { stick: id, .. } => .Some(id)
+            .StickBall { stick: id, .. } => .Some(id)
+            _ => .None
+        }
+        if stick is .Some(id) { if !s.hands.has_stick(id) { return } }
+    }
+    if f.global {
+        if f.event is .Some(e) { out.push(e.clone()) }
+        return
+    }
+    let back = if f.event is .Some(e) { e is .Focused { gained: true } } else { false }
+    if side is .Some(k) {
+        if f.over { s.over = s.sides[k].id }
+        s.sides[k].take(f, mut out)
+    } else {
+        if f.over { s.over = bitey.WindowId.MAIN }
+        s.main.take(f, mut out)
+    }
+    if back { s.hands.repeat(mut out) }
+}
+
+fn Pane.take(mut p: Pane, f: Folded, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    if f.away is .Some(away) {
+        if p.away != away { p.say(.Covered { covered: away }, mut out) }
+        p.away = away
+    }
+    if f.geometry { p.tell_geometry(mut out) }
+    if f.event is .Some(.Moved { .. }) || f.event is .Some(.MonitorsChanged) { p.tell_monitor(mut out) }
+    let .Some(e) = f.event else { return }
+    if e is .Focused { gained } { p.focused = gained }
+    if e is .Quit && !p.asked.buttons.close { return }
+    if e is .Fullscreen { on } { p.asked.fullscreen = on }
+    if e is .Dropping { phase, at } {
+        let first = phase == .Over && !p.dragging
+        if phase == .Ended && !p.dragging { return }
+        p.dragging = phase != .Ended
+        if p.dragging { p.drag_at = at }
+        p.say(.Dropping { phase: if first { .Began } else { phase }, at: p.drag_at }, mut out)
+        return
+    }
+    if e is .State { state } {
+        if (state == .Minimized && !p.asked.buttons.minimize) || (state == .Maximized && !p.asked.buttons.maximize) {
+            let _ = sdl.Api.restore_window(p.at)
+            return
+        }
+        p.asked.state = state
+    }
+    p.say(e.clone(), mut out)
+}
+
+fn Pane.tell_glow(mut p: Pane, mut out: Vec<bitey.Event>) needs { sdl.Api } {
+    let now = window_glow(p.at)
+    if now == p.glow { return }
+    p.glow = now
+    p.say(.Glow { glow: now }, mut out)
+}
+
+priv const AWAY_LIMIT: u32 = 20
+priv const SPIN: u64 = 1_000_000
+
+priv fn Seen.pace(mut s: Seen) needs { sdl.Api, std.sys.Clock } {
+    let away = s.asleep || s.main.away && !s.main.asked.hidden && s.sides.all({ p => p.away || p.asked.hidden })
+    let limit = if !away { s.limit } else { if s.limit == 0 { AWAY_LIMIT } else { std.num.min(s.limit, AWAY_LIMIT) } }
+    if limit == 0 {
+        s.due = 0
+        return
+    }
+    let gap = 1_000_000_000 / limit.to_u64()
+    let now = std.sys.Clock.now()
+    if s.due > now {
+        let wait = std.num.min(s.due - now, gap)
+        if wait > SPIN { std.sys.Clock.sleep(std.time.nanos(wait - SPIN)) }
+        let left = std.sys.Clock.now()
+        if s.due > left { sdl.Api.delay_precise(std.num.min(s.due - left, SPIN)) }
+    }
+    s.due = if s.due + gap > now { s.due + gap } else { now + gap }
+}
+
+priv fn Seen.apply_main(
+    mut s: Seen,
+    w: bitey.Window,
+) needs { Shell, Extra, Titles, NativeAccess, sdl.Api, bitey.host.c.C, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Fs } {
+    s.limit = w.frame_limit ?? 0
+    s.wait_focused = w.wait
+    s.wait = if w.now.focused { w.wait } else { w.wait_away }
+    let .Some(at) = Shell.window() else { return }
+    if !Shell.is_open() { return }
+    s.main.at = at
+    if s.applied != Shell.times() {
+        s.applied = Shell.times()
+        s.main.asked.fresh = true
+    }
+    let change = s.main.frame_change(w)
+    s.main.apply(w, s.icons, w.icon)
+    if change.any() { put_frame(at, w, change) }
+    s.booster.set(w.game_mode)
+}
+
+priv fn Seen.apply_sides(
+    mut s: Seen,
+    windows: bitey.Windows,
+) needs { Shell, Extra, Titles, NativeAccess, sdl.Api, bitey.host.c.C, std.sys.Net, std.sys.Unix, std.sys.Env, std.sys.Fs } {
+    if !Shell.is_open() { return }
+    s.leave_sides(windows.all)
+    for w in windows.all {
+        if !w.window.open || w.id.is_main() { continue }
+        if w.window.now.focused { s.wait = s.wait_focused }
+        let k = s.sides.len()
+        for i in 0..s.sides.len() { if s.sides[i].id == w.id { k = i } }
+        if k == s.sides.len() {
+            let reason = ""
+            let opened: Option<sdl.Window> = try { .Some(Shell.open_side(w.id, w.window)?) } catch { e => {
+                reason = e.message()
+                .None
+            } }
+            let .Some(at) = opened else {
+                s.failed.push(NotOpened { window: w.id, reason })
+                continue
+            }
+            s.sides.push(Pane { id: w.id, at })
+        }
+        let icon = if w.window.icon.is_none() { s.main.asked.icon } else { w.window.icon }
+        let change = s.sides[k].frame_change(w.window)
+        s.sides[k].apply(w.window, s.icons, icon)
+        if change.any() { put_frame(s.sides[k].at, w.window, change) }
+    }
+}
+
+priv fn Seen.leave_sides(mut s: Seen, wanted: [bitey.SideWindow]) needs { Shell, Extra, sdl.Api, bitey.host.c.C } {
+    let kept: Vec<Pane> = []
+    let old = std.mem.take(mut s.sides)
+    for p in move old {
+        let alive = Shell.side(p.id).is_some()
+        if alive && wanted.any({ w => w.id == p.id && w.window.open }) {
+            kept.push(move p)
+            continue
+        }
+        if s.over == p.id { s.over = bitey.WindowId.MAIN }
+        if alive {
+            if p.grip_memory != 0 { p.hold_grips([]) }
+            Shell.close_side(p.id)
+        } else if p.grip_memory != 0 {
+            bitey.host.c.release(p.grip_memory)
+        }
+    }
+    s.sides = move kept
+}
+
+fn Seen.show_cursor(mut s: Seen) needs { Shell, sdl.Api, bitey.host.c.C } {
+    if Shell.window().is_none() || s.main.asked.fresh { return }
+    let wanted = Shown { mode: s.main.asked.cursor, shape: s.main.asked.shape, picture: s.main.asked.picture }
+    for p in s.sides { if p.id == s.over { wanted = Shown { mode: p.asked.cursor, shape: p.asked.shape, picture: p.asked.picture } } }
+    s.cursors.put_on(wanted)
+}

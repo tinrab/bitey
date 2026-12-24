@@ -1,0 +1,76 @@
+namespace bitey.render
+
+pub struct Recipe { pub shader: str, pub flags: Vec<str>, pub desc: bitey.gpu.RenderDesc, pub layered: bool }
+@derive(Copy, std.Eq, std.Hash) pub struct VariantKey { pub id: bitey.gpu.PipelineId, pub samples: u32, pub layered: bool }
+
+pub fn Core.keep_recipe(mut c: Core, id: bitey.gpu.PipelineId, shader: str, flags: [str], desc: bitey.gpu.RenderDesc, source: str) {
+    if id.is_none() { return }
+    let own = ""
+    own.push(shader)
+    let blends = false
+    for color in desc.colors { if color.format == HDR && color.blend == .Premultiplied { blends = true } }
+    let kept = desc.clone()
+    kept.source = ""
+    c.pipelines.recipes.insert(
+        id,
+        Recipe { shader: own, flags: flags.to_vec(), desc: kept, layered: blends && desc.depth.is_some() && source.contains("layered(") },
+    )
+}
+
+pub fn Core.variant(
+    mut c: Core,
+    id: bitey.gpu.PipelineId,
+    samples: u32,
+    layered: bool,
+) -> (bitey.gpu.PipelineId, bool) needs { bitey.gpu.Gpu } {
+    let stores = false
+    if layered { if c.pipelines.recipes.get_view(id) is .Some(r) { stores = r.layered } }
+    if samples <= 1 && !stores { return (id, false) }
+    let key = VariantKey { id, samples, layered: stores }
+    if c.pipelines.variants.lookup(key) is .Some(made) { return (made, stores) }
+    let made = c.make_variant(key)
+    c.pipelines.variants.insert(key, made)
+    (made, stores)
+}
+
+priv fn Core.make_variant(mut c: Core, key: VariantKey) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let shader = ""
+    let flags: Vec<str> = []
+    let desc = bitey.gpu.RenderDesc {}
+    let found = false
+    if c.pipelines.recipes.get_view(key.id) is .Some(r) {
+        shader.push(r.shader)
+        flags = r.flags.clone()
+        desc = r.desc.clone()
+        found = true
+    }
+    if !found { return key.id }
+    desc.samples = key.samples
+    if key.samples > 1 {
+        let marks = false
+        if desc.depth is .Some(d) { marks = d.format == MARKS }
+        if !marks && flags.contains("MASK") {
+            if desc.depth is .Some(d) { if !d.write { desc.depth = .Some(bitey.gpu.DepthDesc { compare: .Equal, ..d }) } }
+        }
+        if !marks { flags.push("SAMPLED") }
+        if key.samples >= 8 { flags.push("EIGHT") }
+    }
+    if key.layered {
+        flags.push("ORDERLESS")
+        if desc.groups.len() > 0 { for _ in 0..2 { desc.groups[0].push(.Storage { writable: true }) } }
+    }
+    let .Some(built) = c.source(shader, flags, false) else { return bitey.gpu.PipelineId {} }
+    desc.source = built.text.clone()
+    desc.build = c.build_kind()
+    let made = c.made_pipeline("pipeline", shader, built, bitey.gpu.Gpu.create_render(desc))
+    if made.is_some() { c.begun(made) }
+    made
+}
+
+pub fn Core.forget_variants(mut c: Core) needs { bitey.gpu.Gpu } {
+    for key in c.pipelines.variants.keys_view() {
+        let .Some(id) = c.pipelines.variants.lookup(key) else { continue }
+        if id.is_some() && id != key.id { id.release() }
+    }
+    c.pipelines.variants = Map.new()
+}

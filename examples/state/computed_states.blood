@@ -1,0 +1,95 @@
+namespace state.computed_states
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Screen { @std.Default(default) Menu, Playing { paused: bool, turbo: bool } }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Lesson { Nothing, Steering, Resuming }
+
+fn Screen.words(s: Screen) -> str {
+    match s {
+        .Menu => "the menu"
+        .Playing { paused, turbo } => "playing${if turbo { ", with turbo" } else { "" }}${if paused { ", paused" } else { "" }}"
+    }
+}
+fn Lesson.words(l: Lesson) -> str { match l { .Nothing => "nothing", .Steering => "steering", .Resuming => "going on" } }
+fn Screen.plays(s: Screen) -> bool { s is .Playing { .. } }
+fn Screen.paused(s: Screen) -> bool { s is .Playing { paused: true, .. } }
+fn Screen.turbo(s: Screen) -> bool { s is .Playing { turbo: true, .. } }
+fn Screen.lesson(s: Screen, wanted: bool) -> Lesson {
+    if !wanted || !s.plays() { return .Nothing }
+    if s.paused() { .Resuming } else { .Steering }
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub only_playing: bitey.Column<bitey.OnlyIn<bool>>
+    pub screen: bitey.State<Screen> = bitey.State.new(Screen.Menu)
+    pub lesson: bitey.State<Lesson> = bitey.State.new(Lesson.Nothing)
+    pub playing: bitey.State<bool> = bitey.State.new(false)
+    pub teach: bool = true
+    pub ship: u64 = 0
+}
+
+const MIDDLE: bitey.Vec2 = bitey.Vec2 { x: 640.0, y: 362.0 }
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) { state.kit.stars(mut w.engine, mut w.scene) }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        match frame {
+            20 => [bitey.Event.button_down(bitey.Button.LEFT, MIDDLE)]
+            22 => [bitey.Event.button_up(bitey.Button.LEFT, MIDDLE)]
+            30 => [bitey.Event.key_down(bitey.Key.T), bitey.Event.key_down(bitey.Key.RIGHT), bitey.Event.key_down(bitey.Key.DOWN)]
+            _ => []
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let _ = w.screen.turn()
+        w.playing.set(w.screen.now.plays())
+        w.playing.turn_with(w.only_playing, mut w.engine.entities)
+        w.lesson.set(w.screen.now.lesson(w.teach))
+        let _ = w.lesson.turn()
+        if w.playing.frame.entered(true) {
+            w.ship = state.kit.ship(mut w.engine, mut w.scene, mut s.assets)
+            w.only_playing.insert(w.ship, bitey.OnlyIn.new(true))
+        }
+        w.engine.time.paused = w.screen.now.paused()
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        if w.screen.now.plays() { state.kit.steer(mut w.engine, mut w.scene, w.ship, if w.screen.now.turbo() { 700.0 } else { 300.0 }) }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note("Screen: ${w.screen.now.words()}")
+        s.note("The lesson follows from the screen and the checkbox: ${w.lesson.now.words()}")
+        let input = w.engine.input
+        match w.screen.now {
+            .Menu => {
+                state.kit.dialog(mut s.ui, "Main menu") { u =>
+                    if state.kit.choice(mut u, 2, "Play", .Accent) { w.screen.set(.Playing { paused: false, turbo: false }) }
+                    u.checkbox("Show the lessons", mut w.teach)
+                }
+            }
+            .Playing { paused, turbo } => {
+                if input.pressed(bitey.Key.SPACE) { w.screen.set(.Playing { paused: !paused, turbo }) }
+                if input.pressed(bitey.Key.T) { w.screen.set(.Playing { paused, turbo: !turbo }) }
+                if input.pressed(bitey.Key.BACKSPACE) { w.screen.set(.Menu) }
+            }
+        }
+        if w.screen.now.paused() {
+            state.kit.dialog(mut s.ui, "Paused") { u =>
+                if state.kit.choice(mut u, 5, "Go on", .Accent) { w.screen.set(.Playing { paused: false, turbo: w.screen.now.turbo() }) }
+            }
+        }
+        let text = match w.lesson.now {
+            .Nothing => ""
+            .Steering => "The arrow keys steer. T turns turbo on and off, Space pauses."
+            .Resuming => "Space goes on, Backspace leaves for the menu."
+        }
+        if text.len() > 0 {
+            let theme = s.ui.theme
+            s.ui.pin(9, bitey.Vec2 { x: 0.5, y: 0.9 }, bitey.Vec2 {}, .Col, bitey.ui.Box { ..theme.panel() }) { u =>
+                u.text(text, bitey.text.Style { size: 20.0 })
+            }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } { show.run<World>(show.flat("Computed states")) }

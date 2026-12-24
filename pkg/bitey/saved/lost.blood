@@ -1,0 +1,222 @@
+namespace bitey
+
+pub fn lost_numbers<W: bitey.Saved>(w: W) -> Vec<str> {
+    let out: Vec<str> = []
+    bitey.Saved.lost(w, "", mut out)
+    out
+}
+pub fn Derived.lost_number(value: f64, prefix: str, name: str, mut out: Vec<str>) {
+    if value.is_finite() { return }
+    let path = prefix.concat(name)
+    if !out.contains(path) { out.push(move path) }
+}
+pub fn Derived.lost_small(value: f32, prefix: str, name: str, mut out: Vec<str>) {
+    bitey.Derived.lost_number(value.to_f64(), prefix, name, mut out)
+}
+pub fn Derived.lost_open(value: bitey.Value, prefix: str, name: str, mut out: Vec<str>) {
+    if lost_value(value) { bitey.Derived.lost_number(std.f64.NAN, prefix, name, mut out) }
+}
+pub fn Derived.lost_nested<T: std.Json>(value: T, prefix: str, name: str, mut out: Vec<str>) {
+    if (try std.json.decode<T>(std.json.encode<T>(value))) is .Err(_) { bitey.Derived.lost_number(std.f64.NAN, prefix, name, mut out) }
+}
+pub fn Derived.lost_len<T>(list: Vec<T>) -> u64 { list.len() }
+pub fn Derived.lost_row(rows: Vec<u32>, k: u64) -> u64 { rows[k].to_u64() }
+pub fn Derived.lost_map<T>(map: Map<str, T>) -> [T] { map.values_view() }
+pub fn Derived.lost_map_len<T>(map: Map<str, T>) -> u64 { map.len() }
+pub fn Derived.lost_rows(move rows: bitey.Rows) -> Vec<u32> { [i.to_u32() for i in rows] }
+priv fn lost_value(v: bitey.Value) -> bool {
+    match v {
+        .Number(x) => !x.is_finite()
+        .List { items } => {
+            for i in 0..items.len() { if lost_value(items[i]) { return true } }
+            false
+        }
+        .Record { values, .. } => {
+            for i in 0..values.len() { if lost_value(values[i]) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+pub fn Derived.lost_dynamic(d: bitey.Dynamic, prefix: str, name: str, mut out: Vec<str>) {
+    for c in d.columns {
+        for i in c.cells.rows() {
+            if c.cells.get(i) is .Some(v) && lost_value(v) {
+                out.push("$prefix$name.${c.name}")
+                break
+            }
+        }
+    }
+}
+
+struct LostWalk {
+    option: std.meta.Def
+    prefix: std.meta.Expr
+    out: std.meta.Expr
+    within: Vec<str> = []
+    looped: Vec<str> = []
+    hidden: u64 = 0
+    next: u64 = 0
+}
+
+fn LostWalk.name(mut w: LostWalk, what: str) -> str {
+    w.next += 1
+    "lost_$what${w.next}"
+}
+fn LostWalk.each(mut w: LostWalk, mut b: std.meta.Builder, k: str, count: std.meta.Expr, body: std.meta.Expr) -> std.meta.Expr {
+    let u64_ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 })
+    let (at, zero, one) = (std.meta.local(mut b, k), std.meta.u64_lit(mut b, 0), std.meta.u64_lit(mut b, 1))
+    let run = quote {
+        while $at < $count {
+            $body
+            $at = $at + $one
+        }
+    }
+    std.meta.let_expr(mut b, k, u64_ty, zero, run)
+}
+fn LostWalk.items(
+    mut w: LostWalk,
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    item: std.meta.Ty,
+    list: std.meta.Expr,
+    count: std.meta.Expr,
+    name: str,
+) -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    let k = w.name("at")
+    let at = std.meta.local(mut b, k)
+    let one = quote { $list[$at] }
+    let .Some(body) = w.check(mut b, s, item, one, name, false)? else { return .None }
+    .Some(w.each(mut b, k, count, body))
+}
+fn LostWalk.fields(
+    mut w: LostWalk,
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    fields: Vec<std.meta.Field>,
+    from: Option<std.meta.Expr>,
+    side: str,
+    name: str,
+) -> Vec<std.meta.Expr> fails { std.meta.Refused } {
+    let out: Vec<std.meta.Expr> = []
+    for f in fields {
+        let value = if from is .Some(base) { std.meta.field_expr(mut b, base, f.name) } else { std.meta.local(mut b, side.concat(f.name)) }
+        let ty = if f.refined is .Some(r) { r.base } else { f.ty }
+        if w.check(mut b, s, ty, value, "$name.${f.name}", false)? is .Some(one) { out.push(one) }
+    }
+    out
+}
+fn LostWalk.check(
+    mut w: LostWalk,
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    ty: std.meta.Ty,
+    value: std.meta.Expr,
+    name: str,
+    optional: bool,
+) -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    let node = b.types[ty.id].clone()
+    let (prefix, out) = (w.prefix, w.out)
+    match node {
+        std.meta.TyNode.Scalar { kind } => {
+            if !(kind is std.meta.Scalar.F32 || kind is std.meta.Scalar.F64) { return .None }
+            if optional { w.hidden += 1 }
+            if kind is std.meta.Scalar.F32 {
+                .Some(quote { bitey.Derived.lost_small($value, $prefix, $name, mut $out) })
+            } else {
+                .Some(quote { bitey.Derived.lost_number($value, $prefix, $name, mut $out) })
+            }
+        }
+        std.meta.TyNode.Named { def, args } => {
+            let path = std.meta.def_info(s, def).path.clone()
+            if path == "std.Option" {
+                let bound = w.name("some")
+                let inner = std.meta.local(mut b, bound)
+                let .Some(body) = w.check(mut b, s, args[0], inner, name, true)? else { return .None }
+                return .Some(some_match(mut b, w.option, value, bound, body))
+            }
+            if path == "std.Vec" {
+                let item = args[0]
+                let count = quote { bitey.Derived.lost_len::<$(item)>($value) }
+                return w.items(mut b, s, item, value, count, name)?
+            }
+            if path == "std.Map" {
+                if !(b.types[args[0].id] is std.meta.TyNode.Str) { return .None }
+                let item = args[1]
+                let (list, count) = (
+                    quote { bitey.Derived.lost_map::<$(item)>($value) },
+                    quote { bitey.Derived.lost_map_len::<$(item)>($value) },
+                )
+                return w.items(mut b, s, item, list, count, name)?
+            }
+            if path == "bitey.Value" { return .Some(quote { bitey.Derived.lost_open($value, $prefix, $name, mut $out) }) }
+            if path == "bitey.Entity" || path == "bitey.Handle" || path.starts_with("std.") { return .None }
+            let shown = type_text(b, s, ty)
+            if w.within.contains(shown) {
+                w.looped.push(move shown)
+                return .None
+            }
+            w.within.push(shown.clone())
+            let hidden = w.hidden
+            let found = w.named(mut b, s, def, args, value, name, optional)?
+            let _ = w.within.pop() ?? ""
+            if found.is_none() || !w.looped.contains(shown) { return found }
+            if w.hidden > hidden {
+                fail std.meta.Refused {
+                    field: name.clone()
+                    reason: "`$shown` holds itself, so a save can't check its optional numbers; keep them as plain numbers"
+                }
+            }
+            .Some(quote { bitey.Derived.lost_nested::<$(ty)>($value, $prefix, $name, mut $out) })
+        }
+        std.meta.TyNode.Array { elem, len } => {
+            let count = std.meta.u64_lit(mut b, len.to_u64())
+            w.items(mut b, s, elem, value, count, name)?
+        }
+        std.meta.TyNode.Tuple { items } => {
+            let all: Vec<std.meta.Expr> = []
+            for k in 0..items.len() {
+                let part = std.meta.field_expr(mut b, value, "$k")
+                if w.check(mut b, s, items[k], part, "$name.$k", false)? is .Some(one) { all.push(one) }
+            }
+            if all.len() == 0 { .None } else { .Some(std.meta.block_stmts(mut b, all)) }
+        }
+        _ => .None
+    }
+}
+fn LostWalk.named(
+    mut w: LostWalk,
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    def: std.meta.Def,
+    args: Vec<std.meta.Ty>,
+    value: std.meta.Expr,
+    name: str,
+    optional: bool,
+) -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    match std.meta.instantiated_shape(mut b, s, def, args) {
+        std.meta.DefShape.Struct { fields, .. } => {
+            let all = w.fields(mut b, s, fields, .Some(value), "", name)?
+            if all.len() == 0 { .None } else { .Some(std.meta.block_stmts(mut b, all)) }
+        }
+        std.meta.DefShape.Enum { variants, .. } => {
+            let arms: Vec<std.meta.MatchArm> = []
+            for v in variants {
+                let side = w.name("part")
+                let all = w.fields(mut b, s, v.fields, .None, side, "$name.${v.name}")?
+                if all.len() == 0 { continue }
+                let pat = std.meta.variant_bind_pat(mut b, def, v.name, side, v.fields)
+                let body = std.meta.block_stmts(mut b, all)
+                arms.push(std.meta.arm(mut b, pat, body))
+            }
+            if arms.len() == 0 { return .None }
+            if arms.len() < variants.len() {
+                let (rest, nothing) = (std.meta.wild_pat(mut b), std.meta.unit(mut b))
+                arms.push(std.meta.arm(mut b, rest, nothing))
+            }
+            .Some(std.meta.match_expr(mut b, value, arms))
+        }
+        std.meta.DefShape.Refined { refined } => w.check(mut b, s, refined.base, value, name, optional)?
+        _ => .None
+    }
+}

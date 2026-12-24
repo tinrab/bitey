@@ -1,0 +1,36 @@
+namespace bitey.host
+
+@derive(Copy) priv struct LibraryEntry { function: u64 }
+
+priv fn library_open(path: str, entry: str) -> LibraryEntry needs { Extra, sdl.Api } fails { bitey.LibraryError } {
+    provide { std.mem.Arena } {
+        let at = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail bitey.LibraryError.NotFound { path: path.clone(), reason: "the path holds a zero byte" }
+        }
+        let name = std.ffi.CStr.from_str(entry) catch {
+            std.Malformed { .. } => fail bitey.LibraryError.NoEntry { path: path.clone(), entry: entry.clone() }
+        }
+        let .Some(library) = sdl.Api.load_object(at) else { fail bitey.LibraryError.NotFound { path: path.clone(), reason: sdl_error() } }
+        let function = Extra.find_function(library, name)
+        if function == 0 {
+            sdl.Api.unload_object(library)
+            fail bitey.LibraryError.NoEntry { path: path.clone(), entry: entry.clone() }
+        }
+        LibraryEntry { function }
+    }
+}
+
+pub layer Libraries: bitey.Libraries needs { Extra, sdl.Api } {
+    let opened: std.sync.Mutex<Vec<LibraryEntry>> = std.sync.Mutex.new<Vec<LibraryEntry>>([])
+    fn open(path: str, entry: str) -> u32 fails { bitey.LibraryError } {
+        let found = library_open(path, entry)?
+        opened.with { mut all =>
+            all.push(found)
+            (all.len() - 1).to_u32()
+        }
+    }
+    fn call(library: u32, handle: u64) {
+        let function = opened.with { mut all => if library.to_u64() < all.len() { all[library].function } else { 0 } }
+        if function != 0 { let _ = Extra.run_on_main(function, handle, true) }
+    }
+}

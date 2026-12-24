@@ -1,0 +1,85 @@
+namespace bitey.host
+
+priv fn uia_leave(p: NativePane) needs { NativeAccess, bitey.host.c.C } {
+    if !(std.os.target() is .Windows) { return }
+    let window = bitey.host.c.word(p.at + PANE_WINDOW)
+    if window == 0 { return }
+    let _ = NativeAccess.leave_window(window, NativeAccess.win_heard().raw(), UIA_WATCH)
+    bitey.host.c.put_word(p.at + PANE_WINDOW, 0)
+}
+
+priv fn uia_tell(pane: u64, id: u64, property: i32, was: [u64; 2], now: [u64; 2]) needs { NativeAccess, bitey.host.c.C } {
+    if !(std.os.target() is .Windows) { return }
+    let pair = bitey.host.c.reserve(48)
+    let e = if pair == 0 { 0 } else { uia_new(pane, id) }
+    if e != 0 {
+        bitey.host.c.put_words(pair, [was[0], was[1], 0, now[0], now[1], 0])
+        let _ = NativeAccess.uia_changed(e, property, pair, pair + 24)
+        let _ = uia_drop(e)
+    }
+    if pair != 0 { bitey.host.c.release(pair) }
+    if was[0] == VARIANT_TEXT { NativeAccess.text_free(was[1]) }
+    if now[0] == VARIANT_TEXT { NativeAccess.text_free(now[1]) }
+}
+
+priv fn uia_yes(on: Option<bool>) -> [u64; 2] { [VARIANT_INT, if on ?? false { 1 } else { 0 }] }
+
+fn Bridge.uia_show(mut b: Bridge, move now: AccessWindow, window: u64, said: [bitey.Said]) needs { NativeAccess, bitey.host.c.C } {
+    if !(std.os.target() is .Windows) { return }
+    if b.native_find(now.id) is .Some(i) {
+        if bitey.host.c.word(b.panes[i].at + PANE_WINDOW) != window { b.native_forget(i) }
+    }
+    let nothing: Vec<u64> = []
+    let place = b.native_find(now.id) ?? b.panes.len()
+    if place == b.panes.len() {
+        if b.kit == 0 { b.kit = uia_kit() }
+        if b.kit == 0 { return }
+        let made = pane_new(now.id, window, b.kit)
+        if made == 0 { return }
+        let _ = NativeAccess.watch_window(window, NativeAccess.win_heard().raw(), UIA_WATCH, made)
+        b.panes.push(NativePane { id: now.id, window, at: made, was: AccessWindow { id: now.id }, objects: Map.new() })
+    }
+    let pane = b.panes[place].at
+    pane_swap(pane, native_tree(now, nothing))
+    let old = std.mem.replace(mut b.panes[place].was, now.clone())
+    if native_moved(old, now) {
+        let e = uia_new(pane, now.nodes[0].id)
+        if e != 0 {
+            let _ = NativeAccess.uia_moved(e, CHILDREN_CHANGED, 0, 0)
+            let _ = uia_drop(e)
+        }
+    }
+    for c in native_changes(old, now) {
+        let had: view bitey.AccessNode = old.nodes[c.was]
+        let has: view bitey.AccessNode = now.nodes[c.at]
+        match c.kind {
+            .Name => uia_tell(pane, has.id, PROPERTY_NAME, [VARIANT_TEXT, uia_text(had.name)], [VARIANT_TEXT, uia_text(has.name)])
+            .Value => uia_tell(pane, has.id, PROPERTY_VALUE, [VARIANT_TEXT, uia_text(had.value)], [VARIANT_TEXT, uia_text(has.value)])
+            .Number => {
+                let from = had.range ?? bitey.AccessRange {}
+                let to = has.range ?? bitey.AccessRange {}
+                uia_tell(pane, has.id, PROPERTY_NUMBER, [VARIANT_REAL, from.now.to_bits()], [VARIANT_REAL, to.now.to_bits()])
+            }
+            .Checked => uia_tell(pane, has.id, PROPERTY_CHECKED, uia_yes(had.state.checked), uia_yes(has.state.checked))
+            .Open => uia_tell(pane, has.id, PROPERTY_OPEN, uia_yes(had.state.open), uia_yes(has.state.open))
+            .Caret => {}
+        }
+    }
+    if now.focus != 0 && now.focus != old.focus {
+        let e = uia_new(pane, now.focus)
+        if e != 0 {
+            let _ = NativeAccess.uia_event(e, EVENT_FOCUS)
+            let _ = uia_drop(e)
+        }
+    }
+    for s in said {
+        let e = uia_new(pane, now.nodes[0].id)
+        if e == 0 { continue }
+        let words = uia_text(s.text)
+        let name = uia_text("bitey")
+        let _ = NativeAccess.uia_say(e, SAYS_OTHER, if s.urgent { SAYS_NOW } else { SAYS_NEXT }, words, name)
+        NativeAccess.text_free(words)
+        NativeAccess.text_free(name)
+        let _ = uia_drop(e)
+    }
+}

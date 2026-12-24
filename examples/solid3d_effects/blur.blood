@@ -1,0 +1,91 @@
+namespace solid3d_effects.blur
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub way: u32 = 0
+    pub size: f32 = 9.0
+}
+
+const WAYS: [str; 3] = ["Gaussian", "Box", "Bokeh"]
+
+const SOFT: str = """
+fn inside(at: vec2f, area: vec4f, round: f32) -> f32 {
+    let half = (area.zw - area.xy) * 0.5;
+    let out = abs(at - area.xy - half) - half + round;
+    return round - length(max(out, vec2f(0.0))) - min(max(out.x, out.y), 0.0);
+}
+
+fn taken(uv: vec2f) -> vec3f {
+    return textureSampleLevel(picture, smooth_sampler, uv, 0.0).rgb;
+}
+
+@fragment
+fn filter_fragment(in: ScreenOut) -> @location(0) vec4f {
+    let sharp = taken(in.uv);
+    let at = in.position.xy;
+    let cover = saturate(max(inside(at, values[1], 14.0), inside(at, values[2], 14.0)));
+    if cover <= 0.0 {
+        return vec4f(sharp, 1.0);
+    }
+    let texel = 1.0 / vec2f(textureDimensions(picture));
+    let along = values[0].xy;
+    let size = values[0].z;
+    let way = values[0].w;
+    var sum = vec3f(0.0);
+    var weight = 0.0;
+    if way > 1.5 {
+        if along.y > 0.0 {
+            return vec4f(sharp, 1.0);
+        }
+        for (var k = 0; k < 96; k += 1) {
+            let turn = f32(k) * 2.399963;
+            let spot = vec2f(cos(turn), sin(turn)) * sqrt((f32(k) + 0.5) / 96.0) * size * 1.6;
+            let color = taken(in.uv + spot * texel);
+            let share = 0.1 + pow(max(color.r, max(color.g, color.b)), 6.0) * 4.0;
+            sum += color * share;
+            weight += share;
+        }
+    } else {
+        for (var k = -24; k <= 24; k += 1) {
+            let step = f32(k) / 12.0;
+            let share = select(exp(-step * step * 1.2), 1.0, way > 0.5);
+            sum += taken(in.uv + along * step * size * texel) * share;
+            weight += share;
+        }
+    }
+    return vec4f(mix(sharp, sum / weight, cover), 1.0);
+}
+"""
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        s.surround(mut w.scene, show.Sky {})
+        solid3d_effects.kit.yard(mut w.engine, mut w.scene, mut s.assets)
+        s.filter(show.Filter { name: "blur across", source: SOFT })
+        s.filter(show.Filter { name: "blur down", source: SOFT })
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let turn = w.engine.time.elapsed.to_f32() * 0.25
+        w.engine.transforms.insert(
+            s.eye,
+            bitey.Transform.new(turn.sin() * 2.2, 2.3, 7.0).looking_at(bitey.Vec3 { y: 1.6, z: -3.0 }, bitey.Vec3.UP),
+        )
+        let wide = w.engine.window.now.pixels.x.to_f32()
+        let high = w.engine.window.now.pixels.y.to_f32()
+        let areas: [f32; 8] = [wide * 0.06, high * 0.3, wide * 0.4, high * 0.82, wide * 0.6, high * 0.3, wide * 0.94, high * 0.82]
+        for n in 0..2u64 {
+            let values: Vec<f32> = [1.0 - n.to_f32(), n.to_f32(), w.size, w.way.to_f32()]
+            for v in areas { values.push(v) }
+            s.tune(if n == 0 { "blur across" } else { "blur down" }, values, w.size > 0.0)
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.panel("Frosted panes") { s =>
+            s.ui.radios(1, bitey.ui.numbered(WAYS), mut w.way)
+            s.dial("Size in pixels", mut w.size, 0.0, 24.0)
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } { show.run<World>(show.solid("Blur in parts of the picture")) }

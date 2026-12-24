@@ -1,0 +1,327 @@
+namespace bitey.ui
+
+const NO_LIMIT: f32 = 1000000.0
+
+@derive(Copy) priv struct Opened {
+    node: u32
+    count: u32 = 0
+    main: f32 = 0.0
+    cross: f32 = 0.0
+    fill: f32 = 0.0
+    line: f32 = 0.0
+    stops: u32 = 0
+    flags: u32 = 0
+    area: u32 = 0
+    more: u32 = 0
+}
+@derive(Copy) priv struct Area { node: u32, up: u32 }
+@derive(Copy) priv struct Hit { id: Id, flags: u32, node: u32, end: u32, layer: u32, at: bitey.Rect, clip: u32 = 0 }
+@derive(Copy) priv struct Layer { id: Id, node: u32, parent: u32, flags: u32, order: f32 = 0.0, rank: u32 = 0 }
+@derive(Copy) priv struct Stop {
+    id: Id
+    flags: u32
+    node: u32 = 0
+    at: bitey.Rect = bitey.Rect {}
+    placed: bool = false
+    area: u32 = 0
+    group: i32 = 0
+    order: i32 = 0
+}
+@derive(Copy, std.Eq, std.Show) pub enum FocusBy { Program, Pointer, Keys }
+@derive(Copy) pub struct Boxes {
+    pub outer: u32 = 0xFFFF_C800
+    pub inner: u32 = 0xFF50_D050
+    pub clip: u32 = 0xFF3C_78FF
+    pub bar: u32 = 0xFFE0_60E0
+    pub width: f32 = 1.0
+    pub cut: bool = true
+    pub unseen: bool = false
+}
+@derive(Copy) pub struct Steering { pub overlap: f32 = 0.0, pub farthest: f32 = 1.0e9, pub aligned: bool = true }
+priv struct State {
+    id: Id = Id {}
+    seen: u64 = 0
+    built: u64 = 0
+    word: u64 = 0
+    heat: f32 = 0.0
+    press: f32 = 0.0
+    scroll: bitey.Vec2 = bitey.Vec2 {}
+    goal: bitey.Vec2 = bitey.Vec2 {}
+    content: bitey.Vec2 = bitey.Vec2 {}
+    view: bitey.Vec2 = bitey.Vec2 {}
+    rect: bitey.Rect = bitey.Rect {}
+    place: u32 = 0
+    mirrored: bool = false
+}
+@derive(Copy) priv struct Text {
+    kept: u32 = 0
+    natural: f32 = 0.0
+    width: f32 = -1.0
+    from: u64 = 0
+    len: u64 = 0
+    style: bitey.text.Style = bitey.text.Style {}
+    rich: Option<u32> = .None
+}
+priv struct Rich { runs: Vec<bitey.text.Span>, laid: bitey.text.Laid }
+@derive(Copy, std.Eq) priv struct PadHeld { pad: bitey.PadId, code: u8 }
+@derive(Copy) priv struct StickHeld { pad: bitey.PadId, code: u8, now: f32 = 0.0, game: f32 = 0.0 }
+@derive(Copy) priv struct Turned { id: Id, by: bitey.Vec2 }
+
+@derive(Copy) pub struct Press {
+    pub id: Id = Id {}
+    pub button: bitey.Button = bitey.Button {}
+    pub count: u32 = 1
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub mods: bitey.Mods = bitey.Mods.NONE
+}
+@derive(Copy) pub struct KeyPress {
+    pub key: bitey.Key = bitey.Key {}
+    pub place: bitey.Key = bitey.Key {}
+    pub mods: bitey.Mods = bitey.Mods.NONE
+    pub repeated: bool = false
+    pub used: bool = false
+    pub composing: bool = false
+    pub pad: bool = false
+    from: u32 = 0
+    to: u32 = 0
+}
+@derive(Copy) priv struct Claim { id: Id, keys: u32 = 0, key: u16 = 0, mods: bitey.Mods = bitey.Mods.NONE }
+@derive(Copy) pub struct Touch {
+    pub id: Id = Id {}
+    pub over: bool = false
+    pub hot: bool = false
+    pub held: bool = false
+    pub pressed: bool = false
+    pub released: bool = false
+    pub clicked: bool = false
+    pub count: u32 = 0
+    pub menu: bool = false
+    pub focused: bool = false
+    pub ring: bool = false
+    pub gained: Option<FocusBy> = .None
+    pub lost: bool = false
+    pub dragging: bool = false
+    pub drag: bitey.Vec2 = bitey.Vec2 {}
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub wheel: bitey.Vec2 = bitey.Vec2 {}
+    pub rect: bitey.Rect = bitey.Rect {}
+}
+@derive(Copy) pub struct Scrolled {
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub view: bitey.Vec2 = bitey.Vec2 {}
+    pub content: bitey.Vec2 = bitey.Vec2 {}
+}
+
+priv struct Working {
+    rows: Vec<Vec<u32>> = []
+    places: Vec<bitey.Affine2> = []
+    links: Vec<bitey.render.ClipLink> = []
+    aimed: bool = false
+    sent: Vec<Sent> = []
+    open: Vec<Opened> = []
+    clips: Vec<bitey.Rect> = []
+    hits: Vec<Hit> = []
+    layers: Vec<Layer> = []
+    arrows: Vec<HangArrow> = []
+    wraps: bool = false
+}
+
+priv struct Inputs {
+    mod_keys: u16 = 0
+    left: Option<Left> = .None
+    over: bool = false
+    under: Id = Id {}
+    under_off: Id = Id {}
+    carry_stopped: bool = false
+    hot: Id = Id {}
+    down_on: [Id; 32] = [Id {}; 32]
+    ui_buttons: u32 = 0
+    game_buttons: u32 = 0
+    ui_keys: [u64; 8] = [0; 8]
+    game_keys: [u64; 8] = [0; 8]
+    ui_pads: Vec<PadHeld> = []
+    game_pads: Vec<PadHeld> = []
+    sticks: Vec<StickHeld> = []
+    pad_way: Option<PadWay> = .None
+    finger: Finger = Finger {}
+    glide: Glide = Glide {}
+    presses: Vec<Press> = []
+    releases: Vec<Press> = []
+    clicks: Vec<Press> = []
+    outside: Vec<Id> = []
+    inside: Vec<Id> = []
+    turned: Vec<Turned> = []
+    moved: bitey.Vec2 = bitey.Vec2 {}
+    press_at: bitey.Vec2 = bitey.Vec2 {}
+    press_far: bool = false
+    last_press: Press = Press {}
+    last_time: f64 = -10.0
+    letters: str = ""
+    claims: Vec<Claim> = []
+    waiting: Vec<bitey.Event> = []
+    waiting_frame: u64 = 0
+    keep_keys: Option<u64> = .None
+    shown_in: Option<bitey.WindowId> = .None
+}
+
+priv struct Focusing {
+    by: FocusBy = .Program
+    seen: Id = Id {}
+    was: Id = Id {}
+    tab_place: i32 = 0
+    order: i32 = 0
+    stops_before: Vec<Stop> = []
+    trap: Option<(u32, u32)> = .None
+    trap_before: Option<(u32, u32)> = .None
+    flags: u32 = 0
+    area: u32 = 0
+    reveal: Id = Id {}
+    reveal_how: Reveal = .Nearest
+    reveal_one: bool = false
+    reveal_jumps: bool = false
+    saved: Id = Id {}
+}
+
+priv struct PartStore {
+    list: Vec<KeptPart> = []
+    now: Vec<PartMark> = []
+    index: Map<Id, u32> = Map.new()
+}
+
+pub struct Ui {
+    pub fonts: bitey.text.Fonts = bitey.text.Fonts.new()
+    pub theme: Theme = Theme {}
+    keep: Keep = Keep {}
+    pub style: bitey.text.Style = bitey.text.Style {}
+    pub alpha: f32 = 1.0
+    zoom: f32 = 1.0
+    pub motion: bool = true
+    pub mirrored: bool = false
+    pub nav: bool = false
+    pub pointer_on: bool = true
+    pub wheel_step: f32 = 48.0
+    pub drag_scrolls: bool = false
+    pub menu_button: bitey.PadButton = bitey.PadButton.NORTH
+    pub shape: bitey.CursorShape = .Arrow
+    lent_shape: Option<Lent> = .None
+    lent_typing: Option<bool> = .None
+    pub bar_look: Look = Look {}
+    pub ring_look: Look = Look {}
+    plain: u32 = 0
+    pub dim: u32 = 0x7000_0000
+
+    pub size: bitey.Vec2 = bitey.Vec2 {}
+    pub safe: bitey.Insets = bitey.Insets {}
+    pub scale: f32 = 1.0
+    pub now: f64 = 0.0
+    pub dt: f32 = 0.0
+    pub frame: u64 = 0
+    pub moving: bool = false
+    pub outlines: bool = false
+    pub boxes: Option<Boxes> = .None
+    pub clash: Id = Id {}
+
+    pub pointer: bitey.Vec2 = bitey.Vec2 { x: -1.0, y: -1.0 }
+    pub mods: bitey.Mods = bitey.Mods.NONE
+    pub focus: Id = Id {}
+    pub ring: bool = false
+    pub keys: Vec<KeyPress> = []
+    pub composing: str = ""
+    pub composing_start: u32 = 0
+    pub composing_length: u32 = 0
+    pub caret: Option<bitey.Rect> = .None
+    pub carried: Option<u64> = .None
+    pub dropped: Option<u64> = .None
+
+    pub steering_ways: Steering = Steering {}
+
+    text: str = ""
+    table: Vec<State> = []
+    used: u64 = 0
+
+    pub reading: bool = true
+    pub heard: bool = false
+    pub access: Vec<bitey.AccessNode> = []
+    pub said: Vec<bitey.Said> = []
+    saying: Vec<bitey.Said> = []
+    wishes: Vec<Wish> = []
+
+    tree: Built = Built {}
+    work: Working = Working {}
+    looks: LookStore = LookStore {}
+    parts: PartStore = PartStore {}
+    input: Inputs = Inputs {}
+    focusing: Focusing = Focusing {}
+}
+
+pub fn Ui.new() -> Ui {
+    let u = Ui { table: Vec.filled(1024, State {}), looks: LookStore { list: [bitey.render.QuadLook {}] } }
+    u.plain = u.look(bitey.render.QuadLook { fill: 0xFFFF_FFFF }).rest
+    u.set_theme(Theme {})
+    u
+}
+
+pub fn Ui.set_zoom(mut u: Ui, zoom: f32) { u.zoom = std.f32.max(zoom, 0.1) }
+
+priv fn ui_units(u: Ui, at: bitey.Vec2) -> bitey.Vec2 { bitey.Vec2 { x: at.x / u.zoom, y: at.y / u.zoom } }
+
+priv fn ui_zoomed(u: Ui, at: bitey.Vec2) -> bitey.Vec2 { bitey.Vec2 { x: at.x * u.zoom, y: at.y * u.zoom } }
+
+priv fn ui_zoomed_rect(u: Ui, r: bitey.Rect) -> bitey.Rect { bitey.Rect { min: ui_zoomed(u, r.min), max: ui_zoomed(u, r.max) } }
+
+pub fn Ui.begin(mut u: Ui, size: bitey.Vec2, scale: f32, now: f64) {
+    u.frame += 1
+    keep_begin(mut u)
+    ui_forget(mut u)
+    ui_left_old(mut u)
+    u.dt = std.f32.clamp((now - u.now).to_f32(), 0.0, 0.1)
+    u.now = now
+    u.scale = std.f32.max(scale, 0.1) * u.zoom
+    u.size = ui_units(u, size)
+    ui_sweep(mut u)
+    let points = u.scale
+    u.fonts.begin(points)
+    u.text.clear()
+    u.moving = false
+    ui_finger_frame(mut u)
+    ui_pads_frame(mut u)
+    u.work.wraps = false
+    u.clash = Id.NONE
+    u.shape = .Arrow
+    u.caret = .None
+    u.alpha = 1.0
+    u.work.open.clear()
+    u.input.claims.clear()
+    u.work.arrows.clear()
+    u.parts.now.clear()
+    for r in mut u.work.rows { r.clear() }
+    u.focusing.was = u.focusing.seen
+    u.focusing.seen = u.focus
+    u.focusing.order = 0
+    u.focusing.tab_place = 0
+    std.mem.swap(mut u.tree.stops, mut u.focusing.stops_before)
+    built_clear(mut u.tree)
+    u.focusing.trap_before = u.focusing.trap
+    u.focusing.trap = .None
+    let w = u.size.x
+    let h = u.size.y
+    let _ = ui_open(mut u, 1, .Stack, Box { w: .Fixed(w), h: .Fixed(h) }, 0)
+}
+
+pub fn Ui.node_count(u: Ui) -> u64 { u.tree.nodes.len() }
+
+pub fn Ui.current(u: Ui) -> Id {
+    if u.work.open.len() == 0 { return Id.NONE }
+    u.tree.nodes[u.work.open[u.work.open.len() - 1].node].id
+}
+
+pub fn Ui.id(u: Ui, key: u64) -> Id { u.current().child(key) }
+
+pub fn Ui.unique(mut u: Ui, key: u64) -> u64 {
+    let slot = ui_slot(mut u, part_of(u.id(key), .Again))
+    let again = u.table[slot].built == u.frame
+    u.table[slot].built = u.frame
+    u.table[slot].word = if again { u.table[slot].word + 1 } else { 0 }
+    let count = u.table[slot].word
+    if count == 0 { key } else { part(key, count) }
+}

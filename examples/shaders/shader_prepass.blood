@@ -1,0 +1,106 @@
+namespace shaders.shader_prepass
+
+const VIEWER: str = """
+#import bitey::core
+#import bitey::screen
+
+@group(1) @binding(0) var laid_depth: texture_depth_2d;
+@group(1) @binding(1) var laid_normals: texture_2d<f32>;
+@group(1) @binding(2) var laid_motion: texture_2d<f32>;
+@group(1) @binding(3) var depth_before: texture_depth_2d;
+
+@fragment
+fn fs(in: ScreenOut) -> @location(0) vec4f {
+    let pixel = vec2i(in.position.xy);
+    let part = in.position.x * view.texel.x * 6.0;
+    if abs(part - round(part)) < 0.006 && part > 0.5 && part < 5.5 {
+        return vec4f(1.0);
+    }
+    if part < 1.0 {
+        discard;
+    }
+    let depth = textureLoad(laid_depth, pixel, 0);
+    if depth == 0.0 {
+        return vec4f(0.0, 0.0, 0.0, 1.0);
+    }
+    if part < 2.0 {
+        return vec4f(vec3f(exp(4.5 - 0.65 * view.near / depth)), 1.0);
+    }
+    let packed = textureLoad(laid_normals, pixel, 0);
+    if part < 3.0 {
+        return vec4f(octahedral(packed.xy) * 0.5 + 0.5, 1.0);
+    }
+    if part < 4.0 {
+        return vec4f(vec3f(packed.b * packed.b), 1.0);
+    }
+    if part >= 5.0 {
+        let before = textureLoad(depth_before, pixel, 0);
+        let nearer = view.near / max(before, 0.00001) - view.near / depth;
+        return vec4f(saturate(nearer * 8.0), 0.0, saturate(-nearer * 8.0), 1.0);
+    }
+    let moved = textureLoad(laid_motion, pixel, 0).xy * view.size;
+    return vec4f(abs(moved.x) * 0.2, abs(moved.y) * 0.2, length(moved) * 0.04, 1.0);
+}
+"""
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub turns: bitey.Column<f32>
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(24.0, 1))
+        let gray = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x77808C), roughness: 0.6 })
+        let _ = w.spawn_mesh(ground, gray, bitey.Transform {})
+        let shapes = [
+            s.assets.meshes.add(bitey.content.Mesh.torus(0.42, 0.2, 32, 48))
+            s.assets.meshes.add(bitey.content.Mesh.sphere(0.6, 32, 48))
+            s.assets.meshes.add(bitey.content.Mesh.cube(0.95))
+            s.assets.meshes.add(bitey.content.Mesh.cone(0.6, 1.2, 48))
+        ]
+        let colors: [u32; 4] = [0xEF476F, 0xFFD166, 0x06D6A0, 0x118AB2]
+        for k in 0..45u64 {
+            let paint = s.assets.materials.add(
+                bitey.content.Material { color: bitey.Color.hex(colors[(k / 2) % 4]), roughness: 0.15 + (k % 6).to_f32() * 0.16 },
+            )
+            let at = bitey.Transform.new((k % 9).to_f32() * 1.7 - 6.8, 0.62, (k / 9).to_f32() * 1.9 - 4.6)
+            w.turns.insert(
+                w.spawn_mesh(shapes[(k * 3 + k / 9) % 4], paint, at.with_rotation(bitey.Quat.from_rotation_y(k.to_f32()))),
+                k.to_f32(),
+            )
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        for i in w.turns.rows() {
+            let .Some(start) = w.turns.get(i) else { continue }
+            let turn = bitey.Quat.from_rotation_y(start + w.engine.time.elapsed.to_f32() * 3.0)
+            w.engine.transforms.edit(i) { mut t => t.rotation = turn }
+        }
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let _ = r.add_pass(
+            bitey.render.GamePass {
+                scene: true
+                shader: VIEWER
+                binds: [.Depth, .Normals, .Motion, .DepthBefore]
+                ..bitey.render.GamePass.new("look", .Hdr, .Screen)
+            },
+        )
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note(
+            "The picture, then what is laid down before it: depth, normals, roughness, motion, and what came nearer or went away since the last frame",
+        )
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 5.0, z: 9.0 }, target: bitey.Vec3 { z: -0.5 } }
+            ..show.solid("Reading the depth of the scene")
+        },
+    )
+}

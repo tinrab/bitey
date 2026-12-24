@@ -1,0 +1,122 @@
+namespace bitey.ui
+
+pub trait Number {
+    fn widened(x: Self) -> f64
+    fn narrowed(v: f64) -> Self
+}
+
+impl Number for f32 {
+    fn widened(x: Self) -> f64 { x.to_f64() }
+    fn narrowed(v: f64) -> Self { std.f64.max(std.f64.min(v, 3.4e38), -3.4e38).to_f32() }
+}
+
+impl Number for f64 {
+    fn widened(x: Self) -> f64 { x }
+    fn narrowed(v: f64) -> Self { v }
+}
+
+impl Number for i32 {
+    fn widened(x: Self) -> f64 { x.to_f64() }
+    fn narrowed(v: f64) -> Self { whole_within(v, -2147483648.0, 2147483647.0).to_i32() }
+}
+
+impl Number for u32 {
+    fn widened(x: Self) -> f64 { x.to_f64() }
+    fn narrowed(v: f64) -> Self { whole_within(v, 0.0, 4294967295.0).to_u32() }
+}
+
+impl Number for i64 {
+    fn widened(x: Self) -> f64 { x.to_f64() }
+    fn narrowed(v: f64) -> Self { whole_within(v, -9.0e15, 9.0e15).to_i64() }
+}
+
+impl Number for u64 {
+    fn widened(x: Self) -> f64 { x.to_f64() }
+    fn narrowed(v: f64) -> Self { whole_within(v, 0.0, 9.0e15).to_u64() }
+}
+
+priv fn whole_within(v: f64, least: f64, most: f64) -> f64 {
+    if v.is_finite() { std.f64.max(std.f64.min(std.f64.round(v), most), least) } else { least }
+}
+
+priv fn number_put<T: Number>(mut value: T, v: f64) -> bool {
+    let next = Number.narrowed<T>(v)
+    if Number.widened<T>(next) == Number.widened<T>(value) { return false }
+    value = next
+    true
+}
+
+@derive(Copy) pub struct Range {
+    pub from: f64 = 0.0
+    pub to: f64 = 1.0
+    pub step: f64 = 0.0
+    pub digits: u32 = 2
+    pub snaps: bool = false
+    pub unit: Unit = .Bare
+    pub soft: Option<(f64, f64)> = .None
+    pub wraps: bool = false
+}
+
+pub fn Range.new(from: f64, to: f64) -> Range { Range { from, to } }
+pub fn Range.stepped(from: f64, to: f64, step: f64, digits: u32) -> Range { Range { from, to, step, digits, snaps: true } }
+pub fn Range.whole(from: f64, to: f64) -> Range { Range { from, to, step: 1.0, digits: 0, snaps: true } }
+pub fn Range.free(step: f64, digits: u32) -> Range { Range { from: -1.0e300, to: 1.0e300, step, digits } }
+pub fn Range.degrees() -> Range { Range { from: -180.0, to: 180.0, step: 1.0, digits: 1, unit: .Degrees, wraps: true } }
+pub fn Range.percent() -> Range { Range { from: 0.0, to: 100.0, step: 1.0, digits: 0, unit: .Percent } }
+
+pub fn Range.of(r: Range, unit: Unit) -> Range { Range { unit, ..r } }
+pub fn Range.softly(r: Range, from: f64, to: f64) -> Range { Range { soft: .Some((from, to)), ..r } }
+pub fn Range.wrapped(r: Range) -> Range { Range { wraps: true, ..r } }
+
+pub fn Range.is_free(r: Range) -> bool { r.low() < -1.0e20 || r.high() > 1.0e20 }
+
+pub fn Range.low(r: Range) -> f64 { if r.soft is .Some(s) { std.f64.max(r.from, s.0) } else { r.from } }
+pub fn Range.high(r: Range) -> f64 { if r.soft is .Some(s) { std.f64.min(r.to, s.1) } else { r.to } }
+
+pub fn Range.share(r: Range, v: f64) -> f32 {
+    let (from, to) = (r.low(), r.high())
+    if to <= from || !v.is_finite() { return 0.0 }
+    std.f64.max(std.f64.min((v - from) / (to - from), 1.0), 0.0).to_f32()
+}
+
+pub fn Range.held(r: Range, v: f64) -> f64 {
+    let across = r.to - r.from
+    if r.wraps && across > 0.0 && across < 1.0e20 && v.is_finite() && (v < r.from || v > r.to) {
+        return v - std.f64.floor((v - r.from) / across) * across
+    }
+    std.f64.max(std.f64.min(v, r.to), r.from)
+}
+
+pub fn Range.snap(r: Range, v: f64) -> f64 {
+    if !v.is_finite() { return r.held(0.0) }
+    if r.step <= 0.0 { return r.held(v) }
+    let base = if r.from < -1.0e20 { 0.0 } else { r.from }
+    r.held(base + std.f64.round((v - base) / r.step) * r.step)
+}
+
+pub fn Range.typed(r: Range, v: f64) -> f64 { if r.snaps { r.snap(v) } else { r.held(v) } }
+
+pub fn Range.softened(r: Range, v: f64, before: f64) -> f64 {
+    if r.wraps { return v }
+    std.f64.max(std.f64.min(v, std.f64.max(r.high(), before)), std.f64.min(r.low(), before))
+}
+
+pub fn Range.nudge(r: Range) -> f64 { if r.step > 0.0 { r.step } else if r.is_free() { 0.1 } else { (r.high() - r.low()) / 100.0 } }
+
+priv fn range_keys(mut u: Ui, r: Range, mut value: f64) -> bool {
+    let (left, right) = (u.key_back(), u.key_ahead())
+    let more = take_any(mut u, right) + take_any(mut u, bitey.Key.UP)
+    let less = take_any(mut u, left) + take_any(mut u, bitey.Key.DOWN)
+    let far = take_any(mut u, bitey.Key.PAGE_UP)
+    let back = take_any(mut u, bitey.Key.PAGE_DOWN)
+    let steps = more.to_f64() - less.to_f64() + (far.to_f64() - back.to_f64()) * 10.0
+    let next = value
+    if steps != 0.0 { next = r.snap(r.softened(value + steps * r.nudge(), value)) }
+    if !r.is_free() {
+        if take_any(mut u, bitey.Key.HOME) > 0 { next = r.low() }
+        if take_any(mut u, bitey.Key.END) > 0 { next = r.high() }
+    }
+    let changed = next != value
+    value = next
+    changed
+}

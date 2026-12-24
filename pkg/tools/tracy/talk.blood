@@ -1,0 +1,262 @@
+namespace bitey.tools
+
+pub fn Tracy.poll(mut t: Tracy) needs { std.sys.Net, std.sys.Clock } {
+    if !t.is_on() { return }
+    tracy_accept(mut t)
+    tracy_hear(mut t)
+    tracy_say(mut t)
+}
+pub fn Tracy.close(move t: Tracy) needs { std.sys.Net, std.sys.Clock } {
+    if t.watched {
+        while t.open.len() > 0 { t.end() }
+        t.items.push_byte(60)
+        for _ in 0..FAREWELL_TRIES {
+            tracy_say(mut t)
+            tracy_hear(mut t)
+            if !t.watched { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    let Tracy {
+        port: _
+        options: _
+        listener
+        viewer
+        watched: _
+        leaving: _
+        heard: _
+        items: _
+        cuts: _
+        said: _
+        sent: _
+        names: _
+        tracks: _
+        held: _
+        open: _
+        context: _
+        last: _
+        last_memory: _
+        began: _
+        frames: _
+        logged: _
+    } = move t
+    match move listener {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+    match move viewer {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+priv fn tracy_accept(mut t: Tracy) needs { std.sys.Net } {
+    let socket = match t.listener {
+        .Some(listener) => std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => return }
+        .None => return
+    }
+    if t.viewer.is_some() {
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.send(socket, [3u8]) catch { std.sys.IoError { .. } => return }
+        return
+    }
+    match move std.mem.replace(mut t.viewer, .Some(move socket)) {
+        .Some(before) => std.sys.Net.close_quiet(move before)
+        .None => {}
+    }
+}
+priv fn tracy_leave(mut t: Tracy) needs { std.sys.Net } {
+    match move std.mem.replace(mut t.viewer, .None) {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+    t.watched = false
+    t.leaving = false
+    t.heard.clear()
+    t.items.clear()
+    t.cuts.clear()
+    t.said.clear()
+    t.sent = 0
+    for one in mut t.open { one = false }
+}
+priv fn tracy_pull(viewer: std.os.Fd, mut heard: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while true {
+        let count = std.sys.Net.recv_upto(viewer, mut heard, 65_536) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => return true
+            std.sys.IoError { .. } => 0
+        }
+        if count == 0 { return false }
+    }
+    true
+}
+priv fn tracy_push(viewer: std.os.Fd, said: std.bytes.Bytes, mut sent: u64) -> bool needs { std.sys.Net } {
+    while sent < said.len() {
+        let count = std.sys.Net.send_from(viewer, said, sent) catch {
+            std.sys.IoError { kind, .. } if kind is .WouldBlock => break
+            std.sys.IoError { .. } => return false
+        }
+        if count == 0 { break }
+        sent += count
+    }
+    true
+}
+priv fn tracy_hear(mut t: Tracy) needs { std.sys.Net, std.sys.Clock } {
+    let open = match t.viewer {
+        .Some(viewer) => tracy_pull(viewer, mut t.heard)
+        .None => return
+    }
+    if !open {
+        tracy_leave(mut t)
+        return
+    }
+    if !t.watched && !t.leaving {
+        if t.heard.len() < HELLO_BYTES { return }
+        tracy_welcome(mut t)
+    }
+    let at: u64 = 0
+    while t.watched && at + QUERY_BYTES <= t.heard.len() {
+        let kind = t.heard.byte(at)
+        let about = tracy_number(t.heard, at + 1, 8)
+        at += QUERY_BYTES
+        if kind == 0 {
+            tracy_leave(mut t)
+            return
+        }
+        tracy_answer(mut t, kind, about)
+    }
+    t.heard.consume(at)
+}
+priv fn tracy_number(b: std.bytes.Bytes, at: u64, bytes: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..bytes { out |= b.byte(at + i).to_u64() << (i * 8) }
+    out
+}
+priv fn tracy_fixed(mut b: std.bytes.Bytes, text: str, room: u64) {
+    let shown = text[0..text.floor_char_boundary(std.num.min(text.len(), room - 1))]
+    b.push_str(shown)
+    for _ in shown.len()..room { b.push_byte(0) }
+}
+priv fn tracy_welcome(mut t: Tracy) needs { std.sys.Clock } {
+    let known = true
+    for i in 0..SHIBBOLETH.len() { if t.heard.byte(i) != SHIBBOLETH.byte(i) { known = false } }
+    if !known || tracy_number(t.heard, 8, 4) != TRACY_PROTOCOL.to_u64() {
+        t.said.push_byte(2)
+        t.leaving = true
+        t.heard.clear()
+        return
+    }
+    t.heard.consume(HELLO_BYTES)
+    t.said.push_byte(1)
+    t.said.push_u64_le(1.0f64.to_bits())
+    t.said.push_u64_le(t.began)
+    t.said.push_u64_le(t.began)
+    t.said.push_u64_le(1)
+    t.said.push_u64_le((std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    for _ in 0u64..3 { t.said.push_u64_le(0) }
+    t.said.push_byte(1)
+    t.said.push_byte(0)
+    for _ in 0u64..12 { t.said.push_byte(0) }
+    t.said.push_u32_le(0)
+    tracy_fixed(mut t.said, t.options.program, 64)
+    tracy_fixed(mut t.said, t.options.about, 1024)
+    let now = std.sys.Clock.now()
+    t.said.push_u64_le(t.frames)
+    t.said.push_u64_le(now)
+    t.watched = true
+    t.context = std.u64.MAX
+    t.last_memory = 0
+    let held: Vec<Held> = []
+    t.held.for_each { place, bytes => held.push(Held { pool: place.0, key: place.1, bytes }) }
+    for h in held { tracy_holds(mut t, h.pool, h.key, h.bytes, now) }
+}
+priv fn tracy_text(mut t: Tracy, kind: u8, id: u64, text: str) {
+    let shown = text[0..text.floor_char_boundary(std.num.min(text.len(), LONGEST_TEXT))]
+    t.items.push_byte(kind)
+    t.items.push_u64_le(id)
+    t.items.push_u16_le(shown.len().to_u16())
+    t.items.push_str(shown)
+    tracy_cut(mut t)
+}
+priv fn tracy_name(t: Tracy, id: u64) -> str {
+    if id >= 16 && id / 16 <= t.names.texts.len() { t.names.texts[id / 16 - 1].clone() } else { "unknown" }
+}
+priv fn tracy_answer(mut t: Tracy, kind: u8, about: u64) {
+    match kind {
+        1 => {
+            let text = tracy_name(t, about)
+            tracy_text(mut t, 104, about, text)
+        }
+        2 => {
+            let text: str = "unknown"
+            if about >= 1 && about <= t.tracks.texts.len() { text = t.tracks.texts[about - 1].clone() }
+            tracy_text(mut t, 105, about, text)
+        }
+        3 => {
+            t.items.push_byte(74)
+            t.items.push_u64_le(about)
+            t.items.push_u64_le(about)
+            t.items.push_u64_le(tracy_text_id(0))
+            t.items.push_u32_le(0)
+            t.items.push_u24_le(0)
+            tracy_cut(mut t)
+        }
+        4 => {
+            let text = tracy_name(t, about)
+            tracy_text(mut t, 106, about, text)
+        }
+        5 => {
+            let text = tracy_name(t, about)
+            tracy_text(mut t, 110, about, text)
+        }
+        12 => t.items.push_byte(97)
+        13 => {
+            t.items.push_byte(96)
+            t.items.push_u32_le((about & 0xFFFF_FFFF).to_u32())
+        }
+        _ => t.items.push_byte(95)
+    }
+}
+priv fn tracy_block(mut said: std.bytes.Bytes, items: std.bytes.Bytes, from: u64, to: u64) {
+    let count = to - from
+    let extra = if count >= 15 { (count - 15) / 255 + 1 } else { 0 }
+    said.push_u32_le((1 + extra + count).to_u32())
+    if count < 15 {
+        said.push_byte((count << 4).to_u8())
+    } else {
+        said.push_byte(0xF0)
+        for _ in 1..extra { said.push_byte(255) }
+        said.push_byte(((count - 15) % 255).to_u8())
+    }
+    said.push_bytes(items.view_range(from, to))
+}
+priv fn tracy_say(mut t: Tracy) needs { std.sys.Net } {
+    if t.viewer.is_none() { return }
+    if t.watched && t.items.len() > 0 {
+        let from: u64 = 0
+        for to in t.cuts {
+            tracy_block(mut t.said, t.items, from, to)
+            from = to
+        }
+        if from < t.items.len() { tracy_block(mut t.said, t.items, from, t.items.len()) }
+        t.items.clear()
+        t.cuts.clear()
+    }
+    let open = match t.viewer {
+        .Some(viewer) => tracy_push(viewer, t.said, mut t.sent)
+        .None => return
+    }
+    if !open {
+        tracy_leave(mut t)
+        return
+    }
+    if t.sent >= t.said.len() {
+        t.said.clear()
+        t.sent = 0
+        if t.leaving { tracy_leave(mut t) }
+    } else if t.said.len() - t.sent > MOST_BEHIND {
+        tracy_leave(mut t)
+    } else if t.sent > BLOCK_BYTES {
+        t.said.consume(t.sent)
+        t.sent = 0
+    }
+}

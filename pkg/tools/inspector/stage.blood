@@ -1,0 +1,417 @@
+namespace bitey.tools
+
+pub struct Stage {
+    pub here: bool = false
+    pub handles: bitey.render.Handles = bitey.render.Handles.new(.Move)
+    pub eye: FreeCamera = FreeCamera {}
+    pub free: bool = false
+    pub zoom: f32 = 1.0
+    pub drop_at: bitey.Vec3 = bitey.Vec3 {}
+    pub color: bitey.Color = bitey.Color { r: 1.0, g: 0.36, b: 0.03 }
+    pub picker: bitey.render.Picker = bitey.render.Picker {}
+    pub band: Option<bitey.Rect> = .None
+    priv wanted: Vec<str> = []
+    priv go_to: bool = false
+    priv placed: bool = false
+    priv home: bitey.IVec3 = bitey.IVec3 {}
+    priv from: Option<bitey.Vec2> = .None
+    priv last: Option<bitey.Vec2> = .None
+    priv turn: u64 = 0
+    priv was: Vec<bitey.Transform> = []
+    priv housed: Vec<Option<bitey.Place>> = []
+    priv outlines: Outlines = Outlines {}
+}
+priv const STILL: f32 = 5.0
+priv const ICON: f32 = 9.0
+priv const ICON_COLOR: bitey.Color = bitey.Color { r: 0.9, g: 0.9, b: 0.95, a: 0.7 }
+priv const MOST_DRAWN: u64 = 64
+
+priv fn stage_at(engine: bitey.engine.World, i: u64) -> Option<bitey.Affine3> {
+    if engine.globals.get(i) is .Some(g) { return .Some(g.affine) }
+    if engine.transforms.get(i) is .Some(t) { .Some(t.to_affine()) } else { .None }
+}
+priv fn transform_of(engine: bitey.engine.World, i: u64) -> bitey.Transform {
+    if engine.transforms.get(i) is .Some(t) { return t.to_owned() }
+    bitey.Transform {}
+}
+priv fn stage_camera(scene: bitey.render.World) -> Option<u64> {
+    for i in scene.cameras.rows() { if scene.cameras.get(i) is .Some(c) { if c.active && c.output is .Window { return .Some(i) } } }
+    .None
+}
+priv fn stage_family(engine: bitey.engine.World, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = [i]
+    for k in engine.children.descendants_by_level(i) { if out.len() < MOST_DRAWN { out.push(k) } }
+    out
+}
+priv fn stage_ball(engine: bitey.engine.World, scene: bitey.render.World, assets: bitey.content.World, i: u64) -> bitey.Sphere {
+    let all = bitey.Aabb.EMPTY
+    for k in stage_family(engine, i) {
+        let .Some(at) = stage_at(engine, k) else { continue }
+        if scene.meshes.get(k) is .Some(m) {
+            if assets.meshes.get(m.mesh) is .Some(mesh) {
+                all = all.union(mesh.bounds.transformed(at))
+                continue
+            }
+        }
+        all = all.with_point(at.at)
+    }
+    if all.is_empty() { return bitey.Sphere { radius: 1.0 } }
+    bitey.Sphere { center: all.center(), radius: std.f32.max(all.size().length() * 0.5, 0.5) }
+}
+
+pub fn Inspector.edit(
+    mut n: Inspector,
+    mut engine: bitey.engine.World,
+    mut scene: bitey.render.World,
+    mut assets: bitey.content.World,
+    ui: bitey.ui.Ui,
+) {
+    if !n.on {
+        scene.visit = bitey.render.Visit {}
+        n.stage.handles.release()
+        n.stage.band = .None
+        return
+    }
+    n.stage.here = true
+    n.keys(engine.input, ui)
+    if engine.time.paused { bitey.transform.Systems.step(mut engine) }
+    scene.visit.room = .Some(n.room)
+    n.stage_models(mut engine, mut scene, mut assets)
+    let camera = stage_camera(scene)
+    let mine = !ui.wants_pointer() && !n.lent
+    let flat = false
+    if camera is .Some(i) { if scene.cameras.get(i) is .Some(c) { flat = c.projection is .Orthographic { .. } } }
+    let rows: Vec<u64> = [engine.entities.row(e) ?? NOWHERE for e in n.picked]
+    rows.retain { r => r != NOWHERE }
+    let main = if rows.len() > 0 { Option.Some(rows[rows.len() - 1]) } else { Option<u64>.None }
+    stage_look(mut n.stage, mut scene, assets, engine, camera, main, flat, mine && !ui.wants_text())
+    let view = bitey.render.camera_view(engine, scene, assets, camera ?? NOWHERE, .Now) ?? bitey.render.View {}
+    let input = bitey.render.handle_input(engine)
+    n.stage.handles.flat = flat
+    n.stage_drop(view, flat)
+    n.stage_move(mut engine, view, rows, mine)
+    n.stage_pick(engine, scene, assets, view, camera, input, mine, ui)
+    n.stage_draw(engine, mut scene, assets, view, camera, rows)
+    n.covered = !mine
+    if n.tab is .Pointer {
+        n.hits.clear()
+        if mine && view.holds(input.pointer) { n.hits = n.stage_hits(engine, scene, assets, view, camera, input.pointer) }
+    }
+}
+
+priv fn stage_look(
+    mut s: Stage,
+    mut scene: bitey.render.World,
+    assets: bitey.content.World,
+    engine: bitey.engine.World,
+    camera: Option<u64>,
+    main: Option<u64>,
+    flat: bool,
+    mine: bool,
+) {
+    if camera.is_none() || s.go_to { s.free = true }
+    if !s.free {
+        s.placed = false
+        scene.visit.eye = .None
+        scene.visit.zoom = 1.0
+        s.zoom = 1.0
+        return
+    }
+    if !s.placed {
+        s.placed = true
+        let from = bitey.Transform.new(6.0, 5.0, 9.0).looking_at(bitey.Vec3 {}, bitey.Vec3.UP)
+        if camera is .Some(i) { if stage_at(engine, i) is .Some(at) { from = at.parts() } }
+        s.eye.place(from)
+        s.home = engine.origin.cell
+    }
+    if s.home != engine.origin.cell {
+        s.eye.at = s.eye.at.add(engine.origin.between(engine.origin.cell, s.home))
+        s.home = engine.origin.cell
+    }
+    let input = engine.input
+    let holds = input.button_held(bitey.Button.RIGHT) || input.button_held(bitey.Button.MIDDLE)
+    let dt = engine.time.real_delta
+    if flat && camera is .Some(i) {
+        let tall: f32 = 10.0
+        if scene.cameras.get(i) is .Some(c) { if scene.visit.lens(c) is .Orthographic { height, .. } { tall = height } }
+        let room = scene.visit.room ?? bitey.Rect { max: bitey.Vec2 { x: 1.0, y: 1.0 } }
+        let unit = tall / std.f32.max(engine.window.size.y.to_f32() * room.height(), 1.0)
+        if mine && holds {
+            s.eye.at = s.eye.at.add(bitey.Vec3 { x: -input.fresh.pointer_by.x * unit, y: input.fresh.pointer_by.y * unit })
+        }
+        if mine && input.fresh.wheel.y != 0.0 { s.zoom = std.f32.clamp(s.zoom * (-input.fresh.wheel.y * 0.15).exp(), 0.001, 1000.0) }
+    } else if mine && holds { s.eye.steer(input, dt) } else {
+        s.eye.steer(bitey.Input {}, dt)
+        if mine && input.fresh.wheel.y != 0.0 {
+            s.eye.at = s.eye.at.add_scaled(s.eye.transform().forward(), input.fresh.wheel.y * s.eye.speed * 0.15)
+        }
+    }
+    if s.go_to {
+        s.go_to = false
+        if main is .Some(i) {
+            let ball = stage_ball(engine, scene, assets, i)
+            if flat {
+                s.eye.at = bitey.Vec3 { z: s.eye.at.z, ..ball.center }
+            } else { s.eye.at = ball.center.add_scaled(s.eye.transform().forward(), -ball.radius * 3.2) }
+        }
+    }
+    scene.visit.zoom = s.zoom
+    let at = s.eye.transform()
+    if flat && camera is .Some(i) { if stage_at(engine, i) is .Some(own) { at.rotation = own.parts().rotation } }
+    scene.visit.eye = .Some(at.to_affine())
+}
+
+priv fn Inspector.stage_drop(mut n: Inspector, view: bitey.render.View, flat: bool) {
+    let middle = view.on_output(bitey.Vec2.splat(0.5))
+    let ray = view.ray(middle)
+    let at = ray.origin.add_scaled(ray.direction, 8.0)
+    if flat { at = bitey.Vec3 { z: 0.0, ..ray.origin } } else if ray.direction.y < -0.02 {
+        let far = -ray.origin.y / ray.direction.y
+        if far > 0.0 && far < 80.0 { at = ray.origin.add_scaled(ray.direction, far) }
+    }
+    n.stage.drop_at = bitey.Vec3 {
+        x: (at.x * 2.0).round() * 0.5
+        y: (at.y * 2.0).round() * 0.5
+        z: if flat { 0.0 } else { (at.z * 2.0).round() * 0.5 }
+    }
+}
+
+priv fn Inspector.stage_models(
+    mut n: Inspector,
+    mut engine: bitey.engine.World,
+    mut scene: bitey.render.World,
+    mut assets: bitey.content.World,
+) {
+    let left: Vec<str> = []
+    for path in std.mem.take(mut n.stage.wanted) {
+        let h = assets.load_model(path)
+        if assets.models.error(h).len() > 0 {
+            n.problems.push("`$path`: ${assets.models.error(h)}")
+            continue
+        }
+        if !assets.models.ready(h) {
+            left.push(path.clone())
+            continue
+        }
+        let .Some(root) = bitey.render.spawn_model(
+            mut engine,
+            mut scene,
+            assets,
+            h,
+            bitey.Transform.from_translation(n.stage.drop_at),
+        ) else {
+            continue
+        }
+        let whole = engine.origin.whole(n.stage.drop_at)
+        let nowhere = bitey.IVec3 {}
+        if engine.origin.cell != nowhere { engine.set_whole(root, whole) }
+        engine.names.insert(root, bitey.Name { text: short_asset(path) })
+        n.acts.push(.Adopt { entities: [engine.entities.at(root)] })
+    }
+    n.stage.wanted = move left
+}
+
+priv fn Inspector.stage_move(mut n: Inspector, mut engine: bitey.engine.World, view: bitey.render.View, rows: [u64], mine: bool) {
+    if rows.len() == 0 {
+        n.stage.handles.release()
+        return
+    }
+    let row = rows[rows.len() - 1]
+    let held = n.stage.handles.dragging()
+    n.stage.handles.enabled = mine || held
+    if !held {
+        n.stage.was = [transform_of(engine, r) for r in rows]
+        n.stage.housed = [engine.places.owned(r) for r in rows]
+    }
+    if n.stage.was.len() != rows.len() {
+        n.stage.handles.release()
+        return
+    }
+    let moved = n.stage.handles.run(mut engine, view, row)
+    n.stage.handles.enabled = true
+    if moved {
+        let last = rows.len() - 1
+        let home = stage_cell(n.stage.housed[last])
+        let (old, now) = (n.stage.was[last], transform_of(engine, row))
+        now.translation = now.translation.add(engine.origin.between(home, stage_cell(engine.places.owned(row))))
+        let turn = now.rotation.mul(old.rotation.inverse())
+        for k in 0..rows.len() - 1 {
+            if stage_under(engine, rows, k) || !engine.transforms.has(rows[k]) { continue }
+            let t = n.stage.was[k]
+            let apart = engine.origin.between(home, stage_cell(n.stage.housed[k]))
+            match n.stage.handles.mode {
+                .Move => t.translation = t.translation.add(now.translation.sub(old.translation))
+                .Turn => t = bitey.Transform {
+                    translation: old.translation.add(turn.rotate(t.translation.add(apart).sub(old.translation))).sub(apart)
+                    rotation: turn.mul(t.rotation).normalized()
+                    scale: t.scale
+                }
+                .Size => t.scale = t.scale.mul(
+                    bitey.Vec3 {
+                        x: stage_share(now.scale.x, old.scale.x)
+                        y: stage_share(now.scale.y, old.scale.y)
+                        z: stage_share(now.scale.z, old.scale.z)
+                    },
+                )
+            }
+            if n.stage.housed[k] is .Some(place) { engine.places.insert(rows[k], place) }
+            engine.transforms.insert(rows[k], t)
+        }
+    }
+    if held && !n.stage.handles.dragging() {
+        let was: Vec<Was> = []
+        let (transforms, places) = (leaf_of(n.shelf.leaves, "bitey.Transform"), leaf_of(n.shelf.leaves, "bitey.Place"))
+        for k in 0..rows.len() {
+            if !engine.transforms.has(rows[k]) { continue }
+            let entity = engine.entities.at(rows[k])
+            if n.stage.housed[k] is .Some(place) && places.len() > 0 {
+                was.push(Was { entity, path: places.clone(), value: std.json.encode<bitey.Place>(place) })
+            }
+            was.push(Was { entity, path: transforms.clone(), value: std.json.encode<bitey.Transform>(n.stage.was[k]) })
+        }
+        n.acts.push(.Moved { was: move was })
+    }
+}
+priv fn stage_cell(place: Option<bitey.Place>) -> bitey.IVec3 { if place is .Some(p) { p.cell } else { bitey.IVec3 {} } }
+priv fn stage_share(now: f32, old: f32) -> f32 { if old == 0.0 { 1.0 } else { now / old } }
+priv fn stage_under(engine: bitey.engine.World, rows: [u64], k: u64) -> bool {
+    for j in 0..rows.len() { if j != k && engine.children.within(rows[k], rows[j]) { return true } }
+    false
+}
+
+priv fn Inspector.stage_hits(
+    mut n: Inspector,
+    engine: bitey.engine.World,
+    scene: bitey.render.World,
+    assets: bitey.content.World,
+    view: bitey.render.View,
+    camera: Option<u64>,
+    point: bitey.Vec2,
+) -> Vec<PointerHit> {
+    let out: Vec<PointerHit> = []
+    for i in stage_icons(scene) {
+        if Option.Some(i) == camera && !n.stage.free { continue }
+        let .Some(at) = stage_at(engine, i) else { continue }
+        let .Some(spot) = view.project(at.at) else { continue }
+        if spot.distance(point) <= ICON + 3.0 {
+            out.push(PointerHit { entity: engine.entities.at(i), far: at.at.distance(view.eye), at: at.at })
+        }
+    }
+    n.stage.picker.hidden = true
+    for h in n.stage.picker.hits_in(engine, scene, assets, view.sight(point)) {
+        let blocks = if scene.pointing_of(engine, h.entity) is .Some(p) { p.blocks } else { true }
+        out.push(PointerHit { entity: engine.entities.at(h.entity), far: h.distance, at: h.at, facing: .Some(h.normal), blocks })
+    }
+    out
+}
+priv fn stage_icons(scene: bitey.render.World) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in scene.lights.rows() { out.push(i) }
+    for i in scene.cameras.rows() { out.push(i) }
+    for i in scene.emitters.rows() { out.push(i) }
+    out
+}
+
+priv fn Inspector.stage_pick(
+    mut n: Inspector,
+    engine: bitey.engine.World,
+    scene: bitey.render.World,
+    assets: bitey.content.World,
+    view: bitey.render.View,
+    camera: Option<u64>,
+    input: bitey.render.HandleInput,
+    mine: bool,
+    ui: bitey.ui.Ui,
+) {
+    let point = input.pointer
+    if engine.input.pressed(bitey.Key.ESCAPE) && !ui.wants_keyboard() && !n.stage.handles.dragging() { n.picked.clear() }
+    if input.pressed && mine && view.holds(point) && !n.stage.handles.busy() { n.stage.from = .Some(point) }
+    n.stage.band = .None
+    let .Some(from) = n.stage.from else { return }
+    let scale = if ui.size.x > 0.0 { engine.window.now.pixels.x.to_f32() / ui.size.x } else { 1.0 }
+    let band = bitey.Rect { min: from.min(point), max: from.max(point) }
+    let dragged = from.distance(point) > STILL * scale
+    if input.held {
+        if dragged { n.stage.band = .Some(bitey.Rect { min: band.min.scaled(1.0 / scale), max: band.max.scaled(1.0 / scale) }) }
+        return
+    }
+    n.stage.from = .None
+    let more = engine.input.mods().shift || engine.input.mods().control
+    let found: Vec<bitey.Entity> = if more { n.picked.clone() } else { [] }
+    if dragged {
+        for i in engine.transforms.rows() {
+            if engine.children.parent(i).is_some() && !scene.meshes.has(i) { continue }
+            if Option.Some(i) == camera && !n.stage.free { continue }
+            let .Some(at) = stage_at(engine, i) else { continue }
+            let .Some(spot) = view.project(at.at) else { continue }
+            let e = engine.entities.at(i)
+            if band.contains(spot) && !found.contains(e) { found.push(e) }
+        }
+        n.choose(found)
+        return
+    }
+    let hits = n.stage_hits(engine, scene, assets, view, camera, point)
+    if hits.len() == 0 {
+        if !more { n.choose([]) }
+        return
+    }
+    let again = if n.stage.last is .Some(old) { old.distance(point) <= STILL * scale } else { false }
+    n.stage.turn = if again && !more { (n.stage.turn + 1) % hits.len() } else { 0 }
+    n.stage.last = .Some(point)
+    let e = hits[n.stage.turn].entity
+    if found.contains(e) { found.retain { x => x != e } } else { found.push(e) }
+    n.choose(found)
+}
+
+priv fn Inspector.stage_draw(
+    mut n: Inspector,
+    engine: bitey.engine.World,
+    mut scene: bitey.render.World,
+    assets: bitey.content.World,
+    view: bitey.render.View,
+    camera: Option<u64>,
+    rows: [u64],
+) {
+    scene.lines.push_pen(bitey.render.Pen { width: 1.5, on_top: true, ..bitey.render.Pen {} })
+    let back = view.world_to_view
+    let toward = bitey.Vec3 { x: back.x.z, y: back.y.z, z: back.z.z }
+    for i in stage_icons(scene) {
+        if Option.Some(i) == camera && !n.stage.free { continue }
+        let .Some(at) = stage_at(engine, i) else { continue }
+        let picked = holds_row(rows, i)
+        let color = if picked { n.stage.color } else { ICON_COLOR }
+        scene.lines.circle(at.at, toward, view.pixel_size(at.at) * ICON, color)
+        if !picked {
+            let reach = view.pixel_size(at.at) * ICON * 0.4
+            scene.lines.cross(at.at, reach, color)
+            continue
+        }
+        if scene.lights.get(i) is .Some(l) { scene.lines.light(l, at, color) }
+        if scene.cameras.get(i) is .Some(c) {
+            scene.lines.camera(c, at, view.shown_width.to_f32() / view.shown_height.to_f32(), 3.0, color)
+        }
+    }
+    scene.lines.pen = bitey.render.Pen { width: 2.5, on_top: true, ..bitey.render.Pen {} }
+    let drawn: u64 = 0
+    for top in rows {
+        for i in stage_family(engine, top) {
+            if drawn >= MOST_DRAWN { break }
+            let .Some(at) = stage_at(engine, i) else { continue }
+            if scene.meshes.get(i) is .Some(m) {
+                let color = if i == top { n.stage.color } else { bitey.Color { a: 0.55, ..n.stage.color } }
+                n.stage.outlines.draw(assets, m.mesh, at, view, color, mut scene.lines)
+                drawn += 1
+            } else if scene.sprites.get(i) is .Some(s) {
+                let (right, up) = bitey.render.sprite_axes(s.facing, at.x, at.y, view)
+                let corner = at.at.add_scaled(right, -s.anchor.x * s.size.x).add_scaled(up, (s.anchor.y - 1.0) * s.size.y)
+                let (wide, tall) = (right.scaled(s.size.x), up.scaled(s.size.y))
+                scene.lines.ring([corner, corner.add(wide), corner.add(wide).add(tall), corner.add(tall)], n.stage.color)
+                drawn += 1
+            } else if i == top && !scene.lights.has(i) && !scene.cameras.has(i) {
+                scene.lines.cross(at.at, view.pixel_size(at.at) * 14.0, n.stage.color)
+            }
+        }
+    }
+    scene.lines.pop_pen()
+    if rows.len() > 0 { n.stage.handles.show(engine, view, rows[rows.len() - 1], mut scene.lines) }
+}

@@ -1,0 +1,184 @@
+namespace bitey
+
+pub trait Blend { fn blend(a: Self, b: Self, t: f32) -> Self }
+impl Blend for f32 { fn blend(a: f32, b: f32, t: f32) -> f32 { lerp(a, b, t) } }
+impl Blend for Vec2 { fn blend(a: Vec2, b: Vec2, t: f32) -> Vec2 { a.lerp(b, t) } }
+impl Blend for Vec3 { fn blend(a: Vec3, b: Vec3, t: f32) -> Vec3 { a.lerp(b, t) } }
+impl Blend for Vec4 { fn blend(a: Vec4, b: Vec4, t: f32) -> Vec4 { a.lerp(b, t) } }
+impl Blend for Quat { fn blend(a: Quat, b: Quat, t: f32) -> Quat { a.slerp(b, t) } }
+impl Blend for Color { fn blend(a: Color, b: Color, t: f32) -> Color { a.mix(b, t, .Oklab) } }
+impl Blend for Transform { fn blend(a: Transform, b: Transform, t: f32) -> Transform { a.lerp(b, t) } }
+impl Blend for Rect { fn blend(a: Rect, b: Rect, t: f32) -> Rect { Rect { min: a.min.lerp(b.min, t), max: a.max.lerp(b.max, t) } } }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Beyond { @std.Default(default) Hold, Repeat, Bounce }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Moment<T> { pub at: f32 = 0.0, pub value: T, pub ease: Ease = Ease.Linear }
+@derive(std.Eq, Default, std.Json) pub struct Keys<T> { pub all: Vec<Moment<T>> = [], pub beyond: Beyond = Beyond.Hold }
+
+pub fn Keys.new<T>() -> Keys<T> { Keys<T> {} }
+
+pub fn Keys.of<T: std.Clone>(pairs: [(f32, T)]) -> Keys<T> {
+    let out = Keys<T> {}
+    for (at, value) in pairs { out.add(at, value.clone()) }
+    out
+}
+
+pub fn Keys.even<T: std.Clone>(values: [T]) -> Keys<T> {
+    let out = Keys<T> {}
+    let last = if values.len() > 1 { (values.len() - 1).to_f32() } else { 1.0f32 }
+    for i in 0..values.len() { out.add(i.to_f32() / last, values[i].clone()) }
+    out
+}
+
+pub fn Keys.tween<T: std.Clone>(from: T, to: T, seconds: f32, ease: Ease) -> Keys<T> {
+    let out = Keys<T> {}
+    out.add_eased(0.0, from.clone(), ease)
+    out.add(seconds, to.clone())
+    out
+}
+
+pub fn Keys.sampled<T: std.Clone>(from: f32, to: f32, count: u64, make: (f32) -> T) -> Keys<T> {
+    let out = Keys<T> {}
+    let last = if count > 1 { (count - 1).to_f32() } else { 1.0f32 }
+    for i in 0..count {
+        let t = lerp(from, to, i.to_f32() / last)
+        out.add(t, make(t))
+    }
+    out
+}
+
+pub fn Keys.add<T>(mut k: Keys<T>, at: f32, move value: T) { k.add_eased(at, move value, .Linear) }
+
+pub fn Keys.add_eased<T>(mut k: Keys<T>, at: f32, move value: T, ease: Ease) {
+    if !at.is_finite() { return }
+    let i = k.all.len()
+    while i > 0 && k.all[i - 1].at > at { i -= 1 }
+    k.all.push(Moment<T> { at, value: move value, ease })
+    let j = k.all.len() - 1
+    while j > i {
+        k.all.swap(j, j - 1)
+        j -= 1
+    }
+}
+
+pub fn Keys.with<T>(move k: Keys<T>, beyond: Beyond) -> Keys<T> {
+    k.beyond = beyond
+    move k
+}
+
+pub fn Keys.eased<T>(move k: Keys<T>, ease: Ease) -> Keys<T> {
+    for m in mut k.all { m.ease = ease }
+    move k
+}
+
+pub fn Keys.start<T>(k: Keys<T>) -> f32 { if k.all.len() > 0 { k.all[0].at } else { 0.0 } }
+pub fn Keys.end<T>(k: Keys<T>) -> f32 { if k.all.len() > 0 { k.all[k.all.len() - 1].at } else { 0.0 } }
+pub fn Keys.length<T>(k: Keys<T>) -> f32 { k.end() - k.start() }
+
+pub fn Keys.local<T>(k: Keys<T>, time: f32) -> f32 {
+    let from = k.start()
+    let span = k.length()
+    if !(span > 0.0) || (time >= from && time <= from + span) { return time }
+    match k.beyond {
+        .Hold => math_clamp(time, from, from + span)
+        .Repeat => from + bitey.fract((time - from) / span) * span
+        .Bounce => from + (1.0 - (bitey.fract((time - from) / (2.0 * span)) * 2.0 - 1.0).abs()) * span
+    }
+}
+
+pub fn Keys.span<T>(k: Keys<T>, time: f32) -> (u64, f32) {
+    let n = k.all.len()
+    if n < 2 { return (0, 0.0) }
+    let t = k.local(time)
+    let (lo, hi): (u64, u64) = (0, n)
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if k.all[middle].at <= t { lo = middle + 1 } else { hi = middle }
+    }
+    if lo == 0 { return (0, 0.0) }
+    if lo == n { return (n - 1, 0.0) }
+    let from = k.all[lo - 1].at
+    (lo - 1, (t - from) / (k.all[lo].at - from))
+}
+
+pub fn Keys.at<T: Blend + Default + std.Clone>(k: Keys<T>, time: f32) -> T {
+    if k.all.len() == 0 { return Default.default() }
+    let (i, t) = k.span(time)
+    if t <= 0.0 { return k.all[i].value.clone() }
+    Blend.blend(k.all[i].value, k.all[i + 1].value, k.all[i].ease.at(t))
+}
+
+pub fn Keys.table<T: Blend + Default + std.Clone>(k: Keys<T>, count: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(count)
+    let last = if count > 1 { (count - 1).to_f32() } else { 1.0f32 }
+    for i in 0..count { out.push(k.at(lerp(k.start(), k.end(), i.to_f32() / last))) }
+    out
+}
+
+pub fn Keys.moved<T>(move k: Keys<T>, by: f32) -> Keys<T> {
+    for m in mut k.all { m.at += by }
+    move k
+}
+
+pub fn Keys.paced<T>(move k: Keys<T>, speed: f32) -> Keys<T> {
+    if !(speed > 0.0) { return move k }
+    let from = k.start()
+    for m in mut k.all { m.at = from + (m.at - from) / speed }
+    move k
+}
+
+pub fn Keys.fitted<T>(move k: Keys<T>, seconds: f32) -> Keys<T> {
+    let span = k.length()
+    if span > 0.0 && seconds > 0.0 { k.paced(span / seconds) } else { move k }
+}
+
+pub fn Keys.reversed<T: std.Clone>(k: Keys<T>) -> Keys<T> {
+    let out = Keys<T> { beyond: k.beyond }
+    let (n, sum) = (k.all.len(), k.start() + k.end())
+    for i in 0..n {
+        let m = k.all[n - 1 - i].clone()
+        let ease = if i + 1 < n { k.all[n - 2 - i].ease.mirrored() } else { Ease.Linear }
+        out.all.push(Moment<T> { at: sum - m.at, value: m.value, ease })
+    }
+    out
+}
+
+pub fn Keys.joined<T: std.Clone>(k: Keys<T>, next: Keys<T>) -> Keys<T> {
+    if k.all.len() == 0 { return next.clone() }
+    let out = k.clone()
+    if next.all.len() == 0 { return move out }
+    let by = k.end() - next.start()
+    for i in 0..next.all.len() {
+        let m = next.all[i].clone()
+        let last = out.all.len() - 1
+        if i == 0 {
+            out.all[last] = Moment<T> { at: k.end(), ..m }
+            continue
+        }
+        out.all.push(Moment<T> { at: m.at + by, ..m })
+    }
+    move out
+}
+
+pub fn Keys.repeated<T: std.Clone>(k: Keys<T>, times: u64) -> Keys<T> {
+    let out = Keys<T> { beyond: k.beyond }
+    let span = k.length()
+    for n in 0..times { for m in k.all { out.all.push(Moment<T> { at: m.at + span * n.to_f32(), ..m.clone() }) } }
+    out
+}
+
+pub fn Keys.there_and_back<T: std.Clone>(k: Keys<T>) -> Keys<T> {
+    let out = k.clone()
+    let back = k.reversed()
+    if out.all.len() < 2 { return move out }
+    let by = k.end() - back.start()
+    out.all[out.all.len() - 1].ease = back.all[0].ease
+    for i in 1..back.all.len() { out.all.push(Moment<T> { at: back.all[i].at + by, ..back.all[i].clone() }) }
+    move out
+}
+
+pub fn Keys.mapped<T: std.Clone, U: std.Copy>(k: Keys<T>, make: (T) -> U) -> Keys<U> {
+    let out = Keys<U> { beyond: k.beyond }
+    for m in k.all { out.all.push(Moment<U> { at: m.at, value: make(m.value), ease: m.ease }) }
+    out
+}

@@ -1,0 +1,501 @@
+namespace bitey.ui
+
+priv const EDIT_CLEAN: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@derive(Copy, std.Eq, std.Show) pub enum EditKind { Typing, Deleting, Other }
+@derive(Copy, std.Eq, std.Show) pub enum FindWay { Next, Previous }
+@derive(Copy) priv enum EditWish { Nothing, Done, Copy, Cut, Paste }
+
+pub struct TextChange {
+    pub at: u64 = 0
+    pub removed: str = ""
+    pub added: str = ""
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    pub caret_after: u64 = 0
+    pub anchor_after: u64 = 0
+    pub kind: EditKind = .Other
+}
+
+pub struct TextEdit {
+    pub text: str = ""
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    pub goal: f32 = -1.0
+    pub composing: str = ""
+    pub composing_from: u64 = 0
+    pub composing_to: u64 = 0
+    pub read_only: bool = false
+    pub multiline: bool = true
+    pub most: u64 = 0
+    pub most_letters: u64 = 0
+    pub steps: u64 = 1000
+    pub version: u64 = 1
+    pub lines: Vec<u64> = [0]
+    pub done: Vec<TextChange> = []
+    pub undone: Vec<TextChange> = []
+    pub sealed: bool = true
+    pub clean_head: u64 = EDIT_CLEAN
+    pub clean_tail: u64 = EDIT_CLEAN
+}
+
+pub fn TextEdit.new(text: str) -> TextEdit {
+    let e = TextEdit {}
+    e.set(text)
+    e
+}
+
+pub fn TextEdit.single(text: str) -> TextEdit {
+    let e = TextEdit { multiline: false }
+    e.set(text)
+    e
+}
+
+pub fn TextEdit.set(mut e: TextEdit, text: str) {
+    e.text = edit_clean(text, e.multiline)
+    e.caret = e.text.len()
+    e.anchor = e.caret
+    e.goal = -1.0
+    e.done.clear()
+    e.undone.clear()
+    e.sealed = true
+    e.version += 1
+    e.clean_head = 0
+    e.clean_tail = 0
+    e.cancel_composing()
+    e.scan_lines(0)
+}
+
+priv fn edit_clean(text: str, multiline: bool) -> str {
+    let plain = for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 && b != '\t' && !(b == '\n' && multiline) || b == 127 { break false }
+    } else { true }
+    if plain { return text.clone() }
+    let out = std.text.with_capacity(text.len())
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 32 && b != 127 || b == '\t' || (b == '\n' && multiline) { continue }
+        if i > from { out.push(text[from..i]) }
+        from = i + 1
+        if b == '\n' { out.push(" ") }
+        let lone = b == '\r' && !(i + 1 < text.len() && text.byte(i + 1) == '\n')
+        if lone { out.push(if multiline { "\n" } else { " " }) }
+    }
+    if from < text.len() { out.push(text[from..text.len()]) }
+    out
+}
+
+pub fn TextEdit.scan_lines(mut e: TextEdit, at: u64) {
+    let keep = e.line_of(at)
+    e.lines.truncate(keep + 1)
+    let from = e.lines[keep]
+    for i in from..e.text.len() {
+        if e.text.byte(i) == '\n' { e.lines.push(i + 1) }
+    }
+}
+
+pub fn TextEdit.clear_changes(mut e: TextEdit) {
+    e.clean_head = EDIT_CLEAN
+    e.clean_tail = EDIT_CLEAN
+}
+
+pub fn TextEdit.line_count(e: TextEdit) -> u64 { e.lines.len() }
+
+pub fn TextEdit.line_of(e: TextEdit, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = e.lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if e.lines[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn TextEdit.line_start(e: TextEdit, line: u64) -> u64 { e.lines[std.num.min(line, e.lines.len() - 1)] }
+
+pub fn TextEdit.line_end(e: TextEdit, line: u64) -> u64 {
+    if line + 1 < e.lines.len() { e.lines[line + 1] - 1 } else { e.text.len() }
+}
+
+pub fn TextEdit.line(e: TextEdit, line: u64) -> str { e.text[e.line_start(line)..e.line_end(line)].clone() }
+
+pub fn TextEdit.has_selection(e: TextEdit) -> bool { e.caret != e.anchor }
+
+pub fn TextEdit.from(e: TextEdit) -> u64 { std.num.min(e.caret, e.anchor) }
+
+pub fn TextEdit.to(e: TextEdit) -> u64 { std.num.max(e.caret, e.anchor) }
+
+pub fn TextEdit.selected(e: TextEdit) -> str { e.text[e.from()..e.to()].clone() }
+
+pub fn TextEdit.select(mut e: TextEdit, anchor: u64, caret: u64) {
+    e.anchor = std.text.floor_char_boundary(e.text, std.num.min(anchor, e.text.len()))
+    e.caret = std.text.floor_char_boundary(e.text, std.num.min(caret, e.text.len()))
+    e.goal = -1.0
+    e.sealed = true
+}
+
+pub fn TextEdit.select_all(mut e: TextEdit) {
+    let end = e.text.len()
+    e.select(0, end)
+}
+
+pub fn TextEdit.move_to(mut e: TextEdit, at: u64, extend: bool) {
+    let anchor = if extend { e.anchor } else { at }
+    e.select(anchor, at)
+}
+
+priv fn edit_class(b: u8) -> u8 {
+    if b >= 128 || b == '_' || std.text.is_ascii_alnum(b) { return 1 }
+    if b == '\n' { return 3 }
+    if std.text.is_ascii_space(b) { 0 } else { 2 }
+}
+
+pub fn TextEdit.word_left(e: TextEdit, at: u64) -> u64 {
+    let i = at
+    while i > 0 && edit_class(e.text.byte(i - 1)) == 0 { i -= 1 }
+    if i == 0 { return 0 }
+    let kind = edit_class(e.text.byte(i - 1))
+    if kind == 3 { return if i == at { i - 1 } else { i } }
+    while i > 0 && edit_class(e.text.byte(i - 1)) == kind { i -= 1 }
+    i
+}
+
+pub fn TextEdit.word_right(e: TextEdit, at: u64) -> u64 {
+    let end = e.text.len()
+    let i = at
+    while i < end && edit_class(e.text.byte(i)) == 0 { i += 1 }
+    if i == end { return end }
+    let kind = edit_class(e.text.byte(i))
+    if kind == 3 { return if i == at { i + 1 } else { i } }
+    while i < end && edit_class(e.text.byte(i)) == kind { i += 1 }
+    i
+}
+
+pub fn TextEdit.step_left(e: TextEdit, at: u64) -> u64 { if at == 0 { 0 } else { std.text.prev_grapheme(e.text, at) } }
+
+pub fn TextEdit.step_right(e: TextEdit, at: u64) -> u64 {
+    if at >= e.text.len() { e.text.len() } else { std.text.next_grapheme(e.text, at) }
+}
+
+@derive(Copy, std.Eq, std.Show) pub enum Reach { Char, Word }
+
+pub fn TextEdit.left(mut e: TextEdit, by: Reach, extend: bool) {
+    let word = by is .Word
+    let at = if !extend && !word && e.has_selection() { e.from() } else if word { e.word_left(e.caret) } else { e.step_left(e.caret) }
+    e.move_to(at, extend)
+}
+
+pub fn TextEdit.right(mut e: TextEdit, by: Reach, extend: bool) {
+    let word = by is .Word
+    let at = if !extend && !word && e.has_selection() { e.to() } else if word { e.word_right(e.caret) } else { e.step_right(e.caret) }
+    e.move_to(at, extend)
+}
+
+pub fn TextEdit.indent_of(e: TextEdit, line: u64) -> u64 {
+    let i = e.line_start(line)
+    let end = e.line_end(line)
+    while i < end && (e.text.byte(i) == ' ' || e.text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+pub fn TextEdit.home(mut e: TextEdit, extend: bool) {
+    let line = e.line_of(e.caret)
+    let ink = e.indent_of(line)
+    let at = if e.caret == ink { e.line_start(line) } else { ink }
+    e.move_to(at, extend)
+}
+
+pub fn TextEdit.end(mut e: TextEdit, extend: bool) {
+    let at = e.line_end(e.line_of(e.caret))
+    e.move_to(at, extend)
+}
+
+pub fn TextEdit.select_word(mut e: TextEdit, at: u64) {
+    if e.text.len() == 0 { return }
+    let i = std.num.min(at, e.text.len())
+    if i == e.text.len() || (e.text.byte(i) == '\n' && i > 0) { i -= 1 }
+    let kind = edit_class(e.text.byte(i))
+    if kind == 3 {
+        e.select(at, at)
+        return
+    }
+    let a = i
+    let b = i
+    while a > 0 && edit_class(e.text.byte(a - 1)) == kind { a -= 1 }
+    while b < e.text.len() && edit_class(e.text.byte(b)) == kind { b += 1 }
+    e.select(a, b)
+}
+
+pub fn TextEdit.select_line(mut e: TextEdit, at: u64) {
+    let line = e.line_of(at)
+    let a = e.line_start(line)
+    let b = std.num.min(e.line_end(line) + 1, e.text.len())
+    e.select(a, b)
+}
+
+priv fn edit_splice(mut e: TextEdit, at: u64, gone: u64, added: str) {
+    let out = std.text.with_capacity(e.text.len() - gone + added.len())
+    out.push(e.text[0..at])
+    out.push(added)
+    out.push(e.text[at + gone..e.text.len()])
+    let tail = e.text.len() - at - gone
+    e.text = out
+    e.version += 1
+    e.clean_head = std.num.min(e.clean_head, at)
+    e.clean_tail = std.num.min(e.clean_tail, tail)
+    e.goal = -1.0
+    e.scan_lines(at)
+}
+
+priv fn edit_joins(last: TextChange, next: TextChange) -> bool {
+    if last.kind != next.kind { return false }
+    match next.kind {
+        .Typing => {
+            if next.removed.len() > 0 || next.at != last.at + last.added.len() { return false }
+            if next.added.contains("\n") || last.added.ends_with("\n") { return false }
+            let was_space = last.added.ends_with(" ")
+            !(was_space && !next.added.starts_with(" "))
+        }
+        .Deleting => {
+            if next.removed.contains("\n") || last.removed.contains("\n") { return false }
+            next.at + next.removed.len() == last.at || next.at == last.at
+        }
+        .Other => false
+    }
+}
+
+pub fn TextEdit.replace(mut e: TextEdit, from: u64, to: u64, text: str, kind: EditKind) -> bool {
+    if e.read_only || to < from || to > e.text.len() { return false }
+    if !e.text.is_char_boundary(from) || !e.text.is_char_boundary(to) { return false }
+    let added = edit_clean(text, e.multiline)
+    if e.most > 0 {
+        let room = e.most.saturating_sub(e.text.len() - (to - from))
+        if added.len() > room { added = added[0..std.text.floor_char_boundary(added, room)].clone() }
+    }
+    if e.most_letters > 0 {
+        let room = (e.most_letters + std.text.grapheme_count(e.text[from..to])).saturating_sub(std.text.grapheme_count(e.text))
+        if std.text.grapheme_count(added) > room {
+            let at: u64 = 0
+            for _ in 0..room { at = std.text.next_grapheme(added, at) }
+            added = added[0..at].clone()
+        }
+    }
+    if added.len() == 0 && from == to { return false }
+    let after = from + added.len()
+    let change = TextChange {
+        at: from, removed: e.text[from..to].clone(), added: added.clone(), kind
+        caret: e.caret, anchor: e.anchor, caret_after: after, anchor_after: after
+    }
+    edit_splice(mut e, from, to - from, added)
+    e.caret = after
+    e.anchor = after
+    e.undone.clear()
+    let n = e.done.len()
+    if !e.sealed && n > 0 && edit_joins(e.done[n - 1], change) {
+        if kind is .Typing {
+            e.done[n - 1].added.push(change.added)
+        } else if change.at == e.done[n - 1].at {
+            e.done[n - 1].removed.push(change.removed)
+        } else {
+            let joined = change.removed.clone()
+            joined.push(e.done[n - 1].removed)
+            e.done[n - 1].removed = joined
+            e.done[n - 1].at = change.at
+        }
+        e.done[n - 1].caret_after = after
+        e.done[n - 1].anchor_after = after
+    } else {
+        e.done.push(change)
+        if e.done.len() > e.steps {
+            let extra = e.done.len() - e.steps
+            e.done.drop_front(extra)
+        }
+    }
+    e.sealed = kind is .Other
+    true
+}
+
+pub fn TextEdit.insert(mut e: TextEdit, text: str) -> bool {
+    let a = e.from()
+    let b = e.to()
+    e.replace(a, b, text, .Typing)
+}
+
+pub fn TextEdit.paste(mut e: TextEdit, text: str) -> bool {
+    let a = e.from()
+    let b = e.to()
+    e.replace(a, b, text, .Other)
+}
+
+pub fn TextEdit.newline(mut e: TextEdit) -> bool {
+    if !e.multiline { return false }
+    let line = e.line_of(e.from())
+    let start = e.line_start(line)
+    let ink = std.num.min(e.indent_of(line), e.from())
+    let text = "\n"
+    text.push(e.text[start..ink])
+    let a = e.from()
+    let b = e.to()
+    e.replace(a, b, text, .Other)
+}
+
+pub fn TextEdit.backspace(mut e: TextEdit, word: bool) -> bool {
+    let a = e.from()
+    let b = e.to()
+    if a != b { return e.replace(a, b, "", .Other) }
+    if a == 0 { return false }
+    let at = if word { e.word_left(a) } else { e.step_left(a) }
+    e.replace(at, b, "", .Deleting)
+}
+
+pub fn TextEdit.delete(mut e: TextEdit, word: bool) -> bool {
+    let a = e.from()
+    let b = e.to()
+    if a != b { return e.replace(a, b, "", .Other) }
+    if b == e.text.len() { return false }
+    let to = if word { e.word_right(b) } else { e.step_right(b) }
+    e.replace(a, to, "", .Deleting)
+}
+
+pub fn TextEdit.cut(mut e: TextEdit) -> str {
+    let out = e.selected()
+    let a = e.from()
+    let b = e.to()
+    if a != b { let _ = e.replace(a, b, "", .Other) }
+    out
+}
+
+pub fn TextEdit.indent(mut e: TextEdit, unit: str, back: bool) -> bool {
+    let first = e.line_of(e.from())
+    let last = e.line_of(e.to())
+    if last > first && e.to() == e.line_start(last) { last -= 1 }
+    if !back && first == last { return e.insert(unit) }
+    let start = e.line_start(first)
+    let end = e.line_end(last)
+    let out = std.text.with_capacity(end - start + (last - first + 1) * unit.len())
+    for i in first..=last {
+        if i > first { out.push("\n") }
+        let a = e.line_start(i)
+        let b = e.line_end(i)
+        if back {
+            if a < b && e.text.byte(a) == '\t' {
+                a += 1
+            } else {
+                let left = unit.len()
+                while a < b && left > 0 && e.text.byte(a) == ' ' {
+                    a += 1
+                    left -= 1
+                }
+            }
+        } else if a < b {
+            out.push(unit)
+        }
+        out.push(e.text[a..b])
+    }
+    let size = out.len()
+    if size == end - start || (e.most > 0 && size > end - start && e.text.len() - (end - start) + size > e.most) { return false }
+    let hit = e.replace(start, end, out, .Other)
+    if hit {
+        e.anchor = start
+        e.caret = start + size
+        let n = e.done.len() - 1
+        e.done[n].anchor_after = start
+        e.done[n].caret_after = start + size
+    }
+    hit
+}
+
+pub fn TextEdit.can_undo(e: TextEdit) -> bool { !e.read_only && e.done.len() > 0 }
+
+pub fn TextEdit.can_redo(e: TextEdit) -> bool { !e.read_only && e.undone.len() > 0 }
+
+pub fn TextEdit.undo(mut e: TextEdit) -> bool {
+    if e.read_only { return false }
+    let .Some(change) = e.done.try_pop() else { return false }
+    edit_splice(mut e, change.at, change.added.len(), change.removed)
+    e.caret = change.caret
+    e.anchor = change.anchor
+    e.sealed = true
+    e.undone.push(change)
+    true
+}
+
+pub fn TextEdit.redo(mut e: TextEdit) -> bool {
+    if e.read_only { return false }
+    let .Some(change) = e.undone.try_pop() else { return false }
+    edit_splice(mut e, change.at, change.removed.len(), change.added)
+    e.caret = change.caret_after
+    e.anchor = change.anchor_after
+    e.sealed = true
+    e.done.push(change)
+    true
+}
+
+pub fn TextEdit.find_all(e: TextEdit, needle: str, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if needle.len() == 0 { return out }
+    let at: u64 = 0
+    while out.len() < most {
+        try { at = std.text.find_fold_from(e.text, needle, at)? } catch { NotFound { .. } => break }
+        out.push(at)
+        at += needle.len()
+        if at >= e.text.len() { break }
+    }
+    out
+}
+
+pub fn TextEdit.find(mut e: TextEdit, found: [u64], size: u64, way: FindWay) -> bool {
+    let count = found.len()
+    if count == 0 { return false }
+    let k: u64 = 0
+    if way is .Next {
+        while k < count && found[k] < e.to() { k += 1 }
+    } else {
+        while k < count && found[k] < e.from() { k += 1 }
+        k += count - 1
+    }
+    let at = found[k % count]
+    e.select(at, at + size)
+    true
+}
+
+priv fn edit_key(mut e: TextEdit, k: KeyPress) -> EditWish {
+    let key = k.key
+    let extend = k.mods.shift
+    let word = k.mods.control || k.mods.alt
+    if key == bitey.Key.LEFT {
+        if k.mods.meta { e.home(extend) } else { e.left(if word { .Word } else { .Char }, extend) }
+        return .Done
+    }
+    if key == bitey.Key.RIGHT {
+        if k.mods.meta { e.end(extend) } else { e.right(if word { .Word } else { .Char }, extend) }
+        return .Done
+    }
+    if key == bitey.Key.BACKSPACE {
+        let _ = e.backspace(word)
+        return .Done
+    }
+    if key == bitey.Key.DELETE {
+        if extend { return .Cut }
+        let _ = e.delete(word)
+        return .Done
+    }
+    let command = k.mods.command() && !k.mods.alt
+    if key == bitey.Key.INSERT && (command || extend) { return if command { .Copy } else { .Paste } }
+    if !command { return .Nothing }
+    if key == bitey.Key.C { return .Copy }
+    if key == bitey.Key.X { return .Cut }
+    if key == bitey.Key.V { return .Paste }
+    if key == bitey.Key.A {
+        e.select_all()
+    } else if key == bitey.Key.Y || (key == bitey.Key.Z && extend) {
+        let _ = e.redo()
+    } else if key == bitey.Key.Z {
+        let _ = e.undo()
+    } else {
+        return .Nothing
+    }
+    .Done
+}

@@ -1,0 +1,433 @@
+namespace bitey.content
+
+@derive(Copy) priv struct MapGrid {
+    shape: TileShape = .Square
+    by_column: bool = false
+    even: bool = false
+    width: i32 = 0
+    height: i32 = 0
+    size: bitey.Vec2 = bitey.Vec2 { x: 1.0, y: 1.0 }
+    side: f32 = 0.0
+}
+
+pub const TILE_FLIP_X: u32 = 0x8000_0000
+pub const TILE_FLIP_Y: u32 = 0x4000_0000
+pub const TILE_TURN: u32 = 0x2000_0000
+pub const TILE_THIRD: u32 = 0x1000_0000
+pub const TILE_INDEX: u32 = 0x0FFF_FFFF
+
+@derive(Copy, std.Eq, std.Hash, std.Json, std.Show) pub enum TileShape { Square, Isometric, Staggered, HexPointy, HexFlat }
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub struct MapCell { pub at: bitey.IVec2 = bitey.IVec2 {}, pub word: u32 = 0 }
+@derive(Default) pub struct MapCells { pub set: u32 = 0, pub offset: bitey.Vec2 = bitey.Vec2 {}, pub cells: Vec<MapCell> = [] }
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum ThingShape { Box, Ellipse, Point, Polygon, Line, Text, Tile }
+@derive(Default) pub struct MapThing {
+    pub id: u32 = 0
+    pub name: str = ""
+    pub kind: str = ""
+    pub shape: ThingShape = .Box
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub size: bitey.Vec2 = bitey.Vec2 {}
+    pub angle: f32 = 0.0
+    pub points: Vec<bitey.Vec2> = []
+    pub text: str = ""
+    pub set: u32 = 0
+    pub word: u32 = 0
+    pub visible: bool = true
+    pub fields: MapFields = MapFields {}
+}
+@derive(Copy, std.Eq, std.Json, std.Show) pub struct MapMark { pub at: bitey.IVec2 = bitey.IVec2 {}, pub value: i32 = 0 }
+@derive(Default) pub struct MapLayer {
+    pub name: str = ""
+    pub kind: str = ""
+    pub group: str = ""
+    pub visible: bool = true
+    pub color: bitey.Color = bitey.Color {}
+    pub offset: bitey.Vec2 = bitey.Vec2 {}
+    pub parallax: bitey.Vec2 = bitey.Vec2 { x: 1.0, y: 1.0 }
+    pub tile_size: bitey.Vec2 = bitey.Vec2 {}
+    pub tiles: Vec<MapCells> = []
+    pub things: Vec<MapThing> = []
+    pub marks: Vec<MapMark> = []
+    pub image: bitey.Handle<Image> = bitey.Handle {}
+    pub image_size: bitey.Vec2 = bitey.Vec2 {}
+    pub repeat_x: bool = false
+    pub repeat_y: bool = false
+    pub fields: MapFields = MapFields {}
+}
+@derive(Default) pub struct TileFile {
+    pub shape: TileShape = .Square
+    pub side: f32 = 0.5
+    pub tile_size: bitey.Vec2 = bitey.Vec2 { x: 1.0, y: 1.0 }
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub background: Option<bitey.Color> = .None
+    pub sets: Vec<TileSet> = []
+    pub layers: Vec<MapLayer> = []
+    pub fields: MapFields = MapFields {}
+}
+pub struct LoadedTiles { pub file: TileFile = TileFile {}, pub pictures: Vec<LoadedImage> = [] }
+
+priv fn MapGrid.base(g: MapGrid) -> i32 {
+    let last = g.height - 1
+    match g.shape {
+        .Staggered if g.by_column => g.height * 2 - 1
+        .Staggered | .HexPointy => if (last & 1 == 1) == g.even { last } else { last + 1 }
+        _ => last
+    }
+}
+
+priv fn MapGrid.shift(g: MapGrid) -> i32 {
+    if g.shape is .HexFlat { return if g.even { 0 } else { 1 } }
+    if !(g.shape is .Staggered) || !g.by_column { return 0 }
+    (g.base() - if g.even { 1 } else { 0 }) & 1
+}
+
+priv fn MapGrid.cell(g: MapGrid, x: i32, y: i32) -> bitey.IVec2 {
+    match g.shape {
+        .Isometric => bitey.IVec2 { x: g.height - 1 - y, y: g.width - 1 - x }
+        .HexFlat => bitey.IVec2 { x: x + g.shift(), y: g.height - 1 - y }
+        .Staggered if g.by_column => {
+            let lower = if (x & 1 == 1) == g.even { 0 } else { 1 }
+            let line = g.base() - (y * 2 + lower)
+            bitey.IVec2 { x: (x + g.shift() - (line & 1)) >> 1, y: line }
+        }
+        _ => bitey.IVec2 { x, y: g.base() - y }
+    }
+}
+
+priv fn MapGrid.point(g: MapGrid, x: f32, y: f32) -> bitey.Vec2 {
+    let w = g.size.x
+    let h = g.size.y
+    match g.shape {
+        .Square => bitey.Vec2 { x, y: g.height.to_f32() * h - y }
+        .Isometric => {
+            let a = g.height.to_f32() - y / h
+            let b = g.width.to_f32() - x / h
+            bitey.Vec2 { x: (a - b) * w * 0.5, y: (a + b) * h * 0.5 }
+        }
+        .HexFlat => bitey.Vec2 { x: x + g.shift().to_f32() * w * (1.0 + g.side) * 0.5, y: g.height.to_f32() * h + h * 0.5 - y }
+        .Staggered if g.by_column => bitey.Vec2 { x: x + g.shift().to_f32() * w * 0.5, y: g.base().to_f32() * h * 0.5 + h - y }
+        _ => bitey.Vec2 { x, y: g.base().to_f32() * h * (1.0 + g.side) * 0.5 + h - y }
+    }
+}
+
+@derive(Copy) priv struct MapMood {
+    offset: bitey.Vec2 = bitey.Vec2 {}
+    color: bitey.Color = bitey.Color {}
+    visible: bool = true
+    parallax: bitey.Vec2 = bitey.Vec2 { x: 1.0, y: 1.0 }
+}
+
+priv const MAP_FLIPS: u32 = 0xF000_0000
+
+pub fn decode_tiles(bytes: [u8], path: str, root: str) -> LoadedTiles needs { std.sys.Fs } fails { FormatError } {
+    let from = Reader.over(path, bytes.to_vec())
+    loop {
+        let read = try map_whole_file(mut from)
+        if from.fetch(root) { continue }
+        match move read {
+            .Ok(found) => { return move found }
+            .Err(e) => { fail e }
+        }
+    }
+}
+
+priv fn map_whole_file(mut from: Reader) -> LoadedTiles fails { FormatError } {
+    let bytes = from.bytes().to_vec()
+    let r = MapReader { from: Reader { path: from.path.clone(), found: std.mem.take(mut from.found), own: from.own } }
+    let read = try map_decode(mut r, bytes)
+    from.found = std.mem.take(mut r.from.found)
+    from.wanted = std.mem.take(mut r.from.wanted)
+    if read is .Err(e) { fail e.clone() }
+    LoadedTiles { file: std.mem.take(mut r.file), pictures: std.mem.take(mut r.pictures) }
+}
+
+priv fn map_decode(mut r: MapReader, bytes: [u8]) fails { FormatError } {
+    let text = if map_is_xml(bytes) { xml_to_json(bytes, "map")? } else { xml_text(bytes) }
+    let doc = try { std.json.Doc.parse(text)? } catch { e => fail map_broken("its json is broken: ${e.format()}") }
+    let n = doc.root()
+    if json_get(n, "defs").is_some() && json_get(n, "levels").is_some() {
+        let label = label_of(r.from.path)
+        ldtk_read(mut r, n, label)?
+        return
+    }
+    if json_get(n, "layers") is .None { fail map_broken("it is not a tile map") }
+    map_whole(mut r, n)?
+}
+
+priv fn map_whole(mut r: MapReader, n: std.json.DocNode) fails { FormatError } {
+    let size = bitey.Vec2 { x: std.num.max(json_real(n, "tilewidth", 1.0), 1.0), y: std.num.max(json_real(n, "tileheight", 1.0), 1.0) }
+    let by_column = json_text(n, "staggeraxis") == "x"
+    let shape: TileShape = match json_text(n, "orientation") {
+        "isometric" => .Isometric
+        "staggered" => .Staggered
+        "hexagonal" => if by_column { .HexFlat } else { .HexPointy }
+        _ => .Square
+    }
+    let side = if shape is .HexPointy | .HexFlat {
+        bitey.saturate(json_real(n, "hexsidelength", 0.0) / (if by_column { size.x } else { size.y }))
+    } else {
+        0.0f32
+    }
+    let endless = json_flag(n, "infinite", false)
+    let grid = MapGrid {
+        shape, by_column, even: json_text(n, "staggerindex") == "even", size, side
+        width: if endless { 0 } else { json_place(n, "width") }, height: if endless { 0 } else { json_place(n, "height") }
+    }
+    r.file.shape = shape
+    r.file.side = side
+    r.file.tile_size = size
+    r.file.width = std.num.max(grid.width, 0).to_u32()
+    r.file.height = std.num.max(grid.height, 0).to_u32()
+    r.file.background = map_color(json_text(n, "backgroundcolor"))
+    r.file.fields = map_fields(n)
+    if json_get(n, "tilesets") is .Some(sets) {
+        let path = r.from.path.clone()
+        let it = sets.elems()
+        while it.next(sets) is .Some(set) { map_set(mut r, set, path, json_size(set, "firstgid", 1))? }
+    }
+    map_layers(mut r, n, grid, MapMood {}, "", 0)?
+}
+
+priv fn map_layers(mut r: MapReader, n: std.json.DocNode, grid: MapGrid, above: MapMood, group: str, depth: u32) fails { FormatError } {
+    let .Some(list) = json_get(n, "layers") else { return }
+    if depth > 32 { fail map_broken("its groups are nested too deeply") }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let tint = map_color(json_text(item, "tintcolor")) ?? bitey.Color {}
+        tint.a *= json_real(item, "opacity", 1.0)
+        let mood = MapMood {
+            offset: above.offset.add(bitey.Vec2 { x: json_real(item, "offsetx", 0.0), y: -json_real(item, "offsety", 0.0) })
+            color: above.color.mul(tint), visible: above.visible && json_flag(item, "visible", true)
+            parallax: above.parallax.mul(bitey.Vec2 { x: json_real(item, "parallaxx", 1.0), y: json_real(item, "parallaxy", 1.0) })
+        }
+        let name = json_text(item, "name")
+        let kind = json_text(item, "class")
+        let layer = MapLayer {
+            name: name.clone(), kind: move kind, group: group.clone(), visible: mood.visible, color: mood.color, offset: mood.offset
+            parallax: mood.parallax, tile_size: grid.size, fields: map_fields(item)
+        }
+        match json_text(item, "type") {
+            "group" => {
+                let inner = if group.len() == 0 { name.clone() } else { "$group/$name" }
+                map_layers(mut r, item, grid, mood, inner, depth + 1)?
+                continue
+            }
+            "objectgroup" => map_things(r, item, grid, mut layer)
+            "imagelayer" => {
+                let file = json_text(item, "image")
+                if file.len() > 0 {
+                    let path = r.from.path.clone()
+                    layer.image = map_picture(mut r, path, file)?
+                }
+                layer.image_size = bitey.Vec2 { x: json_real(item, "imagewidth", 0.0), y: json_real(item, "imageheight", 0.0) }
+                layer.repeat_x = json_flag(item, "repeatx", false)
+                layer.repeat_y = json_flag(item, "repeaty", false)
+                layer.offset = layer.offset.add(grid.point(0.0, 0.0))
+            }
+            _ => map_cells(r, item, grid, mut layer)?
+        }
+        r.file.layers.push(move layer)
+    }
+}
+
+priv fn map_cells(r: MapReader, n: std.json.DocNode, grid: MapGrid, mut layer: MapLayer) fails { FormatError } {
+    let encoding = json_text(n, "encoding")
+    let compression = json_text(n, "compression")
+    if json_get(n, "chunks") is .Some(chunks) {
+        let it = chunks.elems()
+        while it.next(chunks) is .Some(chunk) {
+            map_block(
+                r,
+                chunk,
+                encoding,
+                compression,
+                bitey.IVec2 { x: json_place(chunk, "x"), y: json_place(chunk, "y") },
+                json_size(chunk, "width", 0),
+                grid,
+                mut layer,
+            )?
+        }
+        return
+    }
+    map_block(
+        r,
+        n,
+        encoding,
+        compression,
+        bitey.IVec2 { x: json_place(n, "x"), y: json_place(n, "y") },
+        json_size(n, "width", 0),
+        grid,
+        mut layer,
+    )?
+}
+
+priv fn map_block(
+    r: MapReader,
+    n: std.json.DocNode,
+    encoding: str,
+    compression: str,
+    corner: bitey.IVec2,
+    width: u32,
+    grid: MapGrid,
+    mut layer: MapLayer,
+) fails { FormatError } {
+    let .Some(data) = json_get(n, "data") else { return }
+    let words = map_words(data, encoding, compression)?
+    if width == 0 { return }
+    for k in 0..words.len() {
+        if words[k] & TILE_INDEX == 0 { continue }
+        let x = corner.x + (k % width.to_u64()).to_i32()
+        let y = corner.y + (k / width.to_u64()).to_i32()
+        let .Some((set, word)) = map_tile_of(r, words[k]) else { continue }
+        map_put(mut layer, set, bitey.Vec2 {}, MapCell { at: grid.cell(x, y), word })
+    }
+}
+
+priv fn map_put(mut layer: MapLayer, set: u32, offset: bitey.Vec2, cell: MapCell) {
+    for k in 0..layer.tiles.len() {
+        if layer.tiles[k].set == set && layer.tiles[k].offset == offset {
+            layer.tiles[k].cells.push(cell)
+            return
+        }
+    }
+    layer.tiles.push(MapCells { set, offset, cells: [cell] })
+}
+
+priv fn map_tile_of(r: MapReader, word: u32) -> Option<(u32, u32)> {
+    let id = word & TILE_INDEX
+    let best: Option<u64> = .None
+    for k in 0..r.firsts.len() {
+        if r.firsts[k] > id { continue }
+        if best is .Some(b) { if r.firsts[b] > r.firsts[k] { continue } }
+        best = .Some(k)
+    }
+    let .Some(k) = best else { return .None }
+    let own = id - r.firsts[k]
+    let index = r.slots[k].lookup(own) ?? own
+    .Some((k.to_u32(), (index + 1) & TILE_INDEX | (word & MAP_FLIPS)))
+}
+
+priv fn map_words(data: std.json.DocNode, encoding: str, compression: str) -> Vec<u32> fails { FormatError } {
+    let out: Vec<u32> = []
+    if data.is_array() {
+        let it = data.elems()
+        while it.next(data) is .Some(v) { out.push(std.num.clamp(json_count(v) ?? 0, 0, 0xFFFF_FFFF).to_u32()) }
+        return out
+    }
+    let text = data.as_str() ?? ""
+    if encoding != "base64" {
+        for part in text.split(",") {
+            let trimmed = part.trim()
+            if trimmed.len() == 0 { continue }
+            let value: u64 = try { std.num.parse_u64(trimmed)? } catch { _ => fail map_broken("a tile is not a number") }
+            if value > 0xFFFF_FFFF { fail map_broken("a tile has the number $value") }
+            out.push(value.to_u32())
+        }
+        return out
+    }
+    let packed = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(text.trim()), .Standard)?
+    } catch {
+        _ => fail map_broken("the tiles of a layer are not base64")
+    }
+    let most = MAP_MOST_CELLS * 4
+    let bytes: Vec<u8> = match compression {
+        "" => packed
+        "zlib" => try { std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: most })? } catch {
+            _ => fail map_broken("the tiles of a layer do not unpack")
+        }
+        "gzip" => try { std.compress.gzip.decompress(packed, most)? } catch { _ => fail map_broken("the tiles of a layer do not unpack") }
+        "zstd" => try { std.compress.zstd.decompress(packed, most)? } catch { _ => fail map_broken("the tiles of a layer do not unpack") }
+        _ => fail map_broken("the compression '$compression' is not known")
+    }
+    out.reserve(bytes.len() / 4)
+    let k: u64 = 0
+    while k + 4 <= bytes.len() {
+        out.push(std.bytes.load_u32_le(bytes, k))
+        k += 4
+    }
+    out
+}
+
+priv fn map_things(r: MapReader, n: std.json.DocNode, grid: MapGrid, mut layer: MapLayer) {
+    let .Some(list) = json_get(n, "objects") else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(o) {
+        let x = json_real(o, "x", 0.0)
+        let y = json_real(o, "y", 0.0)
+        let kind = json_text(o, "class")
+        if kind.len() == 0 { kind = json_text(o, "type") }
+        let thing = MapThing {
+            id: json_size(o, "id", 0), name: json_text(o, "name"), kind: move kind
+            at: grid.point(x, y), size: bitey.Vec2 { x: json_real(o, "width", 0.0), y: json_real(o, "height", 0.0) }
+            angle: -bitey.radians(json_real(o, "rotation", 0.0)), visible: json_flag(o, "visible", true), fields: map_fields(o)
+        }
+        let gid = json_size(o, "gid", 0)
+        if gid != 0 {
+            thing.shape = .Tile
+            if map_tile_of(r, gid) is .Some((set, word)) {
+                thing.set = set
+                thing.word = word
+            }
+        } else if json_flag(o, "point", false) {
+            thing.shape = .Point
+        } else if json_flag(o, "ellipse", false) {
+            thing.shape = .Ellipse
+        } else if json_get(o, "polygon").is_some() {
+            thing.shape = .Polygon
+            thing.points = map_outline_of(o, "polygon", x, y, grid)
+        } else if json_get(o, "polyline").is_some() {
+            thing.shape = .Line
+            thing.points = map_outline_of(o, "polyline", x, y, grid)
+        } else if json_get(o, "text") is .Some(text) {
+            thing.shape = .Text
+            thing.text = json_text(text, "text")
+        }
+        if grid.shape is .Isometric && thing.shape is .Box | .Ellipse {
+            thing.points = [
+                grid.point(x, y + thing.size.y),
+                grid.point(x + thing.size.x, y + thing.size.y),
+                grid.point(x + thing.size.x, y),
+                grid.point(x, y),
+            ]
+        }
+        layer.things.push(move thing)
+    }
+}
+
+priv fn map_outline_of(n: std.json.DocNode, key: str, x: f32, y: f32, grid: MapGrid) -> Vec<bitey.Vec2> {
+    let out: Vec<bitey.Vec2> = []
+    for p in map_points(n, key) { out.push(grid.point(x + p.x, y - p.y)) }
+    out
+}
+
+pub fn World.load_tiles(mut w: World, path: str, options: LoadOptions = LoadOptions {}) -> bitey.Handle<TileFile> {
+    asset_want(mut w.tiles, path, .Tiles, options.priority, mut w.work, mut w.troubles)
+}
+
+priv fn asset_pictures(mut w: World, path: str, move pictures: Vec<LoadedImage>, groups: Vec<Group>) -> Vec<bitey.Handle<Image>> {
+    let out: Vec<bitey.Handle<Image>> = []
+    for one in move pictures {
+        let picture = move one
+        let image = std.mem.take(mut picture.image)
+        let label = "image/${out.len()}"
+        match move image {
+            .Some(found) => out.push(model_part(mut w.images, path, label, move found, groups))
+            .None => out.push(model_shared_image(mut w, picture, groups, true))
+        }
+    }
+    out
+}
+
+pub fn World.add_tiles(mut w: World, path: str, move loaded: LoadedTiles) -> bitey.Handle<TileFile> {
+    let groups: Vec<Group> = [w.work.group]
+    if w.tiles.find(path) is .Some(h) { groups = w.tiles.items[h.index].groups.clone() }
+    let images = asset_pictures(mut w, path, std.mem.take(mut loaded.pictures), groups)
+    let file = std.mem.take(mut loaded.file)
+    for one in mut file.sets { one.image = model_real(one.image, images) }
+    for one in mut file.layers { one.image = model_real(one.image, images) }
+    if path.len() == 0 { return w.tiles.add(move file) }
+    w.tiles.put(path, move file, groups)
+}

@@ -1,0 +1,214 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Bokeh { Soft, Disc, Hexagon }
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Focus {
+    pub distance: f32 = 10.0
+    pub f_stop: f32 = 1.4
+    pub sensor: f32 = 0.024
+    pub most: f32 = 0.05
+    pub bokeh: Bokeh = .Disc
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct FocusRow {
+    pub distance: f32
+    pub scale: f32
+    pub most: f32
+    pub share: f32
+    pub shape: u32
+    pub tiles: u32
+    pub spare_a: u32 = 0
+    pub spare_b: u32 = 0
+}
+@derive(Copy, std.Eq) pub struct FocusKey { pub target: EffectView, pub uniforms: bitey.gpu.BufferId }
+@derive(Copy, Default) pub struct FocusMade {
+    pub half: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub tiles: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub wide_tiles: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub far: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub near: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub far_filled: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub near_filled: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+}
+@derive(Copy, Default) pub struct FocusPipelines {
+    pub half: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub tile: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub wide: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub gather: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub fill_far: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub fill_near: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub join: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+pub struct FocusBlur {
+    pub rows: bitey.gpu.Arena = bitey.gpu.Arena.new("focus", bitey.gpu.BufferUsage.UNIFORM)
+    pub views: Vec<ViewKept<FocusKey, FocusMade>> = []
+    pub pipelines: FocusPipelines = FocusPipelines {}
+}
+
+fn FocusBlur.new(mut core: Core) -> FocusBlur { FocusBlur {} }
+
+priv fn focus_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.DEPTH,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.FLOAT,
+        bitey.gpu.Slot.SAMPLER,
+    ]
+}
+
+priv const FLAT_FOCUS_ZOOM: f32 = 2.414214
+
+priv fn focal_length(view: View, focus: Focus) -> f32 {
+    let zoom = if view.is_orthographic() { FLAT_FOCUS_ZOOM } else { view.view_to_clip.y.y.abs() }
+    std.num.max(focus.sensor, 0.0001) * 0.5 * zoom
+}
+
+fn lens_of(view: View) -> (f32, f32) {
+    let .Some(focus) = view.focus else { return (0.0, 1.0) }
+    if view.is_orthographic() { return (0.0, 1.0) }
+    let radius = focal_length(view, focus) * 0.5 / std.num.max(focus.f_stop, 0.0001)
+    (radius, std.num.max(focus.distance - view.near, 0.0001))
+}
+
+priv fn focus_row(view: View, focus: Focus) -> FocusRow {
+    let height = view.height.to_f32()
+    let sensor = std.num.max(focus.sensor, 0.0001)
+    let length = focal_length(view, focus)
+    let distance = std.num.max(focus.distance, length * 1.01)
+    let circle = length * length / (std.num.max(focus.f_stop, 0.0001) * (distance - length)) / sensor
+    let most = std.num.clamp(focus.most, 0.0, 0.1) * height
+    FocusRow {
+        distance
+        scale: circle * height * 0.5
+        most
+        share: match focus.bokeh { .Soft => 0.367166, .Disc => 1.0, .Hexagon => 0.826993 }
+        shape: match focus.bokeh { .Soft => 0, .Disc => 1, .Hexagon => 2 }
+        tiles: (most * 0.5 / 8.0).ceil().to_u32() + 1
+    }
+}
+
+fn lens_image(label: str, width: u32, height: u32, format: bitey.gpu.Format) -> bitey.gpu.TextureId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: label.clone()
+            width: std.num.max(width, 1)
+            height: std.num.max(height, 1)
+            format
+            usage: bitey.gpu.TextureUsage { sampled: true, target: true, copied: true }
+        },
+    )
+}
+
+priv fn focus_made(
+    core: Core,
+    rows: bitey.gpu.Arena,
+    index: u64,
+    target: EffectView,
+    mut parts: ViewParts,
+) -> FocusMade needs { bitey.gpu.Gpu } {
+    let (wide, high) = ((target.width + 1) / 2, (target.height + 1) / 2)
+    let (across, down) = ((wide + 7) / 8, (high + 7) / 8)
+    let made = FocusMade {
+        half: parts.image(lens_image("focus half", wide, high, HDR))
+        tiles: parts.image(lens_image("focus tiles", across, down, .R16Float))
+        wide_tiles: parts.image(lens_image("focus wide tiles", across, down, .R16Float))
+        far: parts.image(lens_image("focus far", wide, high, HDR))
+        near: parts.image(lens_image("focus near", wide, high, HDR))
+        far_filled: parts.image(lens_image("focus far filled", wide, high, HDR))
+        near_filled: parts.image(lens_image("focus near filled", wide, high, HDR))
+    }
+    let sources: Vec<(bitey.gpu.TextureId, bitey.gpu.TextureId)> = [
+        (target.color, core.black)
+        (made.half, core.black)
+        (made.tiles, core.black)
+        (made.half, made.wide_tiles)
+        (made.far, made.half)
+        (made.near, made.wide_tiles)
+        (made.far_filled, made.near_filled)
+    ]
+    for (first, second) in sources {
+        let _ = parts.group(bitey.gpu.GroupDesc {
+            label: "focus"
+            slots: focus_slots()
+            bindings: [
+                core.effects.uniform(target)
+                rows.row<FocusRow>(index)
+                bitey.gpu.Binding.texture(target.depth)
+                bitey.gpu.Binding.texture(first)
+                bitey.gpu.Binding.texture(second)
+                bitey.gpu.Binding.sampler(core.clamp)
+            ]
+        })
+    }
+    made
+}
+
+fn FocusBlur.fetch(mut f: FocusBlur, mut core: Core) needs { bitey.gpu.Gpu } {
+    let gather = core.pipeline("bitey::focus", [], move bitey.gpu.RenderDesc {
+        label: "focus gather"
+        vertex: "screen_vertex"
+        fragment: .Some("focus_gather")
+        groups: [focus_slots()]
+        colors: [bitey.gpu.ColorDesc { format: HDR }, bitey.gpu.ColorDesc { format: HDR }]
+        cull: .None
+    })
+    f.pipelines = FocusPipelines {
+        half: core.screen("bitey::focus", "focus_half", focus_slots(), HDR, .Opaque)
+        tile: core.screen("bitey::focus", "focus_tile", focus_slots(), .R16Float, .Opaque)
+        wide: core.screen("bitey::focus", "focus_wide", focus_slots(), .R16Float, .Opaque)
+        gather
+        fill_far: core.screen("bitey::focus", "focus_fill_far", focus_slots(), HDR, .Opaque)
+        fill_near: core.screen("bitey::focus", "focus_fill_near", focus_slots(), HDR, .Opaque)
+        join: core.screen("bitey::focus", "focus_join", focus_slots(), HDR, .Premultiplied)
+    }
+}
+
+priv fn FocusPipelines.ready(p: FocusPipelines) -> bool {
+    for id in [p.half, p.tile, p.wide, p.gather, p.fill_far, p.fill_near, p.join] { if id.is_none() { return false } }
+    true
+}
+
+priv fn Core.focuses(c: Core, v: u64) -> bool { c.views[v].focus.is_some() && c.targets[v].finishes }
+
+fn FocusBlur.prepare(mut f: FocusBlur, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.focuses(v) { any = true } }
+    fit_views(mut f.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    f.rows.clear()
+    for v in 0..core.cameras { let _ = f.rows.push_row(focus_row(core.views[v], core.views[v].focus ?? Focus {})) }
+    let _ = f.rows.upload()
+    for v in 0..core.cameras {
+        if !core.focuses(v) {
+            f.views[v].release()
+            continue
+        }
+        let target = core.blurred(v)
+        if f.views[v].renews(FocusKey { target, uniforms: f.rows.id() }) {
+            f.views[v].made = focus_made(core, f.rows, v, target, mut f.views[v].parts)
+        }
+    }
+    f.fetch(mut core)
+}
+
+fn FocusBlur.record(f: FocusBlur, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= f.views.len() || !f.views[view].on() || !f.pipelines.ready() { return }
+    let made = f.views[view].made
+    let run = f.pipelines
+    effect_pass(mut out, "focus", bitey.gpu.Target { texture: made.half }, run.half, f.views[view].parts.groups[0])
+    effect_pass(mut out, "focus", bitey.gpu.Target { texture: made.tiles }, run.tile, f.views[view].parts.groups[1])
+    effect_pass(mut out, "focus", bitey.gpu.Target { texture: made.wide_tiles }, run.wide, f.views[view].parts.groups[2])
+    out.push(
+        .BeginRender {
+            label: "focus gather"
+            colors: [bitey.gpu.Target { texture: made.far }, bitey.gpu.Target { texture: made.near }]
+            depth: .None
+        },
+    )
+    effect_draw(mut out, run.gather, f.views[view].parts.groups[3])
+    effect_pass(mut out, "focus fill", bitey.gpu.Target { texture: made.far_filled }, run.fill_far, f.views[view].parts.groups[4])
+    effect_pass(mut out, "focus fill", bitey.gpu.Target { texture: made.near_filled }, run.fill_near, f.views[view].parts.groups[5])
+    effect_pass(mut out, "focus join", bitey.gpu.Target { texture: core.blurred(view).color }, run.join, f.views[view].parts.groups[6])
+}

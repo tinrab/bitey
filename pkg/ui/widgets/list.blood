@@ -1,0 +1,128 @@
+namespace bitey.ui
+
+@derive(Copy) pub struct Picked { pub changed: bool = false, pub opened: bool = false }
+
+pub fn Ui.list(mut u: Ui, key: u64, items: [str], mut chosen: u32, b: Box = Box {}) -> Picked {
+    let theme = u.theme
+    u.list_rows(key, items.len(), theme.row, mut chosen, b, { v, i => v.text(items[i], theme.body().cut(), FILL) })
+}
+
+pub fn Ui.list_rows(mut u: Ui, key: u64, count: u64, height: f32, mut chosen: u32, b: Box = Box {}, row: (mut Ui, u64) -> ()) -> Picked {
+    let at = chosen.to_u64()
+    let one = Selection { cursor: if at < count { .Some(at) } else { .None }, limit: .One }
+    let out = list_body(mut u, key, count, height, mut one, b, row)
+    out.changed = false
+    if one.cursor is .Some(now) {
+        out.changed = now != at
+        chosen = now.to_u32()
+    }
+    out
+}
+
+pub fn Ui.list_many(mut u: Ui, key: u64, items: [str], mut picks: Selection, b: Box = Box {}) -> Picked {
+    let theme = u.theme
+    u.list_rows_many(key, items.len(), theme.row, mut picks, b, { v, i => v.text(items[i], theme.body().cut(), FILL) })
+}
+
+pub fn Ui.list_rows_many(
+    mut u: Ui,
+    key: u64,
+    count: u64,
+    height: f32,
+    mut picks: Selection,
+    b: Box = Box {},
+    row: (mut Ui, u64) -> (),
+) -> Picked {
+    list_body(mut u, key, count, height, mut picks, b, row)
+}
+
+priv fn list_body(mut u: Ui, key: u64, count: u64, height: f32, mut s: Selection, b: Box, row: (mut Ui, u64) -> ()) -> Picked {
+    let theme = u.theme
+    let id = u.id(key)
+    let out = Picked {}
+    let many = s.limit is .Many
+    let look = if b.look.is_none() { theme.skin.field } else { b.look }
+    let off = u.is_off()
+    let flags = CLIP | SCROLL | BLOCK
+    if !off { flags |= GRAB }
+    let t = u.open(key, .Col, Box { look, left: 3.0, right: 3.0, top: 3.0, bottom: 3.0, ..b }, Flags { bits: flags })
+    u.claim(id, Claims { bits: CLAIM_LINES | CLAIM_JUMPS | CLAIM_ENTER })
+    if many {
+        u.claim_key(id, bitey.Key.SPACE)
+        u.claim_command(id, bitey.Key.A)
+    }
+    if t.focused && count > 0 && !off {
+        list_keys(mut u, id, count, height, mut s, mut out)
+        if t.clicked && !many && s.cursor is .Some(_) { out.opened = true }
+    }
+    let cursor = s.cursor
+    let active = if cursor is .Some(at) { u.id(at).bits } else { 0 }
+    u.describe_as(
+        bitey.AccessNode {
+            id: id.bits
+            role: .List
+            count: std.num.min(count, 0xFFFF_FFFF).to_u32()
+            active
+            state: bitey.AccessState { many }
+        },
+    )
+    let (from, to) = u.rows_in_view(id, count, height)
+    if from > 0 { u.gap(from.to_f32() * height) }
+    for i in from..to {
+        let here = if cursor is .Some(at) { at == i } else { false }
+        let mine = if many { s.has(i) } else { here }
+        let p = selectable_open(mut u, i, mine, Box { w: FILL, h: .Fixed(height), gap: theme.gap, align: .Center }.pad(7.0, 0.0), Flags {})
+        u.describe_as(
+            bitey.AccessNode {
+                id: p.id.bits
+                role: .ListItem
+                state: bitey.AccessState { chosen: mine }
+                place: (i + 1).to_u32()
+                count: count.to_u32()
+            },
+        )
+        if many && u.ring && t.focused && here { u.outline(theme.palette.accent, 1.0, -1.0) }
+        row(mut u, i)
+        u.end()
+        if p.clicked {
+            let mods = u.click_mods(p.id)
+            s.pick(i, pick_how(mods), count) { k => k }
+            out.changed = true
+            if p.count == 2 { out.opened = true }
+            u.set_focus(id)
+            u.focusing.reveal = Id.NONE
+        }
+    }
+    if to < count { u.gap((count - to).to_f32() * height) }
+    u.end()
+    out
+}
+
+priv fn list_keys(mut u: Ui, id: Id, count: u64, height: f32, mut s: Selection, mut out: Picked) {
+    let page = std.num.max(std.f32.floor(std.f32.max(u.scrolled(id).view.y, height) / height).to_i64(), 1)
+    for i in 0..u.keys.len() {
+        let k = u.keys[i]
+        if k.used { continue }
+        let did = pick_key(mut s, k, page, count) { row => row }
+        match did {
+            .Nothing => continue
+            .Step => {
+                out.changed = true
+                let cursor = s.cursor
+                if cursor is .Some(row) { list_show(mut u, id, row, height) }
+            }
+            .Change => out.changed = true
+            .Enter => out.opened = if s.limit is .Many { s.picked.len() > 0 } else { s.cursor.is_some() }
+        }
+        u.keys[i].used = true
+        u.ring = true
+    }
+}
+
+priv fn list_show(mut u: Ui, id: Id, row: u64, height: f32) {
+    let s = u.scrolled(id)
+    if s.view.y <= 0.0 { return }
+    let top = row.to_f32() * height
+    if top < s.at.y { u.scroll_to(id, bitey.Vec2 { x: s.at.x, y: top }) }
+    if top + height > s.at.y + s.view.y { u.scroll_to(id, bitey.Vec2 { x: s.at.x, y: top + height - s.view.y }) }
+}

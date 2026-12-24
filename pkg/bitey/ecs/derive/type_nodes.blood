@@ -1,0 +1,187 @@
+namespace bitey
+
+priv fn node_of(b: std.meta.Builder, ty: std.meta.Ty) -> std.meta.TyNode {
+    if ty.id < b.types.len() { b.types[ty.id].clone() } else { .Other }
+}
+priv fn type_key(b: std.meta.Builder, ty: std.meta.Ty) -> str {
+    let out = ""
+    push_type_key(b, ty, 0, mut out)
+    out
+}
+priv fn push_type_key(b: std.meta.Builder, ty: std.meta.Ty, depth: u64, mut out: str) {
+    if ty.id >= b.types.len() || depth > 24 {
+        out.push("t")
+        out.push_u64(ty.id)
+        return
+    }
+    match b.types[ty.id] {
+        std.meta.TyNode.Named { def, args } => {
+            out.push("d")
+            out.push_u64(def.id)
+            for a in args {
+                out.push("<")
+                push_type_key(b, a, depth + 1, mut out)
+            }
+            out.push(";")
+        }
+        std.meta.TyNode.Slice { elem } => {
+            out.push("[")
+            push_type_key(b, elem, depth + 1, mut out)
+        }
+        std.meta.TyNode.View { elem } => {
+            out.push("&")
+            push_type_key(b, elem, depth + 1, mut out)
+        }
+        std.meta.TyNode.Buf { elem } => {
+            out.push("b")
+            push_type_key(b, elem, depth + 1, mut out)
+        }
+        std.meta.TyNode.Array { elem, len } => {
+            out.push("a")
+            out.push_u64(len.to_u64())
+            push_type_key(b, elem, depth + 1, mut out)
+        }
+        std.meta.TyNode.Tuple { items } => {
+            out.push("(")
+            for x in items { push_type_key(b, x, depth + 1, mut out) }
+            out.push(")")
+        }
+        std.meta.TyNode.Param { index } => {
+            out.push("p")
+            out.push_u64(index.to_u64())
+        }
+        std.meta.TyNode.Unit => out.push("u")
+        std.meta.TyNode.Bool => out.push("B")
+        std.meta.TyNode.Str => out.push("s")
+        std.meta.TyNode.Scalar { kind } => {
+            out.push("n")
+            out.push(scalar_shown(kind))
+        }
+        _ => {
+            out.push("t")
+            out.push_u64(ty.id)
+        }
+    }
+}
+
+priv fn type_shown(s: std.meta.Schema, b: std.meta.Builder, ty: std.meta.Ty) -> str {
+    match node_of(b, ty) {
+        std.meta.TyNode.Named { def, args } => {
+            let out = std.meta.def_info(s, def).path.clone()
+            if args.len() > 0 { out = out.concat("<").concat(std.text.join([type_shown(s, b, a) for a in args], ", ")).concat(">") }
+            out
+        }
+        std.meta.TyNode.Str => "str"
+        std.meta.TyNode.Bool => "bool"
+        std.meta.TyNode.Scalar { kind } => scalar_shown(kind)
+        std.meta.TyNode.View { elem } => "view ".concat(type_shown(s, b, elem))
+        _ => "a value type"
+    }
+}
+
+priv fn is_open(s: std.meta.Schema, b: std.meta.Builder, ty: std.meta.Ty) -> bool {
+    let std.meta.TyNode.Named { def, .. } = node_of(b, ty) else { return false }
+    let info = std.meta.def_info(s, def)
+    info.name == "World" && info.shape is std.meta.DefShape.Struct { .. }
+}
+priv fn open_fields(s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty) -> Vec<std.meta.Field> {
+    if !is_open(s, b, ty) { return [] }
+    struct_fields(s, mut b, ty)
+}
+priv fn struct_fields(s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty) -> Vec<std.meta.Field> {
+    let std.meta.TyNode.Named { def, args } = node_of(b, ty) else { return [] }
+    match std.meta.instantiated_shape(mut b, s, def, args) { std.meta.DefShape.Struct { fields, .. } => fields.clone(), _ => [] }
+}
+
+@derive(Copy, std.Eq) priv enum Store { Column, Sparse, Tree, Links, Events, Late, Framed, Entities, State, None }
+priv struct Stores { ids: Vec<u64> }
+priv fn stores(s: std.meta.Schema) -> Stores fails { std.meta.Refused } {
+    let names: Vec<str> = [
+        "bitey.Column", "bitey.Sparse", "bitey.Tree", "bitey.Links", "bitey.Events", "bitey.Late",
+        "bitey.FrameEvents", "bitey.Entities", "bitey.State",
+    ]
+    let ids: Vec<u64> = []
+    for n in names { ids.push(std.meta.declared_use(s, n)?.id) }
+    Stores { ids }
+}
+priv fn store_kind(all: Stores, def: std.meta.Def) -> Store {
+    let kinds: Vec<Store> = [
+        Store.Column, Store.Sparse, Store.Tree, Store.Links, Store.Events, Store.Late, Store.Framed, Store.Entities,
+        Store.State,
+    ]
+    for k in 0..kinds.len() { if all.ids[k] == def.id { return kinds[k] } }
+    .None
+}
+priv struct Spot { steps: Vec<str>, kind: Store, key: str, item: std.meta.Ty }
+
+priv fn find_spots(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    all: Stores,
+    fields: Vec<std.meta.Field>,
+    steps: Vec<str>,
+    mut out: Vec<Spot>,
+) {
+    for f in fields {
+        let deeper = steps.clone()
+        deeper.push(f.name.clone())
+        if is_open(s, b, f.ty) {
+            let inner = struct_fields(s, mut b, f.ty)
+            find_spots(s, mut b, all, inner, deeper, mut out)
+            continue
+        }
+        let std.meta.TyNode.Named { def, args } = node_of(b, f.ty) else { continue }
+        let kind = store_kind(all, def)
+        if kind == Store.None { continue }
+        let item = if args.len() > 0 { args[0] } else { f.ty }
+        out.push(Spot { steps: deeper, kind, key: type_key(b, item), item })
+    }
+}
+priv fn lost_store(
+    s: std.meta.Schema,
+    mut b: std.meta.Builder,
+    all: Stores,
+    ty: std.meta.Ty,
+    mut seen: Set<str>,
+    depth: u64,
+) -> Option<str> {
+    let std.meta.TyNode.Named { def, args } = node_of(b, ty) else { return .None }
+    if depth > 12 || !seen.insert(type_key(b, ty)) { return .None }
+    let kind = store_kind(all, def)
+    if kind == Store.State { return .None }
+    if kind != Store.None { return .Some(type_shown(s, b, ty)) }
+    for a in args { if lost_store(s, mut b, all, a, mut seen, depth + 1) is .Some(name) { return .Some(name.clone()) } }
+    match std.meta.instantiated_shape(mut b, s, def, args) {
+        std.meta.DefShape.Struct { fields, .. } => {
+            for f in fields { if lost_store(s, mut b, all, f.ty, mut seen, depth + 1) is .Some(name) { return .Some(name.clone()) } }
+        }
+        std.meta.DefShape.Enum { variants, .. } => {
+            for v in variants {
+                for f in v.fields { if lost_store(s, mut b, all, f.ty, mut seen, depth + 1) is .Some(name) { return .Some(name.clone()) } }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+priv fn place_of(mut b: std.meta.Builder, root: std.meta.Expr, steps: Vec<str>) -> std.meta.Expr {
+    let at = root
+    for step in steps { at = std.meta.field_expr(mut b, at, step) }
+    at
+}
+priv fn scalar_shown(kind: std.meta.Scalar) -> str {
+    match kind {
+        .U8 => "u8"
+        .U16 => "u16"
+        .U32 => "u32"
+        .U64 => "u64"
+        .I8 => "i8"
+        .I16 => "i16"
+        .I32 => "i32"
+        .I64 => "i64"
+        .F16 => "f16"
+        .F32 => "f32"
+        .F64 => "f64"
+        .Bool => "bool"
+    }
+}

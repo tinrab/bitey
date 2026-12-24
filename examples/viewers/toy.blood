@@ -1,0 +1,79 @@
+namespace viewers
+
+priv struct Packed { bytes: std.bytes.Bytes, views: Vec<str>, accessors: Vec<str> }
+
+priv fn Packed.add(mut p: Packed, count: u64, kind: str, component: u32, extra: str, from: u64) {
+    p.views.push("{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":${p.bytes.len() - from}}")
+    p.accessors.push("{\"bufferView\":${p.views.len() - 1},\"componentType\":$component,\"count\":$count,\"type\":\"$kind\"$extra}")
+}
+priv fn Packed.points(mut p: Packed, points: Vec<bitey.Vec3>) -> u64 {
+    let from = p.bytes.len()
+    let bounds = bitey.Aabb.from_points(points)
+    for v in points { for x in [v.x, v.y, v.z] { p.bytes.push_u32_le(x.to_bits()) } }
+    p.add(
+        points.len(),
+        "VEC3",
+        5126,
+        ",\"min\":[${bounds.min.x},${bounds.min.y},${bounds.min.z}],\"max\":[${bounds.max.x},${bounds.max.y},${bounds.max.z}]",
+        from,
+    )
+    p.accessors.len() - 1
+}
+priv fn Packed.numbers(mut p: Packed, numbers: Vec<f32>, kind: str, width: u64) -> u64 {
+    let from = p.bytes.len()
+    for x in numbers { p.bytes.push_u32_le(x.to_bits()) }
+    let last = if numbers.is_empty() { 0.0f32 } else { numbers[numbers.len() - 1] }
+    p.add(numbers.len() / width, kind, 5126, if width == 1 { ",\"min\":[0],\"max\":[$last]" } else { "" }, from)
+    p.accessors.len() - 1
+}
+priv fn Packed.shape(mut p: Packed, mesh: bitey.content.Mesh, material: u64, targets: Vec<Vec<bitey.Vec3>>) -> str {
+    let count = mesh.vertices.len() / bitey.content.VERTEX_WORDS
+    let positions = p.points([mesh.position(i) for i in 0..count])
+    let normals = p.points([mesh.normal(i) for i in 0..count])
+    let from = p.bytes.len()
+    for i in mesh.indices { p.bytes.push_u32_le(i) }
+    p.add(mesh.indices.len(), "SCALAR", 5125, "", from)
+    let indices = p.accessors.len() - 1
+    let shifts = ["{\"POSITION\":${p.points(target)}}" for target in targets]
+    let more = if shifts.is_empty() { "" } else { ",\"targets\":[${std.text.join(shifts, ",")}]" }
+    "{\"attributes\":{\"POSITION\":$positions,\"NORMAL\":$normals},\"indices\":$indices,\"material\":$material$more}"
+}
+
+pub fn toy() -> Vec<u8> {
+    let p = Packed { bytes: std.bytes.Bytes.new(), views: [], accessors: [] }
+    let body = p.shape(bitey.content.Mesh.capsule(0.55, 0.7, 12, 32), 0, [])
+    let ball = bitey.content.Mesh.sphere(0.5, 32, 48)
+    let points = [ball.position(i) for i in 0..ball.vertices.len() / bitey.content.VERTEX_WORDS]
+    let wide = [bitey.Vec3 { x: v.x * 0.6, y: -v.y * 0.25, z: v.z * 0.3 } for v in points]
+    let ears = [bitey.Vec3 { y: std.f32.max(v.y - 0.25, 0.0) * std.f32.max(v.x.abs() - 0.12, 0.0) * 14.0 } for v in points]
+    let head = p.shape(ball, 1, [wide, ears])
+    let arm = p.shape(
+        bitey.content.Mesh.capsule(0.14, 0.7, 8, 24).transformed(bitey.Affine3.from_translation(bitey.Vec3 { y: -0.42 })),
+        1,
+        [],
+    )
+    let eye = p.shape(bitey.content.Mesh.sphere(0.075, 12, 16), 2, [])
+    let times = p.numbers([k.to_f32() * 0.25 for k in 0..9], "SCALAR", 1)
+    let swing = [(k.to_f32() * std.f32.PI / 4.0).sin() for k in 0..9]
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    let face: Vec<f32> = []
+    let hop: Vec<f32> = []
+    for s in swing {
+        let (up, down) = (bitey.Quat.from_rotation_z(-2.3 + s * 0.5), bitey.Quat.from_rotation_x(s * 0.8))
+        for x in [up.x, up.y, up.z, up.w] { left.push(x) }
+        for x in [down.x, down.y, down.z, down.w] { right.push(x) }
+        for x in [std.f32.max(s, 0.0), std.f32.max(-s, 0.0)] { face.push(x) }
+        for x in [0.0f32, 1.0 + s.abs() * 0.5, 0.0] { hop.push(x) }
+    }
+    let wave = [p.numbers(left, "VEC4", 4), p.numbers(right, "VEC4", 4)]
+    let play = [p.numbers(face, "SCALAR", 1), p.numbers(hop, "VEC3", 3)]
+    let text = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"body\",\"mesh\":0,\"translation\":[0,1,0],\"children\":[1,2,3]},{\"name\":\"head\",\"mesh\":1,\"translation\":[0,1.15,0],\"children\":[4,5]},{\"name\":\"left arm\",\"mesh\":2,\"translation\":[-0.62,0.35,0],\"rotation\":[0,0,-0.17,0.985]},{\"name\":\"right arm\",\"mesh\":2,\"translation\":[0.62,0.35,0],\"rotation\":[0,0,0.17,0.985]},{\"name\":\"left eye\",\"mesh\":3,\"translation\":[-0.17,0.08,0.46]},{\"name\":\"right eye\",\"mesh\":3,\"translation\":[0.17,0.08,0.46]}],\"meshes\":[{\"primitives\":[$body]},{\"primitives\":[$head],\"weights\":[0,0],\"extras\":{\"targetNames\":[\"wide\",\"ears\"]}},{\"primitives\":[$arm]},{\"primitives\":[$eye]}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.05,0.24,0.55,1],\"metallicFactor\":0,\"roughnessFactor\":0.45}},{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.9,0.4,0.04,1],\"metallicFactor\":0,\"roughnessFactor\":0.5}},{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.01,0.01,0.015,1],\"metallicFactor\":0,\"roughnessFactor\":0.15}}],\"animations\":[{\"name\":\"wave\",\"samplers\":[{\"input\":$times,\"output\":${wave[0]}},{\"input\":$times,\"output\":${wave[1]}}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"rotation\"}},{\"sampler\":1,\"target\":{\"node\":3,\"path\":\"rotation\"}}]},{\"name\":\"play\",\"samplers\":[{\"input\":$times,\"output\":${play[0]}},{\"input\":$times,\"output\":${play[1]}}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"weights\"}},{\"sampler\":1,\"target\":{\"node\":0,\"path\":\"translation\"}}]}],\"accessors\":[${std.text.join(p.accessors, ",")}],\"bufferViews\":[${std.text.join(p.views, ",")}],\"buffers\":[{\"byteLength\":${p.bytes.len()}}]}"
+    while text.len() % 4 != 0 { text.push(" ") }
+    let out = std.bytes.Bytes.new()
+    for n in [0x46546C67u64, 2, 28 + text.len() + p.bytes.len(), text.len(), 0x4E4F534A] { out.push_u32_le(n.to_u32()) }
+    out.push_str(text)
+    for n in [p.bytes.len(), 0x004E4942] { out.push_u32_le(n.to_u32()) }
+    out.push_bytes(p.bytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,105 @@
+namespace rover
+
+pub struct Game {
+    pub host: Host
+    pub live: bitey.tools.Reload<Host>
+    pub settings: bitey.Settings<Options>
+    pub saves: bitey.content.Saves
+}
+
+pub fn Game.open(asked: bitey.app.Asked) -> Game needs { bitey.app.Kit } {
+    let folders = bitey.app.Screen.folders("rover")
+    let g = Game {
+        host: Host.default()
+        live: bitey.tools.Reload.new<Host>("rover_live", if asked.way is .Play { bitey.tools.live_folder() } else { "" })
+        settings: bitey.Settings.open<Options>(std.path.join(folders.config, "settings.json"))
+        saves: bitey.content.Saves { folder: folders.saves(), game: "rover" }
+    }
+    for problem in g.settings.problems { std.sys.Stdio.eprintln(problem) }
+    g.host.app = bitey.app.App.new("rover", asked)
+    g.host.tools = bitey.app.Tools.new("rover", folders)
+    g.host.options = g.settings.value
+    g.host.options.screen.apply(mut g.host.engine.window)
+    g.host.engine.window.title = "rover"
+    if asked.way is .Play { g.host.engine.random = bitey.Random.seeded(std.sys.Clock.now()) }
+    if asked.way is .Picture { g.host.app.script.push(0, bitey.Event.key_down(bitey.Key.D)) }
+    g.host.app.mixer.set_bus_volume(bitey.audio.Bus.MASTER, g.host.options.volume, 0.0)
+    g.host.app.assets.root = bitey.app.Screen.assets("rover")
+    g.host.app.assets.cache = std.path.join(folders.cache, "assets")
+    g.host.level = level_text(g.host.app.assets.file_for(LEVEL) ?? LEVEL)
+    let _ = g.live.run(.Start, mut g.host) { c => answer(c) }
+    g
+}
+
+priv fn level_text(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("`$file` can't be read")
+            ""
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("`$file` isn't text")
+            ""
+        }
+    }
+}
+
+pub fn Game.turn(mut g: Game, mut port: bitey.tools.Remote, mut r: bitey.render.Renderer) -> bool needs { bitey.app.Kit, std.sys.Net } {
+    if !g.host.tools.receive(mut port, mut g.host.app, mut g.host.engine) { return false }
+    if g.live.folder.len() > 0 {
+        g.host.app.assets.watch()
+        g.live.follow(mut g.host) { c => answer(c) }
+    }
+    while bitey.begin_tick(mut g.host.engine) { let _ = g.live.run(.Tick, mut g.host) { c => answer(c) } }
+    let _ = g.live.run(.Frame, mut g.host) { c => answer(c) }
+    g.host.saver.settle(mut g.host.app.ui, g.saves, "quick")
+    if !g.host.app.run.is_stepped() { g.remember() }
+    g.host.tools.draw(mut g.host.app, mut r, mut g.host.engine, g.host.scene)
+    true
+}
+
+priv fn Game.remember(mut g: Game) needs { std.sys.Fs } {
+    g.host.options.screen.follow(g.host.engine.window)
+    g.settings.value = g.host.options
+    try { let _ = g.settings.settle(g.host.engine.time.real_delta)? } catch { e => g.host.engine.logs.once(.Warn, "settings", e.message()) }
+}
+
+pub fn Game.run(mut g: Game, mut r: bitey.render.Renderer) needs { bitey.app.Kit, std.sys.Net } {
+    let port = if g.host.app.run.way is .Play { bitey.tools.Remote.open_from("BITEY_PORT") } else { bitey.tools.Remote.off() }
+    while g.turn(mut port, mut r) {}
+    g.host.tools.close(move port)
+}
+
+pub fn Game.close(mut g: Game) -> u8 needs { bitey.app.Kit } {
+    if !g.host.app.run.is_stepped() { try { let _ = g.settings.save()? } catch { e => std.sys.Stdio.eprintln(e.message()) } }
+    let _ = g.live.run(.Stop, mut g.host) { c => answer(c) }
+    if g.host.app.run.way is .Headless {
+        std.sys.Stdio.eprintln("${g.host.engine.entities.count()} entities after ${g.host.engine.time.tick} ticks")
+    }
+    g.host.app.close()
+}
+
+pub fn launch(asked: bitey.app.Asked) -> u8 needs { bitey.app.Kit, std.sys.Net } {
+    let g = Game.open(asked)
+    let r = g.host.app.open(mut g.host.engine) catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        return 1
+    } }
+    bitey.app.beside() { g.run(mut r) }
+    g.close()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bitey.app.Native } {
+        let .Some(asked) = bitey.app.Asked.read(0) else {
+            std.sys.Stdio.eprintln("usage: rover ${bitey.app.USAGE}")
+            return 2
+        }
+        match asked.way {
+            .Play => { provide { bitey.app.Window } { return launch(asked) } }
+            .Headless => { provide { bitey.app.Headless } { return launch(asked) } }
+            .Picture => { provide { bitey.app.Picture } { return launch(asked) } }
+        }
+    }
+    2
+}

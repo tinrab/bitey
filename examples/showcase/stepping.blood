@@ -1,0 +1,151 @@
+namespace showcase.stepping
+
+@derive(Default) pub struct Stepper {
+    pub stopped: bool = false
+    pub next: u64 = 0
+    pub left: u64 = 0
+    pub skipped: Vec<bool> = []
+    pub ran: Vec<u64> = []
+    pub ticks: u64 = 0
+}
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub game: showcase.ember.World
+    pub stepper: Stepper
+    pub noises: showcase.ember.Noises
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        w.scene.settings.look.bloom.strength = 0.12
+        w.game.lens = showcase.ember.Lens { middle: 0.39, height: 923.0 }
+        w.scene.cameras.edit(s.eye) { mut c =>
+            c.projection = .Orthographic { height: 923.0, near: 0.0, far: 2000.0 }
+            c.viewport = .Some(bitey.Rect { max: bitey.Vec2 { x: 0.78, y: 1.0 } })
+        }
+        w.game.art = showcase.ember.draw_art(mut s.assets)
+        w.noises = showcase.ember.noises(mut s.assets)
+        showcase.ember.deal(mut w.game, mut w.engine, mut w.scene, 4)
+        for _ in showcase.ember.Systems.entries() {
+            w.stepper.skipped.push(false)
+            w.stepper.ran.push(0)
+        }
+    }
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let out = show.tap(bitey.Key.TAB, frame, 260)
+        for k in 0..60 { for e in show.tap(bitey.Key.S, frame, 270 + k * 6) { out.push(e.clone()) } }
+        for e in showcase.ember.autopilot(w.game, w.engine, frame, false) {
+            if frame < 260 && !(e is .PointerMoved { .. }) { out.push(e.clone()) }
+        }
+        out
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let entries = showcase.ember.Systems.entries()
+        let go = if w.stepper.stopped { w.stepper.left } else { entries.len() - w.stepper.next }
+        w.stepper.left = 0
+        for _ in 0..go {
+            let k = w.stepper.next
+            if !w.stepper.skipped[k] {
+                showcase.ember.Systems.run(entries[k].id, mut w.game, mut w.engine, mut w.scene)
+                w.stepper.ran[k] += 1
+            }
+            w.stepper.next = (k + 1) % entries.len()
+            if w.stepper.next == 0 {
+                w.stepper.ticks += 1
+                bitey.doom(mut w)
+                bitey.transform.Systems.step(mut w.engine)
+                bitey.reap(mut w)
+            }
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        showcase.ember.sing(w.game, w.noises, mut s)
+        let input = w.engine.input
+        if input.pressed(bitey.Key.TAB) { w.stepper.stopped = !w.stepper.stopped }
+        if input.pressed(bitey.Key.S) { step(mut w.stepper, false) }
+        if input.pressed(bitey.Key.T) { step(mut w.stepper, true) }
+        if !w.stepper.stopped { return }
+        for i in w.game.embers.rows() {
+            let .Some(ember) = w.game.embers.get(i) else { continue }
+            let .Some(at) = w.engine.transforms.get(i) else { continue }
+            let from = at.translation.xy()
+            w.scene.lines.arrow(from.extend(50.0), from.add_scaled(ember.velocity, 0.3).extend(50.0), bitey.Color.hex(0x7CF0D8))
+        }
+        for i in w.game.lanterns.rows() {
+            let .Some(l) = w.game.lanterns.get(i) else { continue }
+            let half = bitey.Vec2 { x: 32.0, y: 33.0 }
+            w.scene.lines.rect(bitey.Rect { min: l.home.sub(half), max: l.home.add(half) }, 50.0, bitey.Color.hex(0x5E7FA8))
+        }
+        w.scene.lines.on_top_from(0)
+    }
+    fn ui(mut w: World, mut s: show.Stage) { panel(mut s.ui, mut w.stepper, w.game) }
+}
+
+fn step(mut stepper: Stepper, whole: bool) {
+    stepper.stopped = true
+    stepper.left = if whole { stepper.skipped.len() - stepper.next } else { 1 }
+}
+
+fn panel(mut u: bitey.ui.Ui, mut stepper: Stepper, game: showcase.ember.World) {
+    let theme = u.theme
+    let here = u.look(bitey.render.QuadLook { fill: bitey.ui.ink(0x1F5B55), radius: 5.0 })
+    u.pin(
+        bitey.ui.key("stepper"),
+        bitey.Vec2 { x: 1.0, y: 0.0 },
+        bitey.Vec2 {},
+        .Col,
+        bitey.ui.Box {
+            w: .Fixed(282.0)
+            h: .Fixed(720.0)
+            look: u.look(bitey.render.QuadLook { fill: bitey.ui.ink(0x14121F) })
+            gap: 5.0
+        }.pad(16.0, 18.0),
+    ) { u =>
+        u.heading("Systems of one tick")
+        u.caption("Tick ${stepper.ticks}. Untick a system to leave it out.")
+        u.gap(6.0)
+        let entries = showcase.ember.Systems.entries()
+        for k in 0..entries.len() {
+            let now = stepper.stopped && stepper.next == k
+            u.row(
+                100 + k,
+                bitey.ui.Box {
+                    w: bitey.ui.FILL
+                    look: if now { here } else { bitey.ui.Look.NONE }
+                    align: .Center
+                    gap: 6.0
+                }.pad(6.0, 3.0),
+            ) { u =>
+                let on = !stepper.skipped[k]
+                u.checkbox(entries[k].name, mut on, key: .Some(1))
+                if u.changed() { stepper.skipped[k] = !on }
+                u.space()
+                u.text("${stepper.ran[k]}", theme.caption())
+            }
+        }
+        u.gap(8.0)
+        if u.button(if stepper.stopped { "Run (Tab)" } else { "Stop (Tab)" }, tone: .Accent, key: .Some(1)) {
+            stepper.stopped = !stepper.stopped
+        }
+        if u.button("Next system (S)") { step(mut stepper, false) }
+        if u.button("Rest of the tick (T)") { step(mut stepper, true) }
+        u.gap(8.0)
+        u.heading("Waiting in events")
+        u.text("hits: ${game.hits.now.len()}", theme.muted())
+        u.text("dark lanterns: ${game.lanterns.count()}", theme.muted())
+        u.text("sparks: ${game.sparks.count()}", theme.muted())
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            steps: false
+            clear: bitey.Color.hex(0x0B1030)
+            help: "The rules of lanterns, one system at a time"
+            ..show.flat("Step through systems")
+        },
+    )
+}

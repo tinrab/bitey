@@ -1,0 +1,166 @@
+namespace bitey.tools
+
+@derive(std.Eq, Default, std.Json) pub struct Crash {
+    pub system: str = ""
+    pub reason: str = ""
+    pub function: str = ""
+    pub frames: Vec<str> = []
+    pub log: Vec<str> = []
+    pub save: str = ""
+    pub told: bool = false
+}
+pub const GUARDED: str = "--guarded"
+priv const MOST_CRASH_LINES: u64 = 40
+priv const MOST_CRASHES: u64 = 20
+
+pub fn Crash.shown(c: Crash) -> str {
+    let out = if c.system.len() > 0 { "the system `${c.system}` crashed: ${c.reason}" } else { "the game crashed: ${c.reason}" }
+    if c.function.len() > 0 && c.function != c.system { out.push(" in `${c.function}`") }
+    if c.save.len() > 0 { out.push("; the last autosave is ${c.save}") }
+    out
+}
+pub fn is_guarded(args: [str]) -> bool {
+    for a in args { if a == GUARDED { return true } }
+    false
+}
+pub fn guarded(folder: str, program: str, args: [str]) -> std.sys.Command needs { std.sys.Fs } fails { bitey.FileError } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bitey.FileError.Write { path: folder.clone(), reason: kind.message() }
+    }
+    let command = std.sys.command(program)
+    for a in args { command.args.push(a.clone()) }
+    command.args.push(GUARDED.clone())
+    command.stdout = .Inherit
+    command.stderr = .File { path: std.path.join(folder, "last.log") }
+    command
+}
+
+pub fn crash_in(log: str, systems: [bitey.Entry]) -> Option<Crash> {
+    let lines = log.lines()
+    let start = for k in 0..lines.len() {
+        if lines[k].starts_with("blood trap: ") || lines[k].starts_with("blood crash: ") { break k }
+    } else {
+        return .None
+    }
+    let c = Crash { reason: crash_reason(lines[start]), function: crash_function(lines[start]) }
+    for k in start.saturating_sub(MOST_CRASH_LINES)..start { c.log.push(lines[k].clone()) }
+    for k in start + 1..lines.len() {
+        let line = lines[k].trim()
+        if !line.starts_with("#") { continue }
+        let words: Vec<str> = line.split(" ")
+        if words.len() < 2 || words[1].starts_with("0x") { continue }
+        c.frames.push(words[1].clone())
+    }
+    let places: Vec<str> = [c.function.clone()]
+    for f in c.frames { places.push(f.clone()) }
+    for p in places {
+        if crash_system(p, systems) is .Some(name) {
+            c.system = name.clone()
+            break
+        }
+    }
+    if c.system.len() == 0 {
+        for p in places {
+            if p.len() > 0 && !p.starts_with("bitey.") && !p.starts_with("std.") && !p.starts_with("rt.") {
+                c.system = p.clone()
+                break
+            }
+        }
+    }
+    .Some(c)
+}
+priv fn crash_reason(line: str) -> str {
+    let text = line.replace("blood trap: ", "").replace("blood crash: ", "")
+    if text.starts_with("bounds_check") {
+        let parts: Vec<str> = text.split("): ")
+        return if parts.len() > 1 { parts[1].clone() } else { "an index out of bounds" }
+    }
+    let parts: Vec<str> = text.split(" in ")
+    parts[0].replace("_", " ")
+}
+priv fn crash_function(line: str) -> str {
+    let parts: Vec<str> = line.split(" in ")
+    if parts.len() < 2 { return "" }
+    let words: Vec<str> = parts[1].split(" ")
+    words[0].clone()
+}
+priv fn crash_last(name: str) -> str {
+    let parts: Vec<str> = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+priv fn crash_system(function: str, systems: [bitey.Entry]) -> Option<str> {
+    if function.len() == 0 { return .None }
+    let last = crash_last(function)
+    for s in systems { if s.name == function || crash_last(s.name) == last { return .Some(s.name.clone()) } }
+    if last == "each" || last == "par" || last == "run" {
+        let parts: Vec<str> = function.split(".")
+        if parts.len() < 2 { return .None }
+        let inner = parts[parts.len() - 2].clone()
+        for s in systems { if crash_last(s.name) == inner { return .Some(s.name.clone()) } }
+    }
+    .None
+}
+
+pub fn note_crash(
+    folder: str,
+    status: std.sys.Exit,
+    systems: [bitey.Entry],
+    saves: str,
+) -> Option<Crash> needs { std.sys.Fs } fails { bitey.FileError } {
+    let bad = match status { .Code { code } => code >= 100, .Signal { number } => number != 2 && number != 15, .Unknown => true }
+    if !bad { return .None }
+    let log = bitey.read_file(std.path.join(folder, "last.log"))? ?? ""
+    let c = bitey.tools.crash_in(log, systems) ?? Crash { reason: "it ended with $status" }
+    c.save = bitey.tools.last_autosave(saves) ?? ""
+    let at = crash_next(folder, "crash-")
+    bitey.write_file(std.path.join(folder, "crash-$at.json"), std.json.encode<Crash>(c))?
+    crash_trim(folder, "crash-", MOST_CRASHES)
+    .Some(c)
+}
+pub fn last_crash(folder: str) -> Option<Crash> needs { std.sys.Fs } fails { bitey.FileError } {
+    let .Some(n) = crash_newest(folder, "crash-") else { return .None }
+    let path = std.path.join(folder, "crash-$n.json")
+    let .Some(json) = bitey.read_file(path)? else { return .None }
+    let .Ok(c) = (try std.json.decode<Crash>(json)) else { return .None }
+    if c.told { return .None }
+    let told = c.clone()
+    told.told = true
+    bitey.write_file(path, std.json.encode<Crash>(told))?
+    .Some(c.clone())
+}
+
+pub fn autosave(folder: str, text: str, most: u64) -> str needs { std.sys.Fs } fails { bitey.FileError } {
+    let path = std.path.join(folder, "auto-${crash_next(folder, "auto-")}.json")
+    bitey.write_file(path, text)?
+    crash_trim(folder, "auto-", std.num.max(most, 1))
+    path
+}
+pub fn last_autosave(folder: str) -> Option<str> needs { std.sys.Fs } {
+    if folder.len() == 0 { return .None }
+    if crash_newest(folder, "auto-") is .Some(n) { .Some(std.path.join(folder, "auto-$n.json")) } else { .None }
+}
+
+priv fn crash_numbers(folder: str, prefix: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    let listed = try std.sys.Fs.list(folder)
+    for e in (move listed).unwrap_or([]) {
+        if !e.name.starts_with(prefix) || !e.name.ends_with(".json") { continue }
+        let number: Option<u64> = try std.num.parse_u64(e.name[prefix.len()..e.name.len() - 5])
+        if number is .Some(n) { out.push(n) }
+    }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+priv fn crash_newest(folder: str, prefix: str) -> Option<u64> needs { std.sys.Fs } {
+    let all = crash_numbers(folder, prefix)
+    if all.len() > 0 { .Some(all[all.len() - 1]) } else { .None }
+}
+priv fn crash_next(folder: str, prefix: str) -> u64 needs { std.sys.Fs } { (crash_newest(folder, prefix) ?? 0) + 1 }
+priv fn crash_trim(folder: str, prefix: str, most: u64) needs { std.sys.Fs } {
+    let all = crash_numbers(folder, prefix)
+    for k in 0..all.len().saturating_sub(most) {
+        std.sys.Fs.remove(std.path.join(folder, "$prefix${all[k]}.json")) catch { std.sys.IoError { .. } => return }
+    }
+}

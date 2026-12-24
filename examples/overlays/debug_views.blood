@@ -1,0 +1,112 @@
+namespace overlays.debug_views
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub eyes: Vec<u64> = []
+    pub turns: bitey.Column<f32>
+}
+
+const VIEWS: [bitey.render.DebugView; 12] = [
+    .None, .Normals, .Depth, .Roughness, .Motion, .Occlusion, .Overdraw, .Clusters, .BaseColor, .Metallic, .Emissive,
+    .Pyramid,
+]
+const NAMES: [str; 12] = [
+    "Picture", "Normals", "Depth", "Roughness", "Motion", "Occlusion", "Overdraw", "Lights in each cluster", "Base color", "Metal", "Own light", "Depth for culling, over the picture"
+]
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(16.0, 1))
+        let _ = w.spawn_mesh(
+            ground,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x77808C), roughness: 0.6 }),
+            bitey.Transform {},
+        )
+        let shapes = [
+            s.assets.meshes.add(bitey.content.Mesh.torus(0.6, 0.28, 32, 48))
+            s.assets.meshes.add(bitey.content.Mesh.sphere(0.8, 32, 48))
+            s.assets.meshes.add(bitey.content.Mesh.cube(1.3))
+        ]
+        for k in 0..12u64 {
+            let surface: bitey.content.Surface = if k % 4 == 3 { .Alpha } else { .Opaque }
+            let color = bitey.Color.oklch(0.68, 0.16, k.to_f32() * 47.0).with_alpha(if k % 4 == 3 { 0.45 } else { 1.0 })
+            let paint = s.assets.materials.add(
+                bitey.content.Material {
+                    color
+                    surface
+                    roughness: 0.1 + (k % 5).to_f32() * 0.2
+                    metallic: if k % 4 == 1 { 1.0 } else { 0.0 }
+                    emissive: if k % 5 == 2 { bitey.Vec3 { x: color.r, y: color.g, z: color.b } } else { bitey.Vec3 {} }
+                },
+            )
+            let at = bitey.Transform.new((k % 4).to_f32() * 2.4 - 3.6, 0.9, (k / 4).to_f32() * 2.4 - 2.4)
+            w.turns.insert(w.spawn_mesh(shapes[k % 3], paint, at), 0.6 + (k % 3).to_f32())
+        }
+        for k in 0..10u64 {
+            let i = w.engine.entities.spawn()
+            let angle = k.to_f32() * 0.628
+            w.engine.transforms.insert(i, bitey.Transform.new(angle.cos() * 4.4, 1.2, angle.sin() * 3.6))
+            w.scene.lights.insert(
+                i,
+                bitey.render.Light { kind: .Point, color: bitey.Color.oklch(0.8, 0.14, k.to_f32() * 36.0), intensity: 14.0, range: 3.5 },
+            )
+        }
+        w.scene.settings.look.occlusion.strength = 1.0
+        w.scene.settings.gpu_culling = true
+        for k in 0..12 {
+            let eye = if k == 0 {
+                s.eye
+            } else {
+                w.spawn_camera(
+                    bitey.render.Camera {},
+                    bitey.Transform.from_translation(bitey.Vec3 { y: 7.0, z: 8.5 }).looking_at(bitey.Vec3 {}, bitey.Vec3.UP),
+                )
+            }
+            let part = bitey.Rect.sized(
+                bitey.Vec2.new((k % 4).to_f32() * 0.25 + 0.001, (k / 4).to_f32() / 3.0 + 0.002),
+                bitey.Vec2.new(0.248, 0.33),
+            )
+            w.scene.cameras.insert(
+                eye,
+                bitey.render.Camera {
+                    viewport: .Some(part)
+                    order: k.to_i32()
+                    clear: .Some(bitey.Color.hex(0x20262F))
+                    debug: bitey.render.Debug { view: VIEWS[k], level: 2, opacity: if VIEWS[k] == .Pyramid { 0.8 } else { 1.0 } }
+                },
+            )
+            w.eyes.push(eye)
+        }
+        s.ui.outlines = true
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        for i in w.turns.rows() {
+            let .Some(speed) = w.turns.get(i) else { continue }
+            let now = w.engine.time.elapsed.to_f32()
+            w.engine.transforms.edit(i) { mut t =>
+                t.rotation = bitey.Quat.from_euler_yxz(now * speed, 0.5, 0.0)
+            }
+        }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let size = w.engine.window.size
+        let theme = s.ui.theme
+        for k in 0..12u64 {
+            let corner = bitey.Vec2 {
+                x: (k % 4).to_f32() * size.x.to_f32() * 0.25 + 10.0
+                y: (k / 4).to_f32() * size.y.to_f32() / 3.0 + 10.0
+            }
+            s.ui.float(bitey.ui.key("view $k"), corner, theme.panel().pad(8.0, 4.0)) { u => u.label(NAMES[k]) }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 7.0, z: 8.5 }, target: bitey.Vec3 {} }
+            ..show.solid("Views for finding mistakes")
+        },
+    )
+}

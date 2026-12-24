@@ -1,0 +1,120 @@
+namespace bitey.render
+
+priv const TILE_WHOLE_STRIP: u32 = 127
+priv const TILE_MOST_ROWS: u64 = 0x00FF_FFFF
+
+fn TileParts.vertices(p: TileParts) -> u32 { match p { .Whole => 6, .Cells => 6144, .Rows => 192 } }
+
+priv fn tile_pick(row: u64, strip: u32) -> u32 { row.to_u32() | (strip << 24) }
+
+priv fn tile_pick_row(pick: u32) -> u64 { (pick & 0x00FF_FFFF).to_u64() }
+
+fn tile_row_words(row: TileRow, image: u32, crisp: bool, normals: u32, clip: u32, mut out: Vec<u32>) {
+    let a = row.at
+    let w = if row.parts is .Whole { row.lattice.across.x * TILE_CHUNK.to_f32() } else { 1.0f32 }
+    let h = if row.parts is .Whole { row.lattice.up.y * TILE_CHUNK.to_f32() } else { 1.0f32 }
+    bitey.gpu.push_four(mut out, a.x.x * w, a.y.x * h, a.z.x, a.at.x)
+    bitey.gpu.push_four(mut out, a.x.y * w, a.y.y * h, a.z.y, a.at.y)
+    bitey.gpu.push_four(mut out, a.x.z * w, a.y.z * h, a.z.z, a.at.z)
+    bitey.gpu.push_four(mut out, row.color.r, row.color.g, row.color.b, row.color.a)
+    let s = row.sheet
+    bitey.gpu.push_four(
+        mut out,
+        std.num.max(s.image.x, 1).to_f32(),
+        std.num.max(s.image.y, 1).to_f32(),
+        s.tile.x.to_f32(),
+        s.tile.y.to_f32(),
+    )
+    bitey.gpu.push_four(mut out, s.margin.to_f32(), s.margin.to_f32(), s.gap.to_f32(), s.gap.to_f32())
+    let l = row.lattice
+    bitey.gpu.push_four(mut out, l.across.x, l.across.y, l.up.x, l.up.y)
+    bitey.gpu.push_four(mut out, l.odd_row.x, l.odd_row.y, l.odd_column.x, l.odd_column.y)
+    bitey.gpu.push_four(mut out, row.picture.min.x, row.picture.min.y, row.picture.width(), row.picture.height())
+    out.push(image)
+    out.push(row.words)
+    out.push(s.columns())
+    let order: u32 = match row.shape { .Isometric => 16, .HexFlat => 96, .HexPointy => 64, _ => 0 }
+    out.push(if row.crisp || crisp { 4 | order } else { order })
+    out.push(row.colors)
+    out.push(row.motion)
+    out.push(normals)
+    out.push(clip)
+    out.push(row.glow.to_bits())
+    out.push(row.layers)
+    out.push(0)
+    out.push(0)
+}
+
+priv fn upload_tiles(mut f: Sprites, mut core: Core, store: TileStore) -> bool needs { bitey.gpu.Gpu } {
+    let replaced = f.tile_words.reserve(TILE_CHUNK_WORDS)
+    let most = core.limits.buffer / (TILE_CHUNK_WORDS * 4)
+    if store.spans.len() > most { core.problem("this gpu can hold $most pieces of tile maps at once, and the rest is left out") }
+    f.tile_spans = std.num.min(store.spans.len(), most)
+    if store.spans.len() > 0 { if f.tile_words.reserve(f.tile_spans * TILE_CHUNK_WORDS) { replaced = true } }
+    while f.tile_versions.len() < f.tile_spans { f.tile_versions.push(0) }
+    for k in 0..f.tile_spans {
+        let span = store.spans[k]
+        if !span.live || span.version == f.tile_versions[k] { continue }
+        f.tile_versions[k] = span.version
+        let _ = f.tile_words.write(k * TILE_CHUNK_WORDS, store.span(k.to_u32()))
+    }
+    replaced
+}
+
+priv fn tile_fits(slot: u32, spans: u64) -> bool { slot == TILE_NONE || (slot / 1024).to_u64() < spans }
+
+priv fn tile_rows_shown(f: Sprites, core: Core, tiles: [TileRow]) -> u64 {
+    let most = std.num.min(core.limits.buffer / (TILE_ROW_WORDS * 8), TILE_MOST_ROWS)
+    std.num.min(tiles.len(), most)
+}
+
+const TILE_ROW_WORDS: u64 = 48
+priv const TILE_MOST_STRIPS: u64 = 64
+
+priv fn tile_list(mut f: Sprites, frame: Frame, view: View) {
+    f.strip_keys.clear()
+    f.strip_picks.clear()
+    let entity = TILE_NONE
+    for k in 0..f.tiles_shown {
+        let row = frame.tiles[k]
+        if row.entity != entity {
+            tile_strips_done(mut f)
+            entity = row.entity
+        }
+        if row.layers & view.layers == 0 { continue }
+        if !tile_fits(row.words, f.tile_spans) || !tile_fits(row.colors, f.tile_spans) || !tile_fits(row.motion, f.tile_spans) { continue }
+        if !row.always && !view.frustum.sees_sphere(row.bounds) { continue }
+        let depth = flat_float_key(flat_depth(view, row.at.at)).to_u64()
+        if !(row.parts is .Rows) {
+            f.keys.push((flat_float_key(row.order).to_u64() << 32) | flat_float_key(flat_depth(view, row.bounds.center)).to_u64())
+            f.picks.push(tile_pick(k, TILE_WHOLE_STRIP) | FLAT_TILE)
+            continue
+        }
+        let left = row.strips
+        while left != 0 {
+            let s = left.trailing_zeros().to_u32()
+            left &= left - 1
+            let foot = row.foot + row.foot_step * s.to_f32()
+            if row.by_row {
+                f.keys.push((flat_float_key(row_order(row.order, foot)).to_u64() << 32) | depth)
+                f.picks.push(tile_pick(k, s) | FLAT_TILE)
+            } else {
+                f.strip_order = (flat_float_key(row.order).to_u64() << 32) | flat_float_key(flat_depth(view, row.bounds.center)).to_u64()
+                f.strip_keys.push(flat_float_key(-foot).to_u64())
+                f.strip_picks.push(tile_pick(k, s) | FLAT_TILE)
+            }
+        }
+    }
+    tile_strips_done(mut f)
+}
+
+priv fn tile_strips_done(mut f: Sprites) {
+    if f.strip_keys.len() == 0 { return }
+    flat_sort(mut f.strip_keys, mut f.strip_picks)
+    for pick in f.strip_picks {
+        f.keys.push(f.strip_order)
+        f.picks.push(pick)
+    }
+    f.strip_keys.clear()
+    f.strip_picks.clear()
+}

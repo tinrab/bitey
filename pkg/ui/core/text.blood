@@ -1,0 +1,172 @@
+namespace bitey.ui
+
+priv fn ui_text(mut u: Ui, text: str, wanted: bitey.text.Style, w: Len) {
+    let style = ui_sided(u, wanted)
+    let first: Option<f32> = if style.wrap { match w { .Fixed(v) => .Some(v), _ => .None } } else { .None }
+    let plain = bitey.text.Style { block: bitey.text.Block { ellipsis: false, ..style.block }, ..style }
+    let kept = u.fonts.keep(text, if style.wrap { style } else { plain }, first)
+    let laid = u.fonts.kept(kept)
+    let natural = laid.width
+    let height = laid.height
+    let from = u.text.len()
+    let elastic = style.wrap || !(w is .Fit) || u.reading
+    if elastic { u.text.push(text) }
+    ui_text_leaf(mut u, Text { kept, natural, width: first ?? -1.0, from, len: if elastic { text.len() } else { 0 }, style }, height, w)
+}
+
+priv fn ui_text_leaf(mut u: Ui, t: Text, height: f32, w: Len) {
+    let flags = NODE_TEXT
+    if t.style.wrap && t.width < 0.0 {
+        flags |= NODE_WRAPS
+        u.work.wraps = true
+    }
+    let run = u.tree.texts.len().to_u32()
+    u.tree.texts.push(t)
+    ui_leaf(mut u, Node { flags, wl: w, w: len_fits(w, t.natural), h: height, run, color: t.style.color })
+}
+
+pub fn Ui.label(mut u: Ui, text: str, w: Len = .Fit) {
+    let style = if w is .Fit { u.style } else { u.style.cut() }
+    ui_text(mut u, text, style, w)
+}
+
+pub fn Ui.text(mut u: Ui, text: str, style: bitey.text.Style, w: Len = .Fit) { ui_text(mut u, text, style, w) }
+
+pub fn Ui.paragraph(mut u: Ui, text: str) {
+    let style = bitey.text.Style { wrap: true, ..u.style }
+    ui_text(mut u, text, style, .Fill(1.0))
+}
+
+pub fn Ui.text_at(mut u: Ui, at: bitey.Vec2, text: str, wanted: bitey.text.Style) {
+    let style = ui_sided(u, wanted)
+    let kept = u.fonts.keep(text, style, .None)
+    let laid = u.fonts.kept(kept)
+    let w = laid.width
+    let h = laid.height
+    let run = u.tree.texts.len().to_u32()
+    let (from, len) = if u.reading { ui_store(mut u, text) } else { (0u64, 0u64) }
+    u.tree.texts.push(Text { kept, natural: w, from, len, style })
+    ui_leaf(
+        mut u,
+        Node {
+            flags: NODE_TEXT | FLOAT
+            run
+            color: style.color
+            ..floating(bitey.Rect.sized(bitey.Vec2.new(at.x, at.y), bitey.Vec2.new(w, h)))
+        },
+    )
+}
+
+pub fn Ui.text_tinted(mut u: Ui, at: bitey.Vec2, text: str, wanted: bitey.text.Style, tints: [TextTint]) {
+    u.text_at(at, text, wanted)
+    if tints.len() == 0 || text.len() == 0 { return }
+    let run = u.tree.texts.len() - 1
+    let kept = u.tree.texts[run].kept
+    let glyphs: Vec<bitey.text.Glyph> = u.fonts.kept(kept).glyphs.clone()
+    let rows: Vec<bitey.text.Row> = u.fonts.kept(kept).rows.clone()
+    let (width, height) = (u.fonts.kept(kept).width, u.fonts.kept(kept).height)
+    for g in mut glyphs { for t in tints { if g.byte >= t.from && g.byte < t.to { g.color = t.color } } }
+    u.tree.texts[run].rich = .Some(u.tree.rich.len().to_u32())
+    u.tree.rich.push(Rich { runs: [], laid: bitey.text.Laid { glyphs: move glyphs, rows: move rows, width, height } })
+}
+
+pub fn Ui.rich_text(mut u: Ui, runs: [bitey.text.Span], wanted: bitey.text.Style, w: Len = .Fit) {
+    let style = ui_sided(u, wanted)
+    let first: Option<f32> = if style.wrap { match w { .Fixed(v) => .Some(v), _ => .None } } else { .None }
+    let laid = u.fonts.lay_spans(runs, style, first)
+    let natural = laid.width
+    let height = laid.height
+    let rich = u.tree.rich.len().to_u32()
+    let from = u.text.len()
+    if u.reading { for r in runs { u.text.push(r.text) } }
+    let len = u.text.len() - from
+    u.tree.rich.push(Rich { runs: [r.clone() for r in runs], laid: move laid })
+    ui_text_leaf(mut u, Text { natural, width: first ?? -1.0, from, len, style, rich: .Some(rich) }, height, w)
+}
+
+pub fn Ui.linked_text(mut u: Ui, key: u64, runs: [bitey.text.Span], wanted: bitey.text.Style, w: Len = .Fit) -> Option<u64> {
+    let style = ui_sided(u, wanted)
+    let before = u.straight()
+    let id = ui_open(mut u, key, .Stack, Box { w }, TRACK)
+    let accent = u.theme.palette.accent
+    let shown: Vec<bitey.text.Span> = []
+    for r in runs {
+        let own = r.clone()
+        if own.link.is_some() {
+            own.underline = true
+            if own.color is .None { own.color = .Some(bitey.Color.from_packed(accent)) }
+        }
+        shown.push(move own)
+    }
+    let last = u.rect_of(id)
+    let wide = last.width()
+    let limit: Option<f32> = if !style.wrap { .None } else {
+        match w {
+            .Fixed(v) => .Some(v)
+            _ => if wide > 0.0 { .Some(wide) } else { .None }
+        }
+    }
+    let laid = u.fonts.lay_spans(shown, style, limit)
+    let shift = if limit is .None { align_by(style.block.align, std.f32.max(wide - laid.width, 0.0)) } else { 0.0 }
+    let warm = u.look(bitey.render.QuadLook { fill: packed_fade(accent, 0.16), radius: 3.0 })
+    let pressed = u.look(bitey.render.QuadLook { fill: packed_fade(accent, 0.3), radius: 3.0 })
+    u.rich_text(shown, style, w)
+    let taken: Option<u64> = .None
+    let seen: Vec<u64> = []
+    for i in 0..laid.links.len() {
+        let l = laid.links[i]
+        let first = !seen.contains(l.link)
+        if first { seen.push(l.link) }
+        let place = Box { w: .Fixed(l.rect.width()), h: .Fixed(l.rect.height()), look: Look.NONE.with_hot(warm).with_held(pressed) }
+        let piece = ui_open(mut u, i + 1, .Stack, place, SENSE | FLOAT | if first { FOCUS } else { 0 })
+        let node = u.tree.nodes.len() - 1
+        u.tree.nodes[node].x = l.rect.min.x + shift
+        u.tree.nodes[node].y = l.rect.min.y
+        if u.clicked(piece) { taken = .Some(l.link) }
+        u.end()
+    }
+    u.end()
+    u.mirrored = before
+    taken
+}
+
+pub fn Ui.measure(mut u: Ui, text: str, style: bitey.text.Style, width: Option<f32>) -> bitey.Vec2 {
+    let kept = u.fonts.keep(text, style, width)
+    let laid = u.fonts.kept(kept)
+    bitey.Vec2 { x: laid.width, y: laid.height }
+}
+
+pub fn Ui.number(mut u: Ui, n: i64) {
+    let style = u.style
+    ui_text(mut u, "$n", style, .Fit)
+}
+
+pub fn Ui.decimal(mut u: Ui, v: f32, digits: u32) {
+    let style = u.style
+    ui_text(mut u, decimal_text(v, digits), style, .Fit)
+}
+
+pub fn decimal_text(v: f32, digits: u32) -> str { decimal_wide(v.to_f64(), digits) }
+
+priv fn decimal_wide(v: f64, digits: u32) -> str {
+    if !v.is_finite() { return "-" }
+    let scale: u64 = 1
+    for _ in 0..std.num.min(digits, 6) { scale *= 10 }
+    let size = std.f64.abs(v)
+    if size > 1.0e12 { return "${v.to_f32()}" }
+    let all = std.f64.round(size * scale.to_f64()).to_u64()
+    let out = if v < 0.0 && all > 0 { "-" } else { "" }
+    let whole = all / scale
+    out.push("$whole")
+    if scale > 1 {
+        let rest = all % scale
+        out.push(".")
+        let unit = scale / 10
+        while unit > 0 {
+            let digit = rest / unit % 10
+            out.push("$digit")
+            unit /= 10
+        }
+    }
+    out
+}

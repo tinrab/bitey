@@ -1,0 +1,153 @@
+namespace bitey
+
+pub struct Access { pub lo: u64, pub hi: u64, pub write: bool, pub event: bool = false, pub over: str = "" }
+pub const USUAL_COST: u64 = 20_000
+pub struct Entry {
+    pub id: u64
+    pub name: str
+    pub after: Vec<str>
+    pub before: Vec<str>
+    pub access: Vec<bitey.Access>
+    pub alone: bool = false
+    pub cost: u64 = USUAL_COST
+}
+pub struct Conflict { pub first: str, pub second: str, pub over: str, pub both_write: bool }
+
+pub fn Derived.entry(
+    mut out: Vec<bitey.Entry>,
+    id: u64,
+    prefix: str,
+    name: str,
+    inherited: Vec<str>,
+    after: str,
+    inherited_before: Vec<str>,
+    before: str,
+    alone: bool,
+    cost: u64,
+) {
+    out.push(
+        bitey.Entry {
+            id
+            name: prefix.concat(name)
+            after: bitey.Derived.joined(inherited, prefix, after)
+            before: bitey.Derived.joined(inherited_before, prefix, before)
+            access: []
+            alone
+            cost
+        },
+    )
+}
+pub fn Derived.reach(mut out: Vec<bitey.Entry>, lo: u64, hi: u64, write: bool, event: bool, over: str) {
+    let last = out.len() - 1
+    out[last].access.push(bitey.Access { lo, hi, write, event, over: over.clone() })
+}
+pub fn Derived.reach_all(mut out: Vec<bitey.Entry>, id: u64, bits: u64, lo: u64, hi: u64, alone: bool, over: str) {
+    let all = if bits > 63 { std.u64.MAX } else { (1u64 << bits) - 1 }
+    for e in mut out { if e.id & all == id {
+        if hi > lo { e.access.push(bitey.Access { lo, hi, write: false, over: over.clone() }) }
+        if alone { e.alone = true }
+    } }
+}
+pub fn Derived.entry_count(entries: Vec<bitey.Entry>) -> u64 { entries.len() }
+pub fn Derived.deeper(bits: u64, width: u64) -> u64
+    requires bits + width < 64
+{ bits + width }
+pub fn deaf(entries: Vec<bitey.Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entries.len() { for a in entries[i].access {
+        if !a.event || a.write { continue }
+        let (before, after) = (false, false)
+        for j in 0..entries.len() {
+            for b in entries[j].access { if b.event && b.write && b.lo == a.lo { if j < i { before = true } else { after = true } } }
+        }
+        if after && !before { out.push(entries[i].name.clone()) }
+    } }
+    out
+}
+pub fn Access.meets(a: bitey.Access, b: bitey.Access) -> bool { (a.write || b.write) && a.lo < b.hi && b.lo < a.hi }
+pub fn Entry.clashes(a: bitey.Entry, b: bitey.Entry) -> bool {
+    for x in a.access { for y in b.access { if x.meets(y) { return true } } }
+    false
+}
+pub fn conflicts(entries: Vec<bitey.Entry>) -> Vec<Conflict> {
+    let out: Vec<Conflict> = []
+    for j in 0..entries.len() { for i in 0..j { for x in entries[i].access { for y in entries[j].access {
+        if !x.meets(y) { continue }
+        let over = if x.hi - x.lo <= y.hi - y.lo { x.over.clone() } else { y.over.clone() }
+        out.push(
+            Conflict { first: entries[i].name.clone(), second: entries[j].name.clone(), over: move over, both_write: x.write && y.write },
+        )
+    } } } }
+    out
+}
+pub fn Conflict.text(c: Conflict) -> str {
+    if c.both_write {
+        "${c.first} and ${c.second} both write ${c.over}"
+    } else {
+        "${c.first} and ${c.second} share ${c.over}, and one of them writes it"
+    }
+}
+pub fn Derived.group(prefix: str, name: str) -> str { prefix.concat(name).concat("/") }
+pub fn Derived.joined(inherited: Vec<str>, prefix: str, own: str) -> Vec<str> {
+    let out = inherited.clone()
+    if own.len() > 0 { for name in own.split(",") { out.push(prefix.concat(name.trim())) } }
+    out
+}
+pub fn Entry.is_named(e: bitey.Entry, name: str) -> bool { e.name == name || e.name.starts_with(name.concat("/")) }
+pub fn Entry.waits_for(later: bitey.Entry, first: bitey.Entry) -> bool {
+    for name in later.after { if first.is_named(name) { return true } }
+    for name in first.before { if later.is_named(name) { return true } }
+    false
+}
+pub fn tangled(entries: Vec<bitey.Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in 0..entries.len() {
+        for i in 0..j {
+            if entries[i].waits_for(entries[j]) { out.push("${entries[i].name} runs before ${entries[j].name}, which it waits for") }
+        }
+    }
+    out
+}
+pub fn unknown_names(entries: Vec<bitey.Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries { for list in [e.after.clone(), e.before.clone()] { for name in list {
+        let known = for x in entries { if x.is_named(name) { break true } } else { false }
+        if !known && !out.contains(name) { out.push(name.clone()) }
+    } } }
+    out
+}
+pub fn Derived.ordered(entries: Vec<bitey.Entry>) -> Vec<bitey.Entry> {
+    let out: Vec<bitey.Entry> = []
+    let queue: Vec<u64> = [i for i in 0..entries.len()]
+    for i in 0..entries.len() {
+        if entries[i].before.len() == 0 { continue }
+        let target = for k in 0..queue.len() {
+            if queue[k] != i && entries[queue[k]].waits_for(entries[i]) { break k }
+        } else {
+            queue.len()
+        }
+        let from = for k in 0..queue.len() { if queue[k] == i { break k } } else { queue.len() }
+        if target >= from { continue }
+        let next: Vec<u64> = []
+        for k in 0..queue.len() {
+            if k == target { next.push(i) }
+            if k != from { next.push(queue[k]) }
+        }
+        queue = move next
+    }
+    let done: Vec<bool> = [false for _ in entries]
+    while out.len() < entries.len() {
+        let next = for i in queue {
+            if done[i] { continue }
+            let ready = for j in 0..entries.len() {
+                if !done[j] && i != j && entries[i].waits_for(entries[j]) { break false }
+            } else {
+                true
+            }
+            if ready { break i }
+        } else { for i in queue { if !done[i] { break i } } else { 0 } }
+        done[next] = true
+        out.push(entries[next].clone())
+    }
+    out
+}

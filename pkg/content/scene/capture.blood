@@ -1,0 +1,155 @@
+namespace bitey.content
+
+priv fn capture_id(name: str, mut taken: Map<str, u64>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < name.len() {
+        let i = at
+        at += 1
+        while at < name.len() && (name.byte(at) & 0xC0) == 0x80 { at += 1 }
+        let c = name.byte(i)
+        let fits = c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c >= 128
+        if fits {
+            out.push(name[i..at])
+        } else if c >= 'A' && c <= 'Z' {
+            out.push(capture_lower(c))
+        } else if out.len() > 0 && !out.ends_with("_") {
+            out.push("_")
+        }
+    }
+    if out.len() == 0 { out = "entity" }
+    if !taken.contains(out) {
+        taken.insert(out.clone(), 1)
+        return out
+    }
+    let k = taken.lookup(out) ?? 1
+    while true {
+        k += 1
+        if !taken.contains("${out}_$k") { break }
+    }
+    taken.insert(out.clone(), k)
+    out = "${out}_$k"
+    taken.insert(out.clone(), 1)
+    out
+}
+
+pub fn capture_scene<W: bitey.Saved + bitey.World>(mut w: W, roots: Vec<u64>, assets: World, mut problems: Vec<str>) -> str {
+    let places = spawn_places<W>()
+    let all = std.json.object()
+    let painted: Vec<str> = []
+    let entities = bitey.take_entities(mut w)
+    let rows: Vec<u64> = []
+    let known: Set<u64> = Set.new()
+    for r in roots { if entities.is_alive(r) && known.insert(r) { rows.push(r) } }
+    let at: u64 = 0
+    while at < rows.len() {
+        let kids: Vec<u64> = []
+        bitey.World.kids(w, rows[at], mut kids)
+        for k in kids { if entities.is_alive(k) && known.insert(k) { rows.push(k) } }
+        at += 1
+    }
+    let leaves = bitey.leaves<W>()
+    let named = for l in leaves { if l.component == "bitey.Name" { break l.path.clone() } } else { "" }
+    let taken: Map<str, u64> = Map.new()
+    let ids: Map<str, str> = Map.new()
+    let by_row: Map<u64, str> = Map.new()
+    for r in rows {
+        let label: str = if named.len() > 0 { capture_label(bitey.Saved.read(w, named, r) ?? "") } else { "" }
+        let id = capture_id(label, mut taken)
+        let e = entities.at(r)
+        ids.insert("#${e.index}:${e.generation}", id.clone())
+        by_row.insert(r, move id)
+    }
+    for r in rows {
+        let node = std.json.object()
+        let id = by_row.lookup(r) ?? ""
+        let inside: Option<str> = .None
+        let group = entities.group(r)
+        let above: u64 = 0
+        let parts = std.json.object()
+        for l in leaves {
+            if !l.kind.per_entity() || l.kind is .Entities { continue }
+            let .Some(text) = bitey.Saved.read(w, l.path, r) else { continue }
+            if l.kind is .Tree | .Links {
+                let target: Option<u64> = try std.num.parse_u64(text)
+                let whose = if target is .Some(t) { by_row.lookup(t) } else { Option<str>.None }
+                if l.path == places.family {
+                    inside = whose.clone()
+                    if inside.is_some() { above = entities.group(target ?? 0) }
+                    continue
+                }
+                if whose is .Some(other) {
+                    parts.push(l.path, scene_link_to(other))
+                } else {
+                    problems.push("`$id`: `${l.path}` leads outside the scene")
+                }
+                continue
+            }
+            if text.contains("null") && !bitey.Saved.write(mut w, l.path, r, text) {
+                problems.push("`$id`: `${l.path}` holds a value that can't be loaded again: $text")
+                continue
+            }
+            let whole = if l.kind is .Graph { bitey.graph_named(text, entities) } else { text.clone() }
+            let said = assets.name_links(whole, mut problems)
+            capture_materials(said, assets, mut painted)
+            let value = std.json.Value.parse(said) ?? std.json.Value.Null
+            parts.push(l.path, capture_value(value, ids, id, mut problems))
+        }
+        if inside is .Some(up) { node.push("parent", std.json.Value.Str { value: up.clone() }) }
+        if group != above { node.push("group", std.json.Value.from_u64(group)) }
+        node.push("components", (move parts).finish())
+        all.push(id, (move node).finish())
+    }
+    bitey.give_entities(mut w, move entities)
+    let root = std.json.object()
+    root.push("format", std.json.Value.Str { value: SCENE_FORMAT.clone() })
+    root.push("version", std.json.Value.from_u64(SCENE_VERSION))
+    if painted.len() > 0 {
+        let shelf = std.json.object()
+        for name in painted {
+            let .Some(h) = assets.materials.find(name) else { continue }
+            let .Some(m) = assets.materials.get(h) else { continue }
+            shelf.push(name, std.json.Value.parse(assets.name_links(std.json.encode<Material>(m), mut problems)) ?? std.json.Value.Null)
+        }
+        root.push("materials", (move shelf).finish())
+    }
+    root.push("entities", (move all).finish())
+    bitey.json_pretty((move root).finish())
+}
+priv fn capture_materials(text: str, assets: World, mut out: Vec<str>) {
+    let from: u64 = 0
+    while bitey.next_link(text, from) is .Some(link) {
+        from = link.end
+        if link.kind != "material" || link.name.len() == 0 || link.name.contains("#") || out.contains(link.name) { continue }
+        out.push(link.name.clone())
+    }
+}
+priv fn capture_label(text: str) -> str {
+    let value = std.json.Value.parse(text) ?? std.json.Value.Null
+    let .Some(inner) = value.get_view("text") else { return "" }
+    inner.as_str() ?? ""
+}
+priv fn capture_value(value: std.json.Value, ids: Map<str, str>, id: str, mut problems: Vec<str>) -> std.json.Value {
+    match value {
+        .Str { value: text } => {
+            let .Some(e) = bitey.Entity.parse(text) else { return value.clone() }
+            if ids.lookup(text) is .Some(name) { return scene_link_to(name) }
+            if e.generation != 0 { problems.push("`$id` refers to an entity outside the scene") }
+            scene_link_to("")
+        }
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys[i], capture_value(values[i], ids, id, mut problems)) }
+            (move out).finish()
+        }
+        .List { items } => {
+            let inner: Vec<std.json.Value> = [capture_value(items[i], ids, id, mut problems) for i in 0..items.len()]
+            bitey.json_list(inner)
+        }
+        _ => value.clone()
+    }
+}
+priv fn capture_lower(c: u8) -> str {
+    let k = (c - 'A').to_u64()
+    "abcdefghijklmnopqrstuvwxyz"[k..k + 1].clone()
+}

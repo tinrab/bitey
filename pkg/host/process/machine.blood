@@ -1,0 +1,66 @@
+namespace bitey.host
+
+pub shareable extern service Hardware {
+    @target(os: "linux", os: "macos")
+    priv fn is_terminal(file: i32) -> i32 = "isatty"
+    @target(os: "macos")
+    priv fn mac_fact(@ptr name: [u8], @ptr mut out: [u8], @ptr mut size: [u64], new: u64, new_size: u64) -> i32 = "sysctlbyname"
+    @target(os: "windows")
+    priv fn windows_version(@ptr mut out: [u32]) -> i32 = "RtlGetVersion"
+}
+
+priv const WIN_VERSION_BYTES: u32 = 276
+
+priv fn mac_text(name: str) -> str needs { Hardware } {
+    if !(std.os.target() is .MacOs) { return "" }
+    let out: Vec<u8> = Vec.filled(256, 0)
+    let size: [u64; 1] = [255]
+    if Hardware.mac_fact(zero_ended(name), mut out, mut size, 0, 0) != 0 { return "" }
+    let end = for i in 0..out.len() { if out[i] == 0 { break i } } else { out.len() }
+    std.text.from_utf8_slice(out.view_of()[0..end]) ?? ""
+}
+
+priv fn fact_in(path: str, name: str, mark: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        if !line.starts_with(name) { continue }
+        let at = line.find(mark) ?? line.len()
+        if at < line.len() { return line[at + 1..line.len()].trim().replace("\"", "") }
+    }
+    ""
+}
+
+priv fn system_name() -> str needs { Hardware, sdl.Api, std.sys.Fs } {
+    let family = text_of(sdl.Api.get_platform())
+    if std.os.target() is .Windows {
+        let words: Vec<u32> = Vec.filled(69, 0)
+        words[0] = WIN_VERSION_BYTES
+        if Hardware.windows_version(mut words) != 0 { return family }
+        let name: u32 = if words[1] == 10 && words[3] >= 22000 { 11 } else { words[1] }
+        return "$family $name, build ${words[3]}"
+    }
+    if std.os.target() is .MacOs { return "$family ${mac_text("kern.osproductversion")}".trim().clone() }
+    let long = if family == "Linux" { fact_in("/etc/os-release", "PRETTY_NAME", "=") } else { "" }
+    if long.len() > 0 { "$family, $long" } else { family }
+}
+
+priv fn processor_name() -> str needs { Hardware, std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .MacOs { return mac_text("machdep.cpu.brand_string") }
+    if std.os.target() is .Windows { return std.sys.Env.var("PROCESSOR_IDENTIFIER") ?? "" }
+    fact_in("/proc/cpuinfo", "model name", ":")
+}
+
+priv fn error_terminal() -> bool needs { Hardware, std.sys.Env } {
+    if std.os.target() is .Windows { return std.sys.Env.var("WT_SESSION").is_some() || std.sys.Env.var("TERM").is_some() }
+    Hardware.is_terminal(2) != 0
+}
+
+priv fn this_machine() -> bitey.Machine needs { Hardware, sdl.Api, std.sys.Fs, std.sys.Env } {
+    bitey.Machine {
+        system: system_name()
+        processor: processor_name()
+        cores: std.num.max(sdl.Api.get_num_logical_cpu_cores(), 0).to_u32()
+        memory: std.num.max(sdl.Api.get_system_ram(), 0).to_u64() * 1048576
+        terminal: error_terminal()
+    }
+}

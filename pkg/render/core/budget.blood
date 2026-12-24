@@ -1,0 +1,186 @@
+namespace bitey.render
+
+@derive(Copy, Default, std.Eq, std.Show) pub struct StageUse {
+    pub storage: u32 = 0
+    pub textures: u32 = 0
+    pub samplers: u32 = 0
+    pub uniforms: u32 = 0
+    pub writable: u32 = 0
+}
+@derive(Default) pub struct PassBudget {
+    pub label: str = ""
+    pub shader: str = ""
+    pub groups: u32 = 0
+    pub vertex: StageUse = StageUse {}
+    pub fragment: StageUse = StageUse {}
+    pub compute: StageUse = StageUse {}
+}
+pub struct GpuFeature { pub name: str, pub has: bool, pub without: str }
+
+pub const WEB_STAGE: StageUse = StageUse { storage: 8, textures: 16, samplers: 16, uniforms: 12, writable: 4 }
+const WEB_GROUPS: u32 = 4
+priv const WRITERS: bitey.gpu.Stages = bitey.gpu.Stages { fragment: true, compute: true }
+
+pub fn StageUse.takes(mut u: StageUse, slot: bitey.gpu.Slot, stage: bitey.gpu.Stages) {
+    let writes = stage.meets(WRITERS)
+    match slot {
+        .Uniform | .UniformAt => { u.uniforms += 1 }
+        .Storage { writable } => { if writes || !writable { u.storage += 1 } }
+        .Read { stages } => { if stages.meets(stage) { u.storage += 1 } }
+        .Texture { .. } | .Numbers { .. } | .Samples { .. } => { u.textures += 1 }
+        .Textures { count } => { u.textures += count }
+        .Sampler { .. } => { u.samplers += 1 }
+        .Samplers { count } => { u.samplers += count }
+        .Writable { .. } | .ReadWrite { .. } | .Atomic { .. } => { if writes { u.writable += 1 } }
+        .Scene | .SceneVertices => {}
+    }
+}
+
+fn stage_use(groups: [Vec<bitey.gpu.Slot>], stage: bitey.gpu.Stages) -> StageUse {
+    let u = StageUse {}
+    for slots in groups { for slot in slots { u.takes(slot, stage) } }
+    u
+}
+
+priv fn StageUse.rows(u: StageUse, most: StageUse) -> Vec<(u32, u32, str)> {
+    [
+        (u.storage, most.storage, "storage buffers")
+        (u.textures, most.textures, "textures")
+        (u.samplers, most.samplers, "samplers")
+        (u.uniforms, most.uniforms, "uniform buffers")
+        (u.writable, most.writable, "writable textures")
+    ]
+}
+
+pub fn StageUse.fullness(u: StageUse, most: StageUse) -> f32 {
+    let full: f32 = 0.0
+    for (used, room, _) in u.rows(most) { full = std.num.max(full, used.to_f32() / std.num.max(room, 1).to_f32()) }
+    full
+}
+
+pub fn StageUse.excess(u: StageUse, most: StageUse) -> Option<str> {
+    for (used, room, name) in u.rows(most) { if used > room { return .Some("$used $name, and this gpu allows $room") } }
+    .None
+}
+
+fn pass_budget(label: str, shader: str, groups: [Vec<bitey.gpu.Slot>]) -> PassBudget {
+    PassBudget {
+        label: label.clone()
+        shader: shader.clone()
+        groups: groups.len().to_u32()
+        vertex: stage_use(groups, bitey.gpu.Stages.VERTEX)
+        fragment: stage_use(groups, bitey.gpu.Stages.FRAGMENT)
+        compute: stage_use(groups, bitey.gpu.Stages.COMPUTE)
+    }
+}
+
+pub fn PassBudget.fullness(b: PassBudget, most: StageUse) -> f32 {
+    std.num.max(b.vertex.fullness(most), std.num.max(b.fragment.fullness(most), b.compute.fullness(most)))
+}
+
+pub fn PassBudget.excess(b: PassBudget, most: StageUse) -> Option<str> {
+    let groups = b.groups
+    if groups > WEB_GROUPS { return .Some("$groups groups of bindings, and this gpu allows $WEB_GROUPS") }
+    if b.vertex.excess(most) is .Some(text) { return .Some("$text in a vertex shader") }
+    if b.fragment.excess(most) is .Some(text) { return .Some("$text in a fragment shader") }
+    if b.compute.excess(most) is .Some(text) { return .Some("$text in a compute shader") }
+    .None
+}
+
+fn stage_room(limits: bitey.gpu.Limits) -> StageUse {
+    StageUse { storage: limits.storage_buffers, textures: limits.sampled, writable: limits.storage_textures, ..WEB_STAGE }
+}
+
+pub fn Core.fits(mut c: Core, label: str, shader: str, groups: [Vec<bitey.gpu.Slot>]) -> bool {
+    let budget = pass_budget(label, shader, groups)
+    let excess: Option<str> = if c.binds_pictures { budget.excess(stage_room(c.limits)) } else { .None }
+    let known = false
+    for k in 0..c.budgets.len() {
+        if c.budgets[k].label == label && c.budgets[k].shader == shader {
+            c.budgets[k] = budget.clone()
+            known = true
+        }
+    }
+    if !known { c.budgets.push(move budget) }
+    let .Some(text) = excess else { return true }
+    c.problem("$label ($shader) needs $text")
+    false
+}
+
+pub fn gpu_features(limits: bitey.gpu.Limits) -> Vec<GpuFeature> {
+    [
+        GpuFeature {
+            name: "arrays of textures"
+            has: limits.bindless
+            without: "draws are grouped by their textures, and meshes are culled and drawn whole instead of in meshlets"
+        }
+        GpuFeature {
+            name: "25 textures in a shader"
+            has: limits.bindless || holds_deferred(limits)
+            without: "deferred cameras, screen reflections, and light from rays are off"
+        }
+        GpuFeature {
+            name: "24 storage buffers"
+            has: limits.storage_buffers >= 24
+            without: "meshes are culled and drawn whole instead of in meshlets"
+        }
+        GpuFeature { name: "10 storage buffers", has: limits.storage_buffers >= 10, without: "light can't be baked on this gpu" }
+        GpuFeature { name: "indirect draws from any instance", has: limits.first_instance, without: "culling runs on the cpu" }
+        GpuFeature { name: "indirect draws with a count", has: limits.indirect_count, without: "the gpu steps over empty draws" }
+        GpuFeature { name: "ray tracing", has: limits.rays, without: "rays walk a tree in a compute shader" }
+        GpuFeature {
+            name: "mesh shaders"
+            has: limits.mesh_shaders
+            without: "meshlets go through the vertex shader, and passes with mesh shaders are skipped"
+        }
+        GpuFeature { name: "64-bit atomics", has: limits.atomics64, without: "small triangles are drawn like large ones" }
+        GpuFeature { name: "clocks", has: limits.timestamps, without: "the time of each pass is unknown" }
+        GpuFeature { name: "BC images", has: limits.bc, without: "BC images are unpacked while they load" }
+        GpuFeature { name: "ETC2 images", has: limits.etc2, without: "ETC2 images are unpacked while they load" }
+        GpuFeature { name: "ASTC images", has: limits.astc, without: "ASTC images are unpacked while they load" }
+        GpuFeature {
+            name: "borders of images"
+            has: limits.borders && limits.bindless
+            without: "images with a border go on with the color of their edge"
+        }
+        GpuFeature { name: "smooth 32-bit images", has: limits.float_filter, without: "32-bit float images are read without smoothing" }
+        GpuFeature { name: "8 samples a pixel", has: limits.samples >= 8, without: "cameras that ask for 8 samples get 4" }
+    ]
+}
+
+fn bound_excess(limits: bitey.gpu.Limits, groups: [Vec<bitey.gpu.Slot>]) -> Option<str> {
+    pass_budget("", "", groups).excess(stage_room(limits))
+}
+
+fn holds_deferred(limits: bitey.gpu.Limits) -> bool {
+    bound_excess(limits, [core_slots(limits, true), light_slots(), surroundings_slots(), resolve_slots()]).is_none()
+}
+
+pub fn Core.fit_views(mut c: Core, mut views: Vec<View>) {
+    c.fit_gathers(mut views)
+    if !c.binds_pictures { return }
+    let defers = bound_excess(c.limits, [c.slots(), light_slots(), Environment.slots(c), resolve_slots()]).is_none()
+    let layers = bound_excess(c.limits, [c.layered_slots(PICTURE_ROOM), light_slots(), Environment.slots(c), sprite_slots()]).is_none()
+    for v in 0..views.len() {
+        if views[v].path == .Deferred && !defers {
+            views[v].path = .Forward
+            c.problem("deferred cameras need arrays of textures, which this gpu lacks; they draw forward")
+        }
+        if views[v].path == .Deferred && views[v].blending != .Linear && !(views[v].debug.view is (.BaseColor | .Metallic | .Emissive)) {
+            views[v].path = .Forward
+            c.problem("deferred cameras blend in linear light only; those with another blending draw forward")
+        }
+        if views[v].reflections.is_some() && !c.has_wide_groups {
+            views[v].reflections = .None
+            c.problem("screen reflections need arrays of textures, which this gpu lacks; they are off")
+        }
+        if views[v].rays.is_some() && !c.has_wide_groups {
+            views[v].rays = .None
+            c.problem("light from rays needs arrays of textures, which this gpu lacks; it is off")
+        }
+        if views[v].sorted is .Independent && !layers {
+            views[v].sorted = .Distance
+            c.problem("blending without an order needs arrays of textures, which this gpu lacks; such cameras sort by distance")
+        }
+    }
+}

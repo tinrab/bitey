@@ -1,0 +1,87 @@
+namespace bitey.content
+
+pub struct Reader {
+    pub path: str = ""
+    pub settings: str = ""
+    pub wanted: Vec<str> = []
+    priv found: Vec<Found> = []
+    priv own: u64 = 0
+}
+
+pub trait Format {
+    fn decode(mut from: Reader) -> Self fails { FormatError }
+    fn cached() -> str { "" }
+    fn pack(_value: Self, mut _to: Packer) {}
+    fn unpack(mut _from: Unpacker) -> Option<Self> { .None }
+}
+
+@derive(std.Eq, std.Show) pub struct FormatError { pub text: str }
+
+pub fn Reader.over(path: str, move bytes: Vec<u8>) -> Reader {
+    Reader { path: path.clone(), found: [Found { path: file_of(path), there: true, bytes: move bytes }] }
+}
+pub fn Reader.bytes(r: Reader) -> [u8] { r.found[r.own].bytes.view_of() }
+pub fn Reader.text(r: Reader) -> str fails { FormatError } {
+    try { std.text.from_utf8_slice(r.bytes())? } catch { std.Malformed { .. } => fail FormatError { text: "the text is not UTF-8" } }
+}
+pub fn Reader.ending(r: Reader) -> str { std.text.lower(std.path.extension_in(.Posix, file_of(r.path)) ?? "") }
+pub fn Reader.label(r: Reader) -> str { label_of(r.path) }
+pub fn Reader.place(r: Reader, name: str) -> str {
+    let own = file_of(r.path)
+    if name.contains(SOURCE_MARK) || name.starts_with("/") {
+        let inner = inside_of(name)
+        return in_source(source_of(own), if inner.starts_with("/") { inner[1..].clone() } else { inner })
+    }
+    let folder = std.path.parent(inside_of(own)) ?? ""
+    let whole = if folder.len() == 0 || folder == "." { name.clone() } else { "$folder/$name" }
+    in_source(source_of(own), std.path.normalize(whole))
+}
+pub fn Reader.want(mut r: Reader, name: str) -> bool {
+    let place = r.place(name)
+    r.want_place(place)
+}
+fn Reader.want_place(mut r: Reader, place: str) -> bool {
+    if r.found.any({ f => f.path == place }) { return true }
+    if clean_path(place).is_none() {
+        r.found.push(Found { path: place.clone(), why: "a path must stay inside its source" })
+        return true
+    }
+    if !r.wanted.contains(place) { r.wanted.push(place.clone()) }
+    false
+}
+pub fn Reader.find(mut r: Reader, name: str) -> Option<Vec<u8>> {
+    let place = r.place(name)
+    r.find_place(place)
+}
+fn Reader.find_place(mut r: Reader, place: str) -> Option<Vec<u8>> {
+    if !r.want_place(place) { return .None }
+    for f in r.found { if f.path == place && f.there { return .Some(f.bytes.clone()) } }
+    .None
+}
+pub fn Reader.read(mut r: Reader, name: str) -> Vec<u8> fails { FormatError } {
+    let .Some(bytes) = r.find(name) else { fail FormatError { text: "it needs '$name', which can't be read" } }
+    bytes.clone()
+}
+pub fn Reader.read_text(mut r: Reader, name: str) -> str fails { FormatError } {
+    let bytes = r.read(name)?
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail FormatError { text: "'$name' is not UTF-8" } }
+}
+pub fn Reader.decode_settings<S: std.Json + std.Default>(r: Reader) -> S fails { FormatError } {
+    if r.settings.len() == 0 { return std.Default.default<S>() }
+    try {
+        std.json.decode<S>(r.settings)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail FormatError { text: "its settings need $expected at byte $at" }
+    }
+}
+fn Reader.fetch(mut r: Reader, root: str) -> bool needs { std.sys.Fs } {
+    if r.wanted.len() == 0 { return false }
+    let wanted = std.mem.take(mut r.wanted)
+    for place in wanted {
+        match move file_look(std.path.join(root, inside_of(place))) {
+            .Here(bytes) => r.found.push(Found { path: place.clone(), there: true, bytes: move bytes })
+            _ => r.found.push(Found { path: place.clone(), why: "file not found" })
+        }
+    }
+    true
+}

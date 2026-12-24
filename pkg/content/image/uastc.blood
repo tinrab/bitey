@@ -1,0 +1,452 @@
+namespace bitey.content
+
+@derive(Copy) priv struct UastcMode {
+    code: u32
+    code_bits: u32
+    weights: u64
+    ends: u64
+    subsets: u32
+    planes: u32
+    parts: u32
+    hints: u32
+}
+
+priv const UASTC_MODES: [UastcMode; 19] = [
+    UastcMode { code: 0x01, code_bits: 4, weights: 8, ends: 19, subsets: 1, planes: 1, parts: 3, hints: 15 }
+    UastcMode { code: 0x35, code_bits: 6, weights: 2, ends: 20, subsets: 1, planes: 1, parts: 3, hints: 15 }
+    UastcMode { code: 0x1D, code_bits: 5, weights: 5, ends: 8, subsets: 2, planes: 1, parts: 3, hints: 15 }
+    UastcMode { code: 0x03, code_bits: 5, weights: 2, ends: 7, subsets: 3, planes: 1, parts: 3, hints: 15 }
+    UastcMode { code: 0x13, code_bits: 5, weights: 2, ends: 12, subsets: 2, planes: 1, parts: 3, hints: 15 }
+    UastcMode { code: 0x0B, code_bits: 5, weights: 5, ends: 20, subsets: 1, planes: 1, parts: 3, hints: 15 }
+    UastcMode { code: 0x1B, code_bits: 5, weights: 2, ends: 18, subsets: 1, planes: 2, parts: 3, hints: 15 }
+    UastcMode { code: 0x07, code_bits: 5, weights: 2, ends: 12, subsets: 2, planes: 1, parts: 3, hints: 15 }
+    UastcMode { code: 0x17, code_bits: 5, weights: 0, ends: 0, subsets: 0, planes: 0, parts: 0, hints: 0 }
+    UastcMode { code: 0x0F, code_bits: 5, weights: 2, ends: 8, subsets: 2, planes: 1, parts: 4, hints: 23 }
+    UastcMode { code: 0x02, code_bits: 3, weights: 8, ends: 13, subsets: 1, planes: 1, parts: 4, hints: 17 }
+    UastcMode { code: 0x00, code_bits: 2, weights: 2, ends: 13, subsets: 1, planes: 2, parts: 4, hints: 17 }
+    UastcMode { code: 0x06, code_bits: 3, weights: 5, ends: 19, subsets: 1, planes: 1, parts: 4, hints: 17 }
+    UastcMode { code: 0x1F, code_bits: 5, weights: 0, ends: 20, subsets: 1, planes: 2, parts: 4, hints: 23 }
+    UastcMode { code: 0x0D, code_bits: 5, weights: 2, ends: 20, subsets: 1, planes: 1, parts: 4, hints: 23 }
+    UastcMode { code: 0x05, code_bits: 7, weights: 8, ends: 20, subsets: 1, planes: 1, parts: 2, hints: 23 }
+    UastcMode { code: 0x15, code_bits: 6, weights: 2, ends: 20, subsets: 2, planes: 1, parts: 2, hints: 23 }
+    UastcMode { code: 0x25, code_bits: 6, weights: 2, ends: 20, subsets: 1, planes: 2, parts: 2, hints: 23 }
+    UastcMode { code: 0x09, code_bits: 4, weights: 11, ends: 11, subsets: 1, planes: 1, parts: 3, hints: 15 }
+]
+priv const UASTC_FLAT: u32 = 8
+priv const UASTC_PAIRS: [u32; 30] = [
+    28, 20, 16, 29, 91, 9, 107, 72, 149, 204, 50, 114, 496, 17, 78, 39, 252, 828, 43, 156, 116, 210, 476, 273, 684,
+    359, 246, 195, 694, 524,
+]
+priv const UASTC_TRIPLES: [u32; 11] = [260, 74, 32, 156, 183, 15, 745, 0, 335, 902, 254]
+priv const UASTC_MERGED: [u32; 19] = [36, 48, 61, 137, 161, 183, 226, 281, 302, 307, 479, 495, 593, 594, 605, 799, 812, 988, 993]
+
+@derive(Copy) priv struct Uastc {
+    mode: u32 = 0
+    pattern: u32 = 0
+    plane: u32 = 0
+    ends: [u32; 18] = [0; 18]
+    weights: [u32; 32] = [0; 32]
+    color: [u8; 4] = [0; 4]
+}
+
+priv fn uastc_bits(m: UastcMode) -> u32 { ASTC_RANGES[m.weights].bits }
+
+priv fn uastc_split(u: Uastc) -> AstcSplit {
+    let m = UASTC_MODES[u.mode]
+    if m.subsets < 2 { return AstcSplit { small: true } }
+    let id = if m.subsets == 3 { UASTC_TRIPLES[u.pattern] } else if u.mode == 7 { UASTC_MERGED[u.pattern] } else { UASTC_PAIRS[u.pattern] }
+    astc_split(id, m.subsets, true)
+}
+
+priv fn uastc_anchor(split: AstcSplit, texel: u32) -> bool {
+    if texel == 0 { return true }
+    let part = astc_part(split, texel % 4, texel / 4)
+    for i in 0..texel { if astc_part(split, i % 4, i / 4) == part { return false } }
+    true
+}
+
+priv fn uastc_read(block: [u8]) -> Option<Uastc> {
+    let b = BlockBits { low: std.bytes.load_u64_le(block, 0), high: std.bytes.load_u64_le(block, 8) }
+    let u = Uastc { mode: 19 }
+    for k in 0..19u32 { if block_bits(b.low, b.high, 0, UASTC_MODES[k].code_bits) == UASTC_MODES[k].code { u.mode = k } }
+    if u.mode == 19 { return .None }
+    let m = UASTC_MODES[u.mode]
+    b.at = m.code_bits
+    if u.mode == UASTC_FLAT {
+        for c in 0..4u32 { u.color[c] = block_take(mut b, 8).to_u8() }
+        return .Some(u)
+    }
+    b.at += m.hints
+    if m.subsets == 3 {
+        u.pattern = block_take(mut b, 4)
+        if u.pattern >= 11 { return .None }
+    } else if m.subsets == 2 {
+        u.pattern = block_take(mut b, 5)
+        if u.pattern >= (if u.mode == 7 { 19u32 } else { 30u32 }) { return .None }
+    } else if m.planes == 2 {
+        u.plane = if m.parts == 2 { 3 } else { block_take(mut b, 2) }
+    }
+    uastc_read_ends(mut b, m.ends, m.subsets * m.parts * 2, mut u.ends)
+    let bits = uastc_bits(m)
+    let split = uastc_split(u)
+    for i in 0..16u32 {
+        let count = if uastc_anchor(split, i) { bits - 1 } else { bits }
+        for p in 0..m.planes { u.weights[i * m.planes + p] = block_take(mut b, count) }
+    }
+    .Some(u)
+}
+
+priv fn uastc_groups(range: u64, count: u32) -> (u32, u32, u32) {
+    let r = ASTC_RANGES[range]
+    if r.trits { return ((count + 4) / 5, 5, 3) }
+    if r.quints { return ((count + 2) / 3, 3, 5) }
+    (0, 0, 0)
+}
+
+priv fn uastc_group_bits(k: u32, groups: u32, size: u32, count: u32) -> u32 {
+    let left = if k + 1 == groups { count - k * size } else { size }
+    if size == 5 { [0u32, 2, 4, 5, 7, 8][left] } else { [0u32, 3, 5, 7][left] }
+}
+
+priv fn uastc_read_ends(mut b: BlockBits, range: u64, count: u32, mut out: [u32]) {
+    let bits = ASTC_RANGES[range].bits
+    let (groups, size, base) = uastc_groups(range, count)
+    let packed: [u32; 8] = [0; 8]
+    for k in 0..groups { packed[k] = block_take(mut b, uastc_group_bits(k, groups, size, count)) }
+    for i in 0..count {
+        out[i] = block_take(mut b, bits)
+        if groups > 0 {
+            let k = i / size
+            out[i] = out[i] | (packed[k] % base) << bits
+            packed[k] = packed[k] / base
+        }
+    }
+}
+
+priv fn uastc_write_ends(mut b: BlockBits, range: u64, count: u32, ends: [u32; 18]) {
+    let bits = ASTC_RANGES[range].bits
+    let (groups, size, base) = uastc_groups(range, count)
+    for k in 0..groups {
+        let packed: u32 = 0
+        let scale: u32 = 1
+        for i in k * size..std.num.min<u32>((k + 1) * size, count) {
+            packed += (ends[i] >> bits) * scale
+            scale = scale * base
+        }
+        block_put(mut b, packed, uastc_group_bits(k, groups, size, count))
+    }
+    for i in 0..count { block_put(mut b, ends[i], bits) }
+}
+
+priv fn uastc_texels(u: Uastc, srgb: bool, mut out: [u8]) {
+    if u.mode == UASTC_FLAT {
+        for i in 0..64u32 { out[i] = u.color[i % 4] }
+        return
+    }
+    let m = UASTC_MODES[u.mode]
+    let split = uastc_split(u)
+    let ends: [[[i32; 4]; 2]; 3] = [[[255; 4]; 2]; 3]
+    for s in 0..m.subsets {
+        for e in 0..2u32 {
+            for c in 0..4u32 {
+                let from = if m.parts == 2 { if c == 3 { 1 } else { 0 } } else { c }
+                if from < m.parts { ends[s][e][c] = astc_color_value(m.ends, u.ends[s * m.parts * 2 + from * 2 + e]) }
+            }
+        }
+    }
+    for i in 0..16u32 {
+        let s = astc_part(split, i % 4, i / 4)
+        for c in 0..4u32 {
+            let plane: u32 = if m.planes == 2 && c == u.plane { 1 } else { 0 }
+            let weight = astc_weight_value(m.weights, u.weights[i * m.planes + plane])
+            let low = ends[s][0][c] << 8 | (if srgb && c < 3 { 0x80 } else { ends[s][0][c] })
+            let high = ends[s][1][c] << 8 | (if srgb && c < 3 { 0x80 } else { ends[s][1][c] })
+            out[i * 4 + c] = (low * (64 - weight) + high * weight + 32 >> 14).to_u8()
+        }
+    }
+}
+
+priv struct AstcTables { trits: Vec<u8>, quints: Vec<u8>, near: Vec<u8>, grids: Vec<u32> }
+
+priv fn astc_tables() -> AstcTables {
+    let trits: Vec<u8> = Vec.filled(243, 0)
+    let quints: Vec<u8> = Vec.filled(125, 0)
+    for back in 0..256u32 {
+        let t = astc_trits(255 - back)
+        trits[t[0] + t[1] * 3 + t[2] * 9 + t[3] * 27 + t[4] * 81] = (255 - back).to_u8()
+    }
+    for back in 0..128u32 {
+        let q = astc_quints(127 - back)
+        quints[q[0] + q[1] * 5 + q[2] * 25] = (127 - back).to_u8()
+    }
+    let near: Vec<u8> = Vec.filled(21 * 256, 0)
+    for range in ASTC_COLORS_FROM..21 {
+        for value in 0..256u32 {
+            let least = std.i32.MAX
+            for k in 0..ASTC_RANGES[range].levels {
+                let d = (astc_color_value(range, k) - value.to_i32()).abs()
+                if d < least {
+                    least = d
+                    near[range * 256 + value.to_u64()] = k.to_u8()
+                }
+            }
+        }
+    }
+    let grids: Vec<u32> = []
+    for m in UASTC_MODES {
+        grids.push(
+            if m.subsets == 0 { 0 } else { astc_grid_mode(AstcGrid { width: 4, height: 4, dual: m.planes == 2, range: m.weights }) ?? 0 },
+        )
+    }
+    AstcTables { trits: move trits, quints: move quints, near: move near, grids: move grids }
+}
+
+priv fn astc_write(mut b: BlockBits, range: u64, count: u32, values: [u32], tables: AstcTables) {
+    let r = ASTC_RANGES[range]
+    if !r.trits && !r.quints {
+        for i in 0..count { block_put(mut b, values[i], r.bits) }
+        return
+    }
+    let size: u32 = if r.trits { 5 } else { 3 }
+    let i: u32 = 0
+    while i < count {
+        let whole: u32 = 0
+        let scale: u32 = 1
+        for k in 0..std.num.min<u32>(size, count - i) {
+            whole += (values[i + k] >> r.bits) * scale
+            scale = scale * (if r.trits { 3 } else { 5 })
+        }
+        let packed = (if r.trits { tables.trits[whole] } else { tables.quints[whole] }).to_u32()
+        for k in 0..std.num.min<u32>(size, count - i) {
+            let step: u32 = if r.trits { [2u32, 2, 1, 2, 1][k] } else { [3u32, 2, 2][k] }
+            block_put(mut b, values[i + k], r.bits)
+            block_put(mut b, packed, step)
+            packed = packed >> step
+        }
+        i += size
+    }
+}
+
+priv fn astc_put_weights(mut b: BlockBits, range: u64, count: u32, values: [u32], tables: AstcTables) {
+    let back = BlockBits {}
+    astc_write(mut back, range, count, values, tables)
+    b.low = b.low | back.high.reverse_bits()
+    b.high = b.high | back.low.reverse_bits()
+}
+
+priv fn astc_store(source: Uastc, tables: AstcTables, mut out: [u8]) {
+    let b = BlockBits {}
+    if source.mode == UASTC_FLAT {
+        b.low = 0xFFFF_FFFF_FFFF_FDFC
+        for c in 0..4u32 { b.high = b.high | (source.color[c].to_u64() * 257) << (c * 16) }
+        bc7_store(mut out, b)
+        return
+    }
+    let u = source
+    let m = UASTC_MODES[u.mode]
+    let split = uastc_split(u)
+    let most = (1u32 << uastc_bits(m)) - 1
+    if m.parts >= 3 {
+        for s in 0..m.subsets {
+            let at = s * m.parts * 2
+            let (low, high) = (0i32, 0i32)
+            for c in 0..3u32 {
+                low += astc_color_value(m.ends, u.ends[at + c * 2])
+                high += astc_color_value(m.ends, u.ends[at + c * 2 + 1])
+            }
+            if high >= low { continue }
+            for c in 0..m.parts {
+                let kept = u.ends[at + c * 2]
+                u.ends[at + c * 2] = u.ends[at + c * 2 + 1]
+                u.ends[at + c * 2 + 1] = kept
+            }
+            for i in 0..16u32 {
+                if astc_part(split, i % 4, i / 4) != s { continue }
+                for p in 0..m.planes { u.weights[i * m.planes + p] = most - u.weights[i * m.planes + p] }
+            }
+        }
+    }
+    let kind: u32 = if m.parts == 2 { 4 } else if m.parts == 3 { 8 } else { 12 }
+    block_put(mut b, tables.grids[u.mode], 11)
+    block_put(mut b, m.subsets - 1, 2)
+    if m.subsets == 1 {
+        block_put(mut b, kind, 4)
+    } else {
+        block_put(
+            mut b,
+            if m.subsets == 3 { UASTC_TRIPLES[u.pattern] } else if u.mode == 7 { UASTC_MERGED[u.pattern] } else { UASTC_PAIRS[u.pattern] },
+            10,
+        )
+        block_put(mut b, kind << 2, 6)
+    }
+    astc_write(mut b, m.ends, m.subsets * m.parts * 2, u.ends, tables)
+    let count = 16 * m.planes
+    if m.planes == 2 {
+        b.at = 128 - astc_length(m.weights, count) - 2
+        block_put(mut b, u.plane, 2)
+    }
+    astc_put_weights(mut b, m.weights, count, u.weights, tables)
+    bc7_store(mut out, b)
+}
+
+priv fn uastc_store(source: Uastc, texels: [u8], mut out: [u8]) {
+    let m = UASTC_MODES[source.mode]
+    let b = BlockBits {}
+    block_put(mut b, m.code, m.code_bits)
+    let hint = etc1_best(texels)
+    if source.mode == UASTC_FLAT {
+        for c in 0..4u32 { block_put(mut b, source.color[c].to_u32(), 8) }
+        block_put(mut b, 1, 1)
+        block_put(mut b, hint.tables[0], 3)
+        block_put(mut b, etc_pick(hint.word, 0, 0) ^ 2, 2)
+        for c in 0..3u32 { block_put(mut b, (source.color[c].to_u32() * 31 + 127) / 255, 5) }
+        bc7_store(mut out, b)
+        return
+    }
+    let u = source
+    let split = uastc_split(u)
+    let bits = uastc_bits(m)
+    let most = (1u32 << bits) - 1
+    for s in 0..m.subsets {
+        let anchor: u32 = 0
+        while anchor < 15 && astc_part(split, anchor % 4, anchor / 4) != s { anchor += 1 }
+        for p in 0..m.planes {
+            if u.weights[anchor * m.planes + p] <= most / 2 { continue }
+            for i in 0..16u32 {
+                if astc_part(split, i % 4, i / 4) == s { u.weights[i * m.planes + p] = most - u.weights[i * m.planes + p] }
+            }
+            for c in 0..m.parts {
+                let channel = if m.parts == 2 && c == 1 { 3 } else { c }
+                let mine = m.planes == 1 || (channel == u.plane) == (p == 1)
+                if !mine { continue }
+                let at = s * m.parts * 2 + c * 2
+                let kept = u.ends[at]
+                u.ends[at] = u.ends[at + 1]
+                u.ends[at + 1] = kept
+            }
+        }
+    }
+    block_put(mut b, 0, if m.hints == 17 { 1 } else { 2 })
+    block_put(mut b, if hint.flat { 1 } else { 0 }, 1)
+    block_put(mut b, if hint.relative { 1 } else { 0 }, 1)
+    block_put(mut b, hint.tables[0], 3)
+    block_put(mut b, hint.tables[1], 3)
+    if m.hints != 17 { block_put(mut b, 13, 5) }
+    if m.parts != 3 {
+        let (_, alpha) = eac_best(texels, 3, false)
+        block_put(mut b, alpha, 8)
+    }
+    if m.subsets == 3 {
+        block_put(mut b, u.pattern, 4)
+    } else if m.subsets == 2 {
+        block_put(mut b, u.pattern, 5)
+    } else if m.planes == 2 && m.parts != 2 {
+        block_put(mut b, u.plane, 2)
+    }
+    uastc_write_ends(mut b, m.ends, m.subsets * m.parts * 2, u.ends)
+    for i in 0..16u32 {
+        let count = if uastc_anchor(split, i) { bits - 1 } else { bits }
+        for p in 0..m.planes { block_put(mut b, u.weights[i * m.planes + p], count) }
+    }
+    bc7_store(mut out, b)
+}
+
+priv fn uastc_fit(texels: [u8], members: u32, from: u32, mode: u32, subset: u32, tables: AstcTables, mut u: Uastc) -> i32 {
+    let m = UASTC_MODES[mode]
+    let parts: u32 = if from == 3 { 4 } else if m.planes == 2 { 3 } else { m.parts }
+    let line = fit_range(texels, members, from, parts)
+    let count = 1u32 << uastc_bits(m)
+    let weights: [i32; 32] = [0; 32]
+    for k in 0..count { weights[k] = astc_weight_value(m.weights, k) }
+    let least = std.i32.MAX
+    let near = m.ends * 256
+    for _ in 0..3 {
+        let low: [i32; 4] = [255; 4]
+        let high: [i32; 4] = [255; 4]
+        let ends: [u32; 8] = [0; 8]
+        for c in from..parts {
+            ends[c * 2] = tables.near[near + (line.low[c] + 0.5).to_u64()].to_u32()
+            ends[c * 2 + 1] = tables.near[near + (line.high[c] + 0.5).to_u64()].to_u32()
+            low[c] = astc_color_value(m.ends, ends[c * 2])
+            high[c] = astc_color_value(m.ends, ends[c * 2 + 1])
+        }
+        let error: i32 = 0
+        let picks: [u32; 16] = [0; 16]
+        let shares: [f32; 16] = [0.0; 16]
+        for i in 0..16u32 {
+            if members >> i & 1 == 0 { continue }
+            picks[i] = fit_pick(texels, i, from, parts, low, high, weights, count, mut error)
+            shares[i] = weights[picks[i]].to_f32() / 64.0
+        }
+        if error >= least { break }
+        least = error
+        for c in from..parts {
+            u.ends[subset * m.parts * 2 + c * 2] = ends[c * 2]
+            u.ends[subset * m.parts * 2 + c * 2 + 1] = ends[c * 2 + 1]
+        }
+        for i in 0..16u32 {
+            if members >> i & 1 == 1 { u.weights[i * m.planes + (if from == 3 { 1u32 } else { 0u32 })] = picks[i] }
+        }
+        if error == 0 { break }
+        line = fit_again(texels, members, parts, shares, line)
+    }
+    least
+}
+
+priv fn uastc_encode(texels: [u8], tables: AstcTables, srgb: bool) -> Uastc {
+    let same = true
+    let clear = false
+    for i in 0..16u32 {
+        for c in 0..4u32 { if texels[i * 4 + c] != texels[c] { same = false } }
+        if texels[i * 4 + 3] != 255 { clear = true }
+    }
+    if same { return Uastc { mode: UASTC_FLAT, color: [texels[0], texels[1], texels[2], texels[3]] } }
+    let best = Uastc { mode: if clear { 10 } else { 0 } }
+    let least = uastc_fit(texels, 0xFFFF, 0, best.mode, 0, tables, mut best)
+    if least <= 32 { return best }
+    for mode in (if clear { [12u32, 14] } else { [18u32, 5] }) {
+        let next = Uastc { mode }
+        let error = uastc_fit(texels, 0xFFFF, 0, mode, 0, tables, mut next)
+        if error < least {
+            least = error
+            best = next
+        }
+    }
+    if clear {
+        let apart = Uastc { mode: 11, plane: 3 }
+        let error = uastc_fit(texels, 0xFFFF, 0, 11, 0, tables, mut apart) + uastc_fit(texels, 0xFFFF, 3, 11, 0, tables, mut apart)
+        return if error < least { apart } else { best }
+    }
+    if least < 64 { return best }
+    let guessed: f32 = 1.0e9
+    let pattern: u32 = 0
+    let members: u32 = 0
+    for k in 0..30u32 {
+        let split = astc_split(UASTC_PAIRS[k], 2, true)
+        let mine: u32 = 0
+        for i in 0..16u32 { mine = mine | astc_part(split, i % 4, i / 4) << i }
+        let guess = bc7_split_guess(texels, mine) + bc7_split_guess(texels, mine ^ 0xFFFF)
+        if guess < guessed {
+            guessed = guess
+            pattern = k
+            members = mine
+        }
+    }
+    for mode in [2u32, 4] {
+        let next = Uastc { mode, pattern }
+        let error = uastc_fit(texels, members ^ 0xFFFF, 0, mode, 0, tables, mut next) + uastc_fit(
+            texels,
+            members,
+            0,
+            mode,
+            1,
+            tables,
+            mut next,
+        )
+        if error < least {
+            least = error
+            best = next
+        }
+    }
+    best
+}

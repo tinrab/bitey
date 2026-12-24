@@ -1,0 +1,156 @@
+namespace bitey.host
+
+priv const ASK_CODE: i32 = 0x626C_6F6F
+priv const ASK_RECORD: u64 = 16
+priv const ASK_HEAD: u64 = 16
+priv const ASK_FAILED: u64 = 0xFFFF_FFFF
+
+priv fn ask_pattern(f: bitey.FileFilter) -> str {
+    let out = ""
+    for e in f.endings {
+        let plain = e.trim().replace("*.", "").replace(".", "")
+        if plain.is_empty() { continue }
+        if !out.is_empty() { out.push(";") }
+        out.push(plain)
+    }
+    if out.is_empty() { "*" } else { out }
+}
+
+priv fn ask_text(props: sdl.PropertiesID, name: std.ffi.CStr, text: str) needs { sdl.Api } {
+    if text.is_empty() { return }
+    provide { std.mem.Arena } {
+        let own = std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => return }
+        let _ = sdl.Api.set_string_property(props, name, own)
+    }
+}
+
+priv fn ask_record(ask: bitey.FileAsk, id: u32) -> (u64, u64) needs { bitey.host.c.C } {
+    let names: Vec<u8> = []
+    let spots: Vec<(u64, u64)> = []
+    for f in ask.filters {
+        let name = names.len()
+        names.append_move(zero_ended(f.name))
+        let pattern = names.len()
+        names.append_move(zero_ended(ask_pattern(f)))
+        spots.push((name, pattern))
+    }
+    let table = spots.len() * 16
+    let record = bitey.host.c.reserve(ASK_RECORD + table + names.len() + 1)
+    if record == 0 { return (0, 0) }
+    let texts = record + ASK_RECORD + table
+    let words: Vec<u64> = [id.to_u64(), ask.window.id.to_u64()]
+    for (name, pattern) in spots {
+        words.push(texts + name)
+        words.push(texts + pattern)
+    }
+    bitey.host.c.put_words(record, words)
+    bitey.host.c.write(texts, names)
+    (record, if spots.len() > 0 { record + ASK_RECORD } else { 0 })
+}
+
+priv fn ask_open(ask: bitey.FileAsk, over: Option<sdl.Window>, id: u32) -> Option<bitey.AskId> needs { Extra, sdl.Api, bitey.host.c.C } {
+    let (record, filters) = ask_record(ask, id)
+    if record == 0 { return .None }
+    let props = sdl.Api.create_properties()
+    if filters != 0 && ask.kind != .Folder {
+        let _ = sdl.Api.set_pointer_property(props, c"SDL.filedialog.filters", filters)
+        let _ = sdl.Api.set_number_property(props, c"SDL.filedialog.nfilters", ask.filters.len().to_i64())
+    }
+    if over is .Some(at) { let _ = Extra.set_window_property(props, c"SDL.filedialog.window", at) }
+    let _ = sdl.Api.set_boolean_property(props, c"SDL.filedialog.many", ask.many)
+    ask_text(props, c"SDL.filedialog.location", ask.from)
+    ask_text(props, c"SDL.filedialog.title", ask.title)
+    ask_text(props, c"SDL.filedialog.accept", ask.accept)
+    ask_text(props, c"SDL.filedialog.cancel", ask.cancel)
+    let kind = match ask.kind {
+        .Open => sdl.FileDialogType.FILEDIALOG_OPENFILE
+        .Save => sdl.FileDialogType.FILEDIALOG_SAVEFILE
+        .Folder => sdl.FileDialogType.FILEDIALOG_OPENFOLDER
+    }
+    sdl.Api.show_file_dialog_with_properties(kind, .Some(Extra.files_cb()), record, props)
+    sdl.Api.destroy_properties(props)
+    .Some(bitey.AskId { id })
+}
+
+@c_fn("bitey_sdl_on_files")
+fn on_files(record: u64, files: u64, filter: i32) needs { Extra, sdl.Api, sdl.Memory, bitey.host.c.C } {
+    if record == 0 { return }
+    let blob = if files == 0 { ask_refusal() } else { ask_files_blob(files, filter) }
+    let note = sdl.Event.of_user(sdl.UserEvent {
+        type_: sdl.EventType.EVENT_USER.bits
+        code: ASK_CODE
+        data1: blob
+        data2: record
+    })
+    if sdl.Api.push_event(mut note) { return }
+    bitey.host.c.release(blob)
+    bitey.host.c.release(record)
+}
+
+priv fn ask_refusal() -> u64 needs { Extra, bitey.host.c.C } {
+    let reason = Extra.error_at()
+    let size = bitey.host.c.length(reason)
+    let blob = bitey.host.c.reserve(ASK_HEAD + 8 + size)
+    if blob == 0 { return 0 }
+    bitey.host.c.put_words(blob, [0, ASK_FAILED, size])
+    bitey.host.c.carry(blob + ASK_HEAD + 8, reason, size)
+    blob
+}
+
+priv fn ask_files_blob(files: u64, filter: i32) -> u64 needs { bitey.host.c.C } {
+    let count: u64 = 0
+    let size: u64 = 0
+    while bitey.host.c.word(files + count * 8) != 0 {
+        size += 8 + bitey.host.c.length(bitey.host.c.word(files + count * 8))
+        count += 1
+    }
+    let blob = bitey.host.c.reserve(ASK_HEAD + size)
+    if blob == 0 { return 0 }
+    bitey.host.c.put_words(blob, [if filter < 0 { 0 } else { filter.to_u64() + 1 }, count])
+    let to = blob + ASK_HEAD
+    for i in 0..count {
+        let path = bitey.host.c.word(files + i * 8)
+        let length = bitey.host.c.length(path)
+        bitey.host.c.put_word(to, length)
+        bitey.host.c.carry(to + 8, path, length)
+        to += 8 + length
+    }
+    blob
+}
+
+priv struct Answer { window: bitey.WindowId, event: bitey.Event }
+
+priv fn ask_answer(u: sdl.UserEvent) -> Option<Answer> needs { bitey.host.c.C } {
+    if u.code != ASK_CODE || u.data2 == 0 { return .None }
+    let (blob, record) = (u.data1, u.data2)
+    let ask = bitey.AskId { id: bitey.host.c.word(record).to_u32() }
+    let window = bitey.WindowId { id: bitey.host.c.word(record + 8).to_u32() }
+    bitey.host.c.release(record)
+    if blob == 0 {
+        return .Some(
+            Answer { window, event: .Chosen { ask, files: [], filter: .None, problem: "there is no memory for the answer of the dialog" } },
+        )
+    }
+    let filter = bitey.host.c.word(blob)
+    let count = bitey.host.c.word(blob + 8)
+    let failed = count == ASK_FAILED
+    let texts: Vec<str> = []
+    let at = blob + ASK_HEAD
+    for _ in 0..if failed { 1 } else { count } {
+        let length = bitey.host.c.word(at)
+        if length > 0 || failed { texts.push(bitey.host.c.text(at + 8, length)) }
+        at += 8 + length
+    }
+    bitey.host.c.release(blob)
+    let problem = ""
+    if failed {
+        problem = if texts[0].is_empty() { "the dialog could not be shown" } else { texts[0].clone() }
+        texts.clear()
+    }
+    .Some(
+        Answer {
+            window
+            event: .Chosen { ask, files: move texts, filter: if filter == 0 { .None } else { .Some((filter - 1).to_u32()) }, problem }
+        },
+    )
+}

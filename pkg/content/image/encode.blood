@@ -1,0 +1,86 @@
+namespace bitey.content
+
+@derive(Copy, std.Eq, std.Show) pub enum PictureKind {
+    Png
+    Jpeg { quality: u32 }
+    Webp
+    Bmp
+    Qoi
+    Gif
+    Ppm
+    Tga
+    Hdr
+    Farbfeld
+    Ktx2
+}
+pub const PICTURE_QUALITY: u32 = 92
+
+pub fn PictureKind.of(path: str) -> Option<PictureKind> {
+    match std.text.lower(std.path.extension_in(.Posix, file_of(path)) ?? "") {
+        "png" => .Some(.Png)
+        "jpg" | "jpeg" => .Some(.Jpeg { quality: PICTURE_QUALITY })
+        "webp" => .Some(.Webp)
+        "bmp" => .Some(.Bmp)
+        "qoi" => .Some(.Qoi)
+        "gif" => .Some(.Gif)
+        "ppm" => .Some(.Ppm)
+        "tga" => .Some(.Tga)
+        "hdr" => .Some(.Hdr)
+        "ff" => .Some(.Farbfeld)
+        "ktx2" => .Some(.Ktx2)
+        _ => .None
+    }
+}
+pub fn PictureKind.holds_screen(k: PictureKind) -> bool { k is .Png | .Jpeg { .. } | .Webp | .Bmp | .Qoi }
+
+pub fn Image.encode(i: Image, how: PictureKind) -> Vec<u8> fails { Image.Error } {
+    match how {
+        .Ktx2 => i.to_ktx2()?
+        .Farbfeld => i.to_farbfeld()?
+        .Hdr => i.to_hdr()?
+        .Png => {
+            if i.layers != 1 || i.depth != 1 { fail image_unsupported("", "a png holds one layer; save it as ktx2") }
+            if i.format is .R16 | .Rg16 | .Rgba16 { return i.to_png16()? }
+            if !(i.format is .Rgba8 | .Rgba8Srgb) {
+                fail image_unsupported("", "a png holds 8 or 16 bits for each part of a color; save it as ktx2")
+            }
+            encode_png(i.width, i.height, i.layer_bytes(0, 0))
+        }
+        _ => {
+            if i.layers != 1 || i.depth != 1 { fail image_unsupported("", "this kind of file holds one layer; save it as ktx2") }
+            let flat = i.converted(.Rgba8Srgb)?
+            let bytes = picture_bytes(how, flat.width, flat.height, flat.layer_bytes(0, 0).to_vec())
+            if bytes.len() == 0 && how is .Gif { fail image_unsupported("", "a gif holds at most 256 colors; save it as png") }
+            if bytes.len() == 0 { fail image_unsupported("", "this kind of file can't hold ${flat.width} by ${flat.height} pixels") }
+            bytes
+        }
+    }
+}
+priv fn picture_bytes(how: PictureKind, width: u32, height: u32, move rgba: Vec<u8>) -> Vec<u8> {
+    let size = width.to_u64() * height.to_u64()
+    if size == 0 || size > IMAGE_MAX_PIXELS || rgba.len() < size * 4 { return [] }
+    let source = image.Image { w: width, h: height, pixels: move rgba }
+    match how {
+        .Jpeg { quality } => image.jpeg_encode(source, std.num.clamp(quality, 1, 100)) ?? []
+        .Webp => image.webp_encode(source) ?? []
+        .Bmp => image.bmp_encode(source) ?? []
+        .Qoi => image.qoi_encode(source) ?? []
+        .Gif => image.gif_encode(source) ?? []
+        .Ppm => image.ppm_encode(source) ?? []
+        .Tga => image_encode_tga(source.pixels, width, height)
+        _ => []
+    }
+}
+pub fn encode_png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let size = width.to_u64() * height.to_u64()
+    if size == 0 || size > IMAGE_MAX_PIXELS { return [] }
+    let pixels: Vec<u8> = Vec.with_capacity(size * 4)
+    pixels.push_bytes(rgba[0..std.num.min<u64>(rgba.len(), size * 4)])
+    pixels.resize_u8(size * 4, 0)
+    image.png_encode(image.Image { w: width, h: height, pixels: move pixels }) ?? []
+}
+
+pub fn Image.to_png(i: Image) -> Vec<u8> fails { Image.Error } {
+    let flat = i.converted(.Rgba8Srgb)?
+    encode_png(flat.width, flat.height, flat.layer_bytes(0, 0))
+}

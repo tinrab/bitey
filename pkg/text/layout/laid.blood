@@ -1,0 +1,221 @@
+namespace bitey.text
+
+@derive(Copy) pub struct Glyph {
+    pub uv: bitey.Rect = bitey.Rect {}
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub byte: u32 = 0
+    pub advance: f32 = 0.0
+    pub line: u32 = 0
+    pub len: u32 = 0
+    pub pen: f32 = 0.0
+    pub color: u32 = 0
+    pub rtl: bool = false
+    pub font: u32 = 0
+    pub glyph: u32 = 0
+    pub size: f32 = 0.0
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub field: bool = false
+    pub parts: u32 = 1
+    pub colored: bool = false
+}
+
+@derive(Copy) pub struct PlacedPicture { pub rect: bitey.Rect = bitey.Rect {}, pub picture: Picture = Picture {}, pub byte: u32 = 0 }
+
+pub struct Laid {
+    pub glyphs: Vec<Glyph> = []
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub lines: u32 = 1
+    pub rows: Vec<Row> = []
+    pub marks: Vec<Band> = []
+    pub backs: Vec<Band> = []
+    pub pictures: Vec<PlacedPicture> = []
+    pub links: Vec<Link> = []
+    pub cut: bool = false
+}
+
+@derive(Copy, std.Eq, Default, std.Show) pub struct Row {
+    pub first: u32 = 0
+    pub count: u32 = 0
+    pub from: u32 = 0
+    pub to: u32 = 0
+    pub x: f32 = 0.0
+    pub top: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub baseline: f32 = 0.0
+    pub rtl: bool = false
+}
+@derive(Copy, std.Eq, Default, std.Show) pub struct Band { pub rect: bitey.Rect = bitey.Rect {}, pub color: u32 = 0 }
+@derive(Copy, std.Eq, Default, std.Show) pub struct Caret { pub x: f32 = 0.0, pub y: f32 = 0.0, pub height: f32 = 0.0, pub line: u32 = 0 }
+
+pub fn Laid.row_at(laid: Laid, byte: u32) -> u32 {
+    let found: u32 = 0
+    for r in 0..laid.rows.len() {
+        if laid.rows[r].from > byte { break }
+        found = r.to_u32()
+    }
+    found
+}
+
+pub fn Laid.row_under(laid: Laid, y: f32) -> u32 {
+    let found: u32 = 0
+    for r in 0..laid.rows.len() {
+        if r > 0 && laid.rows[r].top > y { break }
+        found = r.to_u32()
+    }
+    found
+}
+
+priv fn laid_part(g: Glyph, bytes: u32) -> f32 { if g.len == 0 { 0.0 } else { (bytes * g.parts / g.len).to_f32() / g.parts.to_f32() } }
+
+pub fn Laid.caret(laid: Laid, byte: u32) -> Caret {
+    if laid.rows.is_empty() { return Caret {} }
+    let line = laid.row_at(byte)
+    let row = laid.rows[line]
+    let caret = Caret { x: if row.rtl { row.x + row.width } else { row.x }, y: row.top, height: row.height, line }
+    for i in row.first.to_u64()..(row.first + row.count).to_u64() {
+        let g = laid.glyphs[i]
+        if g.byte <= byte && byte < g.byte + g.len {
+            let into = g.advance * laid_part(g, byte - g.byte)
+            caret.x = if g.rtl { g.pen + g.advance - into } else { g.pen + into }
+            return caret
+        }
+        if g.len > 0 && g.byte + g.len == byte { caret.x = if g.rtl { g.pen } else { g.pen + g.advance } }
+    }
+    caret
+}
+
+pub fn Laid.hit(laid: Laid, x: f32, y: f32) -> u32 {
+    if laid.rows.is_empty() { return 0 }
+    let line = laid.row_under(y)
+    laid.hit_row(line, x)
+}
+
+pub fn Laid.hit_row(laid: Laid, line: u32, x: f32) -> u32 {
+    if line.to_u64() >= laid.rows.len() { return 0 }
+    let row = laid.rows[line]
+    let best = if row.rtl { row.to } else { row.from }
+    let last = row.from
+    for i in row.first.to_u64()..(row.first + row.count).to_u64() {
+        let g = laid.glyphs[i]
+        if g.len == 0 { continue }
+        last = std.num.max(last, g.byte)
+        if x < g.pen { continue }
+        let along = if g.advance > 0.0 { std.f32.clamp((x - g.pen) / g.advance, 0.0, 1.0) } else { 0.0 }
+        let part = std.num.min((along * g.parts.to_f32() + 0.5).to_u32(), g.parts)
+        best = g.byte + g.len * (if g.rtl { g.parts - part } else { part }) / g.parts
+    }
+    let next = line.to_u64() + 1
+    if best == row.to && next < laid.rows.len() && laid.rows[next].from == best { return last }
+    best
+}
+
+pub fn Laid.above(laid: Laid, byte: u32, x: f32) -> u32 {
+    let line = laid.row_at(byte)
+    if line == 0 { 0 } else { laid.hit_row(line - 1, x) }
+}
+
+pub fn Laid.below(laid: Laid, byte: u32, x: f32) -> u32 {
+    if laid.rows.is_empty() { return byte }
+    let line = laid.row_at(byte)
+    if line.to_u64() + 1 >= laid.rows.len() { laid.rows[line].to } else { laid.hit_row(line + 1, x) }
+}
+
+pub fn Laid.row_start(laid: Laid, byte: u32) -> u32 {
+    if laid.rows.is_empty() { 0 } else { laid.rows[laid.row_at(byte)].from }
+}
+
+pub fn Laid.row_end(laid: Laid, byte: u32) -> u32 {
+    if laid.rows.is_empty() { return 0 }
+    laid.hit_row(laid.row_at(byte), if laid.rows[laid.row_at(byte)].rtl { -1000000.0 } else { 1000000.0 })
+}
+
+pub fn Laid.selection(laid: Laid, from: u32, to: u32) -> Vec<bitey.Rect> {
+    let out: Vec<bitey.Rect> = []
+    let lo = std.num.min(from, to)
+    let hi = std.num.max(from, to)
+    if lo == hi { return out }
+    for row in laid.rows {
+        if row.to < lo || row.from >= hi { continue }
+        let top = row.top
+        let bottom = row.top + row.height
+        let open = false
+        let left: f32 = 0.0
+        let right: f32 = 0.0
+        for i in row.first.to_u64()..(row.first + row.count).to_u64() {
+            let g = laid.glyphs[i]
+            let inside = g.len > 0 && g.byte < hi && g.byte + g.len > lo
+            if inside {
+                let first = g.advance * laid_part(g, std.num.max(lo, g.byte) - g.byte)
+                let last = g.advance * laid_part(g, std.num.min(hi, g.byte + g.len) - g.byte)
+                if !open { left = if g.rtl { g.pen + g.advance - last } else { g.pen + first } }
+                open = true
+                right = if g.rtl { g.pen + g.advance - first } else { g.pen + last }
+            } else if open {
+                out.push(text_rect(left, top, right, bottom))
+                open = false
+            }
+        }
+        if open { out.push(text_rect(left, top, right, bottom)) }
+        if row.to >= lo && row.to < hi && row.from == row.to {
+            out.push(text_rect(row.x, top, row.x + row.height * 0.25, bottom))
+        }
+    }
+    out
+}
+
+pub fn text_rect(left: f32, top: f32, right: f32, bottom: f32) -> bitey.Rect {
+    bitey.Rect { min: bitey.Vec2 { x: left, y: top }, max: bitey.Vec2 { x: right, y: bottom } }
+}
+
+pub fn next_caret(text: str, byte: u32) -> u32 {
+    let at = text.floor_char_boundary(byte.to_u64())
+    if at >= text.len() { return text.len().to_u32() }
+    std.text.next_grapheme(text, at).to_u32()
+}
+
+pub fn previous_caret(text: str, byte: u32) -> u32 {
+    let at = text.floor_char_boundary(std.num.min(byte.to_u64(), text.len()))
+    if at == 0 { return 0 }
+    std.text.prev_grapheme(text, at).to_u32()
+}
+
+priv fn text_kind(text: str, at: u64) -> u32 {
+    let c = std.text.decode_char(text, at).c
+    if std.text.is_whitespace(c) { 0 } else if std.text.is_alphanumeric(c) || c == '_' { 1 } else { 2 }
+}
+
+pub fn next_word(text: str, byte: u32) -> u32 {
+    let at = text.floor_char_boundary(std.num.min(byte.to_u64(), text.len()))
+    if at < text.len() {
+        let kind = text_kind(text, at)
+        while at < text.len() && text_kind(text, at) == kind { at = std.text.next_grapheme(text, at) }
+    }
+    while at < text.len() && text_kind(text, at) == 0 { at = std.text.next_grapheme(text, at) }
+    at.to_u32()
+}
+
+pub fn previous_word(text: str, byte: u32) -> u32 {
+    let at = text.floor_char_boundary(std.num.min(byte.to_u64(), text.len()))
+    while at > 0 && text_kind(text, std.text.prev_grapheme(text, at)) == 0 { at = std.text.prev_grapheme(text, at) }
+    if at == 0 { return 0 }
+    let kind = text_kind(text, std.text.prev_grapheme(text, at))
+    while at > 0 && text_kind(text, std.text.prev_grapheme(text, at)) == kind { at = std.text.prev_grapheme(text, at) }
+    at.to_u32()
+}
+
+pub fn word_at(text: str, byte: u32) -> (u32, u32) {
+    let at = text.floor_char_boundary(std.num.min(byte.to_u64(), text.len()))
+    if text.is_empty() { return (0, 0) }
+    if at == text.len() { at = std.text.prev_grapheme(text, at) }
+    let kind = text_kind(text, at)
+    let from = at
+    let to = at
+    while from > 0 && text_kind(text, std.text.prev_grapheme(text, from)) == kind { from = std.text.prev_grapheme(text, from) }
+    while to < text.len() && text_kind(text, to) == kind { to = std.text.next_grapheme(text, to) }
+    (from.to_u32(), to.to_u32())
+}

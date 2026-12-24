@@ -1,0 +1,92 @@
+namespace remote.server
+
+@derive(Copy, Default, std.Json) pub struct Spin { pub speed: f32 = 1.0, pub angle: f32 = 0.0 }
+@derive(Copy, Default, std.Json) pub struct Door { pub open: bool = true, pub paint: Paint = .Red }
+@derive(Copy, Default, std.Eq, std.Json) pub enum Paint {
+    @std.Default(default) Red
+    Green
+    Blue
+}
+@derive(Copy, Default, std.Json) pub struct Knock { pub times: u32 = 1 }
+
+@derive(bitey.World, bitey.Saved, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub spins: bitey.Column<Spin>
+    pub door: Door
+    @bitey.Saved(send: true) pub knocks: bitey.Events<Knock>
+}
+
+@derive(bitey.Each) fn turn(mut spin: Spin, mut at: bitey.Transform, @bitey.Each(is: .Shared) time: bitey.Time) {
+    spin.angle += spin.speed * time.delta
+    at.rotation = bitey.Quat.from_rotation_y(spin.angle)
+}
+
+pub fn ring(mut door: Door, times: u32) -> str {
+    door.open = times < 3
+    if door.open { "nobody comes" } else { "the keeper closes the door" }
+}
+pub fn fastest(spins: bitey.Column<Spin>) -> Option<f32> {
+    let found: Option<f32> = .None
+    for i in spins.rows() { if spins.get(i) is .Some(s) { if s.speed > (found ?? 0.0f32) { found = .Some(s.speed) } } }
+    found
+}
+@derive(bitey.Calls)
+pub service Calls {
+    fn world(mut w: World)
+    @bitey.call(call: ring, about: "rings the bell; three times closes the door") fn ring(mut door: Door, times: u32) -> str
+    @bitey.call(call: fastest, about: "the highest speed") fn fastest(spins: bitey.Column<Spin>) -> Option<f32>
+}
+pub fn answer(mut w: World, name: str, args: str) -> Result<str, str> { bitey.call_answer(try Calls.call(mut w, name, args)) }
+
+pub fn World.furnished() -> World {
+    let w = World.default()
+    for k in 0..3u64 {
+        let i = w.engine.entities.spawn()
+        w.engine.names.insert(i, bitey.Name { text: "cube ${k + 1}" })
+        w.engine.transforms.insert(i, bitey.Transform.new(k.to_f32() * 2.0 - 2.0, 0.5, 0.0))
+        w.spins.insert(i, Spin { speed: k.to_f32() + 1.0 })
+    }
+    w
+}
+
+@derive(Default) pub struct Shop {
+    pub assets: bitey.content.World
+    pub bench: bitey.tools.Workbench = bitey.tools.Workbench {}
+    pub numbers: bitey.Diagnostics = bitey.Diagnostics.new()
+    pub profile: bitey.Profile = bitey.Profile.new()
+}
+
+pub fn frame(mut w: World, mut link: bitey.tools.Remote, mut shop: Shop) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let events: Vec<bitey.Event> = []
+    link.poll()
+    link.steer(mut w.engine, mut events)
+    bitey.step_frame(mut w.engine, 0.01, events)
+    link.desk.serve(mut w)
+    link.desk.serve_calls(mut w, Calls.list()) { mut world, move name, move args => answer(mut world, name, args) }
+    link.desk.inspect(mut w, mut shop.assets, mut shop.bench)
+    shop.numbers.frame(w.engine.time)
+    while bitey.begin_tick(mut w.engine) {
+        link.desk.observe(w)
+        for knock in w.knocks.now { w.engine.logs.info("door", "somebody knocked ${knock.times} times") }
+        shop.profile.measure("turn") { turn.each(mut w.spins, mut w.engine.transforms, w.engine.time) }
+        bitey.reap(mut w)
+    }
+    shop.profile.end_frame()
+    link.desk.report(shop.numbers, shop.profile)
+    std.sys.Clock.sleep(std.time.millis(10))
+    link.poll()
+    w.engine.window.open && w.door.open
+}
+
+pub fn serve(mut link: bitey.tools.Remote, seconds: f64) needs { std.sys.Clock, std.sys.Net } {
+    let (w, shop) = (World.furnished(), Shop.default())
+    link.desk.systems = bitey.transform.Systems.entries()
+    while w.engine.time.real_elapsed < seconds { if !frame(mut w, mut link, mut shop) { return } }
+}
+
+pub fn run(port: u16, seconds: f64) needs { std.sys.Host } fails { bitey.tools.ListenError } {
+    let link = bitey.tools.Remote.open(bitey.tools.RemoteOptions { port })?
+    show.print("listening on 127.0.0.1:${link.port} for $seconds seconds, or until `door` closes")
+    serve(mut link, seconds)
+    (move link).close()
+}

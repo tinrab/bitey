@@ -1,0 +1,67 @@
+namespace bitey.render
+
+const PICTURE_TAG: u32 = 0xE700_0000
+const PICTURE_MODES: u32 = 90
+const SMOOTH_MODES: u32 = 30
+const LETTER_WRAPS: u32 = 8
+const EDGE_MODES: u32 = 9
+
+fn picture_word(slot: u32, mode: u32) -> u32 { PICTURE_TAG | (mode << 16) | slot }
+fn is_picture(word: u32) -> bool { word & 0xFF80_0000 == PICTURE_TAG }
+fn picture_slot(word: u32) -> u32 { word & 0xFFFF }
+
+priv const PICTURE_WRAPS: [bitey.gpu.Wrap; 3] = [.Repeat, .Mirror, .Clamp]
+priv const PICTURE_BORDERS: [bitey.gpu.Border; 3] = [.Clear, .Black, .White]
+
+priv fn wrap_code(w: bitey.content.Wrap) -> u32 {
+    match w {
+        .Repeat => 0
+        .Mirror => 1
+        .Clamp | .Border { .. } => 2
+    }
+}
+
+priv fn edge_code(b: bitey.content.Border) -> u32 {
+    match b {
+        .Clear => 0
+        .Black => 1
+        .White => 2
+    }
+}
+
+fn has_border(image: bitey.content.Image) -> bool { image.wrap is .Border { .. } || image.wrap_y is .Some(.Border { .. }) }
+
+fn picture_mode(image: bitey.content.Image, borders: bool) -> u32 {
+    let filter: u32 = match image.filter { .Smooth => 0, .Crisp => 1, .CrispNear => 2 }
+    let down = image.wrap_y ?? image.wrap
+    let way = wrap_code(image.wrap) + 3 * wrap_code(down)
+    if borders {
+        if image.wrap is .Border { color: edge } {
+            way = EDGE_MODES + edge_code(edge) * 7 + (if down is .Border { .. } { 0 } else { 1 + wrap_code(down) })
+        } else if down is .Border { color: edge } {
+            way = EDGE_MODES + edge_code(edge) * 7 + 4 + wrap_code(image.wrap)
+        }
+    }
+    filter * SMOOTH_MODES + way
+}
+
+fn picture_samplers() -> Vec<bitey.gpu.SamplerId> needs { bitey.gpu.Gpu } {
+    let ways: Vec<(bitey.gpu.Wrap, bitey.gpu.Wrap, bitey.gpu.Border)> = []
+    for y in PICTURE_WRAPS { for x in PICTURE_WRAPS { ways.push((x, y, .Clear)) } }
+    for border in PICTURE_BORDERS {
+        ways.push((.Border, .Border, border))
+        for y in PICTURE_WRAPS { ways.push((.Border, y, border)) }
+        for x in PICTURE_WRAPS { ways.push((x, .Border, border)) }
+    }
+    let out: Vec<bitey.gpu.SamplerId> = []
+    for filter in [bitey.content.Filter.Smooth, .Crisp, .CrispNear] {
+        for (x, y, border) in ways {
+            out.push(bitey.gpu.Gpu.create_sampler(match filter {
+                .Smooth => bitey.gpu.SamplerDesc { wrap: x, wrap_y: .Some(y), border, anisotropy: 8 }
+                .Crisp => bitey.gpu.SamplerDesc { filter: .Nearest, wrap: x, wrap_y: .Some(y), border }
+                .CrispNear => bitey.gpu.SamplerDesc { near: .Some(.Nearest), wrap: x, wrap_y: .Some(y), border }
+            }))
+        }
+    }
+    out
+}

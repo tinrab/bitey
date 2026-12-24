@@ -1,0 +1,109 @@
+namespace skirmish.land
+
+@derive(Copy, Default, std.Eq, std.Json, std.Show) pub enum PropKind { @std.Default(default) Pine, Oak, Bush, Rock, Crystal }
+@derive(Copy, Default, std.Json) pub struct Prop {
+    pub kind: PropKind = .Pine
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub turn: f32 = 0.0
+    pub size: f32 = 1.0
+    pub variant: u32 = 0
+}
+@derive(Copy) pub struct Field { pub at: bitey.Vec2, pub radius: f32 }
+
+const FIELDS: u64 = 11
+const TRIES: u64 = 900
+const MOST_PLANTS: u64 = 300
+
+pub fn Prop.trunk(p: Prop) -> f32 {
+    match p.kind { .Pine => 0.3 * p.size, .Oak => 0.36 * p.size, .Rock => 0.6 * p.size, .Bush | .Crystal => 0.0 }
+}
+
+priv fn clear_of(p: bitey.Vec2, homes: [bitey.Vec2], room: f32) -> bool {
+    for home in homes { if p.distance(home) < room { return false } }
+    true
+}
+priv fn outside_fields(p: bitey.Vec2, fields: [Field], room: f32) -> bool {
+    for f in fields { if p.distance(f.at) < f.radius + room { return false } }
+    true
+}
+priv fn spot(mut random: bitey.Random, reach: f32) -> bitey.Vec2 {
+    bitey.Vec2 { x: random.range(-reach, reach), y: random.range(-reach, reach) }
+}
+
+pub fn Ground.place_fields(g: Ground, mut random: bitey.Random, homes: [bitey.Vec2]) -> Vec<Field> {
+    let fields: Vec<Field> = []
+    let middle = bitey.Vec2 {}
+    for home in homes {
+        let inward = middle.sub(home).normalized()
+        fields.push(Field { at: home.add(inward.rotated(-0.72).scaled(8.4)), radius: 2.9 })
+        fields.push(Field { at: home.add(inward.rotated(0.95).scaled(10.5)), radius: 2.4 })
+    }
+    for _ in 0..TRIES {
+        if fields.len() >= FIELDS { break }
+        let f = Field { at: spot(mut random, 23.0), radius: random.range(1.8, 3.2) }
+        if clear_of(f.at, homes, 12.0) && outside_fields(f.at, fields, f.radius + 3.0) && g.height(f.at) > WATER + 1.0 { fields.push(f) }
+    }
+    fields
+}
+
+pub fn Ground.lay_ore(mut g: Ground, fields: [Field]) {
+    for z in 0..POINTS {
+        for x in 0..POINTS {
+            let p = bitey.Vec2 { x: x.to_f32() - HALF, y: z.to_f32() - HALF }
+            let rich: f32 = 0.0
+            for f in fields { rich = std.num.max(rich, bitey.smoothstep(f.radius, f.radius * 0.45, p.distance(f.at))) }
+            g.ore[ground_index(x, z)] = rich
+        }
+    }
+}
+
+pub fn Ground.place_props(mut g: Ground, mut random: bitey.Random, homes: [bitey.Vec2], fields: [Field], woods: noise.Noise) {
+    let props: Vec<Prop> = []
+    for f in fields {
+        let count = (f.radius * 5.0).to_u64()
+        for k in 0..count {
+            let share = (k.to_f32() + 0.5) / count.to_f32()
+            let at = f.at.add(bitey.Vec2.from_angle(k.to_f32() * bitey.GOLDEN_ANGLE + f.radius).scaled(share.sqrt() * f.radius * 0.86))
+            props.push(
+                Prop {
+                    kind: .Crystal
+                    at
+                    turn: random.angle()
+                    size: bitey.lerp(1.25, 0.6, share) * random.range(0.8, 1.2)
+                    variant: random.below(3).to_u32()
+                },
+            )
+        }
+    }
+    let first = props.len()
+    for _ in 0..TRIES * 3 {
+        if props.len() - first >= MOST_PLANTS { break }
+        let p = spot(mut random, HALF - 2.0)
+        let height = g.height(p)
+        if height < WATER + 0.75 || !clear_of(p, homes, 6.4) || !outside_fields(p, fields, 0.9) { continue }
+        let wood = woods.fractal2(p.x * 0.075, p.y * 0.075, noise.Fractal { octaves: 3 }).value
+        let near_home = !clear_of(p, homes, 12.5)
+        let steep = 1.0 - g.normal(p).y
+        let prop = Prop { at: p, turn: random.angle(), size: random.range(0.8, 1.25), variant: random.below(3).to_u32() }
+        let roll = random.f32()
+        prop.kind = if steep > 0.1 {
+            if roll > 0.35 { continue }
+            .Rock
+        } else if wood > 0.1 {
+            if roll < 0.12 { .Bush } else if height > 1.2 || roll < 0.45 { .Pine } else { .Oak }
+        } else if wood > 0.0 {
+            if roll < 0.4 { .Bush } else if roll < 0.5 { .Rock } else { continue }
+        } else if roll < 0.035 {
+            .Rock
+        } else if roll < 0.07 {
+            .Oak
+        } else if roll < 0.11 { .Bush } else { continue }
+        if near_home && prop.kind is .Pine | .Oak { continue }
+        if prop.kind is .Oak && prop.variant == 2 && random.chance(0.6) { prop.variant = 0 }
+        let room: f32 = if prop.kind is .Bush { 0.8 } else { 1.35 }
+        let free = true
+        for other in props[first..] { if other.at.distance(p) < room { free = false } }
+        if free { props.push(prop) }
+    }
+    g.props = move props
+}

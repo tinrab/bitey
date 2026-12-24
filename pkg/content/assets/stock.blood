@@ -1,0 +1,143 @@
+namespace bitey.content
+
+@derive(Copy) priv enum ChoreTask { Use, Release, Turn, Reload, Restamp, Probed, Accept, Fail, Sweep, Count, Owner, Files, Path, Find }
+priv struct Visit { at: u64, files: Vec<Stamp> }
+
+pub struct Chore {
+    priv task: ChoreTask = .Turn
+    priv group: Group = .Always
+    priv only: Option<Group> = .None
+    priv kind: str = ""
+    priv which: u32 = 0
+    priv slot: u32 = 0
+    priv generation: u32 = 0
+    priv sequence: u64 = 0
+    priv path: str = ""
+    priv why: str = ""
+    priv files: Vec<Stamp> = []
+    priv visits: Vec<Visit> = []
+    priv base: u64 = 0
+    priv from: u64 = 0
+    priv left: u64 = 0
+    priv wanted: Vec<Request> = []
+    priv used: Used = Used {}
+    priv idle_most: u32 = 0
+    priv count: u64 = 0
+    priv id: u64 = 0
+    priv yes: bool = false
+    priv total: Progress = Progress {}
+}
+
+@deriver(bitey.content.derive_stock, uses: [bitey.content.Assets])
+pub trait Stock {
+    fn tend(mut s: Self, mut c: Chore)
+    fn ask(s: Self, mut c: Chore)
+}
+
+priv struct StoreField { name: str, item: std.meta.Ty, number: std.meta.Expr }
+priv fn store_fields(s: std.meta.Schema, mut b: std.meta.Builder, what: str) -> Vec<StoreField> fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else {
+        fail std.meta.Refused { field: "", reason: "$what is a struct whose fields are `bitey.content.Assets`" }
+    }
+    let assets = std.meta.declared_use(s, "bitey.content.Assets")?
+    let out: Vec<StoreField> = []
+    for f in fields {
+        let std.meta.TyNode.Named { def, args } = std.meta.ty_node(s, f.ty) else { continue }
+        if def.id != assets.id || args.len() != 1 { continue }
+        out.push(StoreField { name: f.name.clone(), item: args[0], number: std.meta.uint_lit(mut b, out.len() + 1) })
+    }
+    if out.len() == 0 { fail std.meta.Refused { field: "", reason: "$what needs at least one field of type `bitey.content.Assets`" } }
+    out
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_stock(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { stock_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+priv fn stock_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let (stores, chore) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let tends: Vec<std.meta.Expr> = []
+    let asks: Vec<std.meta.Expr> = []
+    for f in store_fields(s, mut b, "a stock")? {
+        let (name, item) = (f.name.clone(), f.item)
+        tends.push(quote { bitey.content.stock_tend::<$(item)>(mut $stores.$(name), mut $chore) })
+        asks.push(quote { bitey.content.stock_ask::<$(item)>($stores.$(name), mut $chore) })
+    }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "tend", overflow: .Default, body: std.meta.block_stmts(mut b, tends) },
+        std.meta.ImplFn { name: "ask", overflow: .Default, body: std.meta.block_stmts(mut b, asks) },
+    ])
+}
+
+pub fn stock_tend<T: bitey.Linked + std.Storable>(mut a: Assets<T>, mut c: Chore) {
+    let name = bitey.Linked.link_kind<T>()
+    if c.task is .Sweep {
+        c.count += used_sweep(mut a, c.used, used_known(c.used, name), c.idle_most)
+        return
+    }
+    let mine = c.kind == name
+    store_tend(mut a, kind_named(name) ?? Kind.Custom, mine, mut c)
+}
+pub fn stock_ask<T: bitey.Linked + std.Storable>(a: Assets<T>, mut c: Chore) {
+    let mine = c.kind == bitey.Linked.link_kind<T>()
+    store_ask(a, mine, 1, mut c)
+}
+pub fn shelf_tend<T: std.Storable>(mut a: Assets<T>, number: u32, mut c: Chore) {
+    let mine = c.which == number
+    store_tend(mut a, .Custom, mine, mut c)
+}
+pub fn shelf_ask<T: std.Storable>(a: Assets<T>, number: u32, mut c: Chore) { store_ask(a, true, number, mut c) }
+
+priv fn store_tend<T: std.Storable>(mut a: Assets<T>, kind: Kind, mine: bool, mut c: Chore) {
+    match c.task {
+        .Use => a.index.group = c.group
+        .Release => c.count += a.release(c.group)
+        .Turn => a.turn()
+        .Reload => c.count += asset_reload(mut a, c.path, kind, mut c.wanted, mut c.sequence)
+        .Restamp => { for now in c.files { asset_restamp(mut a, now) } }
+        .Probed => {
+            let first = c.base
+            c.base += a.items.len()
+            for v in c.visits {
+                if v.at < first || v.at >= c.base { continue }
+                asset_probed(mut a, v.at - first, kind, v.files, mut c.wanted, mut c.sequence)
+            }
+        }
+        .Accept => {
+            if !mine || !asset_waits(a, c.slot, c.generation, c.sequence) { return }
+            a.items[c.slot].files = std.mem.take(mut c.files)
+            c.path = a.items[c.slot].path.clone()
+            c.yes = true
+        }
+        .Fail => { if mine { asset_fail(mut a, c.slot.to_u64(), c.why) } }
+        _ => {}
+    }
+}
+priv fn store_ask<T: std.Storable>(a: Assets<T>, mine: bool, number: u32, mut c: Chore) {
+    match c.task {
+        .Count => count_states(a, c.only, mut c.total)
+        .Owner => { if mine && asset_waits(a, c.slot, c.generation, c.sequence) { c.which = number } }
+        .Files => {
+            let first = c.base
+            c.base += a.items.len()
+            while c.from < c.base && c.left > 0 {
+                let files = a.items[c.from - first].files.clone()
+                c.left = c.left.saturating_sub(files.len())
+                if files.len() > 0 { c.visits.push(Visit { at: c.from, files: move files }) }
+                c.from += 1
+            }
+        }
+        .Path => {
+            if !mine { return }
+            c.yes = true
+            c.path = a.path(bitey.Handle.from_id(c.id))
+        }
+        .Find => {
+            if !mine { return }
+            c.yes = true
+            if a.find(c.path) is .Some(h) { c.id = h.id() }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,44 @@
+namespace async_tasks.async_channel_pattern
+
+const CUBES: u64 = 12
+
+@derive(Copy) pub struct Made { pub number: u64, pub at: bitey.Vec3 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub numbers: bitey.Column<u64>
+}
+
+priv fn prepare(number: u64) -> Made needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(((number * 7) % 5 * 12).to_i64()))
+    let turn = number.to_f32() / CUBES.to_f32() * std.f32.TAU
+    Made { number, at: bitey.Vec3 { x: turn.cos() * 3.0, z: turn.sin() * 3.0 } }
+}
+
+priv fn take(mut w: World, done: std.sync.Channel<Made>) {
+    while done.try_recv() is .Ok(made) {
+        let i = w.engine.entities.spawn()
+        w.engine.transforms.insert(i, bitey.Transform.from_translation(made.at))
+        w.numbers.insert(i, made.number)
+    }
+}
+
+pub fn run() needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let w = World.default()
+    let done: std.sync.Channel<Made> = std.sync.Channel.new(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for number in 0..CUBES { tasks.push_linear(fork { let _ = done.send(prepare(number)) }) }
+        while w.numbers.count() < CUBES {
+            bitey.step_frame(mut w.engine, bitey.TICK, [])
+            take(mut w, done)
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
+    }
+    std.sync.Channel.release(move done)
+    let numbers: Vec<u64> = []
+    for i in w.numbers.rows() { if w.numbers.get(i) is .Some(n) { numbers.push(n.to_owned()) } }
+    numbers.sort()
+    show.print("cubes $numbers arrived while the game ran")
+}

@@ -1,0 +1,113 @@
+namespace bitey.ui
+
+@derive(Copy, std.Eq, std.Show) pub enum TrackPress { Jump, Step, Grab }
+
+@derive(Copy) pub struct SliderOptions {
+    pub length: Len = .Fill(1.0)
+    pub thickness: Option<Len> = .None
+    pub upright: bool = false
+    pub track: TrackPress = .Jump
+    pub readout: bool = false
+}
+
+priv const SLIDE_STILL: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub fn Ui.slider<T: Number>(mut u: Ui, key: u64, mut value: T, range: Range = Range {}, o: SliderOptions = SliderOptions {}) {
+    let v = Number.widened<T>(value)
+    let changed = if o.readout { slider_read(mut u, key, mut v, range, o) } else { slider_run(mut u, key, mut v, range, o) }
+    u.keep.changed = changed && number_put<T>(mut value, v)
+}
+
+priv fn slider_read(mut u: Ui, key: u64, mut value: f64, range: Range, o: SliderOptions) -> bool {
+    let theme = u.theme
+    let flow: Flow = if o.upright { .Col } else { .Row }
+    let b = if o.upright {
+        Box { h: o.length, gap: theme.gap, align: .Center }
+    } else {
+        Box { w: o.length, gap: theme.gap, align: .Center }
+    }
+    let _ = ui_open(mut u, key, flow, b, 0)
+    let changed = slider_run(mut u, 1, mut value, range, SliderOptions { length: FILL, ..o })
+    let shown = number_shown(value * unit_scale(range.unit, u.keep.units), range.digits, range.unit, u.keep.units)
+    let wide = theme.size * READOUT + if range.unit is .Bare { 0.0 } else { theme.size * 1.5 }
+    u.text(shown, theme.muted().aligned(.End), .Fixed(wide))
+    u.end()
+    changed
+}
+
+priv fn slider_run(mut u: Ui, key: u64, mut value: f64, range: Range, o: SliderOptions) -> bool {
+    let upright = o.upright
+    let across = o.thickness ?? Len.Fixed(u.theme.row)
+    let (w, h) = if upright { (across, o.length) } else { (o.length, across) }
+    let skin = u.theme.skin
+    let k = u.theme.grow
+    let knob = 16.0 * k
+    let line = 5.0 * k
+    let scale = unit_scale(range.unit, u.keep.units)
+    let before = value * scale
+    let shown = before
+    let b = if upright { Box { w, h, min_h: 48.0 * k, align: .Center } } else { Box { w, h, min_w: 48.0 * k, justify: .Center } }
+    let t = press_open(mut u, key, .Stack, b, Flags.GRAB)
+    if t.held || t.pressed || t.released {
+        let room = (if upright { t.rect.height() } else { t.rect.width() }) - knob
+        let spot = if upright { room - (t.at.y - knob * 0.5) } else { t.at.x - knob * 0.5 }
+        let away = spot - range.share(before) * room
+        let grip = part_of(t.id, .Grip)
+        if t.pressed {
+            let caught = away.abs() <= knob * 0.5
+            let word = if caught || o.track is .Grab { away.to_bits().to_u64() } else if o.track is .Step { SLIDE_STILL } else { 0 }
+            u.remember(grip, word)
+            if word == SLIDE_STILL {
+                shown = range.snap(range.softened(before + if away > 0.0 { range.nudge() } else { -range.nudge() }, before))
+            }
+        }
+        let word = u.recall(grip)
+        let shift = f32.from_bits((word & 0xFFFF_FFFF).to_u32())
+        if room > 1.0 && word != SLIDE_STILL && (t.dragging || word == 0) {
+            shown = range.snap(range.low() + std.f32.clamp((spot - shift) / room, 0.0, 1.0).to_f64() * (range.high() - range.low()))
+        }
+    }
+    let sides = if upright { CLAIM_LINES } else { CLAIM_SIDES }
+    u.claim(
+        t.id,
+        Claims { bits: CLAIM_JUMPS | if upright { CLAIM_DRAG_Y } else { CLAIM_DRAG_X } | if u.steering() { sides } else { CLAIM_ARROWS } },
+    )
+    if t.focused { let _ = range_keys(mut u, range, mut shown) }
+    if u.wished_number(t.id) is .Some(v) { shown = range.snap(v) }
+    describe_range(mut u, t.id, .Slider, shown, range, upright)
+    let share = range.share(shown)
+    let grow = u.flag(part_of(t.id, .Knob), t.held, 0.08) * 2.0
+    let from = if upright { 1.0 - share } else { share }
+    if upright {
+        let _ = ui_open(mut u, 1, .Col, Box { h: FILL, align: .Center }, 0)
+    } else {
+        let _ = ui_open(mut u, 1, .Row, Box { w: FILL, align: .Center }, 0)
+    }
+    let first = if upright { skin.track } else { skin.fill }
+    let last = if upright { skin.fill } else { skin.track }
+    if from > 0.0 { if upright { u.rect(.Fixed(line), .Fill(from), first) } else { u.rect(.Fill(from), .Fixed(line), first) } }
+    if from < 1.0 { if upright { u.rect(.Fixed(line), .Fill(1.0 - from), last) } else { u.rect(.Fill(1.0 - from), .Fixed(line), last) } }
+    u.end()
+    if upright {
+        let _ = ui_open(mut u, 2, .Col, Box { h: FILL, align: .Center }, 0)
+    } else {
+        let _ = ui_open(mut u, 2, .Row, Box { w: FILL, align: .Center }, 0)
+    }
+    if from > 0.0 { u.space_of(from) }
+    let _ = ui_open(mut u, 1, .Stack, Box { w: .Fixed(knob), h: .Fixed(knob) }, 0)
+    u.rect_at(
+        bitey.Rect {
+            min: bitey.Vec2 { x: -grow * 0.5, y: -grow * 0.5 }
+            max: bitey.Vec2 { x: knob + grow * 0.5, y: knob + grow * 0.5 }
+        },
+        skin.knob,
+    )
+    u.end()
+    if from < 1.0 { u.space_of(1.0 - from) }
+    u.end()
+    u.end()
+    if shown == before { return false }
+    let old = value
+    value = shown / scale
+    value != old
+}

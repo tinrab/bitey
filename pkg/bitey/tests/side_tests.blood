@@ -1,0 +1,152 @@
+namespace bitey.tests.side.inner
+
+@derive(Copy, std.Eq, Default) pub struct Depth { pub n: u64 = 1 }
+@derive(Copy, std.Eq, Default) pub struct Tide { pub n: u64 = 2 }
+@derive(bitey.World, Default) pub struct World {
+    pub depth: bitey.Column<Depth>
+    pub tide: Tide
+}
+@derive(bitey.System) pub fn rise(mut tide: Tide) { tide.n = bitey.tests.side.mix(tide.n, 5) }
+@derive(bitey.System) pub fn sink(mut depth: bitey.Column<Depth>, tide: Tide) {
+    let i = tide.n % 300
+    depth.insert(i, Depth { n: tide.n })
+    depth.remove(tide.n / 300 % 300)
+}
+
+@derive(bitey.Systems)
+pub service Systems {
+    fn world(mut inner: World)
+    @bitey.add(call: rise) fn rise(p: rise.Inputs)
+    @bitey.add(call: sink) fn sink(p: sink.Inputs)
+}
+
+namespace bitey.tests.side
+
+pub fn mix(a: u64, b: u64) -> u64 {
+    let x = (a ^ b).wrapping_mul(0x9E3779B97F4A7C15)
+    x ^ (x >> 29)
+}
+
+@derive(Copy, std.Eq, Default) pub struct Ore { pub n: u64 = 3 }
+@derive(Copy, std.Eq, Default) pub struct Heat { pub n: u64 = 4 }
+pub struct Note { pub text: str }
+@derive(Copy) pub struct Ping { pub n: u64 }
+@derive(Copy) pub struct Under {}
+@derive(Copy, std.Eq, Default) pub struct Score { pub n: u64 = 6 }
+@derive(Copy, std.Eq, Default) pub struct Wind { pub n: u64 = 7 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub entities: bitey.Entities
+    pub ore: bitey.Column<Ore>
+    pub heat: bitey.Column<Heat>
+    pub notes: bitey.Sparse<Note>
+    pub under: bitey.Tree<Under>
+    pub pings: bitey.Events<Ping>
+    pub score: Score
+    pub wind: Wind
+    pub inner: bitey.tests.side.inner.World
+}
+
+@derive(bitey.System) pub fn blow(mut wind: Wind) { wind.n = mix(wind.n, 11) }
+@derive(bitey.System) pub fn dig(mut ore: bitey.Column<Ore>, wind: Wind) {
+    let i = wind.n % 500
+    ore.insert(i, Ore { n: wind.n })
+    ore.remove(wind.n / 500 % 500)
+}
+@derive(bitey.Each) pub fn grind(mut ore: Ore, @bitey.Each(is: .Row) i: u64) { ore.n = mix(ore.n, i) }
+@derive(bitey.Each) pub fn warm(mut heat: Heat, ore: Ore) { heat.n = mix(heat.n, ore.n) }
+@derive(bitey.System) pub fn light(mut heat: bitey.Column<Heat>, score: Score) {
+    for k in 0..5u64 { heat.insert(mix(score.n, k) % 500, Heat { n: k }) }
+}
+@derive(bitey.System) pub fn write(mut notes: bitey.Sparse<Note>, heat: bitey.Column<Heat>) {
+    for i in heat.rows() { if heat.get(i) is .Some(h) && h.n % 3 == 0 { notes.insert(i, Note { text: "${h.n}" }) } }
+}
+@derive(bitey.System) pub fn ring(notes: bitey.Sparse<Note>, mut pings: bitey.Events<Ping>) { pings.send(Ping { n: notes.count() }) }
+@derive(bitey.System) pub fn hear(mut pings: bitey.Events<Ping>, mut score: Score) {
+    for p in pings.now { score.n = mix(score.n, p.n) }
+    if pings.now.len() > 9 { pings.now.clear() }
+}
+@derive(bitey.System) pub fn hang(mut under: bitey.Tree<Under>, wind: Wind) { under.attach(wind.n % 90, wind.n / 90 % 90) }
+@derive(bitey.System) pub fn climb(under: bitey.Tree<Under>, mut score: Score) {
+    for i in under.rows() { score.n = mix(score.n, i + (under.parent(i) ?? 0)) }
+}
+@derive(bitey.System) pub fn born(mut entities: bitey.Entities, wind: Wind) {
+    let i = entities.spawn_in(wind.n % 3)
+    if wind.n % 2 == 0 { entities.despawn(i) }
+}
+@derive(bitey.Condition) pub fn is_fair(wind: Wind, tide: bitey.tests.side.inner.Tide) -> bool { (wind.n ^ tide.n) % 3 != 0 }
+@derive(bitey.System) pub fn sail(depth: bitey.Column<bitey.tests.side.inner.Depth>, mut score: Score) {
+    score.n = mix(score.n, depth.count())
+}
+
+@derive(bitey.Waves)
+pub service Side {
+    fn world(mut w: World)
+    @bitey.add(call: blow) fn blow(p: blow.Inputs)
+    @bitey.add(call: dig) fn dig(p: dig.Inputs)
+    @bitey.include(
+        run: bitey.tests.side.inner.Systems.run,
+        plan: bitey.tests.side.inner.Systems.plan,
+        lent: bitey.tests.side.inner.Systems.lent,
+    ) fn inner(mut inner: bitey.tests.side.inner.World)
+    @bitey.add(call: grind.each) fn grind(p: grind.Inputs)
+    @bitey.add(call: warm.each) fn warm(p: warm.Inputs)
+    @bitey.add(call: light) fn light(p: light.Inputs)
+    @bitey.add(call: write) fn write(p: write.Inputs)
+    @bitey.add(call: ring) fn ring(p: ring.Inputs)
+    @bitey.add(call: hear) fn hear(p: hear.Inputs)
+    @bitey.add(call: hang) fn hang(p: hang.Inputs)
+    @bitey.add(call: climb) fn climb(p: climb.Inputs)
+    @bitey.add(call: born, alone: true) fn born(p: born.Inputs)
+    @bitey.add(call: sail, when: is_fair) fn sail(p: sail.Inputs, when: is_fair.Asks)
+}
+
+pub fn digest(w: World) -> u64 {
+    let h: u64 = 99
+    for i in w.ore.rows() { if w.ore.get(i) is .Some(x) { h = mix(h, x.n ^ i) } }
+    for i in w.heat.rows() { if w.heat.get(i) is .Some(x) { h = mix(h, x.n ^ i) } }
+    for i in w.notes.rows() { if w.notes.get(i) is .Some(x) { h = mix(h, x.text.len() ^ (i << 8)) } }
+    for i in w.under.rows() { h = mix(h, (w.under.parent(i) ?? 0) ^ (i << 20)) }
+    for p in w.pings.now { h = mix(h, p.n) }
+    for i in w.inner.depth.rows() { if w.inner.depth.get(i) is .Some(x) { h = mix(h, x.n ^ i) } }
+    mix(mix(mix(mix(h, w.score.n), w.wind.n), w.inner.tide.n), w.entities.count())
+}
+
+pub fn play(seed: u64) -> str needs { std.tasks.Tasks } {
+    let all = Side.entries()
+    let r = std.rand.seeded(seed)
+    let list: Vec<bitey.Entry> = []
+    for e in all { if r.next() % 5 != 0 { list.push(e.clone()) } }
+    for k in 0..list.len() {
+        let j = k + r.next() % (list.len() - k)
+        let (a, b) = (list[k].clone(), list[j].clone())
+        list[k] = move b
+        list[j] = move a
+    }
+    for e in mut list { e.cost = r.next() % 40_000 }
+    let staged = bitey.Derived.stage<Side.Loan>(list)
+    let (one, many) = (World.default(), World.default())
+    for tick in 0..12 {
+        for e in list { Side.wave_run(e.id, mut one) }
+        Side.step(mut many, mut staged)
+        if digest(one) != digest(many) { return "seed $seed tick $tick: ${std.text.join([e.name.clone() for e in list], ", ")}" }
+    }
+    ""
+}
+
+test "systems side by side leave the world that a serial list leaves, in any order of the list" {
+    provide { std.tasks.PoolTasks } { for seed in 0..60 { assert play(seed) == "" } }
+}
+test "waves keep the order of systems that conflict, and lone systems stay alone" {
+    let all = Side.entries()
+    let waves = bitey.waves(all)
+    let level: Vec<u64> = [0u64 for _ in all]
+    for k in 0..waves.len() {
+        for i in waves[k] {
+            level[i] = k
+            assert !all[i].alone || waves[k].len() == 1
+        }
+    }
+    for j in 0..all.len() { for i in 0..j { assert !all[i].clashes(all[j]) || level[i] < level[j] } }
+    assert waves.len() < all.len()
+}

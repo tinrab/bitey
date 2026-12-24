@@ -1,0 +1,168 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Show) pub enum Reach { NearSide, FarSide, NearCorner, FarCorner, Size(bitey.Vec2) }
+@derive(Copy, std.Eq, std.Show) pub enum GradientShape {
+    Linear { angle: f32 }
+    Radial { at: bitey.Vec2, reach: Reach, circle: bool }
+    Conic { at: bitey.Vec2, angle: f32 }
+}
+
+@derive(Copy, std.Eq, std.Show) pub struct GradientStop {
+    pub color: u32 = 0xFFFF_FFFF
+    pub at: Option<f32> = .None
+    pub px: f32 = 0.0
+    pub hint: f32 = 0.5
+}
+
+@derive(std.Eq, std.Show) pub struct Gradient {
+    pub shape: GradientShape = GradientShape.Linear { angle: 0.0 }
+    pub mix: bitey.Mix = .Oklab
+    pub repeat: bool = false
+    pub under: u32 = 0
+    pub stops: Vec<GradientStop> = []
+}
+
+pub const TO_TOP: f32 = 0.0
+pub const TO_RIGHT: f32 = std.f32.HALF_PI
+pub const TO_BOTTOM: f32 = std.f32.PI
+pub const TO_LEFT: f32 = 4.71238898f32
+
+pub fn GradientStop.new(color: bitey.Color) -> GradientStop { GradientStop { color: color.packed() } }
+pub fn GradientStop.at(color: bitey.Color, at: f32) -> GradientStop { GradientStop { color: color.packed(), at: .Some(at) } }
+pub fn GradientStop.pixels(color: bitey.Color, px: f32) -> GradientStop { GradientStop { color: color.packed(), at: .Some(0.0), px } }
+
+pub fn Gradient.linear(angle: f32, stops: [GradientStop]) -> Gradient { Gradient { shape: .Linear { angle }, stops: stops.to_vec() } }
+pub fn Gradient.radial(stops: [GradientStop]) -> Gradient {
+    Gradient { shape: .Radial { at: bitey.Vec2 { x: 0.5, y: 0.5 }, reach: .FarCorner, circle: false }, stops: stops.to_vec() }
+}
+pub fn Gradient.conic(angle: f32, stops: [GradientStop]) -> Gradient {
+    Gradient { shape: .Conic { at: bitey.Vec2 { x: 0.5, y: 0.5 }, angle }, stops: stops.to_vec() }
+}
+
+pub fn Gradient.scaled(g: Gradient, by: f32) -> Gradient {
+    let out = g.clone()
+    for s in mut out.stops { s.px *= by }
+    if g.shape is .Radial { at, reach, circle } {
+        if reach is .Size(r) { out.shape = .Radial { at, circle, reach: .Size(bitey.Vec2 { x: r.x * by, y: r.y * by }) } }
+    }
+    out
+}
+
+pub fn Gradient.at(g: Gradient, t: f32) -> bitey.Color {
+    let n = g.stops.len()
+    if n == 0 { return bitey.Color.CLEAR }
+    let places = placed_stops(g.stops)
+    let (first, last) = (places[0].x, places[n - 1].x)
+    let x = if g.repeat && last - first > 0.00001 { first + bitey.fract((t - first) / (last - first)) * (last - first) } else { t }
+    if x <= first { return bitey.Color.from_packed(g.stops[0].color) }
+    let from = first
+    for i in 1..n {
+        let to = std.f32.max(from, places[i].x)
+        if x < to {
+            let share = std.f32.pow(
+                (x - from) / (to - from),
+                std.f32.ln(0.5) / std.f32.ln(std.f32.clamp(g.stops[i - 1].hint, 0.001, 0.999)),
+            )
+            return bitey.Color.from_packed(g.stops[i - 1].color).mix(bitey.Color.from_packed(g.stops[i].color), share, g.mix)
+        }
+        from = to
+    }
+    bitey.Color.from_packed(g.stops[n - 1].color)
+}
+
+pub fn Gradient.from_ramp(shape: GradientShape, ramp: bitey.Ramp) -> Gradient {
+    let out = Gradient { shape, mix: ramp.mix }
+    for m in ramp.keys.all { out.stops.push(GradientStop.at(m.value, m.at)) }
+    out
+}
+
+priv fn mix_code(m: bitey.Mix) -> u32 {
+    match m { .Oklab => 0, .Srgb => 1, .Linear => 2, .Oklch => 3, .OklchLong => 4, .Hsl => 5, .HslLong => 6, .Hsv => 7, .HsvLong => 8 }
+}
+
+priv const GRADIENT_HEAD: u64 = 8
+
+priv fn placed_stops(stops: [GradientStop]) -> Vec<bitey.Vec2> {
+    let out: Vec<bitey.Vec2> = []
+    let n = stops.len()
+    let k: u64 = 0
+    while k < n {
+        if stops[k].at is .Some(at) {
+            out.push(bitey.Vec2 { x: at, y: stops[k].px })
+            k += 1
+            continue
+        }
+        if k == 0 {
+            out.push(bitey.Vec2 {})
+            k += 1
+            continue
+        }
+        let to = k
+        while to < n && stops[to].at is .None { to += 1 }
+        let from_stop = out[k - 1]
+        let to_stop = if to < n { bitey.Vec2 { x: stops[to].at ?? 1.0, y: stops[to].px } } else { bitey.Vec2 { x: 1.0 } }
+        let last = if to < n { to } else { n - 1 }
+        let steps = (last + 1 - k).to_f32()
+        let step: f32 = 1.0
+        while k <= last {
+            out.push(from_stop.lerp(to_stop, step / steps))
+            step += 1.0
+            k += 1
+        }
+    }
+    out
+}
+
+fn overlay_gradient_words(gradients: [Gradient], mut out: Vec<u32>) -> Vec<u32> {
+    let places: Vec<u32> = []
+    let next = out.len()
+    for g in gradients {
+        places.push(next.to_u32())
+        next += GRADIENT_HEAD + g.stops.len() * 4
+    }
+    for i in 0..gradients.len() {
+        let kind: u32 = 0
+        let reach: u32 = 0
+        let flags = mix_code(gradients[i].mix) << 8
+        let center = bitey.Vec2 { x: 0.5, y: 0.5 }
+        let size = bitey.Vec2 {}
+        match gradients[i].shape {
+            .Linear { angle } => size.x = angle
+            .Radial { at, reach: how, circle } => {
+                kind = 1
+                center = at
+                if circle { flags |= 1u32 << 16 }
+                match how {
+                    .NearSide => reach = 0
+                    .FarSide => reach = 1
+                    .NearCorner => reach = 2
+                    .FarCorner => reach = 3
+                    .Size(r) => {
+                        reach = 4
+                        size = r
+                    }
+                }
+            }
+            .Conic { at, angle } => {
+                kind = 2
+                center = at
+                size.x = angle
+            }
+        }
+        if gradients[i].repeat { flags |= 1u32 << 17 }
+        let under = gradients[i].under.to_u64()
+        out.push(kind | flags | (reach << 24))
+        out.push(gradients[i].stops.len().to_u32())
+        out.push(if under > 0 && under <= i { places[under - 1] } else { 0 })
+        out.push(0)
+        bitey.gpu.push_four(mut out, center.x, center.y, size.x, size.y)
+        let at = placed_stops(gradients[i].stops)
+        for k in 0..at.len() {
+            out.push(gradients[i].stops[k].color)
+            out.push(at[k].x.to_bits())
+            out.push(at[k].y.to_bits())
+            out.push(std.f32.clamp(gradients[i].stops[k].hint, 0.001, 0.999).to_bits())
+        }
+    }
+    places
+}

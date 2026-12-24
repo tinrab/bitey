@@ -1,0 +1,107 @@
+namespace bitey
+
+@derive(std.Eq, Default) pub struct Copying { pub only: Vec<str> = [], pub except: Vec<str> = [], pub deep: bool = false }
+@derive(Default) pub struct Copies {
+    pub pairs: Vec<(u64, u64)> = []
+    pub how: Copying = Copying {}
+    pub moves: bool = false
+    pub onto: bool = false
+    priv places: Map<u64, u64> = Map.new()
+    priv met: Set<str> = Set.new()
+}
+pub fn Copies.new() -> Copies { Copies {} }
+pub fn Copies.add(mut c: Copies, i: u64, to: u64) {
+    c.pairs.push((i, to))
+    c.places.insert(i, to)
+}
+pub fn Copies.has(c: Copies, i: u64) -> bool { c.places.lookup(i).is_some() }
+pub fn Copies.of(c: Copies, i: u64) -> u64 { c.places.lookup(i) ?? i }
+pub fn Copies.takes(mut c: Copies, component: str) -> bool {
+    let _ = c.met.insert(component.clone())
+    (c.how.only.len() == 0 || c.how.only.contains(component)) && !c.how.except.contains(component)
+}
+pub fn Copies.unknown(c: Copies) -> Vec<str> {
+    let out: Vec<str> = [n.clone() for n in c.how.only if !c.met.contains(n)]
+    for n in c.how.except { if !c.met.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+
+priv fn copy_rows<W: bitey.World>(mut w: W, i: u64, move how: Copying) -> Option<Copies> {
+    let deep = how.deep
+    let all = Copies { how: move how }
+    let entities = bitey.take_entities(mut w)
+    let line: Vec<u64> = [i]
+    let at: u64 = 0
+    while at < line.len() {
+        let row = line[at]
+        at += 1
+        if all.has(row) || !entities.is_alive(row) { continue }
+        let group = entities.group(row)
+        let to = entities.spawn_in(group)
+        all.add(row, to)
+        if deep { bitey.World.kids(w, row, mut line) }
+    }
+    bitey.give_entities(mut w, move entities)
+    if all.pairs.len() == 0 { return .None }
+    bitey.World.twin(mut w, mut all, "")
+    .Some(move all)
+}
+priv fn copy_over<W: bitey.World>(mut w: W, from: u64, to: u64, move how: Copying, moves: bool) -> Option<Copies> {
+    let there = false
+    bitey.with_entities(mut w) { mut entities => there = from != to && entities.is_alive(from) && entities.is_alive(to) }
+    if !there { return .None }
+    let all = Copies { how: move how, moves, onto: true }
+    all.add(from, to)
+    bitey.World.twin(mut w, mut all, "")
+    .Some(move all)
+}
+pub fn copy_entity<W: bitey.World>(mut w: W, i: u64) -> Option<u64> {
+    let made = copy_rows(mut w, i, Copying {})
+    if made is .Some(all) { .Some(all.of(i)) } else { .None }
+}
+pub fn copy_tree<W: bitey.World>(mut w: W, i: u64) -> Option<Copies> { copy_rows(mut w, i, Copying { deep: true }) }
+pub fn copy_with<W: bitey.World>(mut w: W, i: u64, move how: Copying) -> Option<Copies> { copy_rows(mut w, i, move how) }
+pub fn copy_onto<W: bitey.World>(mut w: W, from: u64, to: u64, move how: Copying) -> Option<Copies> {
+    copy_over(mut w, from, to, move how, false)
+}
+pub fn move_onto<W: bitey.World>(mut w: W, from: u64, to: u64, move how: Copying) -> Option<Copies> {
+    copy_over(mut w, from, to, move how, true)
+}
+
+pub fn relink<W: bitey.World + bitey.Saved>(mut w: W, all: Copies) -> Vec<str> {
+    let names: Map<str, str> = Map.new()
+    bitey.with_entities(mut w) { mut entities =>
+        for p in all.pairs { names.insert("${entities.at(p.0)}", "${entities.at(p.1)}") }
+    }
+    let refused: Vec<str> = []
+    for leaf in bitey.leaves<W>() {
+        if !(leaf.kind is .Column | .Sparse | .Dynamic) { continue }
+        for p in all.pairs {
+            let .Some(text) = bitey.Saved.read(w, leaf.path, p.1) else { continue }
+            let .Some(next) = relinked(text, names) else { continue }
+            if !bitey.Saved.write(mut w, leaf.path, p.1, next) { refused.push("${leaf.path} of row ${p.1}") }
+        }
+    }
+    refused
+}
+priv fn relinked(text: str, names: Map<str, str>) -> Option<str> {
+    let (out, from, at) = ("", 0u64, 0u64)
+    while at + 1 < text.len() {
+        if text.byte(at) != '"' || text.byte(at + 1) != '#' {
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < text.len() && text.byte(end) != '"' { end += 1 }
+        if names.lookup(text[at + 1..end]) is .Some(other) {
+            out.push(text[from..at + 1])
+            out.push(other)
+            from = end
+        }
+        at = end + 1
+    }
+    if from == 0 { return .None }
+    out.push(text[from..text.len()])
+    .Some(move out)
+}

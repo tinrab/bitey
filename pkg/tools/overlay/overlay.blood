@@ -1,0 +1,220 @@
+namespace bitey.tools
+
+@derive(Copy, std.Eq) pub enum Statistic { Average, Smooth, Last, Least, Most }
+pub struct OverlayItem { pub name: str, pub statistic: Statistic = .Average, pub digits: Option<u64> = .None }
+pub struct Overlay {
+    pub on: bool = true
+    pub folded: bool = false
+    pub title: str = "Numbers"
+    pub items: Vec<OverlayItem> = []
+    pub every: f64 = 0.25
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub systems: u64 = 8
+    pub lines: u64 = 4
+    pub graph: bool = true
+    pub goal: f64 = 16.7
+    pub corner: bitey.Vec2 = bitey.Vec2 { x: 0.0, y: 0.0 }
+    pub usage: bitey.UsageMeter = bitey.UsageMeter {}
+    pub kept: Map<u64, str> = Map.new()
+    pub next: f64 = 0.0
+}
+impl Default for Overlay { fn default() -> Overlay { Overlay {} } }
+pub fn Overlay.of(title: str, items: [str]) -> Overlay {
+    Overlay { title: title.clone(), systems: 0, graph: false, items: [OverlayItem { name: name.clone() } for name in items] }
+}
+priv const OVERLAY_INK: u32 = 0xFFE8_E4E0
+priv const OVERLAY_DIM: u32 = 0xFFA8_A098
+priv const OVERLAY_GOOD: u32 = 0xFF78_C850
+priv const OVERLAY_SLOW: u32 = 0xFF40_B0F0
+priv const OVERLAY_BAD: u32 = 0xFF50_50F0
+
+fn bytes_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1048576 { return "${std.text.fmt_f64_fixed(bytes.to_f64() / 1024.0, 1)} KiB" }
+    if bytes < 1073741824 { return "${std.text.fmt_f64_fixed(bytes.to_f64() / 1048576.0, 1)} MiB" }
+    "${std.text.fmt_f64_fixed(bytes.to_f64() / 1073741824.0, 2)} GiB"
+}
+
+pub fn Overlay.measure(mut o: Overlay, time: bitey.Time) needs { bitey.Platform } { if o.on { let _ = o.usage.measure(time) } }
+
+pub fn Overlay.show(
+    mut o: Overlay,
+    mut ui: bitey.ui.Ui,
+    engine: bitey.engine.World,
+    diagnostics: bitey.Diagnostics,
+    profile: bitey.Profile,
+) {
+    if !o.on { return }
+    let before = ui.style
+    let back = ui.look(bitey.render.QuadLook { fill: 0xD018_1412, border: 0x40FF_FFFF, width: 1.0, radius: 6.0 })
+    let plain = bitey.text.Style { size: 13.0, color: OVERLAY_INK, font: before.font }
+    let dim = bitey.text.Style { color: OVERLAY_DIM, ..plain }
+    let key = bitey.ui.key("bitey.tools.overlay ${o.title}")
+    let corner = o.corner
+    let by = bitey.Vec2 { x: 8.0 - 16.0 * corner.x, y: 8.0 - 16.0 * corner.y }.add(o.at)
+    ui.pin(key, corner, by, .Col, bitey.ui.Box { w: .Fixed(300.0), look: back, gap: 3.0 }.pad(10.0, 8.0)) { ui =>
+        let head = ui.open(80, .Row, bitey.ui.Box { w: .Fill(1.0), h: .Fixed(18.0), gap: 6.0, align: .Center }, bitey.ui.Flags.SENSE)
+        ui.claim(head.id, bitey.ui.Claims.DRAG_X.with(bitey.ui.Claims.DRAG_Y))
+        let hit = ui.pressable(1, .Row, bitey.ui.Box { w: .Fixed(14.0), h: .Fixed(18.0), align: .Center }) { ui =>
+            ui.mark(if o.folded { .Right } else { .Down }, 9.0, ui.theme.skin.mark_faint)
+        }
+        if hit { o.folded = !o.folded }
+        ui.text(o.title, plain, bitey.ui.FILL)
+        ui.end()
+        if head.held || head.released { o.at = o.at.add(head.drag) }
+        if !o.folded { o.figures(mut ui, engine, diagnostics, profile, dim, plain) }
+    }
+}
+
+priv fn Overlay.figures(
+    mut o: Overlay,
+    mut ui: bitey.ui.Ui,
+    engine: bitey.engine.World,
+    diagnostics: bitey.Diagnostics,
+    profile: bitey.Profile,
+    dim: bitey.text.Style,
+    plain: bitey.text.Style,
+) {
+    let fresh = ui.now >= o.next
+    if fresh {
+        o.next = ui.now + o.every
+        o.kept.clear()
+    }
+    if o.items.len() > 0 {
+        for i in 0..o.items.len() {
+            let item: view OverlayItem = o.items[i]
+            let text = if diagnostics.get(item.name) is .Some(s) {
+                "${std.text.fmt_f64_fixed(item.statistic.of(s), item.digits ?? overlay_digits(s))} ${s.unit}"
+            } else {
+                "none"
+            }
+            let name = item.name.clone()
+            o.row(mut ui, 100 + i, name, text, dim, plain)
+        }
+        return
+    }
+    if diagnostics.get("frame time") is .Some(frame) {
+        let average = frame.average()
+        o.row(
+            mut ui,
+            1,
+            "frame",
+            "${std.text.fmt_f64_fixed(average, 2)} ms, ${std.text.fmt_f64_fixed(if average > 0.0 { 1000.0 / average } else { 0.0 }, 0)} per second",
+            dim,
+            plain,
+        )
+        o.row(mut ui, 2, "slowest of ${frame.len()}", "${std.text.fmt_f64_fixed(frame.max(), 2)} ms", dim, plain)
+        let pace = bitey.Pacing.of(frame, o.goal)
+        o.row(mut ui, 6, "slowest hundredth", "${std.text.fmt_f64_fixed(pace.slow, 2)} ms", dim, plain)
+        o.row(mut ui, 7, "frame to frame", "${std.text.fmt_f64_fixed(pace.uneven, 2)} ms", dim, plain)
+        o.row(
+            mut ui,
+            8,
+            "late",
+            "${pace.late} of ${pace.frames}",
+            dim,
+            if pace.late > 0 { bitey.text.Style { color: OVERLAY_SLOW, ..plain } } else { plain },
+        )
+        if o.graph { overlay_graph(mut ui, frame, o.goal) }
+    }
+    for i in 0..diagnostics.series.len() {
+        let s = diagnostics.series[i].clone()
+        if s.name == "frame time" || s.name == "frames per second" { continue }
+        let digits = overlay_digits(s)
+        o.row(mut ui, 100 + i, s.name, "${std.text.fmt_f64_fixed(s.average(), digits)} ${s.unit}", dim, plain)
+    }
+    o.row(mut ui, 3, "entities", "${engine.entities.count()}", dim, plain)
+    o.row(mut ui, 4, "tick", if engine.time.paused { "${engine.time.tick}, paused" } else { "${engine.time.tick}" }, dim, plain)
+    let used = o.usage.now
+    if used.memory > 0 { o.row(mut ui, 5, "memory", "${bytes_text(used.memory)}, ${bytes_text(used.peak)} at most", dim, plain) }
+    if used.processor > 0 {
+        o.row(mut ui, 9, "processor", "${std.text.fmt_f64_fixed(o.usage.processor * 100.0, 0)} % of one core", dim, plain)
+    }
+    if used.whole > 0 {
+        o.row(
+            mut ui,
+            10,
+            "whole system",
+            "${std.text.fmt_f64_fixed(o.usage.system * 100.0, 0)} %, ${bytes_text(used.system_memory)}",
+            dim,
+            plain,
+        )
+    }
+    let slowest = profile.slowest(o.systems)
+    if slowest.len() > 0 {
+        ui.gap(4.0)
+        ui.text("systems, ${std.text.fmt_f64_fixed(profile.frame_average(), 2)} ms", dim)
+        for i in slowest {
+            let average = profile.rows[i].series.average()
+            o.row(
+                mut ui,
+                bitey.ui.key(profile.rows[i].name),
+                profile.rows[i].name,
+                "${std.text.fmt_f64_fixed(average, 3)} ms",
+                plain,
+                plain,
+            )
+        }
+    }
+    let worst = engine.logs.recent(64)
+    let shown: u64 = 0
+    for i in 0..worst.len() {
+        let line = worst[worst.len() - 1 - i].clone()
+        if line.level.rank() < 3 { continue }
+        if shown == o.lines { break }
+        if shown == 0 { ui.gap(4.0) }
+        ui.text(
+            line.shown(),
+            bitey.text.Style {
+                color: if line.level is .Error { OVERLAY_BAD } else { OVERLAY_SLOW }
+                size: 12.0
+                block: bitey.text.Block { ellipsis: true, ..plain.block }
+                ..plain
+            },
+            bitey.ui.FILL,
+        )
+        shown += 1
+    }
+}
+priv fn overlay_digits(s: bitey.Series) -> u64 { if s.unit.is_empty() && s.average() == s.average().round() { 0 } else { 2 } }
+pub fn Statistic.of(which: Statistic, s: bitey.Series) -> f64 {
+    match which { .Average => s.average(), .Smooth => s.smooth, .Last => s.last(), .Least => s.min(), .Most => s.max() }
+}
+priv fn Overlay.row(
+    mut o: Overlay,
+    mut ui: bitey.ui.Ui,
+    key: u64,
+    name: str,
+    value: str,
+    left: bitey.text.Style,
+    right: bitey.text.Style,
+) {
+    let shown = o.kept.lookup(key) ?? value.clone()
+    if !o.kept.contains(key) { o.kept.insert(key, value.clone()) }
+    ui.row(key, w: .Fill(1.0), gap: 8.0) { ui =>
+        ui.text(name, left.cut(), bitey.ui.FILL)
+        ui.text(shown, right)
+    }
+}
+priv fn overlay_graph(mut ui: bitey.ui.Ui, frame: bitey.Series, goal: f64) {
+    let height: f32 = 36.0
+    let good = ui.look(bitey.render.QuadLook { fill: OVERLAY_GOOD })
+    let slow = ui.look(bitey.render.QuadLook { fill: OVERLAY_SLOW })
+    let bad = ui.look(bitey.render.QuadLook { fill: OVERLAY_BAD })
+    let line = ui.look(bitey.render.QuadLook { fill: 0x60FF_FFFF })
+    let top = std.num.max(goal * 2.0, 0.001)
+    ui.stack(90, w: .Fill(1.0), h: .Fixed(height)) { ui =>
+        let count = frame.len()
+        let first = if count > 140 { count - 140 } else { 0 }
+        for i in first..count {
+            let v = frame.at(i)
+            let tall = std.num.clamp((v / top).to_f32(), 0.02, 1.0) * height
+            let x = (i - first).to_f32() * 2.0
+            ui.rect_at(
+                bitey.Rect { min: bitey.Vec2 { x, y: height - tall }, max: bitey.Vec2 { x: x + 2.0, y: height } },
+                if v <= goal { good } else if v <= goal * 2.0 { slow } else { bad },
+            )
+        }
+        ui.rect_at(bitey.Rect { min: bitey.Vec2 { x: 0.0, y: height * 0.5 }, max: bitey.Vec2 { x: 280.0, y: height * 0.5 + 1.0 } }, line)
+    }
+}

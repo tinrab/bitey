@@ -1,0 +1,63 @@
+namespace ecs.nondeterministic_system_order
+
+@derive(Copy) pub struct Rang {}
+@derive(Copy, Default) pub struct Account { pub coins: i64 = 100 }
+@derive(Copy, Default) pub struct Porter { pub answered: u32 = 0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub account: Account
+    pub porter: Porter
+    pub rang: bitey.Events<Rang>
+}
+
+@derive(bitey.System) pub fn interest(mut account: Account) { account.coins += account.coins / 10 }
+@derive(bitey.System) pub fn deposit(mut account: Account) { account.coins += 50 }
+@derive(bitey.System) pub fn ring(mut rang: bitey.Events<Rang>) { rang.send(Rang {}) }
+@derive(bitey.System) pub fn answer(rang: bitey.Events<Rang>, mut porter: Porter) { porter.answered += rang.now.len().to_u32() }
+@derive(bitey.System) pub fn reap(mut w: World) { bitey.World.turn(mut w) }
+
+@derive(bitey.Systems)
+pub service InterestFirst {
+    fn world(mut w: World)
+    @bitey.add(call: interest) fn interest(p: interest.Inputs)
+    @bitey.add(call: deposit) fn deposit(p: deposit.Inputs)
+    @bitey.add(call: ring) fn ring(p: ring.Inputs)
+    @bitey.add(call: answer) fn answer(p: answer.Inputs)
+    @bitey.add(call: reap) fn reap(p: reap.Inputs)
+}
+
+@derive(bitey.Systems)
+pub service DepositFirst {
+    fn world(mut w: World)
+    @bitey.add(call: answer) fn answer(p: answer.Inputs)
+    @bitey.add(call: interest, after: "deposit") fn interest(p: interest.Inputs)
+    @bitey.add(call: deposit) fn deposit(p: deposit.Inputs)
+    @bitey.add(call: ring) fn ring(p: ring.Inputs)
+    @bitey.add(call: reap) fn reap(p: reap.Inputs)
+}
+
+pub fn describe(name: str, entries: Vec<bitey.Entry>) needs { std.sys.Stdio } {
+    show.print("$name: ${std.text.join([e.name.clone() for e in entries], ", ")}")
+    let deaf = bitey.deaf(entries)
+    show.print(
+        "  ${if deaf.len() == 0 { "every event has a later reader" } else { "never hears its events: ${std.text.join(deaf, ", ")}" }}",
+    )
+    for line in bitey.tangled(entries) { show.print("  $line") }
+    for unknown in bitey.unknown_names(entries) { show.print("  waits for $unknown, which the list lacks") }
+    for c in bitey.conflicts(entries) { if c.second != "reap" { show.print("  ${c.text()}") } }
+}
+
+pub fn run() needs { std.sys.Stdio } {
+    describe("interest first", InterestFirst.entries())
+    describe("deposit first", DepositFirst.entries())
+    for _ in 0..3 {
+        let (a, b) = (World.default(), World.default())
+        for _ in 0..2 {
+            InterestFirst.step(mut a)
+            DepositFirst.step(mut b)
+        }
+        show.print(
+            "${a.account.coins} coins and ${a.porter.answered} answers, or ${b.account.coins} coins and ${b.porter.answered} answers",
+        )
+    }
+}

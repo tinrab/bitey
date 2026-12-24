@@ -1,0 +1,75 @@
+namespace bitey.video
+
+pub service Encoder {
+    fn start(command: std.sys.Command) -> u32 fails { std.sys.IoError }
+    fn write(id: u32, bytes: [u8]) fails { std.sys.IoError }
+    fn finish(id: u32) -> std.sys.Output fails { std.sys.IoError }
+    fn cancel(id: u32)
+    fn run(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError }
+}
+
+pub layer Encoder.Null: Encoder {
+    fn start(command: std.sys.Command) -> u32 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, command.program) }
+    fn write(_id: u32, _bytes: [u8]) fails { std.sys.IoError } {}
+    fn finish(_id: u32) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn cancel(_id: u32) {}
+    fn run(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, command.program) }
+}
+
+priv linear struct Running {
+    id: u32
+    child: std.sys.PipeChild
+}
+priv linear struct Crew {
+    last: u32
+    running: Vec<Running>
+}
+
+priv fn crew_open() -> std.sync.Mutex<Crew> { std.sync.Mutex.new(Crew { last: 0, running: Vec.new_linear<Running>() }) }
+priv fn crew_close(move crew: std.sync.Mutex<Crew>) needs { std.sys.Process } {
+    let Crew { last: _, running } = std.sync.Mutex.into_inner(move crew)
+    (move running).drain_with { move r =>
+        let Running { id: _, child } = move r
+        (move child).abort()
+    }
+}
+priv fn crew_take(mut crew: Crew, id: u32) -> Vec<std.sys.PipeChild> {
+    let found = Vec.new_linear<std.sys.PipeChild>()
+    let all = std.mem.replace(mut crew.running, Vec.new_linear<Running>())
+    (move all).drain_with { move r =>
+        if r.id == id {
+            let Running { id: _, child } = move r
+            found.push_linear(move child)
+        } else {
+            crew.running.push_linear(move r)
+        }
+    }
+    found
+}
+
+pub layer Encoder.Programs: Encoder needs { std.sys.Process } {
+    let crew: std.sync.Mutex<Crew> = crew_open()
+    defer crew_close(move crew)
+    fn start(command: std.sys.Command) -> u32 fails { std.sys.IoError } {
+        let child = std.sys.spawn_stdin(command)?
+        crew.with { mut c =>
+            c.last += 1
+            c.running.push_linear(Running { id: c.last, child: move child })
+            c.last
+        }
+    }
+    fn write(id: u32, bytes: [u8]) fails { std.sys.IoError } {
+        crew.with { mut c => for i in 0..c.running.len_linear() { if c.running[i].id == id { c.running[i].child.write_all(bytes)? } } }
+    }
+    fn finish(id: u32) -> std.sys.Output fails { std.sys.IoError } {
+        let found = crew.with { mut c => crew_take(mut c, id) }
+        let out: Result<std.sys.Output, std.sys.IoError> = .Err(std.sys.io_of(std.os.ESRCH, ""))
+        (move found).drain_with { move child => { out = try (move child).close() } }
+        (move out)?
+    }
+    fn cancel(id: u32) {
+        let found = crew.with { mut c => crew_take(mut c, id) }
+        (move found).drain_with { move child => (move child).abort() }
+    }
+    fn run(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { std.sys.Process.run_status(command)? }
+}

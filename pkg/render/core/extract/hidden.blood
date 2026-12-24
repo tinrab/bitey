@@ -1,0 +1,63 @@
+namespace bitey.render
+
+@derive(Default) pub struct HiddenSet {
+    pub changed: Vec<u32> = []
+    priv bits: Vec<u64> = []
+    priv count: u64 = 0
+    priv visibility: bitey.Seen<Visibility> = bitey.Seen {}
+    priv children: bitey.Seen<bitey.ChildOf> = bitey.Seen {}
+}
+
+pub fn HiddenSet.new() -> HiddenSet { HiddenSet {} }
+fn HiddenSet.has(h: HiddenSet, i: u64) -> bool { h.count > 0 && bitey.holds(h.bits, i) }
+
+fn HiddenSet.update(mut h: HiddenSet, engine: bitey.engine.World, scene: World) {
+    h.changed.clear()
+    for w in scene.visibility.news_words(mut h.visibility) { h.look(engine, scene, w.to_u64()) }
+    if h.count == 0 { return }
+    for w in engine.children.news_words(mut h.children) { h.look(engine, scene, w.to_u64()) }
+}
+
+priv fn HiddenSet.look(mut h: HiddenSet, engine: bitey.engine.World, scene: World, word: u64) {
+    let left = bitey.Mask.word(scene.visibility, word)
+    if h.count > 0 { left |= bitey.Mask.word(engine.children, word) | if word < h.bits.len() { h.bits[word] } else { 0 } }
+    while left != 0 {
+        let i = word * 64 + left.trailing_zeros()
+        left &= left - 1
+        if h.wants(engine, scene, i) != h.has(i) { h.spread(engine, scene, i) }
+    }
+}
+
+priv fn HiddenSet.wants(h: HiddenSet, engine: bitey.engine.World, scene: World, i: u64) -> bool {
+    if scene.visibility.get(i) is .Some(own) {
+        match own.shown {
+            .Never => return true
+            .Always => return false
+            .Inherit => {}
+        }
+    }
+    if engine.children.parent(i) is .Some(up) { h.has(up) } else { false }
+}
+
+priv fn HiddenSet.spread(mut h: HiddenSet, engine: bitey.engine.World, scene: World, from: u64) {
+    h.flip(from)
+    let left: Vec<u64> = [from]
+    while left.try_pop() is .Some(up) {
+        let next = engine.children.first_child(up)
+        while next is .Some(kid) {
+            if h.wants(engine, scene, kid) != h.has(kid) {
+                h.flip(kid)
+                left.push(kid)
+            }
+            next = engine.children.next_sibling(kid)
+        }
+    }
+}
+
+priv fn HiddenSet.flip(mut h: HiddenSet, i: u64) {
+    let word = i / 64
+    while h.bits.len() <= word { h.bits.push(0) }
+    h.bits[word] ^= 1u64 << (i % 64)
+    if bitey.holds(h.bits, i) { h.count += 1 } else { h.count -= 1 }
+    if h.changed.len() == 0 || h.changed[h.changed.len() - 1] != word.to_u32() { h.changed.push(word.to_u32()) }
+}

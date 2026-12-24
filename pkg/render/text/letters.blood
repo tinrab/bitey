@@ -1,0 +1,309 @@
+namespace bitey.render
+
+pub const FAR_LARGE_FROM: f32 = 110.0
+
+priv struct TextEye { view: View, layers: u32 }
+priv struct TextSpot {
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+    uv: bitey.Rect
+    look: u32
+    reach: f32
+    image: bitey.Handle<bitey.content.Image>
+    sheet: bool
+    crisp: bool
+    colors: bool = false
+}
+
+pub fn write_texts(mut fonts: bitey.text.Fonts, engine: bitey.engine.World, mut scene: World) {
+    let asked = std.mem.take(mut scene.letters.asked)
+    let rows = std.mem.take(mut scene.letters.rows)
+    let boxes = std.mem.take(mut scene.letters.boxes)
+    rows.clear()
+    boxes.clear()
+    let t = engine.time.overstep
+    let eyes: Vec<TextEye> = []
+    let owners = std.mem.take(mut scene.letters.owners)
+    owners.clear()
+    let hidden = std.mem.take(mut scene.letters.hidden)
+    let wide = !scene.layer_sets.is_empty()
+    for i in scene.cameras.rows().without(engine.asleep) {
+        let .Some(camera) = scene.cameras.get(i) else { continue }
+        if !camera.active { continue }
+        eyes.push(
+            TextEye {
+                view: camera.view(shown_at(engine, i, t), engine.window.now.pixels)
+                layers: if wide { std.u32.MAX } else { camera.layers }
+            },
+        )
+    }
+    hidden.update(engine, scene)
+    for i in scene.texts.rows().with(engine.globals).without(engine.asleep) {
+        let .Some(text) = scene.texts.get(i) else { continue }
+        let shown = flat_visibility(scene, i)
+        if hidden.has(i) { continue }
+        far_write(mut fonts, text, shown_at(engine, i, t), shown.layers, eyes, mut rows)
+        if wide { owners.push(LetterOwner { entity: .Some(i), end: rows.len() }) }
+        if text.size > 0.0 && (text.letters ?? 1) > 0 { boxes.push(text.box_of(mut fonts, i)) }
+    }
+    for a in asked { far_write(mut fonts, a.text, a.at, a.layers, eyes, mut rows) }
+    if wide { owners.push(LetterOwner { end: rows.len() }) }
+    scene.letters.hidden = move hidden
+    scene.letters.rows = move rows
+    scene.letters.owners = move owners
+    scene.letters.boxes = move boxes
+}
+
+pub fn Text.box_of(text: Text, mut fonts: bitey.text.Fonts, entity: u64) -> TextBox {
+    let index = text.keep(mut fonts)
+    let k = text.size / bitey.text.FIELD_SMALL
+    let laid: view bitey.text.Laid = fonts.kept(index)
+    let left = -laid.width * k * text.anchor.x
+    let top = laid.height * k * (1.0 - text.anchor.y)
+    let pad = bitey.Vec2 {}
+    if text.background.is_some() { pad = text.padding.scaled(text.size) }
+    let area = bitey.text.text_rect(left - pad.x, top - laid.height * k - pad.y, left + laid.width * k + pad.x, top + pad.y)
+    let parts: Vec<TextPart> = []
+    if text.spans.len() == 0 { return TextBox { entity, area, parts: move parts } }
+    for line in 0..laid.rows.len() {
+        let row = laid.rows[line]
+        let start = parts.len()
+        for i in row.first.to_u64()..(row.first + row.count).to_u64() {
+            let g = laid.glyphs[i]
+            if g.color == 0 { continue }
+            let from_x = left + g.pen * k
+            let to_x = from_x + g.advance * k
+            let n = parts.len()
+            if n > start && parts[n - 1].span == g.color - 1 {
+                parts[n - 1].area.min.x = std.f32.min(parts[n - 1].area.min.x, from_x)
+                parts[n - 1].area.max.x = std.f32.max(parts[n - 1].area.max.x, to_x)
+                continue
+            }
+            parts.push(
+                TextPart {
+                    span: g.color - 1
+                    line: line.to_u32()
+                    area: bitey.text.text_rect(from_x, top - (row.top + row.height) * k, to_x, top - row.top * k)
+                },
+            )
+        }
+    }
+    TextBox { entity, area, parts: move parts }
+}
+
+pub fn Text.letter_at(text: Text, mut fonts: bitey.text.Fonts, uv: bitey.Vec2) -> Option<u32> {
+    if !(text.size > 0.0) { return .None }
+    let index = text.keep(mut fonts)
+    let laid: view bitey.text.Laid = fonts.kept(index)
+    let pad = bitey.Vec2 {}
+    if text.background.is_some() { pad = text.padding.scaled(bitey.text.FIELD_SMALL) }
+    let x = uv.x * (laid.width + pad.x * 2.0) - pad.x
+    let y = uv.y * (laid.height + pad.y * 2.0) - pad.y
+    for row in laid.rows {
+        if y < row.top || y >= row.top + row.height { continue }
+        for i in row.first.to_u64()..(row.first + row.count).to_u64() {
+            let g = laid.glyphs[i]
+            if x >= g.pen && x < g.pen + g.advance { return .Some(g.byte) }
+        }
+    }
+    .None
+}
+
+priv fn far_pixels(eyes: [TextEye], text: Text, at: bitey.Affine3, layers: u32) -> f32 {
+    if text.pixels { return text.size }
+    let most: f32 = 0.0
+    let tall = text.size * at.y.length()
+    for e in eyes {
+        if e.layers != std.u32.MAX && e.layers & layers == 0 { continue }
+        let w = e.view.world_to_clip.transform(bitey.Vec4 { x: at.at.x, y: at.at.y, z: at.at.z, w: 1.0 }).w
+        if w <= 0.0 { continue }
+        most = std.f32.max(most, tall * e.view.view_to_clip.y.y.abs() * e.view.height.to_f32() * 0.5 / w)
+    }
+    most
+}
+
+priv fn far_spots(mut fonts: bitey.text.Fonts, index: u32, count: u32, large: bool, mut out: Vec<TextSpot>) {
+    for i in 0..fonts.kept(index).glyphs.len() {
+        let g = fonts.kept(index).glyphs[i]
+        if g.size <= 0.0 || g.byte >= count { continue }
+        let .Some(l) = fonts.letter(g, large && g.size >= bitey.text.FIELD_SMALL * 0.5) else { continue }
+        out.push(TextSpot {
+            x: l.at.x
+            y: l.at.y
+            width: l.size.x
+            height: l.size.y
+            uv: l.uv
+            look: g.color
+            reach: l.reach
+            image: l.image
+            sheet: l.reach == 0.0
+            crisp: l.crisp
+            colors: l.colored
+        })
+    }
+}
+
+priv struct FarPen { row: SpriteRow, right: bitey.Vec3, up: bitey.Vec3, left: f32, top: f32, k: f32 }
+
+priv fn FarPen.put(
+    pen: FarPen,
+    spot: TextSpot,
+    color: bitey.Color,
+    shift: bitey.Vec2,
+    grow: f32,
+    soft: f32,
+    flat: bool,
+    mut out: Vec<SpriteRow>,
+) {
+    let w = spot.width * pen.k
+    let h = spot.height * pen.k
+    if w <= 0.0 || h <= 0.0 || color.a <= 0.0 { return }
+    let x = (spot.x + shift.x) * pen.k + pen.left
+    let y = pen.top - (spot.y - shift.y + spot.height) * pen.k
+    let letter = !spot.sheet && !spot.colors && spot.reach > 0.0
+    out.push(SpriteRow {
+        right: pen.right.scaled(w)
+        up: pen.up.scaled(h)
+        anchor: bitey.Vec2 { x: -x / w, y: -y / h }
+        uv: spot.uv
+        color
+        image: spot.image
+        crisp: spot.crisp
+        words: pen.row.words | if letter { WORDS_LETTER } else if !spot.colors { 0 } else if flat { WORDS_LETTER | WORDS_COLORS } else {
+            WORDS_COLORS
+        }
+        grow: grow * spot.reach
+        soft: soft * spot.reach
+        ..pen.row
+    })
+}
+
+priv fn far_block(r: bitey.Rect, look: u32) -> TextSpot {
+    TextSpot {
+        x: r.min.x
+        y: r.min.y
+        width: r.max.x - r.min.x
+        height: r.max.y - r.min.y
+        uv: bitey.text.text_rect(0.0, 0.0, 1.0, 1.0)
+        look
+        reach: 0.0
+        image: bitey.Handle {}
+        sheet: false
+        crisp: false
+    }
+}
+
+priv fn far_color(text: Text, look: u32) -> bitey.Color {
+    if look < 2 || look.to_u64() - 2 >= text.spans.len() { return text.color }
+    text.spans[look - 2].color ?? text.color
+}
+
+priv fn far_line_color(text: Text, look: u32) -> bitey.Color {
+    if look >= 2 && look.to_u64() - 2 < text.spans.len() { if text.spans[look - 2].line_color is .Some(c) { return c } }
+    text.line_color ?? far_color(text, look)
+}
+
+priv fn far_grounds(laid: bitey.text.Laid, text: Text, count: u32, pen: FarPen, mut out: Vec<SpriteRow>) {
+    let none = bitey.Vec2 {}
+    if text.background is .Some(color) {
+        let (x, y) = (text.padding.x * bitey.text.FIELD_SMALL, text.padding.y * bitey.text.FIELD_SMALL)
+        pen.put(far_block(bitey.text.text_rect(-x, -y, laid.width + x, laid.height + y), 0), color, none, 0.0, 0.0, false, mut out)
+    }
+    let any = false
+    for s in text.spans { if s.background.is_some() { any = true } }
+    if !any { return }
+    for row in laid.rows {
+        let look: u32 = 0
+        let left: f32 = 0.0
+        let right: f32 = 0.0
+        for i in row.first.to_u64()..=(row.first + row.count).to_u64() {
+            let end = i == (row.first + row.count).to_u64()
+            let g = if end { bitey.text.Glyph {} } else { laid.glyphs[i] }
+            let wanted = if end || g.byte >= count { 0 } else { g.color }
+            if look != 0 && look == wanted {
+                right = std.f32.max(right, g.pen + g.advance)
+                continue
+            }
+            if look >= 2 && right > left && text.spans[look - 2].background is .Some(color) {
+                pen.put(
+                    far_block(bitey.text.text_rect(left, row.top, right, row.top + row.height), look),
+                    color,
+                    none,
+                    0.0,
+                    0.0,
+                    false,
+                    mut out,
+                )
+            }
+            look = wanted
+            left = g.pen
+            right = g.pen + g.advance
+        }
+    }
+}
+
+priv fn far_write(mut fonts: bitey.text.Fonts, text: Text, at: bitey.Affine3, layers: u32, eyes: [TextEye], mut out: Vec<SpriteRow>) {
+    if !(text.size > 0.0) || text.letters is .Some(0) { return }
+    let index = text.keep(mut fonts)
+    let large = far_pixels(eyes, text, at, layers) > FAR_LARGE_FROM
+    let count = far_count(fonts.kept(index), text.letters)
+    let spots: Vec<TextSpot> = []
+    far_spots(mut fonts, index, count, large, mut spots)
+    let laid: view bitey.text.Laid = fonts.kept(index)
+    let k = text.size / bitey.text.FIELD_SMALL
+    let words = WORDS_JOINED | (if text.pixels { WORDS_PIXELS } else { 0 }) | (if text.on_top { WORDS_ON_TOP } else { 0 })
+    let pen = FarPen {
+        row: SpriteRow { center: at.at, layers, order: text.order, facing: text.facing, words, lit: text.lit }
+        right: at.x
+        up: at.y
+        left: -laid.width * k * text.anchor.x
+        top: laid.height * k * (1.0 - text.anchor.y)
+        k
+    }
+    far_grounds(laid, text, count, pen, mut out)
+    let whole = count == std.u32.MAX
+    let none = bitey.Vec2 {}
+    if text.shadow is .Some(s) {
+        let shift = s.offset.scaled(bitey.text.FIELD_SMALL)
+        let grow = text.grow + (if text.outline is .Some(o) { o.width } else { 0.0 })
+        for spot in spots { pen.put(spot, s.color, shift, grow * bitey.text.FIELD_SMALL, s.soft * bitey.text.FIELD_SMALL, true, mut out) }
+        if whole { for m in laid.marks { pen.put(far_block(m.rect, m.color), s.color, shift, 0.0, 0.0, false, mut out) } }
+    }
+    if text.outline is .Some(o) {
+        let wide = o.width * bitey.text.FIELD_SMALL
+        for spot in spots {
+            if !spot.sheet && !spot.colors {
+                pen.put(spot, o.color, none, (text.grow + o.width) * bitey.text.FIELD_SMALL, 0.0, false, mut out)
+            }
+        }
+        if whole {
+            for m in laid.marks {
+                pen.put(
+                    far_block(
+                        bitey.text.text_rect(m.rect.min.x - wide, m.rect.min.y - wide, m.rect.max.x + wide, m.rect.max.y + wide),
+                        m.color,
+                    ),
+                    o.color,
+                    none,
+                    0.0,
+                    0.0,
+                    false,
+                    mut out,
+                )
+            }
+        }
+    }
+    for spot in spots { pen.put(spot, far_color(text, spot.look), none, text.grow * bitey.text.FIELD_SMALL, 0.0, false, mut out) }
+    if whole { for m in laid.marks { pen.put(far_block(m.rect, m.color), far_line_color(text, m.color), none, 0.0, 0.0, false, mut out) } }
+}
+
+priv fn far_count(laid: bitey.text.Laid, shown: Option<u32>) -> u32 {
+    let .Some(letters) = shown else { return std.u32.MAX }
+    let starts: Vec<u32> = []
+    for g in laid.glyphs { if g.len > 0 { starts.push(g.byte) } }
+    if letters.to_u64() >= starts.len() { return std.u32.MAX }
+    starts.sort()
+    starts[letters]
+}

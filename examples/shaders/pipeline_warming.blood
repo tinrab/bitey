@@ -1,0 +1,83 @@
+namespace shaders.pipeline_warming
+
+const KINDS: u64 = 12
+
+const BANDS: str = """
+fn surface(in: SurfaceIn, row: Band) -> Surface {
+    var out = standard_surface(in);
+    let wave = sin(in.position.y * row.width + sin(in.position.x * WAVES));
+    out.color = mix(out.color, row.color.rgb, smoothstep(-0.1, 0.1, wave));
+    return out;
+}
+"""
+
+@derive(Copy, bitey.gpu.Row) pub struct Band { pub color: bitey.Color, pub width: f32 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub steps: u32 = 0
+    pub turns: bitey.Column<f32>
+}
+
+fn banded(waves: u64) -> str {
+    let out = "const WAVES: f32 = ${waves}.0;\n"
+    out.push(BANDS)
+    out
+}
+
+impl show.Example for World {
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        r.materials.builds = 0
+        s.warm = 1
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(14.0, 1))
+        let _ = w.spawn_mesh(
+            ground,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x66727F), roughness: 0.6 }),
+            bitey.Transform {},
+        )
+        let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(0.8, 32, 48))
+        for k in 0..KINDS {
+            let kind = r.add_kind_of<Band>(bitey.render.MaterialKind { name: "band $k", surface: .Some(banded(k + 1)) })
+            let material = bitey.content.Material { color: bitey.Color.hex(0xF4F1DE), roughness: 0.5 }
+            bitey.render.use_kind(
+                mut material,
+                kind,
+                Band { color: bitey.Color.oklch(0.6, 0.16, k.to_f32() * 30.0), width: 6.0 + k.to_f32() },
+            )
+            let at = bitey.Transform.new((k % 4).to_f32() * 2.2 - 3.3, 0.9, (k / 4).to_f32() * -2.2 + 1.5)
+            w.turns.insert(w.spawn_mesh(ball, s.assets.materials.add(move material), at), 0.4)
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        for i in w.turns.rows() {
+            let .Some(speed) = w.turns.get(i) else { continue }
+            let now = w.engine.time.elapsed.to_f32()
+            w.engine.transforms.edit(i) { mut t => t.rotation = bitey.Quat.from_rotation_z(now * speed) }
+        }
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        if !s.warmed { w.steps += 1 } else { r.materials.builds = 0xFFFF_FFFF }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        if s.warmed {
+            s.note("Every pipeline was built behind the bar in ${w.steps} frames, and no frame stopped for one")
+            return
+        }
+        let theme = s.ui.theme
+        s.ui.pin(1, bitey.Vec2 { x: 0.5, y: 0.5 }, bitey.Vec2 {}, .Col, bitey.ui.Box { gap: 12.0, ..theme.panel() }) { u =>
+            u.heading("Building pipelines")
+            u.progress(w.steps.to_f32() / 60.0, w: .Fixed(320.0))
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 5.0, z: 8.0 }, target: bitey.Vec3 { y: 0.6, z: -0.6 } }
+            drawn: std.u64.MAX
+            ..show.solid("Pipelines built while loading")
+        },
+    )
+}

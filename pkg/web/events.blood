@@ -1,0 +1,232 @@
+namespace bitey.web
+
+priv fn page_event(kind: u32, time: u64, mut told: Told) -> Option<bitey.Event> {
+    match kind {
+        EVENT_MOVED | EVENT_BUTTON | EVENT_WHEEL | EVENT_TOUCH | EVENT_PEN | EVENT_INSIDE |
+            EVENT_PINCHED => pointer_event(kind, time, mut told)
+        EVENT_KEY | EVENT_TEXT | EVENT_COMPOSING | EVENT_LAYOUT | EVENT_SCREEN_KEYBOARD => key_event(kind, time, mut told)
+        EVENT_PAD_ADDED | EVENT_PAD_REMOVED | EVENT_PAD_BUTTON | EVENT_PAD_AXIS | EVENT_STICK_ADDED | EVENT_STICK_REMOVED |
+            EVENT_STICK_BUTTON | EVENT_STICK_AXIS | EVENT_SENSED => device_event(kind, time, mut told)
+        EVENT_QUIT | EVENT_RESIZED | EVENT_FOCUSED | EVENT_STATE | EVENT_MONITORS | EVENT_FULLSCREEN | EVENT_COVERED |
+            EVENT_THEME | EVENT_GLOW | EVENT_SAFE_AREA | EVENT_ASLEEP => window_event(kind, mut told)
+        EVENT_DROPPED | EVENT_DROPPED_TEXT | EVENT_DROPPING | EVENT_CHOSEN | EVENT_NOT_OPENED |
+            EVENT_ASKED => page_answer(kind, mut told)
+        _ => .None
+    }
+}
+
+priv fn pointer_event(kind: u32, time: u64, mut told: Told) -> Option<bitey.Event> {
+    match kind {
+        EVENT_MOVED => {
+            let at = told.vec2()
+            let by = told.vec2()
+            .Some(.PointerMoved { at, by, time })
+        }
+        EVENT_BUTTON => {
+            let button = bitey.Button { code: told.u32().to_u8() }
+            let down = told.flag()
+            let at = told.vec2()
+            .Some(.PointerButton { button, down, at, time })
+        }
+        EVENT_WHEEL => {
+            let by = told.vec2()
+            let fine = told.flag()
+            .Some(.Wheel { by, fine, time })
+        }
+        EVENT_TOUCH => {
+            let id = told.u32().to_u64()
+            let phase: bitey.TouchPhase = match told.u32() { TOUCH_DOWN => .Down, TOUCH_MOVED => .Moved, TOUCH_UP => .Up, _ => .Cancelled }
+            let at = told.vec2()
+            let by = told.vec2()
+            let force = told.f32()
+            .Some(.Touch { id, phase, at, by, force, time })
+        }
+        EVENT_PEN => .Some(.Pen { pen: page_pen(mut told) })
+        EVENT_INSIDE => .Some(.PointerInside { inside: told.flag() })
+        EVENT_PINCHED => .Some(.Pinched { by: told.f32(), time })
+        _ => .None
+    }
+}
+
+priv fn key_event(kind: u32, time: u64, mut told: Told) -> Option<bitey.Event> {
+    match kind {
+        EVENT_KEY => {
+            let key = bitey.Key { code: told.u32().to_u16() }
+            let down = told.flag()
+            let repeated = told.flag()
+            let means = bitey.Key { code: told.u32().to_u16() }
+            .Some(.Key { key, down, repeated, means, time })
+        }
+        EVENT_TEXT => .Some(.Text { text: told.text() })
+        EVENT_COMPOSING => {
+            let text = told.text()
+            let start = told.u32()
+            let length = told.u32()
+            .Some(.Composing { text: move text, start, length })
+        }
+        EVENT_LAYOUT => .Some(.LayoutChanged)
+        EVENT_SCREEN_KEYBOARD => .Some(.ScreenKeyboard { shown: told.flag() })
+        _ => .None
+    }
+}
+
+priv fn device_event(kind: u32, time: u64, mut told: Told) -> Option<bitey.Event> {
+    match kind {
+        EVENT_PAD_ADDED => {
+            let info = page_pad(mut told)
+            .Some(.PadAdded { pad: info.pad, info: move info, time })
+        }
+        EVENT_PAD_REMOVED => .Some(.PadRemoved { pad: bitey.PadId { id: told.u32() }, time })
+        EVENT_PAD_BUTTON => {
+            let pad = bitey.PadId { id: told.u32() }
+            let button = bitey.PadButton { code: told.u32().to_u8() }
+            let down = told.flag()
+            .Some(.PadButton { pad, button, down, time })
+        }
+        EVENT_PAD_AXIS => {
+            let pad = bitey.PadId { id: told.u32() }
+            let axis = bitey.PadAxis { code: told.u32().to_u8() }
+            let value = told.f32()
+            .Some(.PadAxis { pad, axis, value, time })
+        }
+        EVENT_STICK_ADDED => {
+            let info = page_stick(mut told)
+            .Some(.StickAdded { stick: info.stick, info: move info, time })
+        }
+        EVENT_STICK_REMOVED => .Some(.StickRemoved { stick: bitey.StickId { id: told.u32() }, time })
+        EVENT_STICK_BUTTON => {
+            let stick = bitey.StickId { id: told.u32() }
+            let button = bitey.StickButton { code: told.u32().to_u8() }
+            let down = told.flag()
+            .Some(.StickButton { stick, button, down, time })
+        }
+        EVENT_STICK_AXIS => {
+            let stick = bitey.StickId { id: told.u32() }
+            let axis = bitey.StickAxis { code: told.u32().to_u8() }
+            let value = told.f32()
+            .Some(.StickAxis { stick, axis, value, time })
+        }
+        EVENT_SENSED => {
+            let sensor: bitey.Sensor = if told.flag() { .Push } else { .Turn }
+            .Some(.Sensed { sensor, value: told.vec3(), time })
+        }
+        _ => .None
+    }
+}
+
+priv fn window_event(kind: u32, mut told: Told) -> Option<bitey.Event> {
+    match kind {
+        EVENT_QUIT => .Some(.Quit)
+        EVENT_RESIZED => {
+            let size = told.uvec2()
+            let scale = told.f32()
+            let pixels = told.uvec2()
+            .Some(.Resized { size, scale, pixels })
+        }
+        EVENT_FOCUSED => .Some(.Focused { gained: told.flag() })
+        EVENT_STATE => .Some(.State { state: if told.flag() { .Minimized } else { .Normal } })
+        EVENT_MONITORS => .Some(.MonitorsChanged)
+        EVENT_FULLSCREEN => .Some(.Fullscreen { on: told.flag() })
+        EVENT_COVERED => .Some(.Covered { covered: told.flag() })
+        EVENT_THEME => .Some(.SystemTheme { theme: if told.flag() { .Dark } else { .Light } })
+        EVENT_GLOW => {
+            let hdr = told.flag()
+            let color: bitey.ScreenColor = match told.u32() { SCREEN_SRGB => .ExtendedSrgb, SCREEN_P3 => .ExtendedP3, _ => .Standard }
+            .Some(.Glow { glow: bitey.Glow { hdr, white: 1.0, peak: if hdr { 4.0 } else { 1.0 }, color, offers: screen_offers(hdr) } })
+        }
+        EVENT_SAFE_AREA => {
+            let (left, top, right, bottom) = (told.f32(), told.f32(), told.f32(), told.f32())
+            .Some(.SafeArea { insets: bitey.Insets { left, top, right, bottom } })
+        }
+        EVENT_ASLEEP => if told.flag() { .Some(.Asleep) } else { .Some(.Awake) }
+        _ => .None
+    }
+}
+
+priv fn page_answer(kind: u32, mut told: Told) -> Option<bitey.Event> {
+    match kind {
+        EVENT_DROPPED => {
+            let path = told.text()
+            let at = told.vec2()
+            .Some(.Dropped { path: move path, at })
+        }
+        EVENT_DROPPED_TEXT => {
+            let text = told.text()
+            let at = told.vec2()
+            .Some(.DroppedText { text: move text, at })
+        }
+        EVENT_DROPPING => {
+            let phase: bitey.DropPhase = match told.u32() { DROP_BEGAN => .Began, DROP_OVER => .Over, _ => .Ended }
+            .Some(.Dropping { phase, at: told.vec2() })
+        }
+        EVENT_CHOSEN => {
+            let ask = bitey.AskId { id: told.u32() }
+            let files: Vec<str> = []
+            for _ in 0..told.u32() { files.push(told.text()) }
+            let chosen = told.u32()
+            let problem = told.text()
+            let filter: Option<u32> = if chosen == CODE_NOTHING { .None } else { .Some(chosen) }
+            .Some(.Chosen { ask, files: move files, filter, problem: move problem })
+        }
+        EVENT_NOT_OPENED => .Some(.NotOpened { reason: told.text() })
+        EVENT_ASKED => page_asked(mut told)
+        _ => .None
+    }
+}
+
+priv fn page_pad(mut told: Told) -> bitey.PadInfo {
+    let pad = bitey.PadId { id: told.u32() }
+    let name = told.text()
+    let maker = told.u32().to_u16()
+    let product = told.u32().to_u16()
+    let rumble = told.flag()
+    let kind: bitey.PadKind = match maker { 0x045E => .Xbox, 0x054C => .PlayStation, 0x057E => .Switch, _ => .Other }
+    bitey.PadInfo { pad, name: move name, kind, make: page_make(maker, product), rumble }
+}
+
+priv fn page_stick(mut told: Told) -> bitey.StickInfo {
+    let stick = bitey.StickId { id: told.u32() }
+    let name = told.text()
+    let maker = told.u32().to_u16()
+    let product = told.u32().to_u16()
+    let rumble = told.flag()
+    let axes = told.u32().to_u8()
+    let buttons = told.u32().to_u8()
+    bitey.StickInfo { stick, name: move name, make: page_make(maker, product), axes, buttons, rumble }
+}
+
+priv fn page_make(maker: u16, product: u16) -> bitey.Make {
+    bitey.Make { maker, product, mark: (maker.to_u64() << 16) | product.to_u64() }
+}
+
+priv fn page_asked(mut told: Told) -> Option<bitey.Event> {
+    let id = told.u64()
+    let act: bitey.AccessAct = match told.u32() {
+        ACT_PRESS => .Press
+        ACT_FOCUS => .Focus
+        ACT_MENU => .Menu
+        ACT_REVEAL => .Reveal
+        ACT_SET => .Set { number: told.f32().to_f64() }
+        ACT_WRITE => .Write { text: told.text() }
+        _ => {
+            let begin = told.u32()
+            let end = told.u32()
+            .Select { from: begin, to: end }
+        }
+    }
+    .Some(.Asked { id, act: move act })
+}
+
+priv fn page_pen(mut told: Told) -> bitey.Pen {
+    let id = told.u32()
+    let near = told.flag()
+    let down = told.flag()
+    let eraser = told.flag()
+    let buttons = told.u32()
+    let at = told.vec2()
+    let pressure = told.f32()
+    let tilt = told.vec2()
+    let turn = told.f32()
+    let squeeze = told.f32()
+    bitey.Pen { id, near, down, eraser, buttons, at, pressure, tilt, turn, squeeze }
+}

@@ -1,0 +1,381 @@
+namespace bitey.content
+
+priv struct Found {
+    path: str = ""
+    there: bool = false
+    bytes: Vec<u8> = []
+    why: str = ""
+    prepared: bool = false
+    stamps: Vec<Stamp> = []
+}
+priv struct Job { request: Request, found: Vec<Found> = [], far: bool = false, notes: Vec<str> = [], keep: Option<bool> = .None }
+priv enum Landed {
+    Image(Image)
+    Model(Loaded)
+    Font(Font)
+    Sound(bitey.audio.Sound)
+    Text(Text)
+    Tiles(LoadedTiles)
+    Frames(LoadedFrames)
+    Custom
+    Failed(str)
+}
+priv struct Answer {
+    kind: Kind
+    slot: u32
+    generation: u32
+    sequence: u64
+    which: u32 = 0
+    files: Vec<Stamp> = []
+    notes: Vec<str> = []
+    keep: Option<bool> = .None
+    landed: Landed
+}
+pub struct Reply<S = NoFormats> { priv answer: Answer, priv shelf: Option<S> = .None }
+pub struct Crew<S = NoFormats> {
+    priv todo: view std.sync.Channel<Request>
+    priv done: view std.sync.Channel<Reply<S>>
+}
+
+pub fn load<S: Shelf + std.Default>(r: Request) -> Reply<S> needs { std.sys.Fs } {
+    let j = Job { request: r.clone() }
+    match move job_step_with<S>(mut j) {
+        .Some(reply) => move reply
+        .None => plain_reply<S>(job_reply(mut j, .Failed("the file has not arrived, and this loader can't wait for it")))
+    }
+}
+priv fn plain_reply<S>(move answer: Answer) -> Reply<S> { Reply<S> { answer: move answer } }
+priv fn job_step_with<S: Shelf + std.Default>(mut j: Job) -> Option<Reply<S>> needs { std.sys.Fs } {
+    if !(j.request.kind is .Custom) {
+        return match move job_step(mut j) { .Some(reply) => .Some(plain_reply<S>(move reply)), .None => .None }
+    }
+    let path = file_of(j.request.path)
+    let which = j.request.which
+    if !job_find(mut j, path, .Custom, false) { return .None }
+    let own = job_place(j, path)
+    if !j.found[own].there {
+        let why = j.found[own].why.clone()
+        return .Some(plain_reply<S>(job_reply(mut j, .Failed(why))))
+    }
+    if !job_find(mut j, "$path$IMPORT_ENDING", .Text, true) { return .None }
+    let settings = import_text(j)
+    let format = Shelf.cached<S>(which)
+    let cached = j.request.cache.len() > 0 && format.len() > 0
+    let name = if cached { cache_name(j.request, settings, format, j.found[own].bytes) } else { "" }
+    if cached {
+        let folder = j.request.cache.clone()
+        match move cache_read(mut j, folder, name) {
+            .Later => { return .None }
+            .Nothing => {}
+            .Here(p) => {
+                let from = move p
+                let shelf = std.Default.default<S>()
+                if Shelf.unpack(mut shelf, which, mut from) {
+                    return .Some(Reply<S> { answer: job_reply(mut j, .Custom), shelf: .Some(move shelf) })
+                }
+            }
+        }
+    }
+    loop {
+        let shelf = std.Default.default<S>()
+        let r = job_reader(mut j, own, settings)
+        let read = try Shelf.decode(mut shelf, which, mut r)
+        match job_fetch(mut j, mut r) {
+            .Later => { return .None }
+            .All => { continue }
+            .Nothing => {}
+        }
+        if read is .Err(e) {
+            let why = e.text.clone()
+            return .Some(plain_reply<S>(job_reply(mut j, .Failed(why))))
+        }
+        if cached {
+            let body = Packer {}
+            Shelf.pack(shelf, which, mut body)
+            if body.bytes.len() > 0 { let _ = cache_write(j.request.cache, name, job_sums(j, own), body) }
+        }
+        return .Some(Reply<S> { answer: job_reply(mut j, .Custom), shelf: .Some(move shelf) })
+    }
+}
+priv fn job_reply(mut j: Job, move landed: Landed) -> Answer {
+    let r = Answer {
+        kind: j.request.kind
+        slot: j.request.slot
+        generation: j.request.generation
+        sequence: j.request.sequence
+        which: j.request.which
+        files: job_stamps(j)
+        keep: j.keep
+        landed: move landed
+    }
+    r.notes = std.mem.take(mut j.notes)
+    r
+}
+priv fn job_streams(r: Request) -> bool { (r.kind is .Sound) && label_of(r.path) == "stream" }
+priv fn job_cached_kind(kind: Kind) -> bool { kind is .Image | .Model | .Sound }
+
+priv fn job_step(mut j: Job) -> Option<Answer> needs { std.sys.Fs } {
+    let kind = j.request.kind
+    let path = file_of(j.request.path)
+    if !job_find(mut j, path, kind, false) { return .None }
+    let own = job_place(j, path)
+    if !j.found[own].there {
+        let why = j.found[own].why.clone()
+        return .Some(job_reply(mut j, .Failed(why)))
+    }
+    if j.found[own].prepared {
+        let bytes = std.mem.take(mut j.found[own].bytes)
+        let p = Unpacker.new(move bytes)
+        if p.u32() != PREPARED_LAYOUT {
+            return .Some(job_reply(mut j, .Failed("the pack was made by another version of the engine; import again")))
+        }
+        let landed = asset_unpack(kind, move p)
+        let (label, source) = (label_of(j.request.path), source_of(path))
+        let ready = asset_variant(move landed, label, source, j.request.reads, j.request.pack)
+        return .Some(job_reply(mut j, move ready))
+    }
+    if kind is .Custom { return .Some(job_reply(mut j, .Failed("no format of the game was given"))) }
+    if job_cached_kind(kind) && !job_find(mut j, "$path$IMPORT_ENDING", .Text, true) { return .None }
+    let settings = import_of(mut j)
+    let cached = j.request.cache.len() > 0 && job_cached_kind(kind) && !job_streams(j.request)
+    let name = if cached { cache_name(j.request, import_text(j), "", j.found[own].bytes) } else { "" }
+    if cached {
+        let folder = j.request.cache.clone()
+        match move cache_read(mut j, folder, name) {
+            .Later => { return .None }
+            .Nothing => {}
+            .Here(p) => {
+                let landed = asset_unpack(kind, move p)
+                if !(landed is .Failed(_)) { return .Some(job_reply(mut j, move landed)) }
+            }
+        }
+    }
+    let decoded = asset_decode(mut j, own, settings)
+    let landed = match move decoded { .Some(l) => move l, .None => { return .None } }
+    if cached {
+        let body = asset_pack(landed)
+        if body.bytes.len() > 0 { let _ = cache_write(j.request.cache, name, job_sums(j, own), body) }
+    }
+    .Some(job_reply(mut j, move landed))
+}
+priv fn job_sums(j: Job, own: u64) -> Vec<(str, str)> {
+    let settings = "${j.found[own].path}$IMPORT_ENDING"
+    let out: Vec<(str, str)> = []
+    for k in 0..j.found.len() {
+        if k == own || !j.found[k].there || j.found[k].path == settings { continue }
+        out.push((j.found[k].path.clone(), asset_hash(j.found[k].bytes)))
+    }
+    out
+}
+
+priv fn asset_pack(landed: Landed) -> Packer {
+    let p = Packer {}
+    match landed {
+        .Image(x) => Packed.pack<Image>(x, mut p)
+        .Sound(x) => p.sound(x)
+        .Model(x) => Packed.pack<Loaded>(x, mut p)
+        _ => {}
+    }
+    p
+}
+priv fn asset_variant(move landed: Landed, label: str, source: str, reads: ImageReads, pack: ImagePack) -> Landed {
+    match move landed {
+        .Image(x) => {
+            let made = try image_variant(move x, label, reads, pack)
+            match move made { .Ok(i) => .Image(move i), .Err(e) => .Failed(e.message()) }
+        }
+        .Model(x) => {
+            let found = move x
+            if source.len() > 0 {
+                for one in mut found.images {
+                    if one.image.is_none() && source_of(one.path).len() == 0 { one.path = in_source(source, one.path) }
+                }
+            }
+            .Model(move found)
+        }
+        other => move other
+    }
+}
+priv fn asset_unpack(kind: Kind, move source: Unpacker) -> Landed {
+    let p = move source
+    match kind {
+        .Image => {
+            let x = Packed.unpack<Image>(mut p)
+            if !p.broken && p.left() == 0 && x.is_valid() { return .Image(move x) }
+        }
+        .Model => {
+            let x = Packed.unpack<Loaded>(mut p)
+            if !p.broken && p.left() == 0 { return .Model(move x) }
+        }
+        .Sound => {
+            let x = p.sound()
+            if !p.broken && p.left() == 0 { return .Sound(move x) }
+        }
+        _ => {}
+    }
+    .Failed("the prepared file is damaged")
+}
+priv fn asset_image(bytes: [u8], path: str, settings: Import, reads: ImageReads, pack: ImagePack) -> Image fails { Image.Error } {
+    let own = label_import(label_of(path))?
+    let how = own.over(settings)
+    let x = decode_image(bytes, path, linear: how.linear ?? false, reads: reads)?
+    image_squeezed(image_dressed(move x, how)?, how.pack ?? pack, reads)?
+}
+priv fn image_variant(move source: Image, label: str, reads: ImageReads, pack: ImagePack) -> Image fails { Image.Error } {
+    let how = label_import(label)?
+    image_squeezed(image_from_prepared(move source, how), how.pack ?? pack, reads)?
+}
+priv fn asset_sound(move bytes: Vec<u8>, path: str, settings: Import) -> Landed {
+    let streamed = label_of(path) == "stream"
+    try {
+        let x = if streamed { bitey.audio.Sound.open_stream(move bytes, path)? } else { bitey.audio.Sound.decode(move bytes, path)? }
+        sound_dressed(mut x, settings)
+        Landed.Sound(move x)
+    } catch { e => .Failed(e.message()) }
+}
+priv fn asset_decode(mut j: Job, own: u64, settings: Import) -> Option<Landed> needs { std.sys.Fs } {
+    let path = j.request.path.clone()
+    match j.request.kind {
+        .Image => .Some(
+            try {
+                Landed.Image(asset_image(j.found[own].bytes, path, settings, j.request.reads, j.request.pack)?)
+            } catch {
+                e => .Failed(e.message())
+            },
+        )
+        .Sound => .Some(asset_sound(std.mem.take(mut j.found[own].bytes), path, settings))
+        .Custom => .Some(.Failed("no format of the game was given"))
+        .Font => .Some(.Font(Font { bytes: std.mem.take(mut j.found[own].bytes) }))
+        .Text => .Some(
+            match (try std.text.from_utf8(std.mem.take(mut j.found[own].bytes))) {
+                .Ok(text) => .Text(Text { text })
+                .Err(_) => .Failed("the text is not UTF-8")
+            },
+        )
+        .Tiles => asset_tiles(mut j, own)
+        .Frames => .Some(try { Landed.Frames(decode_frames(j.found[own].bytes, path)?) } catch { e => .Failed(e.text.clone()) })
+        .Model => asset_model(mut j, own, settings)
+    }
+}
+priv fn asset_model(mut j: Job, own: u64, settings: Import) -> Option<Landed> needs { std.sys.Fs } {
+    loop {
+        let r = job_reader(mut j, own, "")
+        let read = try model_read(mut r, j.request.options, j.request.reads)
+        match job_fetch(mut j, mut r) {
+            .Later => { return .None }
+            .All => { continue }
+            .Nothing => {}
+        }
+        return match move read {
+            .Ok(found) => .Some(asset_model_dressed(move found, j.request, settings))
+            .Err(e) => .Some(.Failed(e.message()))
+        }
+    }
+}
+priv fn asset_model_dressed(move found: Loaded, r: Request, settings: Import) -> Landed {
+    let out = move found
+    for m in out.materials {
+        for bumps in [m.normal_image, m.clearcoat_normal_image] {
+            if bumps.generation != 0 && bumps.index.to_u64() < out.images.len() { out.images[bumps.index].normal = true }
+        }
+    }
+    for one in mut out.images {
+        if one.image is .None { continue }
+        let packed = try import_model_image(mut one, settings, r.reads, r.pack)
+        if packed is .Err(e) { return .Failed(e.message()) }
+    }
+    asset_detail(mut out, r.options)
+    .Model(move out)
+}
+priv fn asset_tiles(mut j: Job, own: u64) -> Option<Landed> needs { std.sys.Fs } {
+    loop {
+        let r = job_reader(mut j, own, "")
+        let read = try map_whole_file(mut r)
+        match job_fetch(mut j, mut r) {
+            .Later => { return .None }
+            .All => { continue }
+            .Nothing => {}
+        }
+        return match move read {
+            .Ok(tiles) => .Some(.Tiles(move tiles))
+            .Err(e) => .Some(.Failed(e.text.clone()))
+        }
+    }
+}
+priv fn import_model_image(mut one: LoadedImage, settings: Import, reads: ImageReads, pack: ImagePack) fails { Image.Error } {
+    let taken = std.mem.take(mut one.image)
+    match move taken {
+        .Some(image) => {
+            let x = move image
+            import_place(mut x, settings)
+            let how = settings.pack ?? pack
+            one.image = .Some(image_squeezed(move x, if one.normal { how.for_normals() } else { how }, reads)?)
+        }
+        .None => {}
+    }
+}
+priv fn asset_detail(mut found: Loaded, options: ModelOptions) {
+    if !options.levels && !options.meshlets { return }
+    for i in 0..found.meshes.len() {
+        if options.levels { found.meshes[i].build_levels(Levels {}) }
+        if options.meshlets && found.meshes[i].skin.is_empty() && found.meshes[i].morphs.is_empty() { found.meshes[i].build_meshlets() }
+    }
+}
+
+priv fn asset_work<S: Shelf + std.Default + std.Portable>(
+    todo: std.sync.Channel<Request>,
+    done: std.sync.Channel<Reply<S>>,
+) needs { std.sys.Fs } {
+    loop {
+        let r = try { todo.recv()? } catch { std.sync.ChannelClosed { .. } => { return } }
+        if done.send(load<S>(r)) is .Err(_) { return }
+    }
+}
+priv fn asset_crew<S: Shelf + std.Default + std.Portable>(
+    count: u64,
+    todo: std.sync.Channel<Request>,
+    done: std.sync.Channel<Reply<S>>,
+) needs { std.tasks.Tasks, std.sys.Fs } {
+    std.tasks.parallel_for(bitey.spare_threads(count)) { _ => asset_work(todo, done) }
+}
+priv fn asset_dismiss<T: std.Portable>(
+    todo: std.sync.Channel<Request>,
+    done: std.sync.Channel<T>,
+    move crew: std.tasks.Task<(),
+    std.tasks.NoError>,
+) needs { std.tasks.Tasks } {
+    std.sync.Channel.close(todo)
+    std.sync.Channel.close(done)
+    let waiting: Vec<Request> = []
+    let _ = todo.drain(mut waiting)
+    crew.join_ok()
+}
+
+pub fn Crew.lend<S: Shelf + std.Portable>(todo: std.sync.Channel<Request>, done: std.sync.Channel<Reply<S>>) -> Crew<S> {
+    Crew<S> { todo, done }
+}
+@inline pub fn load_along<S: Shelf + std.Default + std.Portable>(
+    count: u64,
+    todo: std.sync.Channel<Request>,
+    done: std.sync.Channel<Reply<S>>,
+    turns: || -> (),
+) needs { std.tasks.Tasks, std.sys.Fs } {
+    scope {
+        let crew = fork { asset_crew(count, todo, done) }
+        defer asset_dismiss(todo, done, move crew)
+        turns()
+    }
+}
+@inline pub fn load_beside(count: u64, turns: (Crew) -> ()) needs { std.tasks.Tasks, std.sys.Fs } {
+    load_beside_with<NoFormats>(count) { crew => turns(crew) }
+}
+pub fn load_beside_with<S: Shelf + std.Default + std.Portable>(count: u64, turns: (Crew<S>) -> ()) needs { std.tasks.Tasks, std.sys.Fs } {
+    let todo: std.sync.Channel<Request> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move todo)
+    let done: std.sync.Channel<Reply<S>> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move done)
+    load_along<S>(count, todo, done) {
+        let crew = Crew<S> { todo, done }
+        turns(crew)
+    }
+}

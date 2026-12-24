@@ -1,0 +1,305 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum SampleCount { One, Four, Eight }
+
+@derive(Copy) pub struct SampleSpan { pub view: u64, pub start: u64, pub end: u64, pub layered: bool = false }
+@derive(Copy, std.Eq, Default) pub struct SampleKey {
+    pub color: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub depth: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub normals: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub motion: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub marks: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub uniforms: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub count: u32 = 1
+    pub has_normals: bool = false
+    pub has_motion: bool = false
+}
+@derive(Copy, Default) pub struct SampleMade {
+    pub color: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub depth: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub normals: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub motion: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub marks: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub first: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub join: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub first_pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+pub struct Samples {
+    pub views: Vec<ViewKept<SampleKey, SampleMade>> = []
+    pub spans: Vec<SampleSpan> = []
+    pub join: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+fn Samples.new(mut core: Core) -> Samples { Samples {} }
+
+priv fn first_slots() -> Vec<bitey.gpu.Slot> {
+    [
+        bitey.gpu.Slot.Uniform,
+        bitey.gpu.Slot.Samples { depth: true },
+        bitey.gpu.Slot.Samples { depth: false },
+        bitey.gpu.Slot.Samples { depth: false },
+    ]
+}
+priv fn join_slots() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.Samples { depth: false }] }
+
+fn sample_count(view: View, limits: bitey.gpu.Limits) -> u32 {
+    if view.samples == .One || view.path == .Deferred || limits.samples <= 1 { return 1 }
+    if view.samples == .Eight && limits.samples >= 8 { 8 } else { 4 }
+}
+
+priv fn sample_image(label: str, key: SampleKey, format: bitey.gpu.Format) -> bitey.gpu.TextureId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_texture(
+        bitey.gpu.TextureDesc {
+            label: label.clone()
+            width: key.width
+            height: key.height
+            format
+            usage: bitey.gpu.TextureUsage { sampled: true, target: true }
+            samples: key.count
+        },
+    )
+}
+
+priv fn sample_made(core: Core, index: u64, key: SampleKey, mut parts: ViewParts) -> SampleMade needs { bitey.gpu.Gpu } {
+    let made = SampleMade {
+        color: parts.image(sample_image("color samples", key, HDR))
+        depth: parts.image(sample_image("depth samples", key, DEPTH))
+    }
+    if key.has_normals { made.normals = parts.image(sample_image("normal samples", key, NORMALS)) }
+    if key.has_motion { made.motion = parts.image(sample_image("motion samples", key, MOTION)) }
+    if key.marks.is_some() { made.marks = parts.image(sample_image("mark samples", key, MARKS)) }
+    let uniform = core.effects.uniform(core.effects.rows[index].view)
+    made.first = parts.group(bitey.gpu.GroupDesc {
+        label: "first samples"
+        slots: first_slots()
+        bindings: [
+            uniform.clone()
+            bitey.gpu.Binding.texture(made.depth)
+            bitey.gpu.Binding.texture(if key.has_normals { made.normals } else { made.color })
+            bitey.gpu.Binding.texture(if key.has_motion { made.motion } else { made.color })
+        ]
+    })
+    made.join = parts.group(
+        bitey.gpu.GroupDesc {
+            label: "join samples"
+            slots: join_slots()
+            bindings: [uniform.clone(), bitey.gpu.Binding.texture(made.color)]
+        },
+    )
+    made
+}
+
+priv fn Core.sample_key(c: Core, v: u64, count: u32) -> SampleKey {
+    let t = c.targets[v]
+    SampleKey {
+        color: t.color
+        depth: t.depth
+        normals: t.normals
+        motion: t.motion
+        marks: if v < c.marks.len() && c.marks[v].kinds { c.marks[v].id } else { bitey.gpu.TextureId {} }
+        uniforms: c.effects.uniforms.id()
+        width: t.width
+        height: t.height
+        count
+        has_normals: t.wants.normals
+        has_motion: t.wants.motion
+    }
+}
+
+priv fn first_pipeline(mut core: Core, key: SampleKey) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let flags: Vec<str> = ["DEPTHS"]
+    let colors: Vec<bitey.gpu.ColorDesc> = []
+    if key.has_normals {
+        flags.push("NORMALS")
+        colors.push(bitey.gpu.ColorDesc { format: NORMALS })
+    }
+    if key.has_motion {
+        flags.push("MOTIONS")
+        colors.push(bitey.gpu.ColorDesc { format: MOTION })
+    }
+    core.pipeline("bitey::samples", flags, move bitey.gpu.RenderDesc {
+        label: "first samples"
+        vertex: "screen_vertex"
+        fragment: .Some("samples_first")
+        groups: [first_slots()]
+        colors
+        depth: .Some(bitey.gpu.DepthDesc { compare: .Always })
+        cull: .None
+    })
+}
+
+priv fn Core.lending_view(c: Core, v: u64) -> Option<u64> {
+    if c.views[v].clear.is_some() { return .None }
+    let below: Option<u64> = .None
+    for k in 0..v { if c.targets[k].color == c.targets[v].color { below = .Some(k) } }
+    below
+}
+
+fn Samples.prepare(mut s: Samples, mut core: Core) needs { bitey.gpu.Gpu } {
+    s.spans.clear()
+    let any = false
+    core.pipelines.sampled = core.cameras > 0
+    for v in 0..core.cameras { if sample_count(core.views[v], core.limits) > 1 { any = true } else { core.pipelines.sampled = false } }
+    fit_views(mut s.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    s.join = core.screen("bitey::samples", "samples_join", join_slots(), HDR, .Opaque)
+    for v in 0..core.cameras {
+        let count = sample_count(core.views[v], core.limits)
+        if core.lending_view(v) is .Some(k) {
+            s.views[v].release()
+            if count > 1 && s.views[k].on() {
+                s.views[v].key = s.views[k].key
+                s.views[v].made = s.views[k].made
+            }
+            continue
+        }
+        if count <= 1 {
+            s.views[v].release()
+            continue
+        }
+        let key = core.sample_key(v, count)
+        if s.views[v].renews(key) { s.views[v].made = sample_made(core, v, key, mut s.views[v].parts) }
+        s.views[v].made.first_pipeline = first_pipeline(mut core, key)
+    }
+}
+
+fn Samples.on(s: Samples, view: u64) -> bool { view < s.views.len() && s.views[view].on() }
+
+fn Samples.first(s: Samples, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= s.views.len() { return }
+    let .Some(key) = s.views[view].key else { return }
+    let colors: Vec<bitey.gpu.Target> = []
+    if key.has_normals { colors.push(bitey.gpu.Target { texture: key.normals }) }
+    if key.has_motion { colors.push(bitey.gpu.Target { texture: key.motion }) }
+    out.push(
+        .BeginRender { label: "first samples", colors, depth: .Some(bitey.gpu.DepthTarget { texture: key.depth, clear: .Some(0.0) }) },
+    )
+    effect_draw(mut out, s.views[view].made.first_pipeline, s.views[view].made.first)
+}
+
+fn Samples.join(s: Samples, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= s.views.len() { return }
+    let .Some(key) = s.views[view].key else { return }
+    effect_pass(mut out, "join samples", bitey.gpu.Target { texture: key.color }, s.join, s.views[view].made.join)
+}
+
+fn Samples.span(mut s: Samples, view: u64, start: u64, end: u64, layered: bool) {
+    if end > start && (layered || s.on(view)) { s.spans.push(SampleSpan { view, start, end, layered }) }
+}
+
+priv fn SampleMade.twin(m: SampleMade, key: SampleKey, id: bitey.gpu.TextureId) -> Option<bitey.gpu.TextureId> {
+    if id == key.color { return .Some(m.color) }
+    if key.has_normals && id == key.normals { return .Some(m.normals) }
+    if key.has_motion && id == key.motion { return .Some(m.motion) }
+    .None
+}
+
+priv fn SampleMade.twins(
+    m: SampleMade,
+    key: SampleKey,
+    colors: Vec<bitey.gpu.Target>,
+    depth: Option<bitey.gpu.DepthTarget>,
+) -> Option<Vec<bitey.gpu.Target>> {
+    if depth is .Some(d) { if d.texture != key.depth && d.texture != key.marks { return .None } } else if colors.is_empty() { return .None }
+    let out: Vec<bitey.gpu.Target> = []
+    for c in colors {
+        let .Some(texture) = m.twin(key, c.texture) else { return .None }
+        out.push(bitey.gpu.Target { texture, ..c })
+    }
+    .Some(out)
+}
+
+fn Samples.rewrite(s: Samples, layers: Layers, mut core: Core, mut commands: Vec<bitey.gpu.Command>) needs { bitey.gpu.Gpu } {
+    if s.spans.is_empty() { return }
+    let old = std.mem.take(mut commands)
+    let out: Vec<bitey.gpu.Command> = Vec.with_capacity(old.len() + old.len() / 8)
+    let span: u64 = 0
+    let at: u64 = 0
+    let count: u32 = 1
+    let base: Option<bitey.gpu.GroupId> = .None
+    let stored = false
+    let bound: Option<bitey.gpu.GroupId> = .None
+    let drawing = false
+    for command in move old {
+        while span < s.spans.len() && at >= s.spans[span].end { span += 1 }
+        let inside = span < s.spans.len() && at >= s.spans[span].start
+        at += 1
+        if !inside {
+            count = 1
+            drawing = false
+            out.push(move command)
+            continue
+        }
+        let now = s.spans[span]
+        let sampled = s.on(now.view)
+        let key = if sampled { s.views[now.view].key ?? SampleKey {} } else { SampleKey {} }
+        match command {
+            .BeginRender { label, colors, depth } => {
+                count = 1
+                drawing = true
+                base = .None
+                bound = .None
+                if sampled {
+                    if s.views[now.view].made.twins(key, colors, depth) is .Some(own) {
+                        count = key.count
+                        let deep = depth
+                        if depth is .Some(d) {
+                            deep = .Some(
+                                bitey.gpu.DepthTarget {
+                                    texture: if d.stencil { s.views[now.view].made.marks } else { s.views[now.view].made.depth }
+                                    ..d
+                                },
+                            )
+                        }
+                        out.push(.BeginRender { label: label.clone(), colors: own, depth: deep })
+                        continue
+                    }
+                }
+                out.push(.BeginRender { label: label.clone(), colors: colors.clone(), depth })
+            }
+            .CopyTexture { from: source, to, width, height } => {
+                if sampled && source == key.color { s.join(now.view, mut out) }
+                out.push(.CopyTexture { from: source, to, width, height })
+            }
+            .EndRender | .BeginCompute { .. } => {
+                count = 1
+                base = .None
+                bound = .None
+                drawing = false
+                out.push(command.clone())
+            }
+            .SetPipeline { id } => {
+                if !drawing {
+                    out.push(.SetPipeline { id })
+                    continue
+                }
+                let (next, stores) = core.variant(id, count, now.layered)
+                stored = stores
+                if now.layered { layers.follow(core, now.view, stored, base, mut bound, mut out) }
+                out.push(.SetPipeline { id: next })
+            }
+            .SetGroup { index, id } => {
+                if !drawing || !now.layered || index != 0 || layers.group(now.view, id).is_none() {
+                    if index == 0 { base = .None }
+                    out.push(.SetGroup { index, id })
+                    continue
+                }
+                base = .Some(id)
+                layers.follow(core, now.view, stored, base, mut bound, mut out)
+            }
+            .SetGroupAt { index, id, offset } => {
+                if !drawing || !now.layered || index != 0 || layers.group(now.view, id).is_none() {
+                    if index == 0 { base = .None }
+                    out.push(.SetGroupAt { index, id, offset })
+                    continue
+                }
+                base = .Some(id)
+                layers.follow(core, now.view, stored, base, mut bound, mut out)
+            }
+            _ => out.push(command.clone())
+        }
+    }
+    commands = move out
+}

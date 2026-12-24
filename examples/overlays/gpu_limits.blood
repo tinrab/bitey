@@ -1,0 +1,119 @@
+namespace overlays.gpu_limits
+
+const ROWS: u64 = 18
+
+struct Line { name: str, counts: [u32; 5], full: f32 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub lines: Vec<Line> = []
+    pub features: Vec<bitey.render.GpuFeature> = []
+    pub bound: bool = false
+    pub passes: u64 = 0
+}
+
+fn line(b: bitey.render.PassBudget, u: bitey.render.StageUse) -> Line {
+    Line {
+        name: b.label.clone()
+        counts: [u.storage, u.textures, u.samplers, u.uniforms, u.writable]
+        full: u.fullness(bitey.render.WEB_STAGE)
+    }
+}
+
+fn fullest(b: bitey.render.PassBudget) -> Line {
+    let best = line(b, b.vertex)
+    let fragment = line(b, b.fragment)
+    if fragment.full > best.full { best = move fragment }
+    let compute = line(b, b.compute)
+    if compute.full > best.full { best = move compute }
+    best
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(20.0, 1))
+        let _ = w.spawn_mesh(
+            ground,
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x5F6E7C), roughness: 0.6 }),
+            bitey.Transform {},
+        )
+        let ball = s.assets.meshes.add(bitey.content.Mesh.sphere(0.7, 32, 48))
+        for k in 0..12u64 {
+            let paint = s.assets.materials.add(
+                bitey.content.Material { color: bitey.Color.oklch(0.7, 0.15, k.to_f32() * 30.0), roughness: 0.3 },
+            )
+            let _ = w.spawn_mesh(ball, paint, bitey.Transform.new((k % 4).to_f32() * 2.0 - 3.0, 0.7, (k / 4).to_f32() * -2.0 + 1.0))
+        }
+        w.scene.settings.look.bloom.strength = 0.1
+        w.scene.settings.look.occlusion.strength = 1.0
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        w.bound = r.core.binds_pictures
+        w.features = bitey.render.gpu_features(r.core.limits)
+        w.passes = r.core.budgets.len()
+        w.lines.clear()
+        for b in r.core.budgets { w.lines.push(fullest(b)) }
+        w.lines.sort_by { a, b =>
+            if a.full > b.full { Ordering.Less } else if a.full < b.full { Ordering.Greater } else { a.name.cmp(b.name) }
+        }
+        w.lines.truncate(ROWS)
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.note(if w.bound { "This is the build for browsers" } else { "Start it with BITEY_GPU=browser for the build that browsers get" })
+        let theme = s.ui.theme
+        s.ui.pin(
+            1,
+            bitey.Vec2 { x: 0.0, y: 0.5 },
+            bitey.Vec2 { x: 20.0, y: 0.0 },
+            .Col,
+            bitey.ui.Box { w: .Fixed(620.0), gap: 6.0, ..theme.panel() },
+        ) { u =>
+            u.heading("What the fullest of ${w.passes} passes bind")
+            u.grid(
+                2,
+                .tracks(
+                    [
+                        bitey.ui.Track.fill(1.0),
+                        bitey.ui.Track.fit(),
+                        bitey.ui.Track.fit(),
+                        bitey.ui.Track.fit(),
+                        bitey.ui.Track.fit(),
+                        bitey.ui.Track.fit(),
+                    ],
+                ),
+                w: bitey.ui.FILL,
+                gap: 10.0,
+            ) { u =>
+                for title in ["Pass", "Storage", "Textures", "Samplers", "Uniforms", "Writable"] { u.caption(title) }
+                let most = bitey.render.WEB_STAGE
+                u.caption("A browser allows")
+                for n in [most.storage, most.textures, most.samplers, most.uniforms, most.writable] { u.caption("$n") }
+                for row in w.lines {
+                    u.label(row.name, bitey.ui.FILL)
+                    for n in row.counts { u.label("$n") }
+                }
+            }
+        }
+        s.ui.pin(
+            3,
+            bitey.Vec2 { x: 1.0, y: 0.5 },
+            bitey.Vec2 { x: -20.0, y: 0.0 },
+            .Col,
+            bitey.ui.Box { w: .Fixed(420.0), gap: 6.0, ..theme.panel() },
+        ) { u =>
+            u.heading("What this GPU lacks")
+            for f in w.features {
+                if f.has { continue }
+                u.label(f.name)
+                u.text(f.without, bitey.text.Style { wrap: true, ..theme.caption() }, bitey.ui.FILL)
+            }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options { view: .Solid { eye: bitey.Vec3 { y: 6.0, z: 10.0 }, target: bitey.Vec3 {} }, ..show.solid("Limits of the GPU") },
+    )
+}

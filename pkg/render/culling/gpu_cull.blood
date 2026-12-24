@@ -1,0 +1,389 @@
+namespace bitey.render
+
+const CULL_STRIDE: u64 = 1024
+const CULL_LEVELS: u64 = 16
+const CULL_SMALLEST: f32 = 0.02
+
+@derive(bitey.gpu.Row) pub struct CullViewRow {
+    pub world_to_view: bitey.Mat4
+    pub view_to_clip: bitey.Mat4
+    pub planes: [bitey.Vec4; 6]
+    pub levels: [bitey.Vec4; 16]
+    pub size: bitey.Vec2
+    pub first_item: u32
+    pub items: u32
+    pub first_draw: u32
+    pub draws: u32
+    pub level_count: u32
+    pub bit: u32
+    pub smallest: f32
+    pub spare_a: f32
+    pub spare_b: f32
+    pub spare_c: f32
+}
+
+@derive(Copy) pub struct CullWork {
+    pub view: u64 = 0
+    pub first_item: u32 = 0
+    pub items: u32 = 0
+    pub first_draw: u32 = 0
+    pub draws: u32 = 0
+    pub pyramid: Option<u64> = .None
+    pub early: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub late: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+}
+
+@derive(Copy, Default) pub struct CullPipelines {
+    pub reset: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub occluders: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub visible: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub depth: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub depth_both: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub pyramid: PyramidPipelines = PyramidPipelines {}
+}
+
+pub struct GpuCull {
+    pub active: bool = false
+    pub filled: bool = false
+    pub pipelines: CullPipelines = CullPipelines {}
+    pub bounds: bitey.gpu.Mirror = bitey.gpu.Mirror.new("cull bounds", bitey.gpu.BufferUsage.STORAGE)
+    pub views: bitey.gpu.Pool = bitey.gpu.Pool.new("cull views", bitey.gpu.BufferUsage.UNIFORM)
+    pub listed: bitey.gpu.Pool = bitey.gpu.Pool.new("cull list", bitey.gpu.BufferUsage.STORAGE)
+    pub ranges: bitey.gpu.Pool = bitey.gpu.Pool.new("cull ranges", bitey.gpu.BufferUsage.STORAGE)
+    pub early_draws: bitey.gpu.Pool = bitey.gpu.Pool.new("occluder draws", OCCLUDER_DRAWS)
+    pub early_list: bitey.gpu.Pool = bitey.gpu.Pool.new("occluder list", bitey.gpu.BufferUsage.STORAGE)
+    pub seen: bitey.gpu.Pool = bitey.gpu.Pool.new("seen instances", bitey.gpu.BufferUsage.STORAGE)
+    pub nothing: bitey.gpu.Pool = bitey.gpu.Pool.new("no pyramid", bitey.gpu.BufferUsage.STORAGE)
+    pub occluder_group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub pyramids: Vec<DepthPyramid> = []
+    pub work: Vec<CullWork> = []
+    pub bound: Vec<bitey.gpu.BufferId> = []
+}
+
+priv const CULL_SLOTS: [bitey.gpu.Slot; 8] = [
+    .Uniform
+    .Storage { writable: false }
+    .Storage { writable: false }
+    .Storage { writable: false }
+    .Storage { writable: true }
+    .Storage { writable: true }
+    .Storage { writable: true }
+    .Storage { writable: false }
+]
+priv const OCCLUDER_DRAWS: bitey.gpu.BufferUsage = bitey.gpu.BufferUsage { storage: true, indirect: true }
+priv const OCCLUDER_SLOTS: [bitey.gpu.Slot; 1] = [.Storage { writable: false }]
+
+fn GpuCull.new(mut core: Core) -> GpuCull needs { bitey.gpu.Gpu } {
+    let f = GpuCull {}
+    f.nothing.reserve(4)
+    f
+}
+
+fn BatchKey.occludes(k: BatchKey) -> bool { k.surface is .Opaque && !k.transmits && !k.fades && !k.odd }
+
+priv fn CullPipelines.ready(p: CullPipelines) -> bool {
+    p.reset.is_some()
+        && p.occluders.is_some()
+        && p.visible.is_some()
+        && p.depth.is_some()
+        && p.depth_both.is_some()
+        && p.pyramid.first.is_some()
+        && p.pyramid.next.is_some()
+}
+
+priv fn cull_compute(mut core: Core, entry: str) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    core.compute(
+        "bitey::cull_instances",
+        [],
+        bitey.gpu.ComputeDesc { label: "cull", entry: entry.clone(), groups: [CULL_SLOTS.to_vec()] },
+    )
+}
+
+priv fn cull_depth(mut core: Core, label: str, cull: bitey.gpu.Cull) -> bitey.gpu.PipelineId needs { bitey.gpu.Gpu } {
+    let groups: Vec<Vec<bitey.gpu.Slot>> = [core.slots(), OCCLUDER_SLOTS.to_vec()]
+    core.pipeline(
+        "bitey::cull_occluder",
+        [],
+        bitey.gpu.RenderDesc {
+            label: label.clone()
+            vertex: "cull_occluder_vertex"
+            fragment: .None
+            groups
+            depth: .Some(bitey.gpu.DepthDesc { format: DEPTH })
+            cull
+        },
+    )
+}
+
+fn GpuCull.fetch_pipelines(mut f: GpuCull, mut core: Core) needs { bitey.gpu.Gpu } {
+    f.pipelines = CullPipelines {
+        reset: cull_compute(mut core, "reset")
+        occluders: cull_compute(mut core, "occluders")
+        visible: cull_compute(mut core, "visible")
+        depth: cull_depth(mut core, "occluders", .Back)
+        depth_both: cull_depth(mut core, "occluders, both sides", .None)
+        pyramid: PyramidPipelines.new(mut core)
+    }
+}
+
+priv fn GpuCull.fill_bounds(mut f: GpuCull, frame: Frame) needs { bitey.gpu.Gpu } {
+    if f.filled {
+        for i in frame.changed { f.write_bounds(frame, i.to_u64()) }
+    } else {
+        for i in 0..frame.instances.len() { f.write_bounds(frame, i) }
+        f.filled = true
+    }
+    for item in frame.skinned { f.write_bounds(frame, item.entity.to_u64()) }
+    if f.bounds.words.len() == 0 { f.bounds.set(0, [0u32; 4]) }
+    let _ = f.bounds.flush()
+}
+
+priv fn GpuCull.write_bounds(mut f: GpuCull, frame: Frame, i: u64) {
+    if i >= frame.instances.len() || frame.instances[i].layers == 0 { return }
+    let s = frame.instances[i].bounds
+    let radius: f32 = if frame.instances[i].flags & InstanceFlags.ALWAYS != 0 { -1.0 } else { s.radius }
+    f.bounds.set(i * 4, [s.center.x.to_bits(), s.center.y.to_bits(), s.center.z.to_bits(), radius.to_bits()])
+}
+
+priv fn cull_work_of(core: Core, view: u64) -> Option<CullWork> {
+    let draws: u32 = 0
+    for b in core.batches.all[view] {
+        if b.key.is_blended() { break }
+        draws += b.draws
+    }
+    if draws == 0 { return .None }
+    let first_draw = core.batches.view_draws[view].at
+    let start = first_draw.to_u64() * DRAW_WORDS
+    let last = (first_draw + draws - 1).to_u64() * DRAW_WORDS
+    let first_item = core.batches.draw_list[start + 4]
+    let items = core.batches.draw_list[last + 4] + core.batches.draw_list[last + 1] - first_item
+    .Some(CullWork { view, first_item, items, first_draw, draws })
+}
+
+fn GpuCull.pyramid_of(f: GpuCull, view: u64) -> Option<view DepthPyramid> {
+    if !f.active { return .None }
+    for one in f.work { if one.view == view { if one.pyramid is .Some(at) { return .Some(f.pyramids[at]) } } }
+    .None
+}
+
+priv fn GpuCull.view_row(f: GpuCull, core: Core, work: CullWork) -> CullViewRow {
+    let view = core.views[work.view]
+    let levels: [bitey.Vec4; 16] = [bitey.Vec4 {}; 16]
+    let count: u64 = 0
+    if work.pyramid is .Some(at) {
+        count = std.num.min(f.pyramids[at].levels.len(), CULL_LEVELS)
+        for i in 0..count {
+            let level = f.pyramids[at].levels[i]
+            levels[i] = bitey.Vec4 {
+                x: f32.from_bits(level.to_offset)
+                y: f32.from_bits(level.to_width)
+                z: f32.from_bits(level.to_height)
+            }
+        }
+    }
+    CullViewRow {
+        world_to_view: view.world_to_view
+        view_to_clip: view.view_to_clip
+        planes: view.frustum.planes
+        levels
+        size: bitey.Vec2 { x: view.width.to_f32(), y: view.height.to_f32() }
+        first_item: work.first_item
+        items: work.items
+        first_draw: work.first_draw
+        draws: work.draws
+        level_count: count.to_u32()
+        bit: if work.pyramid.is_some() { 1u32 << (work.view % 32).to_u32() } else { 0 }
+        smallest: CULL_SMALLEST
+        spare_a: 0.0
+        spare_b: 0.0
+        spare_c: 0.0
+    }
+}
+
+fn GpuCull.prepare(mut f: GpuCull, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+    f.active = false
+    if frame.settings.gpu_culling && core.direct {
+        core.problem("this gpu can't start an indirect draw at an instance, so culling runs on the cpu")
+    }
+    if !frame.settings.gpu_culling || core.direct {
+        f.filled = false
+        return
+    }
+    f.fetch_pipelines(mut core)
+    f.fill_bounds(frame)
+    if !f.pipelines.ready() { return }
+    let work: Vec<CullWork> = []
+    let cameras: u64 = 0
+    for v in 0..core.views.len() {
+        let .Some(one) = cull_work_of(core, v) else { continue }
+        if core.kinds[v] is .Camera {
+            if f.pyramids.len() == cameras { f.pyramids.push(DepthPyramid.new()) }
+            f.pyramids[cameras].fit(core.targets[v].depth, core.targets[v].width, core.targets[v].height)
+            one.pyramid = .Some(cameras)
+            cameras += 1
+        }
+        work.push(one)
+    }
+    while f.pyramids.len() > cameras {
+        let last = f.pyramids.len() - 1
+        f.pyramids[last].release()
+        f.pyramids.truncate(last)
+    }
+    if work.is_empty() {
+        f.drop_groups()
+        return
+    }
+    let words: Vec<u32> = []
+    for one in work {
+        bitey.gpu.Row.push_words(f.view_row(core, one), mut words)
+        bitey.gpu.pad(mut words, CULL_STRIDE / 4)
+    }
+    f.views.write(0, words)
+    f.listed.reserve(core.batches.visible_list.len())
+    f.ranges.write(0, cull_ranges(core))
+    f.early_draws.reserve(core.batches.draw_list.len())
+    f.early_list.reserve(core.batches.visible_list.len())
+    f.seen.reserve(frame.instances.len())
+    f.bind(core, move work)
+    f.active = true
+}
+
+priv fn cull_ranges(core: Core) -> Vec<u32> {
+    let words = core.batches.draw_list.clone()
+    for batches in core.batches.all {
+        for b in batches {
+            let first = b.first_draw.to_u64()
+            for d in first..(first + b.draws.to_u64()) { words[d * DRAW_WORDS + 1] = if !b.key.odd { 1 } else { 0 } }
+        }
+    }
+    words
+}
+
+priv fn GpuCull.drop_groups(mut f: GpuCull) needs { bitey.gpu.Gpu } {
+    for one in f.work {
+        one.early.release()
+        one.late.release()
+    }
+    f.occluder_group.release()
+    f.occluder_group = bitey.gpu.GroupId {}
+    f.work.clear()
+    f.bound.clear()
+}
+
+priv fn GpuCull.group(
+    f: GpuCull,
+    index: u64,
+    draws: bitey.gpu.Binding,
+    list: bitey.gpu.Binding,
+    pyramid: bitey.gpu.Binding,
+) -> bitey.gpu.GroupId needs { bitey.gpu.Gpu } {
+    bitey.gpu.Gpu.create_group(bitey.gpu.GroupDesc {
+        label: "cull"
+        slots: CULL_SLOTS.to_vec()
+        bindings: [
+            f.views.row(index, CULL_STRIDE, bitey.gpu.stride_bytes<CullViewRow>())
+            f.bounds.pool.binding()
+            f.listed.binding()
+            f.ranges.binding()
+            draws.clone()
+            list.clone()
+            f.seen.binding()
+            pyramid.clone()
+        ]
+    })
+}
+
+priv fn GpuCull.bind(mut f: GpuCull, core: Core, move work: Vec<CullWork>) needs { bitey.gpu.Gpu } {
+    let bound: Vec<bitey.gpu.BufferId> = [
+        f.views.id, f.bounds.pool.id, f.listed.id, f.ranges.id, f.early_draws.id, f.early_list.id, f.seen.id,
+        core.batches.draws.id, core.batches.visible.id,
+    ]
+    for one in work { bound.push(if one.pyramid is .Some(at) { f.pyramids[at].values.id } else { bitey.gpu.BufferId {} }) }
+    if bound == f.bound {
+        for i in 0..work.len() {
+            work[i].early = f.work[i].early
+            work[i].late = f.work[i].late
+        }
+        f.work = work
+        return
+    }
+    f.drop_groups()
+    for i in 0..work.len() {
+        let pyramid = f.nothing.binding()
+        if work[i].pyramid is .Some(at) {
+            pyramid = f.pyramids[at].values.binding()
+            work[i].early = f.group(i, f.early_draws.binding(), f.early_list.binding(), f.nothing.binding())
+        }
+        work[i].late = f.group(i, core.batches.draws.binding(), core.batches.visible.binding(), pyramid)
+    }
+    f.occluder_group = bitey.gpu.Gpu.create_group(
+        bitey.gpu.GroupDesc { label: "occluders", slots: OCCLUDER_SLOTS.to_vec(), bindings: [f.early_list.binding()] },
+    )
+    f.work = work
+    f.bound = bound
+}
+
+priv fn cull_groups(n: u32) -> u32 { std.num.min((n + 63) / 64, 65_535) }
+
+priv fn record_cull_pass(
+    work: CullWork,
+    label: str,
+    group: bitey.gpu.GroupId,
+    reset: bitey.gpu.PipelineId,
+    keep: bitey.gpu.PipelineId,
+    mut out: Vec<bitey.gpu.Command>,
+) {
+    out.push(.BeginCompute { label: label.clone() })
+    out.push(.SetPipeline { id: reset })
+    out.push(.SetGroup { index: 0, id: group })
+    out.push(.Dispatch { x: cull_groups(work.draws), y: 1, z: 1 })
+    out.push(.SetPipeline { id: keep })
+    out.push(.Dispatch { x: cull_groups(work.items), y: 1, z: 1 })
+    out.push(.EndCompute)
+}
+
+priv fn GpuCull.record_occluders(f: GpuCull, core: Core, work: CullWork, mut out: Vec<bitey.gpu.Command>) {
+    let t = core.targets[work.view]
+    out.push(.BeginRender { label: "occluders", colors: [], depth: .Some(bitey.gpu.DepthTarget { texture: t.depth, clear: .Some(0.0) }) })
+    out.push(.SetViewport { x: 0.0, y: 0.0, width: t.width.to_f32(), height: t.height.to_f32() })
+    out.push(.SetScissor { x: 0, y: 0, width: t.width, height: t.height })
+    let bound = false
+    for b in core.batches.all[work.view] {
+        if !b.key.occludes() || b.draws == 0 { continue }
+        out.push(
+            .SetPipeline {
+                id: if b.key.sides != .Front || b.key.mirrored || core.views[work.view].mirrored { f.pipelines.depth_both } else {
+                    f.pipelines.depth
+                }
+            },
+        )
+        if !bound {
+            core.use_meshes(work.view, mut out)
+            out.push(.SetGroup { index: 1, id: f.occluder_group })
+            bound = true
+        }
+        out.push(.DrawIndexedIndirect { id: f.early_draws.id, offset: b.first_draw.to_u64() * DRAW_WORDS * 4, count: b.draws })
+    }
+    out.push(.EndRender)
+}
+
+fn GpuCull.record(f: GpuCull, core: Core, mut out: Vec<bitey.gpu.Command>) {
+    if !f.active { return }
+    out.push(
+        .CopyBuffer {
+            from: core.batches.visible.id
+            from_offset: 0
+            to: f.listed.id
+            to_offset: 0
+            size: core.batches.visible_list.len() * 4
+        },
+    )
+    for one in f.work {
+        if one.pyramid is .Some(at) {
+            record_cull_pass(one, "find occluders", one.early, f.pipelines.reset, f.pipelines.occluders, mut out)
+            f.record_occluders(core, one, mut out)
+            f.pyramids[at].record(f.pipelines.pyramid, mut out)
+        }
+        record_cull_pass(one, "cull", one.late, f.pipelines.reset, f.pipelines.visible, mut out)
+    }
+}

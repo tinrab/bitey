@@ -1,0 +1,101 @@
+namespace shaders.custom_render_phase
+
+const GHOST: str = """
+#import bitey::core
+
+struct Out {
+    @invariant @builtin(position) position: vec4f,
+    @location(0) normal: vec3f,
+    @location(1) world: vec3f,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32, @builtin(instance_index) entity: u32) -> Out {
+    let row = instances[entity];
+    let vertex = read_vertex(index);
+    var out: Out;
+    out.world = instance_point(row, vertex.position);
+    out.position = view.world_to_clip * vec4f(out.world, 1.0);
+    out.normal = instance_normal(row, vertex.normal);
+    return out;
+}
+
+@fragment
+fn fs(in: Out) -> @location(0) vec4f {
+    let rim = 1.0 - abs(dot(normalize(in.normal), normalize(view.eye - in.world)));
+    let scan = 0.6 + 0.4 * step(0.5, fract((in.position.x + in.position.y) / 8.0));
+    let cover = (0.25 + 0.75 * rim) * scan;
+    return vec4f(vec3f(0.1, 1.0, 0.9) * cover, cover);
+}
+"""
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub ghosts_pass: bitey.render.PassId
+    pub seen: bitey.Column<f32>
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(20.0, 1))
+        let wall = s.assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 1.8, y: 2.4, z: 0.5 }))
+        let body = s.assets.meshes.add(bitey.content.Mesh.capsule(0.4, 0.9, 16, 32))
+        let (gray, brick) = (
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x59636E), roughness: 0.6 }),
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x9A6B4F), roughness: 0.6 }),
+        )
+        let (scout, crate) = (
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0xFFB627), roughness: 0.6 }),
+            s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(0x7D8597), roughness: 0.6 }),
+        )
+        let _ = w.spawn_mesh(ground, gray, bitey.Transform {})
+        for k in 0..4 { let _ = w.spawn_mesh(wall, brick, bitey.Transform.new(k.to_f32() * 2.8 - 4.2, 1.2, 0.0)) }
+        for k in 0..4 {
+            let i = w.spawn_mesh(body, scout, bitey.Transform {})
+            w.seen.insert(i, k.to_f32() * 2.8 - 4.9)
+        }
+        let _ = w.spawn_mesh(body, crate, bitey.Transform.new(-1.4, 0.85, -2.6))
+        let _ = w.spawn_mesh(body, crate, bitey.Transform.new(4.2, 0.85, -2.6))
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        for i in w.seen.rows() {
+            let .Some(home) = w.seen.get(i) else { continue }
+            let x = home + (w.engine.time.elapsed.to_f32() * 0.8 + home).sin() * 1.1
+            w.engine.transforms.insert(i, bitey.Transform.new(x, 0.85, -1.3))
+        }
+    }
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        w.ghosts_pass = r.add_pass(bitey.render.GamePass {
+            shader: GHOST
+            blend: .Premultiplied
+            depth: .Some(bitey.gpu.DepthDesc { write: false, compare: .Less })
+            record: ghosts
+            ..bitey.render.GamePass.new("ghosts", .Opaque, .Draw)
+        })
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        let numbers: Vec<u32> = []
+        for i in w.seen.rows() {
+            if w.scene.meshes.get(i) is .Some(shown) {
+                numbers.push(i.to_u32())
+                numbers.push(shown.mesh.index)
+            }
+        }
+        r.set_pass_data(w.ghosts_pass, bitey.render.PassData { numbers })
+    }
+    fn ui(mut w: World, mut s: show.Stage) { s.note("Marked figures are drawn a second time where a wall hides them") }
+}
+
+fn ghosts(data: bitey.render.PassData, core: bitey.render.Core, turn: bitey.render.Turn, mut out: Vec<bitey.gpu.Command>) {
+    for k in 0..data.numbers.len() / 2 { core.draw_mesh(data.numbers[k * 2 + 1], 1, data.numbers[k * 2], mut out) }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { y: 3.6, z: 9.0 }, target: bitey.Vec3 { y: 0.9 } }
+            ..show.solid("Drawing chosen objects again")
+        },
+    )
+}

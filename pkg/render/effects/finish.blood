@@ -1,0 +1,92 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, Default) pub struct After { pub smooths: bool = false, pub finishes: bool = false }
+
+pub fn Core.after(c: Core, v: u64) -> After {
+    let view = c.views[v]
+    if c.targets[v].tone_map == .Light || c.targets[v].hands_to_next { return After {} }
+    let smooths = view.sharpness is (.Fxaa | .Smaa)
+    let (wide, high) = view.post_size()
+    let sized = wide != view.shown_width || high != view.shown_height
+    After { smooths, finishes: sized || view.sharpen.amount > 0.0 || (c.keeps_ldr && !smooths) }
+}
+
+@derive(Copy, bitey.gpu.Row) pub struct FinishRow {
+    pub source: bitey.Vec2
+    pub shown: bitey.Vec2
+    pub sharpen: f32
+    pub peak: f32
+    pub art: f32
+    pub calm: f32
+}
+@derive(Copy, std.Eq) pub struct FinishKey { pub format: bitey.gpu.Format, pub width: u32, pub height: u32, pub smooths: bool }
+@derive(Copy, Default) pub struct FinishMade {
+    pub source: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub uniforms: bitey.gpu.BufferId = bitey.gpu.BufferId {}
+    pub middle: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+pub struct Finish {
+    pub rows: bitey.gpu.Arena = bitey.gpu.Arena.new("finish", bitey.gpu.BufferUsage.UNIFORM)
+    pub views: Vec<ViewKept<FinishKey, FinishMade>> = []
+}
+
+fn Finish.new(mut core: Core) -> Finish { Finish {} }
+
+priv fn finish_slots() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.SAMPLER] }
+
+priv fn finish_row(core: Core, v: u64) -> FinishRow {
+    let view = core.views[v]
+    let (wide, high) = view.post_size()
+    FinishRow {
+        source: bitey.Vec2 { x: wide.to_f32(), y: high.to_f32() }
+        shown: bitey.Vec2 { x: view.shown_width.to_f32(), y: view.shown_height.to_f32() }
+        sharpen: std.num.clamp(view.sharpen.amount, 0.0, 1.0)
+        peak: core.targets[v].peak
+        art: view.art
+        calm: std.num.clamp(view.sharpen.calm, 0.0, 1.0)
+    }
+}
+
+fn Finish.prepare(mut f: Finish, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.targets[v].finishes && core.after(v).finishes { any = true } }
+    fit_views(mut f.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    f.rows.clear()
+    for v in 0..core.cameras { let _ = f.rows.push_row(finish_row(core, v)) }
+    let _ = f.rows.upload()
+    for v in 0..core.cameras {
+        let after = core.after(v)
+        if !core.targets[v].finishes || !after.finishes {
+            f.views[v].release()
+            continue
+        }
+        let (width, height) = core.views[v].post_size()
+        let format = core.targets[v].ldr_format
+        if f.views[v].renews(FinishKey { format, width, height, smooths: after.smooths }) && after.smooths {
+            f.views[v].made.middle = f.views[v].parts.image(lens_image("smoothed", width, height, format))
+        }
+        let made = f.views[v].made
+        core.effects.rows[v].middle = made.middle
+        let source = if after.smooths { made.middle } else { core.targets[v].ldr }
+        if made.source != source || made.uniforms != f.rows.id() {
+            made.source = source
+            made.uniforms = f.rows.id()
+            made.group = f.views[v].parts.regroup(made.group, bitey.gpu.GroupDesc {
+                label: "finish"
+                slots: finish_slots()
+                bindings: [f.rows.row<FinishRow>(v), bitey.gpu.Binding.texture(source), bitey.gpu.Binding.sampler(core.clamp)]
+            })
+        }
+        made.pipeline = core.screen("bitey::finish", "finish_fragment", finish_slots(), core.targets[v].output_format, core.lays(v))
+        f.views[v].made = made
+    }
+}
+
+fn Finish.record(f: Finish, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= f.views.len() || !f.views[view].on() { return }
+    core.begin_output(view, "finish", mut out)
+    effect_draw(mut out, f.views[view].made.pipeline, f.views[view].made.group)
+}

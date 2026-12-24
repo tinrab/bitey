@@ -1,0 +1,95 @@
+namespace shaders.compute_shader_game_of_life
+
+const WIDE: u32 = 256
+const HIGH: u32 = 144
+
+const LIFE: str = """
+@group(0) @binding(0) var<storage, read> before: array<u32>;
+@group(0) @binding(1) var<storage, read_write> after: array<u32>;
+@group(0) @binding(2) var picture: texture_storage_2d<rgba8unorm, write>;
+
+const ALIVE: u32 = 255u;
+
+fn alive(at: vec2u, x: u32, y: u32) -> u32 {
+    let size = textureDimensions(picture);
+    let cell = (at + size + vec2u(x, y) - 1u) % size;
+    return u32(before[cell.y * size.x + cell.x] == ALIVE);
+}
+
+@compute @workgroup_size(8, 8)
+fn cs(@builtin(global_invocation_id) id: vec3u) {
+    let at = id.xy;
+    let around = alive(at, 0u, 0u) + alive(at, 1u, 0u) + alive(at, 2u, 0u) + alive(at, 0u, 1u) + alive(at, 2u, 1u) + alive(at, 0u, 2u) + alive(at, 1u, 2u) + alive(at, 2u, 2u);
+    let index = at.y * textureDimensions(picture).x + at.x;
+    var next = before[index] - min(before[index], 5u);
+    if around == 3u || (around == 2u && before[index] == ALIVE) {
+        next = ALIVE;
+    }
+    after[index] = next;
+    textureStore(picture, at, vec4f(f32(next) / 255.0));
+}
+"""
+
+const SCREEN: str = """
+fn surface(in: SurfaceIn, row: Screen) -> Surface {
+    var out = standard_surface(in);
+    let heat = texture_color_crisp(row.picture, in.uv).r;
+    let trail = mix(vec3f(0.01, 0.01, 0.04), vec3f(0.35, 0.05, 0.5), heat);
+    out.color = select(trail, vec3f(1.0, 0.75, 0.35), heat == 1.0);
+    return out;
+}
+"""
+
+@derive(Copy, bitey.gpu.Row) pub struct Screen { pub picture: u32 }
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub life_pass: bitey.render.PassId
+    pub now: bitey.render.GameBuffer
+    pub next: bitey.render.GameBuffer
+    pub picture: bitey.render.GameTexture
+}
+
+fn cells() -> Vec<u32> {
+    let random = bitey.Random.seeded(12)
+    [if random.chance(0.22) { 255u32 } else { 0 } for _ in 0..WIDE * HIGH]
+}
+
+impl show.Example for World {
+    fn ready(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        w.now = r.add_buffer("cells", 0, cells())
+        w.next = r.add_buffer("cells", 0, cells())
+        w.picture = r.add_texture(
+            bitey.gpu.TextureDesc {
+                label: "life"
+                width: WIDE
+                height: HIGH
+                format: .Rgba8Unorm
+                usage: bitey.gpu.TextureUsage { writable: true, sampled: true }
+            },
+            [],
+        )
+        w.life_pass = r.add_pass(
+            bitey.render.GamePass {
+                shader: LIFE
+                ..bitey.render.GamePass.new("life", .Prepare, .Compute { x: WIDE / 8, y: HIGH / 8, z: 1 })
+            },
+        )
+
+        let kind = r.add_kind_of<Screen>(bitey.render.MaterialKind { name: "screen", surface: .Some(SCREEN) })
+        let material = bitey.content.Material { unlit: true }
+        bitey.render.use_kind(mut material, kind, Screen { picture: r.picture_of(w.picture) })
+        let screen = s.assets.materials.add(move material)
+        let quad = s.assets.meshes.add(bitey.content.Mesh.quad(1280.0, 720.0))
+        let _ = w.spawn_mesh(quad, screen, bitey.Transform {})
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        r.set_pass_binds(w.life_pass, [.Read { buffer: w.now }, .Write { buffer: w.next }, .Paint { texture: w.picture }])
+        std.mem.swap(mut w.now, mut w.next)
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(show.Options { drawn: 100_000, ..show.flat("The game of life on the GPU") })
+}

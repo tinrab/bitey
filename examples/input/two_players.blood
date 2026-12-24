@@ -1,0 +1,172 @@
+namespace input.two_players
+
+@derive(Copy, std.Eq, std.Json) pub enum Act { Steer, Throw, Shield, Pause, Up, Down }
+
+@derive(Copy, Default) pub struct Player {
+    pub at: bitey.Vec2 = bitey.Vec2 {}
+    pub face: f32 = 1.0
+    pub shield: bool = false
+    pub score: u32 = 0
+}
+@derive(Copy, Default) pub struct Ball { pub at: bitey.Vec2 = bitey.Vec2 {}, pub by: bitey.Vec2 = bitey.Vec2 {}, pub owner: u64 = 0 }
+
+@derive(Default, bitey.World, bitey.render.Staged) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub players: Vec<Player> = [
+        Player { at: bitey.Vec2 { x: 320.0, y: 380.0 } },
+        Player { at: bitey.Vec2 { x: 960.0, y: 380.0 }, face: -1.0 },
+    ]
+    pub maps: Vec<bitey.Actions<Act>> = [left_hand(), right_hand()]
+    pub balls: Vec<Ball> = []
+    pub paused: bool = false
+    pub line: u64 = 0
+}
+
+fn shared(mut m: bitey.Actions<Act>, seat: u64) {
+    m.bind(.Steer, .left_stick())
+    m.bind(.Throw, .pad(bitey.PadButton.SOUTH))
+    m.bind(.Shield, .chord(bitey.Chord.both(bitey.PadButton.LEFT_SHOULDER, bitey.PadButton.SOUTH)))
+    m.bind(.Pause, .pad(bitey.PadButton.START))
+    m.bind(.Up, .pad(bitey.PadButton.UP), within: "menu")
+    m.bind(.Down, .pad(bitey.PadButton.DOWN), within: "menu")
+    m.seat = bitey.PlayerSeat.pad(seat)
+}
+fn left_hand() -> bitey.Actions<Act> {
+    let m: bitey.Actions<Act> = bitey.Actions {}
+    m.bind(.Steer, .keys(bitey.Key.W, bitey.Key.A, bitey.Key.S, bitey.Key.D))
+    m.bind(.Throw, .key(bitey.Key.SPACE))
+    m.bind(.Shield, .key(bitey.Key.Q))
+    m.bind(.Up, .key(bitey.Key.W), within: "menu")
+    m.bind(.Down, .key(bitey.Key.S), within: "menu")
+    shared(mut m, 0)
+    m
+}
+fn right_hand() -> bitey.Actions<Act> {
+    let m: bitey.Actions<Act> = bitey.Actions {}
+    m.bind(.Steer, .keys(bitey.Key.UP, bitey.Key.LEFT, bitey.Key.DOWN, bitey.Key.RIGHT))
+    m.bind(.Throw, .key(bitey.Key.ENTER))
+    m.bind(.Shield, .key(bitey.Key.ENTER))
+    m.bind(.Up, .key(bitey.Key.UP), within: "menu")
+    m.bind(.Down, .key(bitey.Key.DOWN), within: "menu")
+    shared(mut m, 1)
+    m
+}
+
+fn play_one(mut w: World, k: u64, dt: f32) {
+    let input = w.engine.input
+    let steer = w.maps[k].vector(input, .Steer)
+    w.players[k].at.x = std.num.clamp(w.players[k].at.x + steer.x * 320.0 * dt, 60.0 + 620.0 * k.to_f32(), 600.0 + 620.0 * k.to_f32())
+    w.players[k].at.y = std.num.clamp(w.players[k].at.y - steer.y * 320.0 * dt, 180.0, 520.0)
+    w.players[k].shield = w.maps[k].held(input, .Shield)
+    for _ in 0..w.maps[k].count(input, .Throw) {
+        w.balls.push(Ball { at: w.players[k].at, by: bitey.Vec2 { x: w.players[k].face * 700.0 }, owner: k })
+    }
+}
+
+impl show.Example for World {
+    fn play(mut w: World, mut s: show.Stage, frame: u64) -> Vec<bitey.Event> {
+        let out: Vec<bitey.Event> = []
+        input.kit.tap(frame, 4, 40, bitey.Key.D, mut out)
+        input.kit.tap(frame, 4, 24, bitey.Key.W, mut out)
+        input.kit.tap(frame, 20, 22, bitey.Key.SPACE, mut out)
+        input.kit.tap(frame, 44, 46, bitey.Key.SPACE, mut out)
+        if frame == 2 { out.push(.PadAdded { pad: bitey.PadId { id: 40 }, info: bitey.PadInfo { kind: .Xbox } }) }
+        if frame == 3 { out.push(.PadAdded { pad: bitey.PadId { id: 41 }, info: bitey.PadInfo { kind: .PlayStation } }) }
+        if frame == 6 { out.push(.PadAxis { pad: bitey.PadId { id: 41 }, axis: bitey.PadAxis.LEFT_Y, value: -0.9 }) }
+        if frame == 26 { out.push(.PadAxis { pad: bitey.PadId { id: 41 }, axis: bitey.PadAxis.LEFT_Y, value: 0.0 }) }
+        if frame == 30 { out.push(.PadButton { pad: bitey.PadId { id: 41 }, button: bitey.PadButton.SOUTH, down: true }) }
+        if frame == 32 { out.push(.PadButton { pad: bitey.PadId { id: 41 }, button: bitey.PadButton.SOUTH, down: false }) }
+        if frame == 48 { out.push(.PadButton { pad: bitey.PadId { id: 41 }, button: bitey.PadButton.LEFT_SHOULDER, down: true }) }
+        if frame == 50 { out.push(.PadButton { pad: bitey.PadId { id: 41 }, button: bitey.PadButton.SOUTH, down: true }) }
+        out
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let input = w.engine.input
+        if w.maps[0].pressed(input, .Pause) || w.maps[1].pressed(input, .Pause) || input.pressed(bitey.Key.P) {
+            w.paused = !w.paused
+            for m in mut w.maps { if w.paused { m.enter_alone("menu") } else { m.leave("menu") } }
+        }
+        for k in 0u64..2 {
+            w.line = (w.line + w.maps[k].count(input, .Down).to_u64() + 2 * w.maps[k].count(input, .Up).to_u64()) % 3
+            if !w.paused { play_one(mut w, k, w.engine.time.delta) }
+        }
+        if w.paused { return }
+        let dt = w.engine.time.delta
+        for i in 0..w.balls.len() {
+            w.balls[i].at = w.balls[i].at.add_scaled(w.balls[i].by, dt)
+            let other = 1 - w.balls[i].owner
+            if w.balls[i].at.distance(w.players[other].at) > 52.0 { continue }
+            if w.players[other].shield {
+                w.balls[i].by.x = -w.balls[i].by.x
+                w.balls[i].owner = other
+            } else {
+                w.players[1 - other].score += 1
+                w.balls[i].at.x = -100.0
+            }
+        }
+        w.balls.retain { b => b.at.x > -50.0 && b.at.x < 1330.0 }
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        let heard = w.engine.input
+        for k in 0u64..2 {
+            let color = if k == 0 { input.kit.BLUE } else { input.kit.RED }
+            let left = 40.0 + 620.0 * k.to_f32()
+            input.kit.plate(
+                mut s.ui,
+                bitey.Rect.sized(bitey.Vec2.new(left, 150.0), bitey.Vec2.new(580.0, 420.0)),
+                bitey.Color.hex(input.kit.PAPER),
+                input.kit.EDGE,
+                16.0,
+            )
+            if w.players[k].shield {
+                input.kit.disc(mut s.ui, w.players[k].at, 62.0, bitey.Color.hex(color).with_alpha(0.25), input.kit.INK)
+            }
+            input.kit.disc(mut s.ui, w.players[k].at, 40.0, bitey.Color.hex(color), input.kit.INK)
+            input.kit.word(mut s.ui, w.players[k].at, "${w.players[k].score}", 26.0, input.kit.INK)
+            let kind = heard.pad(k).kind
+            let names = w.engine.typed.keys
+            input.kit.word(
+                mut s.ui,
+                bitey.Vec2 { x: left + 290.0, y: 70.0 },
+                "Throw: ${w.maps[k].label(.Throw, names, kind)}",
+                18.0,
+                input.kit.INK,
+            )
+            input.kit.word(
+                mut s.ui,
+                bitey.Vec2 { x: left + 290.0, y: 100.0 },
+                "Shield: ${w.maps[k].label(.Shield, names, kind)}",
+                18.0,
+                input.kit.INK,
+            )
+            for c in w.maps[k].conflicts() {
+                input.kit.word(
+                    mut s.ui,
+                    bitey.Vec2 { x: left + 290.0, y: 128.0 },
+                    "${c.chord.label(names, kind)} does two things",
+                    16.0,
+                    input.kit.WARM,
+                )
+            }
+        }
+        for b in w.balls { input.kit.disc(mut s.ui, b.at, 13.0, bitey.Color.hex(input.kit.WARM), input.kit.INK) }
+        if w.paused {
+            for k in 0u64..3 {
+                input.kit.word(
+                    mut s.ui,
+                    bitey.Vec2 { x: 640.0, y: 300.0 + k.to_f32() * 40.0 },
+                    ["Go on", "Keys", "Leave"][k],
+                    26.0,
+                    if w.line == k { input.kit.WARM } else { input.kit.INK },
+                )
+            }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options { help: "One map of actions for each player; P opens a menu with keys of its own", ..show.screen("Two players") },
+    )
+}

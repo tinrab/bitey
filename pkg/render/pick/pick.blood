@@ -1,0 +1,301 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Show) pub enum CameraPose { Shown, Now }
+@derive(Copy, std.Eq) priv enum PickWho { Pointed, Any }
+
+pub struct Sight {
+    pub ray: bitey.Ray = bitey.Ray {}
+    pub view: View = View {}
+    pub layers: u32 = 0xFFFF_FFFF
+    pub far: f32 = std.f32.INFINITY
+}
+
+@derive(Default) pub struct Picker {
+    pub meshes: bool = true
+    pub sprites: bool = true
+    pub tiles: bool = true
+    pub texts: bool = true
+    pub marked: bool = false
+    pub hidden: bool = false
+    pub layers: u32 = 0xFFFF_FFFF
+    pub alpha: f32 = 0.1
+    pub grip: f32 = 4.0
+    pub tree_from: u64 = 256
+    pub trees: Vec<PickTree> = []
+    pub unseen: HiddenSet = HiddenSet {}
+}
+
+pub fn View.sight(view: View, point: bitey.Vec2) -> Sight {
+    let ray = view.ray(point)
+    let far: f32 = std.f32.INFINITY
+    if view.is_orthographic() {
+        let at = view.local(point)
+        let (x, y) = (at.x * 2.0 - 1.0, 1.0 - at.y * 2.0)
+        far = view.clip_to_world.project(bitey.Vec3 { x, y, z: 0.0 }).sub(ray.origin).length()
+    }
+    Sight { ray, view: view.clone(), layers: view.plain, far }
+}
+
+pub fn Sight.along(ray: bitey.Ray) -> Sight {
+    let up = if ray.direction.y.abs() > 0.999 * ray.direction.length() { bitey.Vec3.X } else { bitey.Vec3.UP }
+    let eye = bitey.Transform.from_translation(ray.origin).looking_at(ray.origin.add(ray.direction), up)
+    Sight { ray, view: Camera.view(Camera {}, eye.to_affine(), bitey.UVec2 { x: 1024, y: 1024 }) }
+}
+
+priv fn pick_sees(p: Picker, scene: World, i: u64, mask: LayerMask) -> bool {
+    if !p.hidden && p.unseen.has(i) { return false }
+    let layers = flat_visibility(scene, i).layers
+    mask.meets(scene, i, layers) && (p.layers == std.u32.MAX || LayerMask.from_word(p.layers).meets(scene, i, layers))
+}
+
+priv fn pick_pointing(p: Picker, engine: bitey.engine.World, scene: World, i: u64, who: PickWho) -> Option<Pointing> {
+    let marked = scene.pointing_of(engine, i)
+    if who is .Any { return .Some(marked ?? Pointing {}) }
+    if p.marked && marked.is_none() { return .None }
+    let pointing = marked ?? Pointing {}
+    if !pointing.hovers && !pointing.blocks { return .None }
+    .Some(pointing)
+}
+
+pub fn camera_view(
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    i: u64,
+    pose: CameraPose = .Shown,
+) -> Option<View> {
+    let .Some(camera) = scene.cameras.get(i) else { return .None }
+    if !camera.active { return .None }
+    let size = engine.window.now.pixels
+    let window = bitey.WindowId.MAIN
+    let image: Option<u32> = .None
+    match camera.output {
+        .Window => {}
+        .Side { window: id } => {
+            let .Some(k) = engine.windows.find(id) else { return .None }
+            size = engine.windows.all[k].window.now.pixels
+            window = id
+        }
+        .Image(target) => {
+            let .Some(picture) = assets.images.get(target) else { return .None }
+            size = bitey.UVec2 { x: picture.width, y: picture.height }
+            image = .Some(target.index)
+        }
+    }
+    let eye = match pose {
+        .Shown => shown_at(engine, i, engine.time.overstep)
+        .Now => engine.global(i)
+    }
+    let shown = camera.to_owned()
+    if camera.output is .Window {
+        shown.viewport = scene.visit.part(camera)
+        shown.projection = scene.visit.lens(camera)
+        eye = scene.visit.eye ?? eye
+    }
+    let view = shown.view(eye, size)
+    view.entity = .Some(i)
+    view.window = window
+    view.image = image
+    .Some(view)
+}
+
+pub fn View.holds(view: View, point: bitey.Vec2) -> bool {
+    let x = point.x - view.x.to_f32()
+    let y = point.y - view.y.to_f32()
+    x >= 0.0 && y >= 0.0 && x < view.shown_width.to_f32() && y < view.shown_height.to_f32()
+}
+
+priv fn step_sights(engine: bitey.engine.World, scene: World, assets: bitey.content.World, step: bitey.PointerStep) -> Vec<Sight> {
+    if step.ray is .Some(ray) { return [Sight.along(ray)] }
+    if step.camera is .Some(camera) {
+        let out: Vec<Sight> = []
+        if camera_view(engine, scene, assets, camera) is .Some(view) { if view.holds(step.mark.at) { out.push(view.sight(step.mark.at)) } }
+        return out
+    }
+    let point = if engine.windows.find(step.window) is .Some(k) {
+        engine.windows.all[k].window.to_pixels(step.mark.at)
+    } else {
+        engine.window.to_pixels(step.mark.at)
+    }
+    window_sights(engine, scene, assets, step.window, point)
+}
+
+priv fn window_sights(
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    window: bitey.WindowId,
+    point: bitey.Vec2,
+) -> Vec<Sight> {
+    let out: Vec<Sight> = []
+    let views: Vec<View> = []
+    for i in scene.cameras.rows() {
+        if scene.pointing.get(i) is .Some(own) { if !own.hovers && !own.blocks { continue } }
+        if camera_view(engine, scene, assets, i) is .Some(view) { if view.image.is_none() && view.window == window { views.push(view) } }
+    }
+    if scene.visit.eye.is_some() {
+        let own = views.find_index({ v => v.window.is_main() })
+        if own is .Some(k) {
+            let entity = views[k].entity
+            views.retain { v => !v.window.is_main() || v.entity == entity }
+        }
+    }
+    views.sort_by { a, b => if a.order == b.order { (a.entity ?? 0).cmp(b.entity ?? 0) } else { a.order.cmp(b.order) } }
+    for view in views {
+        if !view.holds(point) { continue }
+        if view.clear.is_some() { out.clear() }
+        out.push(view.sight(point))
+    }
+    out
+}
+
+pub fn Picker.aim(mut p: Picker, mut hover: bitey.Hover, engine: bitey.engine.World, scene: World, assets: bitey.content.World) {
+    p.sweep(assets.meshes)
+    for s in mut hover.steps {
+        s.rays.clear()
+        if s.covered { continue }
+        for sight in step_sights(engine, scene, assets, s) {
+            s.rays.push(bitey.PointerRay { ray: sight.ray, camera: sight.view.entity, order: sight.view.order, layers: sight.layers })
+        }
+    }
+}
+
+pub fn Picker.pick(mut p: Picker, mut hover: bitey.Hover, engine: bitey.engine.World, scene: World, assets: bitey.content.World) {
+    p.aim(mut hover, engine, scene, assets)
+    for k in 0..hover.steps.len() {
+        if hover.steps[k].covered || hover.steps[k].mark.does == .Gone || hover.steps[k].mark.does == .Away { continue }
+        let same = hover.steps.view_of()[0..k].find_index(
+            { s =>
+                s.mark.at == hover.steps[k].mark.at
+                    && s.window == hover.steps[k].window
+                    && s.camera == hover.steps[k].camera
+                    && s.ray == hover.steps[k].ray
+                    && !s.covered
+                    && s.mark.does != .Away
+            },
+        )
+        if same is .Some(j) {
+            let hits = hover.steps[j].hits.clone()
+            hover.steps[k].hits = move hits
+            continue
+        }
+        let hits: Vec<bitey.Hit> = []
+        for sight in step_sights(engine, scene, assets, hover.steps[k]) { hits.append_copy(p.hits_in(engine, scene, assets, sight)) }
+        hover.steps[k].hits.append_copy(hits)
+    }
+}
+
+pub fn Picker.hits_in(
+    mut p: Picker,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    sight: Sight,
+) -> Vec<bitey.Hit> {
+    let out: Vec<bitey.Hit> = []
+    p.unseen.update(engine, scene)
+    let mask = scene.view_mask(sight.view, sight.layers)
+    if p.meshes {
+        for i in scene.meshes.rows().with(engine.globals).without(engine.asleep) {
+            if !pick_sees(p, scene, i, mask) { continue }
+            if mesh_hit(mut p, engine, scene, assets, i, sight, .Pointed) is .Some(hit) { out.push(hit) }
+        }
+    }
+    if p.sprites {
+        for i in scene.sprites.rows().with(engine.globals).without(engine.asleep) {
+            if !pick_sees(p, scene, i, mask) { continue }
+            if sprite_hit(p, engine, scene, assets, i, sight, .Pointed) is .Some(hit) { out.push(hit) }
+        }
+    }
+    if p.tiles {
+        for i in scene.tile_maps.rows().with(engine.globals).without(engine.asleep) {
+            if !pick_sees(p, scene, i, mask) { continue }
+            if tile_hit(p, engine, scene, assets, i, sight, .Pointed) is .Some(hit) { out.push(hit) }
+        }
+    }
+    if p.texts {
+        for k in 0..scene.letters.boxes.len() {
+            let i = scene.letters.boxes[k].entity
+            if !engine.globals.has(i) || engine.asleep.has(i) || !pick_sees(p, scene, i, mask) { continue }
+            if text_hit(p, engine, scene, k, sight, .Pointed) is .Some(hit) { out.push(hit) }
+        }
+    }
+    out
+}
+
+pub fn Picker.cast(
+    mut p: Picker,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    ray: bitey.Ray,
+) -> Vec<bitey.Hit> {
+    bitey.hit_order(p.hits_in(engine, scene, assets, Sight.along(ray)))
+}
+
+pub fn Picker.hit(
+    mut p: Picker,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    i: u64,
+    sight: Sight,
+) -> Option<bitey.Hit> {
+    let best = mesh_hit(mut p, engine, scene, assets, i, sight, .Any)
+    best = nearer_hit(best, sprite_hit(p, engine, scene, assets, i, sight, .Any))
+    best = nearer_hit(best, tile_hit(p, engine, scene, assets, i, sight, .Any))
+    for k in 0..scene.letters.boxes.len() {
+        if scene.letters.boxes[k].entity == i { best = nearer_hit(best, text_hit(p, engine, scene, k, sight, .Any)) }
+    }
+    best
+}
+
+pub fn Picker.uv_at(
+    mut p: Picker,
+    engine: bitey.engine.World,
+    scene: World,
+    assets: bitey.content.World,
+    i: u64,
+    at_pixels: bitey.Vec2,
+) -> Option<bitey.Vec2> {
+    let seen = window_sights(engine, scene, assets, bitey.WindowId.MAIN, at_pixels)
+    if seen.len() == 0 { return .None }
+    let .Some(hit) = p.hit(engine, scene, assets, i, seen[seen.len() - 1]) else { return .None }
+    .Some(hit.uv)
+}
+
+priv fn nearer_hit(a: Option<bitey.Hit>, b: Option<bitey.Hit>) -> Option<bitey.Hit> {
+    let .Some(first) = a else { return b }
+    let .Some(second) = b else { return a }
+    if second.distance < first.distance { b } else { a }
+}
+
+pub fn dress_pointer(mut hover: bitey.Hover, mut engine: bitey.engine.World, scene: World) {
+    hover.undress(mut engine)
+    if hover.cursor.is_some() || hover.picture.is_some() {
+        let window = bitey.WindowId.MAIN
+        for p in hover.pointers { if p.id == .Mouse { window = p.window } }
+        let shape = hover.cursor ?? .Arrow
+        let picture = hover.picture
+        hover.dress(mut engine, window, shape, picture)
+        return
+    }
+    for p in hover.pointers {
+        if p.id != .Mouse || p.covered { continue }
+        let held = p.held.len() > 0 && p.held[0].on.len() > 0
+        let on = if held {
+            p.held[0].on[0].entity.index.to_u64()
+        } else if p.over.len() > 0 {
+            p.over[0].entity.index.to_u64()
+        } else {
+            return
+        }
+        let .Some(pointing) = scene.pointing_of(engine, on) else { return }
+        let shape = if held && pointing.held_cursor.is_some() { pointing.held_cursor } else { pointing.cursor }
+        let picture = if held && pointing.held_picture.is_some() { pointing.held_picture } else { pointing.picture }
+        if shape.is_none() && picture.is_none() { return }
+        let window = p.window
+        hover.dress(mut engine, window, shape ?? .Arrow, picture)
+        return
+    }
+}

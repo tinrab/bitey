@@ -1,0 +1,133 @@
+namespace quads
+
+priv const DRIFTERS: u64 = 1
+const COUNT: u64 = 400
+const WIDE: f32 = 16.0
+const TALL: f32 = 9.0
+
+@derive(Copy, Default) pub struct Drift { pub by: bitey.Vec2 = bitey.Vec2 {}, pub turn: f32 = 0.0 }
+
+@derive(bitey.World, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub drifts: bitey.Column<Drift>
+}
+
+@derive(bitey.Each)
+pub fn drift(mut at: bitey.Transform, mut going: Drift, @bitey.Each(is: .Shared) time: bitey.Time) {
+    at.translation.x += going.by.x * time.delta
+    at.translation.y += going.by.y * time.delta
+    at.rotation = bitey.Quat.from_axis_angle(bitey.Vec3 { z: 1.0 }, going.turn * time.elapsed.to_f32())
+    if at.translation.x * going.by.x > 0.0 && std.f32.abs(at.translation.x) > WIDE * 0.5 { going.by.x = -going.by.x }
+    if at.translation.y * going.by.y > 0.0 && std.f32.abs(at.translation.y) > TALL * 0.5 { going.by.y = -going.by.y }
+}
+
+fn picture() -> bitey.content.Image {
+    let bytes: Vec<u8> = []
+    for y in 0..64 {
+        for x in 0..64 {
+            let dx = (x.to_f32() - 31.5) / 32.0
+            let dy = (y.to_f32() - 31.5) / 32.0
+            let edge = std.num.max(std.f32.abs(dx), std.f32.abs(dy))
+            let light: u8 = if edge > 0.84 { 255 } else if (x / 8 + y / 8) % 2 == 0 { 190 } else { 150 }
+            bytes.push(light)
+            bytes.push(light)
+            bytes.push(light)
+            bytes.push(if edge > 0.97 { 0 } else { 255 })
+        }
+    }
+    bitey.content.Image { width: 64, height: 64, bytes: move bytes }
+}
+
+pub fn setup(mut w: World, mut assets: bitey.content.World) {
+    let image = assets.images.add(picture())
+    let camera = w.engine.entities.spawn()
+    w.engine.transforms.insert(camera, bitey.Transform { translation: bitey.Vec3 { z: 10.0 } })
+    w.scene.cameras.insert(camera, bitey.render.Camera {
+        projection: .Orthographic { height: TALL, near: 0.1, far: 100.0 }
+        clear: .Some(bitey.Color.hex(0x101418))
+    })
+    let random = bitey.Random.seeded(7)
+    for k in 0..COUNT {
+        let i = w.engine.entities.spawn_in(DRIFTERS)
+        let at = bitey.Vec3 { x: random.range(-0.5, 0.5) * WIDE, y: random.range(-0.5, 0.5) * TALL }
+        w.engine.transforms.insert(i, bitey.Transform { translation: at })
+        w.drifts.insert(
+            i,
+            Drift { by: bitey.Vec2 { x: random.range(-2.0, 2.0), y: random.range(-2.0, 2.0) }, turn: random.range(-2.0, 2.0) },
+        )
+        let size = random.range(0.15, 0.6)
+        w.scene.sprites.insert(i, bitey.render.Sprite {
+            image, size: bitey.Vec2 { x: size, y: size }
+            color: bitey.Color.hsv(random.f32() * 360.0, 0.65, 0.95).with_alpha(0.85), order: k.to_f32()
+        })
+    }
+}
+
+pub fn advance(mut w: World) {
+    while bitey.begin_tick(mut w.engine) {
+        drift.each(mut w.engine.transforms, mut w.drifts, w.engine.time)
+        bitey.transform.Systems.step(mut w.engine)
+    }
+}
+
+pub fn panel(w: World, mut o: bitey.render.Overlay) {
+    o.quads.clear()
+    o.looks.clear()
+    o.clips.clear()
+    let size = bitey.Vec2 { x: w.engine.window.now.pixels.x.to_f32(), y: w.engine.window.now.pixels.y.to_f32() }
+    o.clips.push(bitey.Rect { max: size })
+    o.looks.push(bitey.render.QuadLook {})
+    o.looks.push(
+        bitey.render.QuadLook {
+            fill: 0xE820_1A17
+            border: 0xFF55_4A44
+            width: 1.5
+            radius: 14.0
+            shadow: 0xB000_0000
+            shadow_size: 18.0
+            shadow_offset: bitey.Vec2 { y: 6.0 }
+        },
+    )
+    o.looks.push(bitey.render.QuadLook { fill: 0xFFFF_FFFF, radius: 5.0 })
+    o.quads.push(bitey.render.Quad { x: 24.0, y: 24.0, width: 260.0, height: 76.0, look: 1 })
+    for k in 0u64..5 {
+        let wave = (w.engine.time.elapsed.to_f32() * 2.0 + k.to_f32() * 0.8).sin() * 0.5 + 0.5
+        let color = bitey.Color.hsv(k.to_f32() * 40.0 + 180.0, 0.6, 1.0).packed()
+        o.quads.push(bitey.render.Quad { x: 42.0, y: 40.0 + k.to_f32() * 9.0, width: 24.0 + 200.0 * wave, height: 6.0, look: 2, color })
+    }
+}
+
+fn play(asked: bitey.app.Asked) -> u8 needs { bitey.app.Kit } {
+    let app = bitey.app.App.new("quads", asked)
+    let w = World.default()
+    w.engine.window.title = "Quads"
+    setup(mut w, mut app.assets)
+    let r = app.open(mut w.engine) catch { e => {
+        std.sys.Stdio.eprintln(e.message())
+        return 1
+    } }
+    bitey.app.beside() {
+        while app.receive(mut w.engine) && !w.engine.input.pressed(bitey.Key.ESCAPE) {
+            advance(mut w)
+            panel(w, mut app.overlay)
+            app.draw(mut r, mut w.engine, w.scene)
+        }
+    }
+    app.close()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bitey.app.Native } {
+        let .Some(asked) = bitey.app.Asked.read(0) else {
+            std.sys.Stdio.eprintln("usage: quads ${bitey.app.USAGE}")
+            return 2
+        }
+        match asked.way {
+            .Play => { provide { bitey.app.Window } { return play(asked) } }
+            .Headless => { provide { bitey.app.Headless } { return play(asked) } }
+            .Picture => { provide { bitey.app.Picture } { return play(asked) } }
+        }
+    }
+    2
+}
