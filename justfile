@@ -35,7 +35,7 @@ layers:
 # Write the packages that the code of the examples and the template names into their manifests; `--check` only compares.
 [group("check")]
 deps *how:
-    tools/game/deps {{ how }} $(dirname examples/*/package.blood tests/*/package.blood) template
+    tools/game/deps {{ how }} $(grep -l 'deps: \[$' pkg/*/package.blood | xargs dirname) $(dirname examples/*/package.blood tests/*/package.blood) template
 
 # Fail when a generated file is stale; `brdf` and `area` fit curves for long, so check those by name.
 [group("check")]

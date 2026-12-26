@@ -3,9 +3,10 @@ import sys
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parents[2] / "pkg"
-CAPS = "[.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]"
 SKIPPED = {".blood", ".git", ".direnv", "build", "wip"}
 WORD = re.compile(r"(?<![\w.])[a-z_]\w*(?:\.[A-Za-z_]\w*)+")
+SERVICE = re.compile(r"\bstd\.sys\.(Clock|Db|Env|Fs|Net|Process|Random|Scheduler|Stdio|Tty)\b")
+THREADS = re.compile(r"\bfork\b")
 BLOCK = re.compile(r"^    deps: \[\n.*?^    \]\n", re.M | re.S)
 
 
@@ -35,6 +36,27 @@ def engine():
     return packages
 
 
+def own_caps(folder, deps):
+    found = set()
+    for file in folder.rglob("*.blood"):
+        if file.name == "package.blood" or file.name.endswith("_tests.blood") or SKIPPED & set(file.relative_to(folder).parts):
+            continue
+        text = file.read_text()
+        found.update(SERVICE.findall(text))
+        if THREADS.search(text):
+            found.add("Scheduler")
+    for name, dep in deps.items():
+        if not name.startswith("bitey"):
+            listed = re.search(r"\bcaps: \[([^\]]*)\]", dep)
+            found.update(re.findall(r"\w+", listed[1]) if listed else [])
+    return found
+
+
+def caps_of(packages):
+    own = {name: own_caps(folder, deps) for name, (folder, deps, _, _) in packages.items()}
+    return {name: sorted(set().union(*(own[each] for each in reached([name], packages)))) for name in packages}
+
+
 def callbacks():
     names = {name for file in ENGINE.glob("host/**/*.blood") for name in re.findall(r'@c_fn\("(bitey_\w+)"\)', file.read_text())}
     return ", ".join(f'"{name}"' for name in sorted(names))
@@ -62,14 +84,12 @@ def reached(names, packages):
     return found
 
 
-def entry(name, old, address, packages):
+def entry(name, address, packages, caps):
     folder, _, has_ffi, passes_ffi = packages[name]
     parts = [f'name: "{name}"']
     if address:
         parts.append(f"source: .Git {{ {address}, path: \"pkg/{folder.name}\" }}")
-    caps = re.search(r"\bcaps: (\[[^\]]*\])", old) if old else None
-    if caps or not old:
-        parts.append(f"caps: {caps[1] if caps else CAPS}")
+    parts.append(f"caps: [{', '.join('.' + cap for cap in caps[name])}]")
     if has_ffi or address and passes_ffi:
         parts.append("allow_ffi: true")
     if address and name == "bitey.host":
@@ -82,15 +102,16 @@ def ordered(old):
     return re.sub(r"(allow_ffi: true), (caps: \[[^\]]*\])", r"\2, \1", old)
 
 
-def written(folder, manifest, packages):
+def written(folder, manifest, packages, caps):
     listed = deps_in(BLOCK.search(manifest)[0])
     others = {name for name in listed if name not in packages}
-    named = named_in(folder, set(packages) | others)
+    own = re.search(r'^    name: "([^"]+)"', manifest, re.M)[1]
+    named = named_in(folder, set(packages) | others) - {own}
     address = re.search(r'\bname: "bitey"\n?,?\s*source: \.Git \{ (url: "[^"]+", (?:branch|tag|rev): "[^"]+")', manifest)
     wanted = reached(named, packages)
     if not address:
         wanted = {name for name in wanted if name in named or packages[name][2]}
-    lines = [entry(name, listed.get(name), address and address[1], packages) for name in sorted(wanted)]
+    lines = [entry(name, address and address[1], packages, caps) for name in sorted(wanted)]
     lines += [f"        {ordered(listed[name])}\n" for name in sorted(others) if name in named or "source:" in listed[name]]
     return BLOCK.sub(lambda _: f"    deps: [\n{''.join(lines)}    ]\n", manifest, count=1)
 
@@ -102,6 +123,7 @@ def main():
     if not folders:
         sys.exit("usage: deps [--check] FOLDER...\nwrites the packages that the code of a game names into its package.blood")
     packages = engine()
+    caps = caps_of(packages)
     stale = False
     for folder in folders:
         path = folder / "package.blood"
@@ -110,7 +132,7 @@ def main():
         manifest = path.read_text()
         if not BLOCK.search(manifest):
             sys.exit(f"{path} has no list of deps")
-        made = written(folder, manifest, packages)
+        made = written(folder, manifest, packages, caps)
         if made == manifest:
             continue
         if is_check:

@@ -19,6 +19,18 @@ The project's `workspace.blood` pins the Blood version, and `blood` downloads th
 You also need Clang 16 or newer, LLD, SDL3, and `wgpu-native`; `tools/libraries/fetch` gets the last two, except that Linux takes SDL3 from its distribution and needs `pkg-config` to find it, and [platforms.md](references/platforms.md) has the details for each system.
 The commands here are for a shell such as Bash; on Windows, Git Bash runs them.
 
+## Add only the core
+
+A program that needs the ECS, math, time, input, or saves, but no window, can add the core to any Blood project; it needs no other library:
+
+```sh
+blood pkg add https://github.com/tinrab/bitey.git --branch=main --name=bitey --path=pkg/bitey --caps=Clock,Env,Fs,Scheduler,Stdio
+```
+
+`package.lock` keeps the commit until `blood pkg update`; for a release, write `--tag=NAME` in place of `--branch=main`, and `git ls-remote --tags https://github.com/tinrab/bitey` lists the names.
+With fewer `caps`, `blood check` refuses the functions of the core that need the others.
+For anything with a window, start as below instead, because the script lists all the packages and what each may use.
+
 ## Start a game
 
 ```sh
@@ -116,7 +128,7 @@ The list of a tick ends with `@bitey.reaps`: despawned entities stay until then,
 - `bitey.engine.World` has the time, the input, the window, random numbers, transforms, and the parent of each entity; `bitey.render.World` has cameras, lights, meshes, sprites, and text.
   Add your columns beside them.
 - Units are meters, seconds, and radians; Y is up, and cameras look along negative Z.
-- Every package of the engine that you use needs its own `Dep` in `package.blood`, with the same `caps` as the others; `"$BITEY_TOOLS/game/deps" .` writes them.
+- Every package of the engine that you use needs its own `Dep` in `package.blood`, with the `caps` that it needs; `"$BITEY_TOOLS/game/deps" .` writes them.
   Then delete `package.lock` and run `blood pkg lock`.
 
 ## Find things

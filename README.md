@@ -76,17 +76,38 @@ All of them come from the [examples](examples/README.md).
 
 ## Getting started
 
-You need [Blood](https://github.com/anomalyco/blood) on any system it supports.
+### Install
 
-Bitey also needs these libraries: [SDL3](https://github.com/libsdl-org/SDL) 3.4 or newer, [`wgpu-native`](https://github.com/gfx-rs/wgpu-native), and on Linux the Vulkan loader with a driver for your GPU.
+You need the latest [Blood](https://github.com/anomalyco/blood#get-started), on any system it supports.
 
-### Run the examples
+```sh
+blood pkg add https://github.com/tinrab/bitey.git --branch=main --name=bitey --path=pkg/bitey --caps=Clock,Env,Fs,Scheduler,Stdio
+```
+
+This adds the core to your project: the ECS, math, time, input, and saves, which need no window and no other library.
+For a [release](https://github.com/tinrab/bitey/tags) instead of the newest commit, write `--tag=NAME` in place of `--branch=main`.
+
+A game with a window uses most of the engine's packages, so let a script write its project:
 
 ```sh
 git clone https://github.com/tinrab/bitey
 cd bitey
 eval "$(tools/libraries/fetch)"
+tools/game/new ../mygame mygame https://github.com/tinrab/bitey.git
 
+cd ../mygame
+git init && git add .
+blood pkg lock
+blood run mygame.main
+```
+
+Such a game also needs these libraries: [SDL3](https://github.com/libsdl-org/SDL) 3.4 or newer, [`wgpu-native`](https://github.com/gfx-rs/wgpu-native), and on Linux the Vulkan loader with a driver for your GPU.
+
+### Run the examples
+
+In the clone, with the libraries from above:
+
+```sh
 just example skirmish            # a small strategy game
 just example showcase teatime    # a platformer
 just example solid3d             # list the examples of a folder
