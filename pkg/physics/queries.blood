@@ -1,0 +1,219 @@
+namespace bitey.physics
+
+@derive(Copy, std.Eq, Default, std.Show) pub struct Filter {
+    pub meets: Mask = Mask.ALL
+    pub skip: Option<bitey.Entity> = .None
+    pub sensors: bool = false
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Found {
+    pub body: bitey.Entity = bitey.Entity {}
+    pub collider: bitey.Entity = bitey.Entity {}
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub normal: bitey.Vec3 = bitey.Vec3 {}
+    pub distance: f32 = 0.0
+    pub tag: u64 = 0
+}
+@derive(Copy, std.Eq, std.Show) pub enum Look { On, Nearer, Stop }
+
+fn Filter.raw(f: Filter) -> bbox3d.QueryFilter { bbox3d.QueryFilter { mask_bits: f.meets.bits } }
+
+fn World.side_for(w: World, shape: bbox3d.ShapeId, filter: Filter) -> Option<Side> {
+    if w.solver.passing.len() > 0 && w.solver.passing.contains(shape.to_u64()) { return .None }
+    let side = w.solver.side(shape)
+    if filter.skip is .Some(skip) { if side.body == skip || side.collider == skip { return .None } }
+    if !filter.sensors {
+        if w.solver.shaped.get(side.collider.index.to_u64()) is .Some(it) { if it.collider.sensor { return .None } }
+    }
+    .Some(side)
+}
+
+fn found_of(side: Side, hit: bbox3d.RayHit, length: f32, units: f32) -> Found {
+    Found {
+        body: side.body
+        collider: side.collider
+        at: pos_of(hit.point).scaled(units)
+        normal: vec_of(hit.normal)
+        distance: hit.fraction * length
+        tag: hit.user_material_id
+    }
+}
+
+fn way_of(ray: bitey.Ray, reach: f32, meters: f32) -> Option<(bitey.Vec3, f32)> {
+    let length = ray.direction.length()
+    if !ray.origin.is_finite() || !(length > 0.0) || !length.is_finite() || !(reach > 0.0) { return .None }
+    let far = std.num.min(reach, FARTHEST / meters)
+    .Some((ray.direction.scaled(far / length), far))
+}
+
+pub fn World.each_ray(w: World, ray: bitey.Ray, reach: f32, filter: Filter = Filter {}, found: (Found) -> Look) {
+    let meters = w.solver.meters()
+    let .Some((way, far)) = way_of(ray, reach, meters) else { return }
+    let from = if ray.direction.z == 0.0 { w.solver.level(ray.origin) } else { ray.origin }
+    let _ = try w.solver.raw.cast_ray(raw_pos(from.scaled(meters)), raw_vec(way.scaled(meters)), filter.raw()) { hit =>
+        let .Some(side) = w.side_for(hit.shape, filter) else { return -1.0 }
+        match found(found_of(side, hit, far, w.solver.settings.units)) {
+            .On => 1.0
+            .Nearer => hit.fraction
+            .Stop => 0.0
+        }
+    }
+}
+
+pub fn World.cast_ray(w: World, ray: bitey.Ray, reach: f32, filter: Filter = Filter {}) -> Option<Found> {
+    let best: Option<Found> = .None
+    w.each_ray(ray, reach, filter) { it =>
+        if closer(it, best) { best = .Some(it) }
+        .Nearer
+    }
+    best
+}
+
+fn closer(it: Found, best: Option<Found>) -> bool {
+    let .Some(old) = best else { return true }
+    if it.distance != old.distance { return it.distance < old.distance }
+    pack(it.collider) < pack(old.collider)
+}
+
+fn turned_point(turn: bitey.Quat, v: bitey.Vec3, meters: f32) -> bbox3d.Vec3 { raw_vec(turn.rotate(v).scaled(meters)) }
+
+fn probe_points(
+    shape: Shape,
+    turned: bitey.Quat,
+    meters: f32,
+    solids: Option<view bitey.content.Assets<Solid>>,
+) -> Option<(Vec<bbox3d.Vec3>, f32)> {
+    let turn = turned.normalized()
+    match shape {
+        .Sphere { radius } => .Some(([bbox3d.Vec3 {}], radius * meters))
+        .Capsule { radius, half } => .Some(
+            (
+                [turned_point(turn, bitey.Vec3.new(0.0, -half, 0.0), meters), turned_point(turn, bitey.Vec3.new(0.0, half, 0.0), meters)],
+                radius * meters,
+            ),
+        )
+        .Box { half } => {
+            let out: Vec<bbox3d.Vec3> = []
+            for x in [-half.x, half.x] {
+                for y in [-half.y, half.y] { for z in [-half.z, half.z] { out.push(turned_point(turn, bitey.Vec3.new(x, y, z), meters)) } }
+            }
+            .Some((move out, 0.0))
+        }
+        .Solid { solid } => {
+            let .Some(all) = solids else { return .None }
+            let .Some(it) = all.get(solid) else { return .None }
+            let .Hull { hull } = it.geometry else { return .None }
+            .Some(([turned_point(turn, vec_of(p), meters) for p in hull.points], 0.0))
+        }
+        _ => {
+            let .Some(hull) = simple_hull(shape) else { return .None }
+            .Some(([turned_point(turn, vec_of(p), meters) for p in hull.points], 0.0))
+        }
+    }
+}
+
+pub struct Probe {
+    pub shape: Shape
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub turned: bitey.Quat = bitey.Quat {}
+}
+
+pub fn World.each_overlap(
+    w: World,
+    probe: Probe,
+    filter: Filter = Filter {},
+    solids: Option<view bitey.content.Assets<Solid>> = .None,
+    found: (Side) -> Look,
+) {
+    let meters = w.solver.meters()
+    if !probe.at.is_finite() || !turn_is_good(probe.turned) { return }
+    let .Some((points, radius)) = probe_points(probe.shape, probe.turned, meters, solids) else { return }
+    let proxy = bbox3d.ShapeProxy.new(points, radius)
+    let _ = try w.solver.raw.overlap_shape(w.solver.raw_at(probe.at), proxy, filter.raw()) { shape =>
+        let .Some(side) = w.side_for(shape, filter) else { return true }
+        !(found(side) is .Stop)
+    }
+}
+
+pub fn World.overlap(
+    w: World,
+    probe: Probe,
+    filter: Filter = Filter {},
+    solids: Option<view bitey.content.Assets<Solid>> = .None,
+) -> Vec<Side> {
+    let out: Vec<Side> = []
+    w.each_overlap(probe, filter, solids) { side =>
+        out.push(side)
+        .On
+    }
+    out.sort_by { a, b => pack(a.collider).cmp(pack(b.collider)) }
+    out
+}
+
+pub fn World.cast_shape(
+    w: World,
+    probe: Probe,
+    way: bitey.Vec3,
+    filter: Filter = Filter {},
+    solids: Option<view bitey.content.Assets<Solid>> = .None,
+) -> Option<Found> {
+    let meters = w.solver.meters()
+    if !probe.at.is_finite() || !turn_is_good(probe.turned) || !way.is_finite() { return .None }
+    let .Some((points, radius)) = probe_points(probe.shape, probe.turned, meters, solids) else { return .None }
+    let proxy = bbox3d.ShapeProxy.new(points, radius)
+    let length = way.length()
+    let best: Option<Found> = .None
+    let _ = try w.solver.raw.cast_shape(w.solver.raw_at(probe.at), proxy, raw_vec(way.scaled(meters)), filter.raw()) { hit =>
+        let .Some(side) = w.side_for(hit.shape, filter) else { return -1.0 }
+        let it = found_of(side, hit, length, w.solver.settings.units)
+        if closer(it, best) { best = .Some(it) }
+        hit.fraction
+    }
+    best
+}
+
+pub fn World.nearest(w: World, at: bitey.Vec3, reach: f32, filter: Filter = Filter {}) -> Option<Found> {
+    let meters = w.solver.meters()
+    if !at.is_finite() || !(reach > 0.0) { return .None }
+    let at = w.solver.level(at)
+    let best: Option<Found> = .None
+    let rough = false
+    let probe = Probe { shape: .Sphere { radius: reach }, at }
+    w.each_overlap(probe, filter) { side =>
+        if w.solver.shaped.get(side.collider.index.to_u64()) is .Some(it) {
+            match try w.solver.raw.closest_point(bbox3d.ShapeId.from_u64(it.id), raw_vec(at.scaled(meters))) {
+                .Ok(raw) => {
+                    let one = near_point(side, at, vec_of(raw).scaled(w.solver.settings.units), it.collider.surface.tag)
+                    if closer(one, best) { best = .Some(one) }
+                }
+                .Err(_) => { rough = true }
+            }
+        }
+        .On
+    }
+    if rough { for _ in 0u64..4 { best = w.nearest_rough(at, reach, filter, best) } }
+    best
+}
+
+fn near_point(side: Side, at: bitey.Vec3, near: bitey.Vec3, tag: u64) -> Found {
+    let away = at.sub(near)
+    Found { body: side.body, collider: side.collider, at: near, normal: away.normalized(), distance: away.length(), tag }
+}
+
+fn World.nearest_rough(w: World, at: bitey.Vec3, reach: f32, filter: Filter, best: Option<Found>) -> Option<Found> {
+    let meters = w.solver.meters()
+    let radius = if best is .Some(it) { it.distance } else { reach }
+    if !(radius > 0.0) { return best }
+    let out = best
+    let ball = bbox3d.Capsule { center1: bbox3d.Vec3 {}, center2: bbox3d.Vec3 {}, radius: radius * meters }
+    let _ = try w.solver.raw.collide_mover(w.solver.raw_at(at), ball, filter.raw()) { shape, planes =>
+        if w.side_for(shape, filter) is .Some(side) {
+            for p in planes {
+                let tag = if (try w.solver.raw.mesh_material(shape, p.material_index)) is .Ok(it) { it.user_material_id } else { 0 }
+                let one = near_point(side, at, at.add(vec_of(p.point).scaled(w.solver.settings.units)), tag)
+                if closer(one, out) { out = .Some(one) }
+            }
+        }
+        true
+    }
+    out
+}

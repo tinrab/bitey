@@ -1,0 +1,567 @@
+namespace bitey.physics
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Frame {
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub turned: bitey.Quat = bitey.Quat {}
+}
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Limits { pub lower: f32 = 0.0, pub upper: f32 = 0.0 }
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Spring {
+    pub hertz: f32 = 4.0
+    pub damping: f32 = 0.7
+    pub rest: f32 = 0.0
+}
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Drive { pub speed: f32 = 0.0, pub strength: f32 = 0.0 }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Wheel {
+    pub spring: Option<Spring> = .Some(Spring {})
+    pub travel: Option<Limits> = .None
+    pub spin: Option<Drive> = .None
+    pub steer: Option<Spring> = .None
+    pub steer_strength: f32 = 0.0
+    pub steer_limits: Option<Limits> = .None
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Tire {
+    pub radius: f32 = 0.35
+    pub half_width: f32 = 0.0
+    pub normal: bitey.Vec3 = bitey.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub travel: f32 = 0.3
+    pub spring: Spring = Spring { hertz: 2.0, damping: 0.5, rest: 0.3 }
+    pub grip: f32 = 0.8
+    pub roll_grip: f32 = 0.8
+    pub roll_drag: f32 = 0.02
+    pub brake: f32 = 0.0
+    pub force_height: f32 = 0.0
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Pull {
+    pub velocity: bitey.Vec3 = bitey.Vec3 {}
+    pub spin: bitey.Vec3 = bitey.Vec3 {}
+    pub strength: f32 = 0.0
+    pub spin_strength: f32 = 0.0
+    pub place: Option<Spring> = .None
+    pub place_strength: f32 = std.f32.MAX
+    pub turn: Option<Spring> = .None
+    pub turn_strength: f32 = std.f32.MAX
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum JointKind {
+    Fixed { soft: Option<Spring> }
+    Hinge { limits: Option<Limits>, motor: Option<Drive>, spring: Option<Spring> }
+    Slider { limits: Option<Limits>, motor: Option<Drive>, spring: Option<Spring> }
+    Ball { cone: Option<f32>, twist: Option<Limits>, spring: Option<Spring> }
+    Rope { length: f32 }
+    Rod { length: f32 }
+    Coil { spring: Spring, limits: Option<Limits> }
+    Wheel { wheel: Wheel }
+    Tire { tire: Tire }
+    Pull { pull: Pull }
+    Walk { velocity: bitey.Vec3, strength: f32 }
+    Pogo { spring: Spring, normal: bitey.Vec3, strength: f32 }
+    Upright { spring: Spring, strength: f32 }
+    Locks { locks: Locks }
+    Apart
+}
+impl Default for JointKind { fn default() -> JointKind { .Fixed { soft: .None } } }
+
+pub const JointKind.FIXED: JointKind = .Fixed { soft: .None }
+pub const JointKind.HINGE: JointKind = .Hinge { limits: .None, motor: .None, spring: .None }
+pub const JointKind.SLIDER: JointKind = .Slider { limits: .None, motor: .None, spring: .None }
+pub const JointKind.BALL: JointKind = .Ball { cone: .None, twist: .None, spring: .None }
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub struct Joint {
+    pub a: Option<bitey.Entity> = .None
+    pub b: bitey.Entity
+    pub frame_a: Frame = Frame {}
+    pub frame_b: Frame = Frame {}
+    pub kind: JointKind = .Fixed { soft: .None }
+    pub collide: bool = false
+    pub breaks_at: Option<f32> = .None
+}
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Cause { Strain, NoBody }
+@derive(Copy, std.Eq, std.Json, std.Show) pub struct Break { pub joint: bitey.Entity, pub cause: Cause }
+@derive(Copy, std.Json) priv struct Jointed {
+    who: bitey.Entity
+    id: u64
+    twin: Option<u64>
+    a: Option<u64>
+    b: u64
+    joint: Joint
+}
+
+fn JointKind.slides(k: JointKind) -> bool {
+    k is .Slider { .. } || k is .Wheel { .. } || k is .Rope { .. } || k is .Rod { .. } || k is .Coil { .. }
+}
+
+pub fn Joint.between(
+    engine: bitey.engine.World,
+    a: Option<bitey.Entity>,
+    b: bitey.Entity,
+    at: bitey.Vec3,
+    axis: bitey.Vec3,
+    kind: JointKind,
+) -> Joint {
+    let from = if kind.slides() { bitey.Vec3.X } else { bitey.Vec3.Z }
+    let turned = bitey.Quat.from_rotation_arc(from, axis.normalized_or(from))
+    let out = Joint { a, b, kind, frame_a: Frame { at, turned } }
+    if a is .Some(who) { if engine.entities.row(who) is .Some(i) { out.frame_a = frame_in(pose_of(engine, i), at, turned) } }
+    if engine.entities.row(b) is .Some(i) { out.frame_b = frame_in(pose_of(engine, i), at, turned) }
+    out
+}
+pub fn Joint.wheel(
+    engine: bitey.engine.World,
+    car: bitey.Entity,
+    wheel: bitey.Entity,
+    at: bitey.Vec3,
+    up: bitey.Vec3,
+    axle: bitey.Vec3,
+    how: Wheel = Wheel {},
+) -> Joint {
+    let x = up.normalized_or(bitey.Vec3.Y)
+    let z = axle.sub(x.scaled(axle.dot(x))).normalized_or(x.any_perpendicular())
+    let turned = bitey.Quat.from_axes(x, z.cross(x), z)
+    let out = Joint.between(engine, .Some(car), wheel, at, x, .Wheel { wheel: how })
+    if engine.entities.row(car) is .Some(i) { out.frame_a = frame_in(pose_of(engine, i), at, turned) }
+    if engine.entities.row(wheel) is .Some(i) { out.frame_b = frame_in(pose_of(engine, i), at, turned) }
+    out
+}
+fn frame_in(pose: bitey.Transform, at: bitey.Vec3, turned: bitey.Quat) -> Frame {
+    let back = pose.rotation.normalized().inverse()
+    Frame { at: back.rotate(at.sub(pose.translation)).div(pose.scale), turned: back.mul(turned).normalized() }
+}
+fn raw_frame(f: Frame, scale: bitey.Vec3, meters: f32) -> bbox3d.Transform {
+    bbox3d.Transform { p: raw_vec(f.at.mul(scale).scaled(meters)), q: raw_quat(f.turned.normalized()) }
+}
+
+fn World.shift_anchors(mut w: World, by: bitey.Vec3) {
+    for i in w.solver.anchors.rows() {
+        let (.Some(old), .Some(joint)) = (w.solver.anchors.owned(i), w.joints.owned(i)) else { continue }
+        if joint.a.is_some() || joint.frame_a.at != old { continue }
+        let at = old.sub(by)
+        w.joints.edit(i) { mut j => j.frame_a.at = at }
+        w.solver.anchors.insert(i, at)
+    }
+}
+
+fn World.take_joints(mut w: World, engine: bitey.engine.World) {
+    let words = w.joints.news_words(mut w.solver.seen.joints)
+    let bits: Vec<u64> = []
+    if w.solver.slept { for i in w.joints.rows() { mark(mut bits, i / 64, 1u64 << (i % 64)) } }
+    w.solver.slept = false
+    for word in words {
+        let k = word.to_u64()
+        mark(mut bits, k, bitey.Mask.word(w.joints, k) | bitey.Mask.word(w.solver.joined, k))
+    }
+    for i in std.mem.take(mut w.solver.loose) { mark(mut bits, i / 64, 1u64 << (i % 64)) }
+    for i in bitey.Rows.flat(bits) { w.take_joint(engine, i) }
+}
+
+fn World.take_joint(mut w: World, engine: bitey.engine.World, i: u64) {
+    let who = engine.entities.at(i)
+    if w.solver.joined.owned(i) is .Some(old) { if old.who != who { w.solver.drop_joint(i) } }
+    let .Some(joint) = w.joints.owned(i) else {
+        w.solver.drop_joint(i)
+        w.solver.anchors.remove(i)
+        return
+    }
+    if joint.a.is_none() { w.solver.anchors.insert(i, joint.frame_a.at) } else { w.solver.anchors.remove(i) }
+    if engine.asleep.has(i) {
+        w.solver.drop_joint(i)
+        return
+    }
+    let gone = engine.entities.row(joint.b).is_none() || (if joint.a is .Some(a) { engine.entities.row(a).is_none() } else { false })
+    if gone {
+        w.solver.drop_joint(i)
+        w.joints.remove(i)
+        w.breaks.send(Break { joint: who, cause: .NoBody })
+        return
+    }
+    let b = engine.entities.row(joint.b) ?? i
+    let a: Option<u64> = if joint.a is .Some(e) { engine.entities.row(e) } else { .None }
+    let made_b = w.solver.made.owned(b)
+    let made_a: Option<Made> = if a is .Some(k) { w.solver.made.owned(k) } else { .None }
+    let .Some(mb) = made_b else {
+        w.solver.drop_joint(i)
+        w.solver.loose.push(i)
+        return
+    }
+    if a.is_some() && made_a.is_none() {
+        w.solver.drop_joint(i)
+        w.solver.loose.push(i)
+        return
+    }
+    let id_a = made_a.map { move m => m.id }
+    if a == .Some(b) {
+        w.solver.drop_joint(i)
+        w.solver.blame(i, who, .SameBody, .Joint)
+        return
+    }
+    let still_a = if made_a is .Some(m) { m.body.kind != .Dynamic } else { true }
+    if still_a && mb.body.kind != .Dynamic {
+        w.solver.drop_joint(i)
+        w.solver.blame(i, who, .BothStill, .Joint)
+        w.solver.loose.push(i)
+        return
+    }
+    let scale_a = if made_a is .Some(m) { m.pose.scale } else { bitey.Vec3.ONE }
+    let meters = w.solver.meters()
+    let frame_a = raw_frame(joint.frame_a, scale_a, meters)
+    let still = w.solver.still_body()
+    if a.is_none() { frame_a.p = raw_vec(vec_of(frame_a.p).sub(w.solver.still_at)) }
+    let frame_b = raw_frame(joint.frame_b, mb.pose.scale, meters)
+    if w.solver.settings.flat {
+        frame_a.p.z = 0.0
+        frame_b.p.z = 0.0
+    }
+    if !frame_a.is_valid() || !frame_b.is_valid() {
+        w.solver.drop_joint(i)
+        w.solver.blame(i, who, .NotFinite, .Joint)
+        return
+    }
+    if w.solver.joined.owned(i) is .Some(old) {
+        if old.a == id_a && old.b == mb.id && w.solver.retune(old, joint, frame_a, frame_b) {
+            w.solver.joined.edit(i) { mut it => it.joint = joint }
+            let _ = try w.solver.raw.wake_joint_bodies(bbox3d.JointId.from_u64(old.id))
+            w.solver.bad_joints.remove(i)
+            return
+        }
+        w.solver.drop_joint(i)
+    }
+    let first: Option<bbox3d.BodyId> = if id_a is .Some(id) { .Some(bbox3d.BodyId.from_u64(id)) } else { still }
+    let .Some(body_a) = first else { return }
+    let base = bbox3d.JointDef {
+        body_a
+        body_b: bbox3d.BodyId.from_u64(mb.id)
+        local_frame_a: frame_a
+        local_frame_b: frame_b
+        force_threshold: if joint.breaks_at is .Some(most) { most * meters } else { std.f32.MAX }
+        collide_connected: joint.collide
+        user_data: pack(who)
+    }
+    match try w.solver.make_joint(base, joint.kind) {
+        .Ok(id) => {
+            let twin: Option<u64> = if joint.kind is .Locks { locks } { w.solver.lock_turns(base, locks) } else { .None }
+            w.solver.joined.insert(i, Jointed { who, id: id.to_u64(), twin, a: id_a, b: mb.id, joint })
+            w.solver.bad_joints.remove(i)
+            let _ = try w.solver.raw.wake_joint_bodies(id)
+        }
+        .Err(_) => w.solver.blame(i, who, .Refused, .Joint)
+    }
+}
+
+fn Solver.drop_joint(mut s: Solver, i: u64) {
+    let .Some(old) = s.joined.take(i) else { return }
+    let _ = try s.raw.destroy_joint(bbox3d.JointId.from_u64(old.id), true)
+    if old.twin is .Some(id) { let _ = try s.raw.destroy_joint(bbox3d.JointId.from_u64(id), true) }
+}
+
+fn Solver.loosen(mut s: Solver, id: bbox3d.BodyId) {
+    let .Ok(joints) = (try s.raw.joints_of(id)) else { return }
+    for joint in joints {
+        if (try s.raw.joint_user_data(joint)) is .Ok(data) { if data != LOCK { s.loose.push(unpack(data).index.to_u64()) } }
+    }
+}
+
+fn Solver.make_joint(mut s: Solver, base: bbox3d.JointDef, kind: JointKind) -> bbox3d.JointId fails { bbox3d.WorldError } {
+    let m = s.meters()
+    let mm = m * m
+    match kind {
+        .Fixed { soft } => {
+            let spring = soft ?? Spring { hertz: 0.0, damping: 0.0 }
+            s.raw.create_weld_joint(
+                bbox3d.WeldJointDef {
+                    base
+                    linear_hertz: spring.hertz
+                    angular_hertz: spring.hertz
+                    linear_damping_ratio: spring.damping
+                    angular_damping_ratio: spring.damping
+                },
+            )?
+        }
+        .Hinge { limits, motor, spring } => {
+            let (l, d, p) = (limits ?? Limits {}, motor ?? Drive {}, spring ?? Spring {})
+            s.raw.create_revolute_joint(
+                bbox3d.RevoluteJointDef {
+                    base
+                    target_angle: p.rest
+                    enable_spring: spring.is_some()
+                    hertz: p.hertz
+                    damping_ratio: p.damping
+                    enable_limit: limits.is_some()
+                    lower_angle: l.lower
+                    upper_angle: l.upper
+                    enable_motor: motor.is_some()
+                    max_motor_torque: d.strength * mm
+                    motor_speed: d.speed
+                },
+            )?
+        }
+        .Slider { limits, motor, spring } => {
+            let (l, d, p) = (limits ?? Limits {}, motor ?? Drive {}, spring ?? Spring {})
+            s.raw.create_prismatic_joint(
+                bbox3d.PrismaticJointDef {
+                    base
+                    enable_spring: spring.is_some()
+                    hertz: p.hertz
+                    damping_ratio: p.damping
+                    target_translation: p.rest * m
+                    enable_limit: limits.is_some()
+                    lower_translation: l.lower * m
+                    upper_translation: l.upper * m
+                    enable_motor: motor.is_some()
+                    max_motor_force: d.strength * m
+                    motor_speed: d.speed * m
+                },
+            )?
+        }
+        .Ball { cone, twist, spring } => {
+            let (t, p) = (twist ?? Limits {}, spring ?? Spring {})
+            s.raw.create_spherical_joint(
+                bbox3d.SphericalJointDef {
+                    base
+                    enable_spring: spring.is_some()
+                    hertz: p.hertz
+                    damping_ratio: p.damping
+                    enable_cone_limit: cone.is_some()
+                    cone_angle: cone ?? 0.0
+                    enable_twist_limit: twist.is_some()
+                    lower_twist_angle: t.lower
+                    upper_twist_angle: t.upper
+                },
+            )?
+        }
+        .Rope { length } => s.raw.create_distance_joint(
+            bbox3d.DistanceJointDef { base, length: length * m, enable_spring: true, enable_limit: true, max_length: length * m },
+        )?
+        .Rod { length } => s.raw.create_distance_joint(bbox3d.DistanceJointDef { base, length: length * m })?
+        .Coil { spring, limits } => {
+            let l = limits ?? Limits { lower: 0.0, upper: FARTHEST }
+            s.raw.create_distance_joint(
+                bbox3d.DistanceJointDef {
+                    base
+                    length: spring.rest * m
+                    enable_spring: true
+                    hertz: spring.hertz
+                    damping_ratio: spring.damping
+                    enable_limit: limits.is_some()
+                    min_length: l.lower * m
+                    max_length: l.upper * m
+                },
+            )?
+        }
+        .Wheel { wheel } => s.raw.create_wheel_joint(raw_wheel(base, wheel, m))?
+        .Tire { tire } => s.raw.create_tire_joint(
+            bbox3d.TireJointDef {
+                base
+                normal: raw_vec(tire.normal.normalized())
+                radius: tire.radius * m
+                half_width: tire.half_width * m
+                max_suspension_length: tire.travel * m
+                rest_length: tire.spring.rest * m
+                suspension_hertz: tire.spring.hertz
+                suspension_damping_ratio: tire.spring.damping
+                bump_damping_ratio: tire.spring.damping
+                lateral_friction: tire.grip
+                rolling_friction: tire.roll_grip
+                rolling_resistance: tire.roll_drag
+                brake_force: tire.brake * m
+                tire_force_height: tire.force_height * m
+            },
+        )?
+        .Pull { pull } => {
+            let (at, turn) = (pull.place ?? Spring { hertz: 0.0 }, pull.turn ?? Spring { hertz: 0.0 })
+            s.raw.create_motor_joint(
+                bbox3d.MotorJointDef {
+                    base
+                    linear_velocity: raw_vec(pull.velocity.scaled(m))
+                    max_velocity_force: pull.strength * m
+                    angular_velocity: raw_vec(pull.spin)
+                    max_velocity_torque: pull.spin_strength * mm
+                    linear_hertz: at.hertz
+                    linear_damping_ratio: at.damping
+                    max_spring_force: if pull.place.is_some() { capped(pull.place_strength, m) } else { 0.0 }
+                    angular_hertz: turn.hertz
+                    angular_damping_ratio: turn.damping
+                    max_spring_torque: if pull.turn.is_some() { capped(pull.turn_strength, mm) } else { 0.0 }
+                },
+            )?
+        }
+        .Walk { velocity, strength } => s.raw.create_mover_joint(
+            bbox3d.MoverJointDef { base, linear_velocity: raw_vec(velocity.scaled(m)), max_force: strength * m },
+        )?
+        .Pogo { spring, normal, strength } => s.raw.create_pogo_joint(
+            bbox3d.PogoJointDef {
+                base
+                normal: raw_vec(normal.normalized())
+                hertz: spring.hertz
+                damping_ratio: spring.damping
+                rest_length: spring.rest * m
+                max_tension_force: capped(strength, m)
+                max_compression_force: capped(strength, m)
+            },
+        )?
+        .Upright { spring, strength } => s.raw.create_parallel_joint(
+            bbox3d.ParallelJointDef { base, hertz: spring.hertz, damping_ratio: spring.damping, max_torque: capped(strength, mm) },
+        )?
+        .Locks { locks } => {
+            let (axes, x, y, z) = locks.axes()
+            s.raw.create_motion_lock_joint(
+                bbox3d.MotionLockJointDef {
+                    base: turned_base(base, axes)
+                    lock_linear_x: x
+                    lock_linear_y: y
+                    lock_linear_z: z
+                    lock_angular_xy: !(locks.turns is .Free)
+                },
+            )?
+        }
+        .Apart => s.raw.create_filter_joint(bbox3d.FilterJointDef { base })?
+    }
+}
+fn turned_base(base: bbox3d.JointDef, axes: bitey.Quat) -> bbox3d.JointDef {
+    let out = base
+    out.local_frame_a.q = raw_quat(quat_of(base.local_frame_a.q).mul(axes).normalized())
+    out.local_frame_b.q = raw_quat(quat_of(base.local_frame_b.q).mul(axes).normalized())
+    out
+}
+fn Solver.lock_turns(mut s: Solver, base: bbox3d.JointDef, locks: Locks) -> Option<u64> {
+    if locks.turns != .None { return .None }
+    let across = turned_base(base, bitey.Quat.from_rotation_y(std.f32.HALF_PI))
+    let made = try s.raw.create_motion_lock_joint(bbox3d.MotionLockJointDef { base: across, lock_angular_xy: true })
+    made.ok().map { move id => id.to_u64() }
+}
+fn capped(v: f32, by: f32) -> f32 { std.num.min(v, std.f32.MAX / std.num.max(by, 1.0)) * by }
+
+fn raw_wheel(base: bbox3d.JointDef, w: Wheel, m: f32) -> bbox3d.WheelJointDef {
+    let (spring, travel) = (w.spring ?? Spring {}, w.travel ?? Limits {})
+    let (spin, steer, turn) = (w.spin ?? Drive {}, w.steer ?? Spring {}, w.steer_limits ?? Limits {})
+    bbox3d.WheelJointDef {
+        base
+        enable_suspension_spring: w.spring.is_some()
+        suspension_hertz: spring.hertz
+        suspension_damping_ratio: spring.damping
+        enable_suspension_limit: w.travel.is_some()
+        lower_suspension_limit: travel.lower * m
+        upper_suspension_limit: travel.upper * m
+        enable_spin_motor: w.spin.is_some()
+        max_spin_torque: spin.strength * m * m
+        spin_speed: spin.speed
+        enable_steering: w.steer.is_some()
+        steering_hertz: steer.hertz
+        steering_damping_ratio: steer.damping
+        target_steering_angle: steer.rest
+        max_steering_torque: w.steer_strength * m * m
+        enable_steering_limit: w.steer_limits.is_some()
+        lower_steering_limit: turn.lower
+        upper_steering_limit: turn.upper
+    }
+}
+
+fn Solver.retune(mut s: Solver, old: Jointed, now: Joint, frame_a: bbox3d.Transform, frame_b: bbox3d.Transform) -> bool {
+    let was = old.joint
+    let id = bbox3d.JointId.from_u64(old.id)
+    let m = s.meters()
+    if was.collide != now.collide || was.breaks_at != now.breaks_at || now.kind is .Locks { .. } { return false }
+    let done = try {
+        s.raw.set_joint_local_frame_a(id, frame_a)?
+        s.raw.set_joint_local_frame_b(id, frame_b)?
+        if was.kind == now.kind { return true }
+        match now.kind {
+            .Hinge { limits, motor, spring } => {
+                if !(was.kind is .Hinge { .. }) { return false }
+                let (l, d, p) = (limits ?? Limits {}, motor ?? Drive {}, spring ?? Spring {})
+                s.raw.enable_revolute_limit(id, limits.is_some())?
+                s.raw.set_revolute_limits(id, l.lower, l.upper)?
+                s.raw.enable_revolute_motor(id, motor.is_some())?
+                s.raw.set_revolute_motor_speed(id, d.speed)?
+                s.raw.set_max_revolute_motor_torque(id, d.strength * m * m)?
+                s.raw.enable_revolute_spring(id, spring.is_some())?
+                s.raw.set_revolute_spring_hertz(id, p.hertz)?
+                s.raw.set_revolute_spring_damping_ratio(id, p.damping)?
+                s.raw.set_revolute_target_angle(id, p.rest)?
+            }
+            .Slider { limits, motor, spring } => {
+                if !(was.kind is .Slider { .. }) { return false }
+                let (l, d, p) = (limits ?? Limits {}, motor ?? Drive {}, spring ?? Spring {})
+                s.raw.enable_prismatic_limit(id, limits.is_some())?
+                s.raw.set_prismatic_limits(id, l.lower * m, l.upper * m)?
+                s.raw.enable_prismatic_motor(id, motor.is_some())?
+                s.raw.set_prismatic_motor_speed(id, d.speed * m)?
+                s.raw.set_max_prismatic_motor_force(id, d.strength * m)?
+                s.raw.enable_prismatic_spring(id, spring.is_some())?
+                s.raw.set_prismatic_spring_hertz(id, p.hertz)?
+                s.raw.set_prismatic_spring_damping_ratio(id, p.damping)?
+                s.raw.set_prismatic_target_translation(id, p.rest * m)?
+            }
+            .Wheel { wheel } => {
+                let .Wheel { wheel: before } = was.kind else { return false }
+                if (Wheel { spin: wheel.spin, steer: wheel.steer, ..before }) != wheel { return false }
+                let (spin, steer) = (wheel.spin ?? Drive {}, wheel.steer ?? Spring {})
+                s.raw.enable_wheel_spin_motor(id, wheel.spin.is_some())?
+                s.raw.set_wheel_spin_motor_speed(id, spin.speed)?
+                s.raw.set_max_wheel_spin_torque(id, spin.strength * m * m)?
+                s.raw.enable_wheel_steering(id, wheel.steer.is_some())?
+                s.raw.set_wheel_steering_hertz(id, steer.hertz)?
+                s.raw.set_wheel_steering_damping_ratio(id, steer.damping)?
+                s.raw.set_wheel_target_steering_angle(id, steer.rest)?
+            }
+            .Tire { tire } => {
+                let .Tire { tire: before } = was.kind else { return false }
+                if (Tire { brake: tire.brake, normal: tire.normal, ..before }) != tire { return false }
+                s.raw.set_tire_brake_force(id, tire.brake * m)?
+                s.raw.set_tire_contact(id, frame_a.p, raw_vec(tire.normal.normalized()))?
+            }
+            .Pull { pull } => {
+                let .Pull { pull: before } = was.kind else { return false }
+                if (Pull { velocity: pull.velocity, spin: pull.spin, ..before }) != pull { return false }
+                s.raw.set_motor_linear_velocity(id, raw_vec(pull.velocity.scaled(m)))?
+                s.raw.set_motor_angular_velocity(id, raw_vec(pull.spin))?
+            }
+            .Walk { velocity, strength } => {
+                if !(was.kind is .Walk { .. }) { return false }
+                s.raw.set_mover_linear_velocity(id, raw_vec(velocity.scaled(m)))?
+                s.raw.set_max_mover_velocity_force(id, strength * m)?
+            }
+            _ => { return false }
+        }
+    }
+    done.is_ok()
+}
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Strain {
+    pub force: bitey.Vec3 = bitey.Vec3 {}
+    pub torque: bitey.Vec3 = bitey.Vec3 {}
+    pub angle: Option<f32> = .None
+    pub length: Option<f32> = .None
+}
+pub fn World.strain(w: World, i: u64) -> Option<Strain> {
+    let .Some(it) = w.solver.joined.owned(i) else { return .None }
+    let id = bbox3d.JointId.from_u64(it.id)
+    let units = w.solver.settings.units
+    let force = (try w.solver.raw.joint_constraint_force(id)).ok() ?? bbox3d.Vec3 {}
+    let torque = (try w.solver.raw.joint_constraint_torque(id)).ok() ?? bbox3d.Vec3 {}
+    let out = Strain { force: vec_of(force).scaled(units), torque: vec_of(torque).scaled(units * units) }
+    match it.joint.kind {
+        .Hinge { .. } => { out.angle = (try w.solver.raw.revolute_angle(id)).ok() }
+        .Wheel { .. } => { out.angle = (try w.solver.raw.wheel_steering_angle(id)).ok() }
+        .Ball { .. } => { out.angle = (try w.solver.raw.spherical_cone_angle(id)).ok() }
+        .Slider { .. } => { out.length = (try w.solver.raw.prismatic_translation(id)).ok().map { move v => v * units } }
+        .Rope { .. } | .Rod { .. } | .Coil { .. } => {
+            out.length = (try w.solver.raw.distance_current_length(id)).ok().map { move v => v * units }
+        }
+        .Tire { .. } => { out.length = (try w.solver.raw.tire_suspension_length(id)).ok().map { move v => v * units } }
+        .Pogo { .. } => { out.length = (try w.solver.raw.pogo_current_length(id)).ok().map { move v => v * units } }
+        _ => {}
+    }
+    .Some(out)
+}
+
+fn World.break_joints(mut w: World) {
+    let over: Vec<bitey.Entity> = [unpack(e.user_data) for e in w.solver.raw.joint_events() if e.user_data != LOCK]
+    for who in over {
+        let i = who.index.to_u64()
+        let .Some(it) = w.solver.joined.owned(i) else { continue }
+        if it.who != who || it.joint.breaks_at.is_none() { continue }
+        w.solver.drop_joint(i)
+        w.joints.remove(i)
+        w.breaks.send(Break { joint: who, cause: .Strain })
+    }
+}

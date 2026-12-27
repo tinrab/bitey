@@ -1,0 +1,146 @@
+namespace bitey.physics
+
+@derive(std.Json) priv struct Rest { rows: Vec<u64>, naps: Vec<Nap>, pushes: Vec<Pushed>, exact: Option<Exact> }
+@derive(std.Json) priv struct Exact {
+    raw: str
+    solids: str
+    settings: Settings
+    made_rows: Vec<u64>
+    made: Vec<Made>
+    shaped_rows: Vec<u64>
+    shaped: Vec<Shaped>
+    joined_rows: Vec<u64>
+    joined: Vec<Jointed>
+    homes: Vec<u64>
+    driven: Vec<u64>
+    again: Vec<u64>
+    heavy: Vec<u64>
+    loose: Vec<u64>
+    still: Option<u64>
+    still_at: bitey.Vec3
+    cell: bitey.IVec3
+    size: f32
+    count: u64
+}
+
+fn Solver.rest(s: Solver) -> Rest {
+    let (rows, naps): (Vec<u64>, Vec<Nap>) = ([], [])
+    for i in s.naps.rows() { if s.naps.owned(i) is .Some(nap) {
+        rows.push(i)
+        naps.push(nap)
+    } }
+    for i in s.made.rows() {
+        let .Some(m) = s.made.owned(i) else { continue }
+        if m.body.kind != .Dynamic { continue }
+        rows.push(i)
+        naps.push(s.nap_of(m))
+    }
+    Rest {
+        rows: move rows
+        naps: move naps
+        pushes: s.pushes.clone()
+        exact: if s.settings.saving is .Exact { .Some(s.exact()) } else { .None }
+    }
+}
+fn Solver.take_rest(mut s: Solver, rest: Rest) {
+    for k in 0..std.num.min(rest.rows.len(), rest.naps.len()) {
+        let i = rest.rows[k]
+        if i < bitey.MOST_ROWS && !s.made.has(i) { s.naps.insert(i, rest.naps[k]) }
+    }
+    s.pushes = rest.pushes.clone()
+}
+fn Solver.exact(s: Solver) -> Exact {
+    let (table, raw, solids) = (bbox3d.GeometryTable.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    s.raw.save_state(mut table, mut raw)
+    table.write_bytes(mut solids)
+    let (made, shaped, joined): (Vec<Made>, Vec<Shaped>, Vec<Jointed>) = ([], [], [])
+    for i in s.made.rows() { if s.made.owned(i) is .Some(it) { made.push(move it) } }
+    for i in s.shaped.rows() { if s.shaped.owned(i) is .Some(it) { shaped.push(move it) } }
+    for i in s.joined.rows() { if s.joined.owned(i) is .Some(it) { joined.push(move it) } }
+    Exact {
+        raw: std.enc.base64_str(raw, .Standard)
+        solids: std.enc.base64_str(solids, .Standard)
+        settings: s.settings
+        made_rows: [i for i in s.made.rows()]
+        made: move made
+        shaped_rows: [i for i in s.shaped.rows()]
+        shaped: move shaped
+        joined_rows: [i for i in s.joined.rows()]
+        joined: move joined
+        homes: s.homes.clone()
+        driven: s.driven.clone()
+        again: s.again.clone()
+        heavy: s.heavy.clone()
+        loose: s.loose.clone()
+        still: s.still
+        still_at: s.still_at
+        cell: s.cell
+        size: s.size
+        count: s.count
+    }
+}
+
+fn Solver.from_exact(move e: Exact) -> Option<Solver> {
+    let .Ok(raw) = (try std.enc.base64_decode_vec(e.raw, .Standard)) else { return .None }
+    let .Ok(solids) = (try std.enc.base64_decode_vec(e.solids, .Standard)) else { return .None }
+    let .Ok(table) = (try bbox3d.GeometryTable.from_bytes(solids)) else { return .None }
+    let s = Solver.with_settings(e.settings)
+    if (try s.raw.load_state(mut table, raw)).is_err() { return .None }
+    if e.made_rows.len() != e.made.len() || e.shaped_rows.len() != e.shaped.len() || e.joined_rows.len() != e.joined.len() { return .None }
+    for rows in [e.made_rows.view_of(), e.shaped_rows.view_of(), e.joined_rows.view_of()] {
+        for i in rows { if i >= bitey.MOST_ROWS { return .None } }
+    }
+    for k in 0..e.made.len() { s.made.insert(e.made_rows[k], e.made[k]) }
+    for k in 0..e.joined.len() {
+        let (i, it) = (e.joined_rows[k], e.joined[k])
+        if it.joint.a.is_none() { s.anchors.insert(i, it.joint.frame_a.at) }
+        s.joined.insert(i, it)
+    }
+    for k in 0..e.shaped.len() {
+        let (i, it) = (e.shaped_rows[k], e.shaped[k].clone())
+        if it.collider.shape is .Solid { .. } { s.solid.insert(i, it.version) }
+        s.keep_shape(i, move it)
+    }
+    s.homes = e.homes.clone()
+    s.driven = e.driven.clone()
+    s.again = e.again.clone()
+    s.heavy = e.heavy.clone()
+    s.loose = e.loose.clone()
+    s.still = e.still
+    s.still_at = e.still_at
+    s.cell = e.cell
+    s.size = e.size
+    s.count = e.count
+    .Some(move s)
+}
+
+impl bitey.Saved for Solver {
+    fn leaves(prefix: str, mut out: Vec<bitey.Leaf>) {}
+    fn types(mut out: Vec<str>) {}
+    fn held(s: Self, i: u64, mut at: u64, mut out: Vec<u64>) {}
+    fn read(s: Self, path: str, i: u64) -> Option<str> { .None }
+    fn write(mut s: Self, path: str, i: u64, text: str) -> bool { false }
+    fn remove(mut s: Self, path: str, i: u64) -> bool { false }
+    fn send(mut s: Self, path: str, text: str) -> bool { false }
+    fn lost(s: Self, prefix: str, mut out: Vec<str>) {}
+    fn store(s: Self, prefix: str, mut out: std.json.Writer) {
+        out.key(prefix.concat("rest"))
+        out.value<Rest>(s.rest())
+    }
+    fn restore(mut s: Self, path: str, data: [u8], mut state: bitey.Restore) -> bool fails { bitey.SaveError } {
+        if path != "rest" { return false }
+        if state.entities { return true }
+        let rest = Rest { rows: [], naps: [], pushes: [], exact: .None }
+        bitey.Derived.restore_resource<Rest>(mut rest, data, state)?
+        if std.mem.take(mut rest.exact) is .Some(exact) {
+            if Solver.from_exact(move exact) is .Some(made) {
+                s = move made
+                s.take_rest(rest)
+                return true
+            }
+            s.note = "the exact state in the save can't be read by this version, so piles may settle a little differently"
+        }
+        s.take_rest(rest)
+        true
+    }
+}

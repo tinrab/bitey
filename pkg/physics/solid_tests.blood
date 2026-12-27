@@ -1,0 +1,81 @@
+namespace bitey.physics.tests
+
+pub fn grid(size: u64, spacing: f32) -> (Vec<bitey.Vec3>, Vec<u32>) {
+    let (points, indices): (Vec<bitey.Vec3>, Vec<u32>) = ([], [])
+    for z in 0..=size { for x in 0..=size { points.push(bitey.Vec3.new(x.to_f32() * spacing, 0.0, z.to_f32() * spacing)) } }
+    let wide = size + 1
+    for z in 0..size { for x in 0..size {
+        let a = z * wide + x
+        for i in [a, a + wide, a + 1, a + 1, a + wide, a + wide + 1] { indices.push(i.to_u32()) }
+    } }
+    (move points, move indices)
+}
+fn Game.solid(mut g: Game, x: f32, y: f32, z: f32, move solid: bitey.physics.Solid) -> u64 {
+    let h = g.solids.add(move solid)
+    g.put(x, y, z, .Solid { solid: h })
+}
+
+test "crates land on meshes, heights, and groups, scaled and turned" {
+    let g = Game.new()
+    let (points, indices) = grid(8, 1.0)
+    let .Ok(mesh) = (try bitey.physics.Solid.mesh(points, indices)) else { assert false }
+    let .Some(bytes) = mesh.to_bytes() else { assert false }
+    let .Some(again) = bitey.physics.Solid.from_bytes(bytes) else { assert false }
+    let ground = g.solid(-4.0, 0.0, -4.0, move again)
+    let one = g.crate(0.0, 1.0, 0.0)
+    let two = g.solid(20.0, 1.0, 0.0, move mesh)
+    g.w.engine.transforms.edit(two) { mut t =>
+        t.rotation = bitey.Quat.from_rotation_y(0.4)
+        t.scale = bitey.Vec3.splat(2.0)
+    }
+    let on_two = g.crate(27.0, 2.0, 2.0)
+    let .Ok(hills) = (try bitey.physics.Solid.heights([0.5; 100], 10, bitey.Vec2.splat(1.0))) else { assert false }
+    let _ = g.solid(40.0, 0.0, 0.0, move hills)
+    let on_hills = g.crate(44.5, 2.0, 4.5)
+    let .Ok(deck) = (
+        try bitey.physics.Solid.rects(
+            [bitey.Rect { min: bitey.Vec2.new(-3.0, -0.5), max: bitey.Vec2.new(3.0, 0.5) }],
+            6.0,
+            bitey.physics.Surface {},
+            g.solids,
+        )
+    ) else {
+        assert false
+    }
+    let _ = g.solid(60.0, 0.0, 0.0, move deck)
+    let on_deck = g.crate(60.0, 2.0, 0.0)
+    g.run(120)
+    assert g.w.notes.faults == 0
+    assert std.f32.abs(g.at(one).y - 0.5) < 0.03
+    assert std.f32.abs(g.at(on_two).y - 1.5) < 0.03
+    assert std.f32.abs(g.at(on_hills).y - 1.0) < 0.03
+    assert std.f32.abs(g.at(on_deck).y - 1.0) < 0.03
+    assert g.w.physics.lines(g.solids, bitey.physics.DrawOptions { contacts: true, centers: true }).len() > 500
+    g.w.engine.entities.despawn(ground)
+    g.run(30)
+    assert g.at(one).y < 0.0
+}
+
+test "flat bodies stay in the plane, in pixels, and keep their z" {
+    let g = Game.new()
+    g.w.physics.settings.flat = true
+    g.w.physics.settings.units = 100.0
+    let _ = g.put(0.0, -50.0, 0.0, bitey.physics.Shape.rect(bitey.Vec2.new(2000.0, 100.0)))
+    let boxes: Vec<u64> = []
+    for k in 0u64..6 {
+        let i = g.put(k.to_f32() * 13.0, 100.0 + k.to_f32() * 90.0, k.to_f32(), bitey.physics.Shape.rect(bitey.Vec2.splat(60.0)))
+        g.w.physics.bodies.insert(i, bitey.physics.Body {})
+        boxes.push(i)
+    }
+    g.run(30)
+    assert g.at(boxes[0]).y < 80.0
+    g.run(400)
+    assert g.w.notes.faults == 0
+    for k in 0..boxes.len() {
+        assert g.at(boxes[k]).z == k.to_f32()
+        assert g.at(boxes[k]).y > 28.0
+        let .Some(t) = g.w.engine.transforms.get(boxes[k]) else { assert false }
+        assert std.f32.abs(t.rotation.x) < 0.01 && std.f32.abs(t.rotation.y) < 0.01
+    }
+    assert g.w.physics.at_point(bitey.Vec2.new(0.0, -50.0)).len() == 1
+}

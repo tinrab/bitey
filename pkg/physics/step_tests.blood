@@ -1,0 +1,126 @@
+namespace bitey.physics.tests
+
+test "a crate falls, rests, sleeps, and is no longer written" {
+    let g = Game.new()
+    let _ = g.floor()
+    let crate = g.crate(0.0, 3.0, 0.0)
+    g.run(20)
+    assert g.at(crate).y < 2.9
+    g.run(200)
+    assert std.f32.abs(g.at(crate).y - 0.5) < 0.02
+    let seen = bitey.Seen<bitey.Transform> {}
+    let _ = g.w.engine.transforms.news_words(mut seen)
+    g.run(3)
+    let _ = g.w.engine.transforms.news_words(mut seen)
+    g.run(3)
+    assert g.w.engine.transforms.news_words(mut seen).len() == 0
+}
+
+test "many threads and a clone go on with the same bits" {
+    let a = Game.new()
+    pile(mut a)
+    a.run(30)
+    let b = a.w.clone()
+    let c = a.w.clone()
+    a.run(60)
+    provide { std.tasks.PoolTasks } { for _ in 0u64..60 { ThreadTick.step(mut b, a.solids) } }
+    for _ in 0u64..60 { Tick.step(mut c, a.solids) }
+    assert places_digest(a.w) == places_digest(b)
+    assert places_digest(a.w) == places_digest(c)
+}
+
+test "despawning takes the body away, and its row starts afresh" {
+    let g = Game.new()
+    let floor = g.floor()
+    let crate = g.crate(0.0, 0.5, 0.0)
+    g.w.physics.colliders.edit(crate) { mut c => c.reports = bitey.physics.Reports.ALL }
+    g.run(30)
+    g.w.engine.entities.despawn(floor)
+    g.run(2)
+    let again = g.w.engine.entities.spawn()
+    assert again == floor
+    g.w.engine.transforms.insert(again, bitey.Transform.new(20.0, 0.0, 0.0))
+    g.w.physics.colliders.insert(again, bitey.physics.Collider {})
+    g.run(30)
+    assert g.w.notes.began >= 1 && g.w.notes.ended == g.w.notes.began
+    assert g.at(crate).y < -0.5
+}
+
+test "a floor that jumps wakes what lay on it" {
+    let g = Game.new()
+    let floor = g.floor()
+    let crate = g.crate(0.0, 0.5, 0.0)
+    g.run(120)
+    g.w.engine.transforms.edit(floor) { mut t => t.translation.y = -5.5 }
+    g.run(90)
+    assert std.f32.abs(g.at(crate).y + 4.5) < 0.05
+}
+
+test "bodies and colliders below scaled, turned, and moved parents" {
+    let g = Game.new()
+    let _ = g.floor()
+    let root = g.w.engine.entities.spawn()
+    let turned = bitey.Quat.from_rotation_y(0.5)
+    g.w.engine.transforms.insert(
+        root,
+        bitey.Transform { translation: bitey.Vec3.new(3.0, 1.0, 2.0), rotation: turned, scale: bitey.Vec3.splat(2.0) },
+    )
+    let crate = g.crate(0.0, 2.0, 0.0)
+    g.w.engine.children.attach(crate, root)
+    let side = g.put(1.0, 0.0, 0.0, bitey.physics.Shape.cube(1.0))
+    g.w.engine.children.attach(side, crate)
+    g.run(200)
+    assert std.f32.abs(g.at(crate).y - 1.0) < 0.03
+    assert g.at(side).distance(g.at(crate)) > 1.99
+    g.w.engine.transforms.edit(root) { mut t => t.translation.x += 5.0 }
+    let before = g.at(crate)
+    g.run(1)
+    assert std.f32.abs(g.at(crate).x - before.x) < 0.01
+}
+
+test "bad input is told once and stops nothing" {
+    let g = Game.new()
+    let _ = g.floor()
+    let crate = g.crate(0.0, 0.5, 0.0)
+    let bad = g.crate(std.f32.NAN, 0.0, 0.0)
+    let flat = g.put(5.0, 1.0, 0.0, .Sphere { radius: 0.0 })
+    g.run(20)
+    assert g.w.notes.faults == 2
+    assert std.f32.abs(g.at(crate).y - 0.5) < 0.02
+    g.w.engine.transforms.insert(bad, bitey.Transform.new(3.0, 4.0, 0.0))
+    g.run(10)
+    assert g.at(bad).y < 4.0
+    assert g.w.engine.entities.is_alive(flat)
+}
+
+test "a save goes on: exactly with the same bits, lightly with the same speeds" {
+    let g = Game.new()
+    pile(mut g)
+    let pin = g.w.engine.entities.spawn()
+    let tied = g.crate(9.0, 4.0, 0.0)
+    let who = g.w.engine.entities.at(tied)
+    g.w.physics.joints.insert(
+        pin,
+        bitey.physics.Joint.between(g.w.engine, .None, who, bitey.Vec3.new(8.0, 4.0, 0.0), bitey.Vec3.Z, bitey.physics.JointKind.HINGE),
+    )
+    g.w.physics.settings.saving = .Exact
+    g.run(40)
+    let .Ok(text) = (try bitey.save(g.w)) else { assert false }
+    let b = World.default()
+    let .Ok(unknown) = (try bitey.load(mut b, text)) else { assert false }
+    assert unknown.is_empty()
+    g.w.physics.settings.saving = .Light
+    g.run(1)
+    let .Ok(short) = (try bitey.save(g.w)) else { assert false }
+    let c = World.default()
+    assert (try bitey.load(mut c, short)).is_ok()
+    assert short.len() * 4 < text.len()
+    Tick.step(mut b, g.solids)
+    assert places_digest(g.w) == places_digest(b)
+    let from = g.at(tied)
+    g.run(10)
+    for _ in 0u64..10 { Tick.step(mut b, g.solids) }
+    for _ in 0u64..10 { Tick.step(mut c, g.solids) }
+    assert places_digest(g.w) == places_digest(b)
+    assert g.at(tied).distance(from) > 0.2 && g.at(tied).distance(c.engine.global(tied).at) < 0.05
+}

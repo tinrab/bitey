@@ -1,8 +1,8 @@
 # Examples
 
-Each folder is one program with several examples.
-`just example FOLDER` lists them, `just example FOLDER NAME` runs one, and the README in the folder says what each of them shows.
-Their pictures, models, and sounds are made in code or are small files of our own, so there is nothing to download, except for `still_life`, whose files `just examples/still-life` fetches.
+Each folder is one program, and most have several examples.
+`just example FOLDER` lists them, or starts the only one, `just example FOLDER NAME` runs one, and the README in the folder says what each of them shows.
+Their pictures, models, and sounds are made in code or are small files of our own, so there is nothing to download, except for `still_life`, whose files `just examples/still-life` fetches, and `joyride`, whose models `just examples/joyride` builds with Blender.
 
 `just example FOLDER NAME picture 60 out.png` draws 60 frames without a window and keeps the last one.
 Further words change it: `light` or `contrast` for another theme, `x2` for a sharp screen, `beside` to submit on another thread than the game, as a window does, and `script="30 tap Space;40 move 640 360;41 click Left"` for input at the given frames.
@@ -30,6 +30,7 @@ Further words change it: `light` or `contrast` for another theme, `x2` for a sha
 | `windmill`   | A windmill that shows many parts of the engine at once.             |
 | `quads`      | Many moving sprites in one short file.                              |
 | `still_life` | An old camera on a table that looks like a photograph.              |
+| `joyride`    | A rally car that drives through crates in a freight yard.           |
 
 ## Pictures
 
@@ -68,6 +69,7 @@ Further words change it: `light` or `contrast` for another theme, `x2` for a sha
 | `prefabs`     | Scenes and prefabs in JSON.                                 |
 | `state`       | Menus, pauses, and other states.                            |
 | `time`        | Clocks, timers, and ticks.                                  |
+| `physics`     | Bodies, joints, characters, cars, ragdolls, and queries.    |
 | `movement`    | Smooth movement between ticks.                              |
 | `async_tasks` | Work on other threads.                                      |
 | `mobile`      | A phone: touch, safe areas, the screen keyboard, and sleep. |

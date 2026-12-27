@@ -1,0 +1,99 @@
+namespace physics.ragdoll
+
+const FIGURES: u64 = 5
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub physics: bitey.physics.World
+    pub solids: bitey.content.Assets<bitey.physics.Solid> = bitey.content.Assets {}
+    pub roots: Vec<u64> = []
+}
+
+struct Limb { over: Option<u64>, to: bitey.Vec3, thickness: f32 }
+
+fn limbs() -> Vec<Limb> {
+    [
+        Limb { over: .None, to: bitey.Vec3.new(0.0, 0.35, 0.0), thickness: 0.15 },
+        Limb { over: .Some(0), to: bitey.Vec3.new(0.0, 0.38, 0.0), thickness: 0.17 },
+        Limb { over: .Some(1), to: bitey.Vec3.new(0.0, 0.32, 0.0), thickness: 0.13 },
+        Limb { over: .Some(1), to: bitey.Vec3.new(0.42, -0.05, 0.0), thickness: 0.07 },
+        Limb { over: .Some(1), to: bitey.Vec3.new(-0.42, -0.05, 0.0), thickness: 0.07 },
+        Limb { over: .Some(0), to: bitey.Vec3.new(0.14, -0.5, 0.0), thickness: 0.09 },
+        Limb { over: .Some(0), to: bitey.Vec3.new(-0.14, -0.5, 0.0), thickness: 0.09 },
+    ]
+}
+
+fn figure(mut w: World, mut s: show.Stage, at: bitey.Vec3, color: u32) -> u64 {
+    let all = limbs()
+    let bones: Vec<u64> = []
+    for k in 0..all.len() {
+        let limb = all[k]
+        let i = w.engine.entities.spawn()
+        let from = if k == 0 {
+            at
+        } else if limb.over == .Some(0) && k >= 5 {
+            bitey.Vec3 { y: 0.0, ..limb.to }
+        } else {
+            all[limb.over ?? 0].to
+        }
+        w.engine.transforms.insert(i, bitey.Transform.from_translation(from))
+        if limb.over is .Some(over) { w.engine.children.attach(i, bones[over]) }
+        bones.push(i)
+        let tip = w.engine.entities.spawn()
+        w.engine.transforms.insert(tip, bitey.Transform.from_translation(limb.to))
+        w.engine.children.attach(tip, bones[k])
+        let long = limb.to.length()
+        let skin = physics.kit.thing(
+            mut s,
+            .Capsule { radius: limb.thickness, half: std.num.max(long * 0.5 - limb.thickness, 0.01) },
+            color,
+        )
+        let turned = bitey.Quat.from_rotation_arc(bitey.Vec3.Y, limb.to.normalized())
+        let place = bitey.Transform { translation: limb.to.scaled(0.5), rotation: turned, ..bitey.Transform {} }
+        let look = physics.kit.put(mut w, skin, place)
+        w.engine.children.attach(look, bones[k])
+    }
+    bones[0]
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        let _ = physics.kit.ground(mut w.engine, mut w.scene, mut w.physics, mut s, 16.0)
+        for k in 0u64..8 {
+            let high = (8 - k).to_f32() * 0.45
+            let stair = physics.kit.thing(mut s, bitey.physics.Shape.block(bitey.Vec3.new(9.0, high, 0.7)), physics.kit.WHITE)
+            let i = physics.kit.put(mut w, stair, bitey.Transform.new(0.0, high * 0.5, k.to_f32() * 0.7 - 3.0))
+            w.physics.colliders.insert(i, bitey.physics.Collider.new(stair.shape.clone()))
+        }
+        for k in 0..FIGURES {
+            let at = bitey.Vec3.new((k.to_f32() - 2.0) * 1.6, 5.0 + (k % 3).to_f32() * 0.7, -1.9)
+            w.roots.push(figure(mut w, mut s, at, physics.kit.COLORS[k % 5]))
+        }
+        for root in w.roots { fall(mut w, root) }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.SPACE) || w.engine.time.tick == 60 {
+            for root in w.roots {
+                let who = w.engine.entities.at(root)
+                w.physics.apply_impulse(who, bitey.Vec3.new(0.0, 60.0, 170.0))
+            }
+        }
+        bitey.physics.Systems.step(mut w.physics, mut w.engine, w.solids)
+    }
+}
+fn fall(mut w: World, root: u64) {
+    let how = bitey.physics.Ragdoll { thickness: 0.22, bend: 0.9, stiffness: .Some(bitey.physics.Spring { hertz: 1.0, damping: 0.7 }) }
+    let _ = w.physics.start_ragdoll(w.engine, root, how)
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { x: 5.0, y: 5.0, z: 10.0 }, target: bitey.Vec3 { y: 1.4 } }
+            fly: true
+            help: "Space throws the figures"
+            ..show.solid("Ragdoll")
+        },
+    )
+}

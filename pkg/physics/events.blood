@@ -1,0 +1,73 @@
+namespace bitey.physics
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Side {
+    pub body: bitey.Entity = bitey.Entity {}
+    pub collider: bitey.Entity = bitey.Entity {}
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Phase { @std.Default(default) Began, Ended }
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Touch {
+    pub a: Side = Side {}
+    pub b: Side = Side {}
+    pub phase: Phase = .Began
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Hit {
+    pub a: Side = Side {}
+    pub b: Side = Side {}
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub normal: bitey.Vec3 = bitey.Vec3 {}
+    pub speed: f32 = 0.0
+    pub tag_a: u64 = 0
+    pub tag_b: u64 = 0
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Crossing {
+    pub sensor: Side = Side {}
+    pub other: Side = Side {}
+    pub phase: Phase = .Began
+}
+
+pub fn Touch.other(t: Touch, who: bitey.Entity) -> Option<Side> {
+    if t.a.body == who || t.a.collider == who { return .Some(t.b) }
+    if t.b.body == who || t.b.collider == who { return .Some(t.a) }
+    .None
+}
+
+fn Solver.side(s: Solver, id: bbox3d.ShapeId) -> Side {
+    if (try s.raw.shape_user_data(id)) is .Ok(data) {
+        let who = unpack(data)
+        if s.shaped.get(who.index.to_u64()) is .Some(shape) { return Side { body: shape.owner_who, collider: who } }
+        return Side { body: who, collider: who }
+    }
+    let raw = id.to_u64()
+    for g in s.gone { if g.id == raw { return g.side } }
+    Side {}
+}
+
+fn World.tell(mut w: World) {
+    for e in w.solver.raw.contact_begin_events() {
+        w.touches.send(Touch { a: w.solver.side(e.shape_a), b: w.solver.side(e.shape_b), phase: .Began })
+    }
+    for e in w.solver.raw.contact_end_events() {
+        w.touches.send(Touch { a: w.solver.side(e.shape_a), b: w.solver.side(e.shape_b), phase: .Ended })
+    }
+    let units = w.solver.settings.units
+    for e in w.solver.raw.contact_hit_events() {
+        w.hits.send(
+            Hit {
+                a: w.solver.side(e.shape_a)
+                b: w.solver.side(e.shape_b)
+                at: pos_of(e.point).scaled(units)
+                normal: vec_of(e.normal)
+                speed: e.approach_speed * units
+                tag_a: e.user_material_id_a
+                tag_b: e.user_material_id_b
+            },
+        )
+    }
+    for e in w.solver.raw.sensor_begin_events() {
+        w.crossings.send(Crossing { sensor: w.solver.side(e.sensor), other: w.solver.side(e.visitor), phase: .Began })
+    }
+    for e in w.solver.raw.sensor_end_events() {
+        w.crossings.send(Crossing { sensor: w.solver.side(e.sensor), other: w.solver.side(e.visitor), phase: .Ended })
+    }
+    w.solver.gone.clear()
+}

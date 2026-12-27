@@ -1,0 +1,252 @@
+namespace joyride.car
+
+pub const START: bitey.Transform = bitey.Transform { translation: bitey.Vec3 { x: 0.0, y: 0.06, z: 29.0 } }
+const RADIUS: f32 = 0.36
+const INWARD: f32 = 0.12
+const FASTEST: f32 = 25.0
+const PULL: f32 = 1250.0
+const BRAKE: f32 = 2600.0
+const SPOTS: [(f32, f32); 4] = [(-0.76, -1.25), (0.76, -1.25), (-0.76, 1.25), (0.76, 1.25)]
+
+@derive(Copy, Default) pub struct Control { pub gas: f32 = 0.0, pub steer: f32 = 0.0, pub handbrake: bool = false }
+
+@derive(Default) pub struct Car {
+    pub row: u64 = 0
+    pub wheels: Vec<u64> = []
+    pub dust: Vec<u64> = []
+    pub steer: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub slip: f32 = 0.0
+    pub braking: bool = false
+    pub tail: Option<bitey.Handle<bitey.content.Material>> = .None
+}
+
+fn rings(rows: [(f32, f32, f32)]) -> Vec<bitey.Vec3> {
+    let points: Vec<bitey.Vec3> = []
+    for (x, y, z) in rows {
+        points.push(bitey.Vec3.new(x, y, z))
+        points.push(bitey.Vec3.new(-x, y, z))
+    }
+    points
+}
+
+fn hull(mut w: joyride.World, points: [bitey.Vec3], spare: bitey.physics.Shape) -> bitey.physics.Shape {
+    if (try bitey.physics.Solid.hull(points)) is .Ok(solid) { return .Solid { solid: w.solids.add(solid) } }
+    spare
+}
+
+fn piece(mut w: joyride.World, shape: bitey.physics.Shape, density: f32) {
+    let i = w.engine.entities.spawn()
+    w.engine.transforms.insert(i, bitey.Transform {})
+    w.engine.children.attach(i, w.car.row)
+    w.physics.colliders.insert(
+        i,
+        bitey.physics.Collider { shape: shape.clone(), density, surface: bitey.physics.Surface { friction: 0.25, bounce: 0.1 } },
+    )
+}
+
+fn body(mut w: joyride.World) {
+    let low = rings([
+        (0.80, 0.33, -1.90)
+        (0.80, 0.33, 1.85)
+        (0.88, 0.50, -1.85)
+        (0.88, 0.50, 1.80)
+        (0.72, 0.55, -2.09)
+        (0.72, 0.55, 2.05)
+        (0.74, 0.79, -1.95)
+        (0.82, 0.93, -0.80)
+        (0.82, 0.93, 1.55)
+        (0.75, 0.89, 1.92)
+    ])
+    let high = rings([(0.775, 0.88, -0.78), (0.775, 0.88, 1.62), (0.60, 1.42, -0.10), (0.60, 1.42, 1.30)])
+    let rack = rings([(0.55, 1.36, -0.10), (0.55, 1.36, 0.02), (0.50, 1.61, -0.08), (0.50, 1.61, 0.0)])
+    let spare: bitey.physics.Shape = .Box { half: bitey.Vec3.new(0.85, 0.3, 2.0) }
+    let floor: Vec<bitey.Vec3> = []
+    for x in [-0.5f32, 0.5] { for y in [0.34f32, 0.42] { for z in [-1.2f32, 1.2] { floor.push(bitey.Vec3.new(x, y, z)) } } }
+    for (points, density) in [(low, 150.0f32), (high, 60.0), (rack, 40.0), (floor, 3400.0)] {
+        let shape = hull(mut w, points, spare)
+        piece(mut w, shape, density)
+    }
+}
+
+fn wheel_joint(front: bool) -> bitey.physics.Wheel {
+    bitey.physics.Wheel {
+        spring: .Some(bitey.physics.Spring { hertz: 8.0, damping: 1.3 })
+        travel: .Some(bitey.physics.Limits { lower: -0.10, upper: 0.13 })
+        spin: .Some(bitey.physics.Drive { speed: 0.0, strength: PULL })
+        steer: .Some(bitey.physics.Spring { hertz: 24.0, damping: 1.0 })
+        steer_strength: 9000.0
+        steer_limits: .Some(if front { bitey.physics.Limits { lower: -0.62, upper: 0.62 } } else { bitey.physics.Limits {} })
+    }
+}
+
+fn puff(mut assets: bitey.content.World) -> bitey.Handle<bitey.content.Image> {
+    let size = 128u32
+    let random = bitey.Random.seeded(5)
+    let blobs: Vec<(bitey.Vec2, f32)> = []
+    for _ in 0u64..34 { blobs.push((random.in_circle().scaled(0.62), random.range(0.14, 0.34))) }
+    let bytes: Vec<u8> = Vec.with_capacity(size.to_u64() * size.to_u64() * 4)
+    for y in 0..size {
+        for x in 0..size {
+            let p = bitey.Vec2.new((x.to_f32() + 0.5) / 64.0 - 1.0, (y.to_f32() + 0.5) / 64.0 - 1.0)
+            let thick = 0.0f32
+            for (at, wide) in blobs { thick += (-p.sub(at).dot(p.sub(at)) / (wide * wide)).exp() * 0.24 }
+            let shown = std.num.min(thick, 1.0) * bitey.smoothstep(1.0, 0.6, p.length())
+            for v in [255u8, 255, 255, (shown * 255.0).to_u8()] { bytes.push(v) }
+        }
+    }
+    assets.images.add(bitey.content.Image.from_rgba(size, size, bytes))
+}
+
+fn dust(mut w: joyride.World, image: bitey.Handle<bitey.content.Image>) {
+    for k in 0u64..4 {
+        let (x, z) = SPOTS[k]
+        let i = w.engine.entities.spawn()
+        w.engine.transforms.insert(i, bitey.Transform.new(x, 0.12, z + 0.25))
+        w.engine.children.attach(i, w.car.row)
+        w.scene.emitters.insert(
+            i,
+            bitey.render.Emitter {
+                rate: 0.0
+                life: bitey.render.Spread { center: 1.6, by: 0.5 }
+                speed: bitey.render.Spread { center: 0.9, by: 0.5 }
+                cone: 0.9
+                gravity: -0.25
+                drag: 1.2
+                size: bitey.render.Course { from: 0.35, to: 2.3 }
+                color: bitey.render.ColorCourse {
+                    from: bitey.Color.hex(0xB9A68A).with_alpha(0.30)
+                    to: bitey.Color.hex(0xB9A68A).with_alpha(0.0)
+                }
+                glow: 0.0
+                image
+                angle: bitey.render.Spread { center: 0.0, by: 3.1 }
+                turn: bitey.render.Spread { center: 0.0, by: 0.6 }
+            },
+        )
+        w.car.dust.push(i)
+    }
+}
+
+pub fn build(mut w: joyride.World, mut s: show.Stage) {
+    w.car.row = joyride.models.spawn(mut w, s.assets, "car", START)
+    w.physics.bodies.insert(w.car.row, bitey.physics.Body { angular_damping: 0.35, linear_damping: 0.04, bullet: true, sleeps: false })
+    body(mut w)
+    for k in 0u64..4 {
+        let (x, z) = SPOTS[k]
+        let at = bitey.Vec3.new(START.translation.x + x, RADIUS, START.translation.z + z)
+        let inward = if x > 0.0 { -INWARD } else { INWARD }
+        let i = w.engine.entities.spawn()
+        w.engine.transforms.insert(i, bitey.Transform.from_translation(at))
+        w.physics.bodies.insert(i, bitey.physics.Body { spins: true, sleeps: false, mass: .Some(24.0), ..bitey.physics.Body.DYNAMIC })
+        let grip = if k < 2 { 1.75f32 } else { 1.45 }
+        w.physics.colliders.insert(
+            i,
+            bitey.physics.Collider {
+                shape: .Sphere { radius: RADIUS }
+                at: bitey.Vec3 { x: inward }
+                surface: bitey.physics.Surface { friction: grip }
+            },
+        )
+        let turn = if x > 0.0 { 0.0 } else { std.f32.PI }
+        let look = joyride.models.spawn(mut w, s.assets, "wheel", bitey.Transform.from_rotation(bitey.Quat.from_rotation_y(turn)))
+        w.engine.children.attach(look, i)
+        let (car, own) = (w.engine.entities.at(w.car.row), w.engine.entities.at(i))
+        let joint = bitey.physics.Joint.wheel(w.engine, car, own, at, bitey.Vec3.Y, bitey.Vec3.X, wheel_joint(k < 2))
+        w.physics.joints.insert(i, joint)
+        w.car.wheels.push(i)
+    }
+    let image = puff(mut s.assets)
+    dust(mut w, image)
+    w.car.tail = joyride.models.material(s.assets, w.models, "car", "Lamp Tail")
+}
+
+fn control(input: bitey.Input) -> Control {
+    let keys = input.move_keys(bitey.Key.W, bitey.Key.A, bitey.Key.S, bitey.Key.D)
+    let arrows = input.move_keys(bitey.Key.UP, bitey.Key.LEFT, bitey.Key.DOWN, bitey.Key.RIGHT)
+    let pad = input.pad(0)
+    let triggers = pad.right_trigger() - pad.left_trigger()
+    Control {
+        gas: std.num.clamp(keys.y + arrows.y + triggers, -1.0, 1.0)
+        steer: std.num.clamp(keys.x + arrows.x + pad.left().x, -1.0, 1.0)
+        handbrake: input.held(bitey.Key.SPACE) || pad.held(bitey.PadButton.SOUTH)
+    }
+}
+
+pub fn drive(mut w: joyride.World) {
+    let wish = control(w.engine.input)
+    let row = w.car.row
+    let .Some(at) = w.engine.transforms.get(row) else { return }
+    let velocity = w.physics.speed_at(row, at.translation)
+    let forward = velocity.dot(at.rotation.rotate(bitey.Vec3.FORWARD))
+    let across = w.physics.speed_at(row, at.point(bitey.Vec3 { z: 1.25 })).dot(at.rotation.rotate(bitey.Vec3.X))
+    w.car.speed = forward
+    let braking = wish.gas * forward < -0.5
+    w.car.braking = braking || wish.handbrake
+    let most = bitey.lerp(0.56, 0.16, std.num.clamp(forward.abs() / 24.0, 0.0, 1.0))
+    w.car.steer = bitey.damp(w.car.steer, -wish.steer * most, 7.0, w.engine.time.delta)
+    let turning = across - velocity.dot(at.right())
+    let steer = w.car.steer - (if wish.steer == 0.0 { turning * 0.10 } else { 0.0 })
+    let top = if wish.gas < 0.0 { FASTEST * 0.4 } else { FASTEST }
+    let drive = if braking {
+        bitey.physics.Drive { speed: 0.0, strength: BRAKE * wish.gas.abs() }
+    } else if wish.gas == 0.0 {
+        bitey.physics.Drive { speed: 0.0, strength: 60.0 }
+    } else {
+        bitey.physics.Drive { speed: -wish.gas * top / RADIUS, strength: PULL * wish.gas.abs() }
+    }
+    let spinning = if braking || wish.gas == 0.0 { 0.0 } else { std.num.clamp(1.0 - forward.abs() / 9.0, 0.0, 1.0) * wish.gas.abs() }
+    let moving = std.num.clamp(velocity.length() / 6.0, 0.0, 1.0)
+    let locked = if wish.handbrake || braking { moving } else { 0.0 }
+    let wanted = std.num.clamp(across.abs() * 0.16 + spinning * 0.7 + locked * 0.8 + moving * 0.04, 0.0, 1.0)
+    w.car.slip = bitey.damp(w.car.slip, wanted, 9.0, w.engine.time.delta)
+    for k in 0..w.car.wheels.len() {
+        let front = k < 2
+        w.physics.joints.edit(w.car.wheels[k]) { mut j =>
+            if j.kind is .Wheel { wheel } {
+                let next = wheel
+                next.spin = .Some(if wish.handbrake && !front { bitey.physics.Drive { speed: 0.0, strength: 4000.0 } } else { drive })
+                if front { if next.steer is .Some(it) { next.steer = .Some(bitey.physics.Spring { rest: steer, ..it }) } }
+                j.kind = .Wheel { wheel: next }
+            }
+        }
+    }
+}
+
+pub fn put(mut w: joyride.World, at: bitey.Transform) {
+    w.put_still(w.car.row, at)
+    for k in 0..w.car.wheels.len() {
+        let (x, z) = SPOTS[k]
+        let spot = at.point(bitey.Vec3.new(x, RADIUS - START.translation.y, z))
+        w.put_still(w.car.wheels[k], bitey.Transform.from_translation(spot).with_rotation(at.rotation))
+    }
+    w.car.steer = 0.0
+    w.car.slip = 0.0
+}
+
+pub fn turn_over(mut w: joyride.World) {
+    let .Some(at) = w.engine.transforms.get(w.car.row) else { return }
+    let ahead = at.rotation.rotate(bitey.Vec3.FORWARD)
+    let turn = std.f32.atan2(-ahead.x, -ahead.z)
+    let spot = at.translation.add(bitey.Vec3 { y: 0.9 })
+    put(mut w, bitey.Transform.from_translation(spot).with_rotation(bitey.Quat.from_rotation_y(turn)))
+}
+
+pub fn show(mut w: joyride.World, mut s: show.Stage) {
+    s.note("${(w.car.speed.abs() * 3.6).to_u64()} km/h")
+    let low = if w.engine.transforms.get(w.car.row) is .Some(at) { at.translation.y < 0.35 } else { false }
+    let rate = if low { w.car.slip * 70.0 } else { 0.0 }
+    let dust = bitey.Color.hex(if w.night { 0x3A362F } else { 0xB39C7C }).with_alpha(0.26)
+    for k in 0..w.car.dust.len() {
+        let share = if k < 2 { 0.35f32 } else { 1.0 }
+        w.scene.emitters.edit(w.car.dust[k]) { mut e =>
+            e.rate = rate * share
+            e.color.from = dust
+            e.color.to = dust.with_alpha(0.0)
+        }
+    }
+    if w.car.tail is .Some(handle) {
+        let strength = if w.car.braking { 14.0f32 } else if w.night { 4.0 } else { 1.2 }
+        let _ = s.assets.materials.edit(handle) { mut m => m.emissive = bitey.Vec3.splat(strength) }
+    }
+}

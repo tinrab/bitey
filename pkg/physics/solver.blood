@@ -1,0 +1,375 @@
+namespace bitey.physics
+
+@derive(Copy, Default, std.Json) priv struct Made {
+    who: bitey.Entity = bitey.Entity {}
+    id: u64 = 0
+    own: bool = false
+    body: Body = Body {}
+    local: bitey.Transform = bitey.Transform {}
+    pose: bitey.Transform = bitey.Transform {}
+    speed: Velocity = Velocity {}
+    lock: Option<u64> = .None
+    driven: u64 = 0
+}
+@derive(Default, std.Json) priv struct Shaped {
+    who: bitey.Entity = bitey.Entity {}
+    id: u64 = 0
+    owner: u64 = 0
+    owner_who: bitey.Entity = bitey.Entity {}
+    collider: Collider = Collider {}
+    frame: bitey.Transform = bitey.Transform {}
+    local: bitey.Transform = bitey.Transform {}
+    version: u32 = 0
+    home: Option<u64> = .None
+    top: f32 = 0.0
+}
+priv const LOCK: u64 = std.u64.MAX
+@derive(Copy, std.Eq) priv enum Part { Body, Shape, Joint }
+
+@derive(Copy, Default, std.Json) priv struct Nap {
+    who: bitey.Entity = bitey.Entity {}
+    velocity: Velocity = Velocity {}
+    awake: bool = true
+}
+@derive(Copy) priv struct Waiting { who: bitey.Entity, row: u64, pose: bitey.Transform }
+@derive(Copy) priv struct Faulty { fault: Fault }
+@derive(Copy) priv struct Gone { id: u64, side: Side }
+@derive(Default) priv struct SeenColumns {
+    bodies: bitey.Seen<Body> = bitey.Seen {}
+    colliders: bitey.Seen<Collider> = bitey.Seen {}
+    velocities: bitey.Seen<Velocity> = bitey.Seen {}
+    transforms: bitey.Seen<bitey.Transform> = bitey.Seen {}
+    places: bitey.Seen<bitey.Place> = bitey.Seen {}
+    children: bitey.Seen<bitey.ChildOf> = bitey.Seen {}
+    joints: bitey.Seen<Joint> = bitey.Seen {}
+    asleep: bitey.Seen<bitey.Asleep> = bitey.Seen {}
+}
+
+pub struct Solver {
+    pub raw: bbox3d.World
+    priv made: bitey.Column<Made>
+    priv shaped: bitey.Column<Shaped>
+    priv solid: bitey.Sparse<u32>
+    priv one_way: bitey.Sparse<bool>
+    priv joined: bitey.Sparse<Jointed>
+    priv bad_joints: bitey.Sparse<Faulty>
+    priv anchors: bitey.Sparse<bitey.Vec3>
+    priv naps: bitey.Sparse<Nap>
+    priv bad_bodies: bitey.Sparse<Faulty>
+    priv bad_shapes: bitey.Sparse<Faulty>
+    priv news: Vec<Fault> = []
+    priv passing: Vec<u64> = []
+    priv homes: Vec<u64> = []
+    priv driven: Vec<u64> = []
+    priv again: Vec<u64> = []
+    priv heavy: Vec<u64> = []
+    priv jumps: Vec<bitey.Entity> = []
+    priv waits: Vec<Waiting> = []
+    priv gone: Vec<Gone> = []
+    priv settings: Settings = Settings {}
+    priv still: Option<u64> = .None
+    priv still_at: bitey.Vec3 = bitey.Vec3 {}
+    priv cell: bitey.IVec3 = bitey.IVec3 {}
+    priv size: f32 = bitey.CELL
+    priv count: u64 = 1
+    priv fresh: bool = false
+    priv loose: Vec<u64> = []
+    priv slept: bool = false
+    priv note: str = ""
+    priv pushes: Vec<Pushed> = []
+    priv seen: SeenColumns = SeenColumns {}
+}
+
+priv const MOST_ROOM: u32 = 1_000_000
+
+fn room_of(n: u32) -> i32 { std.num.min(n, MOST_ROOM).to_i32() }
+fn new_raw(room: Option<Room>) -> bbox3d.World {
+    let r = room ?? Room {}
+    let capacity = bbox3d.Capacity {
+        dynamic_shape_count: room_of(r.shapes)
+        dynamic_body_count: room_of(r.bodies)
+        contact_count: room_of(r.contacts)
+        island_count: room_of(r.islands)
+        sleeping_set_count: room_of(r.islands)
+        joint_count: room_of(r.joints)
+    }
+    loop (def = bbox3d.WorldDef { capacity }) {
+        if (try bbox3d.World.new(def)) is .Ok(raw) { return raw } else { continue(bbox3d.WorldDef {}) }
+    }
+}
+
+fn Solver.with_settings(settings: Settings) -> Solver {
+    let s = Solver {
+        raw: new_raw(settings.room)
+        made: bitey.Column.new()
+        shaped: bitey.Column.new()
+        solid: bitey.Sparse.new()
+        one_way: bitey.Sparse.new()
+        joined: bitey.Sparse.new()
+        bad_joints: bitey.Sparse.new()
+        anchors: bitey.Sparse.new()
+        naps: bitey.Sparse.new()
+        bad_bodies: bitey.Sparse.new()
+        bad_shapes: bitey.Sparse.new()
+        settings
+    }
+    s.apply_settings()
+    let _ = try s.raw.step(1.0 / 60.0, 1)
+    move s
+}
+impl Default for Solver { fn default() -> Solver { Solver.with_settings(Settings {}) } }
+impl bitey.World for Solver {
+    fn wipe(mut s: Self, dead: [u64]) {
+        for i in dead {
+            s.drop_joint(i)
+            s.drop_shape(i)
+            s.drop_body(i)
+            s.bad_joints.remove(i)
+            s.anchors.remove(i)
+            s.naps.remove(i)
+            s.solid.remove(i)
+            s.bad_bodies.remove(i)
+            s.bad_shapes.remove(i)
+        }
+    }
+    fn clear(mut s: Self) { s = Solver.with_settings(s.settings) }
+}
+
+@inline
+fn Solver.meters(s: Solver) -> f32 { 1.0 / s.settings.units }
+
+fn Solver.level(s: Solver, v: bitey.Vec3) -> bitey.Vec3 { if s.settings.flat { bitey.Vec3 { x: v.x, y: v.y, z: 0.0 } } else { v } }
+fn Solver.raw_at(s: Solver, v: bitey.Vec3) -> bbox3d.Pos { raw_pos(s.level(v).scaled(s.meters())) }
+
+fn Solver.apply_settings(mut s: Solver) {
+    let now = s.settings
+    let _ = try s.raw.set_gravity(raw_vec(now.gravity))
+    let _ = try s.raw.set_hit_event_threshold(std.num.max(now.hit_speed, 0.0))
+    let _ = try s.raw.set_restitution_threshold(std.num.max(now.bounce_speed, 0.0))
+    let _ = try s.raw.set_maximum_linear_speed(now.fastest)
+    s.raw.enable_sleeping(now.sleep)
+    s.raw.set_continuous(now.sweep)
+}
+
+fn Solver.tune(mut s: Solver, wanted: Settings) {
+    let now = wanted
+    if !(now.units > 0.0) || !now.units.is_finite() { now.units = 1.0 }
+    if !now.gravity.is_finite() { now.gravity = bitey.Vec3 {} }
+    if s.settings == now { return }
+    let was = s.settings
+    if was.units != now.units || was.room != now.room || was.flat != now.flat {
+        for i in s.made.rows() {
+            let .Some(m) = s.made.owned(i) else { continue }
+            if m.body.kind == .Dynamic { s.naps.insert(i, s.nap_of(m)) }
+        }
+        let next = Solver.with_settings(now)
+        next.cell = s.cell
+        next.size = s.size
+        std.mem.swap(mut next.anchors, mut s.anchors)
+        std.mem.swap(mut next.naps, mut s.naps)
+        std.mem.swap(mut next.pushes, mut s.pushes)
+        std.mem.swap(mut next.news, mut s.news)
+        std.mem.swap(mut next.note, mut s.note)
+        s = move next
+        return
+    }
+    s.settings = now
+    s.apply_settings()
+    if was.gravity != now.gravity { for i in s.made.rows() { s.wake_row(i) } }
+}
+
+fn Solver.shift(mut s: Solver, origin: bitey.Origin) -> bitey.Vec3 {
+    if s.cell == origin.cell && s.size == origin.size { return bitey.Vec3 {} }
+    let by = origin.between(s.cell, origin.cell)
+    s.cell = origin.cell
+    s.size = origin.size
+    let flat_by = s.level(by).scaled(s.meters())
+    let raw_by = raw_vec(flat_by)
+    for i in s.made.rows() {
+        let .Some(m) = s.made.owned(i) else { continue }
+        s.shift_raw(m.id, raw_by)
+        s.made.edit(i) { mut it => it.pose.translation = it.pose.translation.sub(by) }
+    }
+    for i in s.homes { if s.shaped.owned(i) is .Some(shape) { if shape.home is .Some(home) { s.shift_raw(home, raw_by) } } }
+    if s.still is .Some(id) {
+        s.shift_raw(id, raw_by)
+        s.still_at = s.still_at.sub(flat_by)
+    }
+    by
+}
+fn Solver.shift_raw(mut s: Solver, id: u64, by: bbox3d.Vec3) {
+    let body = bbox3d.BodyId.from_u64(id)
+    let .Ok(at) = (try s.raw.body_transform(body)) else { return }
+    let to = vec_of(at.p.to_vec3()).sub(vec_of(by))
+    let _ = try s.raw.set_transform(body, raw_pos(to), at.q)
+}
+
+fn Solver.still_body(mut s: Solver) -> Option<bbox3d.BodyId> {
+    if s.still is .Some(id) { return .Some(bbox3d.BodyId.from_u64(id)) }
+    let .Ok(made) = (try s.raw.create_body(bbox3d.BodyDef {})) else { return .None }
+    s.still = .Some(made.to_u64())
+    s.still_at = bitey.Vec3 {}
+    .Some(made)
+}
+
+fn Solver.wake_row(mut s: Solver, i: u64) {
+    if s.made.owned(i) is .Some(m) { if m.body.kind == .Dynamic { let _ = try s.raw.set_awake(bbox3d.BodyId.from_u64(m.id), true) } }
+}
+fn Solver.wake_shape(mut s: Solver, shape: bbox3d.ShapeId) {
+    let .Ok(body) = (try s.raw.shape_body(shape)) else { return }
+    if (try s.raw.body_type(body)) is .Ok(kind) { if kind == .Dynamic { let _ = try s.raw.set_awake(body, true) } }
+}
+fn Solver.wake_touching(mut s: Solver, id: bbox3d.BodyId) {
+    let .Ok(contacts) = (try s.raw.body_contacts(id)) else { return }
+    for c in contacts {
+        s.wake_shape(c.shape_a)
+        s.wake_shape(c.shape_b)
+    }
+}
+fn Solver.wake_near(mut s: Solver, id: bbox3d.BodyId) {
+    let .Ok(count) = (try s.raw.shape_count(id)) else { return }
+    if count == 0 { return }
+    let .Ok(bounds) = (try s.raw.body_aabb(id)) else { return }
+    let found: Vec<bbox3d.ShapeId> = []
+    let _ = try s.raw.overlap_aabb(bounds, bbox3d.QueryFilter {}) { shape =>
+        found.push(shape)
+        true
+    }
+    for shape in found { s.wake_shape(shape) }
+}
+
+fn Solver.jump(mut s: Solver, i: u64, pose: bitey.Transform) {
+    let .Some(m) = s.made.owned(i) else { return }
+    let id = bbox3d.BodyId.from_u64(m.id)
+    s.wake_touching(id)
+    let _ = try s.raw.set_transform(id, s.raw_at(pose.translation), raw_quat(pose.rotation.normalized()))
+    s.made.edit(i) { mut it => it.pose = pose }
+    if m.lock.is_some() { s.set_lock(i) }
+    for row in s.homes_of(i) {
+        s.drop_shape(row)
+        s.again.push(row)
+    }
+    s.wake_near(id)
+    s.wake_row(i)
+}
+fn Solver.homes_of(s: Solver, owner: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in s.homes { if s.shaped.get(row) is .Some(shape) { if shape.owner == owner { out.push(row) } } }
+    out
+}
+
+fn Solver.drop_shape(mut s: Solver, i: u64) {
+    let .Some(shape) = s.shaped.take(i) else { return }
+    s.one_way.remove(i)
+    s.gone.push(Gone { id: shape.id, side: Side { body: shape.owner_who, collider: shape.who } })
+    if shape.home is .Some(home) {
+        let _ = try s.raw.destroy_body(bbox3d.BodyId.from_u64(home))
+        s.homes = [row for row in s.homes if row != i]
+        return
+    }
+    let _ = try s.raw.destroy_shape(bbox3d.ShapeId.from_u64(shape.id), false)
+    s.heavy.push(shape.owner)
+}
+
+fn Solver.rows_of(s: Solver, i: u64) -> Vec<u64> {
+    let .Some(m) = s.made.get(i) else { return [] }
+    let out = s.homes_of(i)
+    let .Ok(shapes) = (try s.raw.shapes_of(bbox3d.BodyId.from_u64(m.id))) else { return out }
+    for shape in shapes { if (try s.raw.shape_user_data(shape)) is .Ok(data) { out.push(unpack(data).index.to_u64()) } }
+    out
+}
+
+fn Solver.drop_body(mut s: Solver, i: u64) {
+    let .Some(m) = s.made.owned(i) else { return }
+    for row in s.rows_of(i) {
+        s.drop_shape(row)
+        s.again.push(row)
+    }
+    let id = bbox3d.BodyId.from_u64(m.id)
+    s.loosen(id)
+    let _ = try s.raw.destroy_body(id)
+    s.made.remove(i)
+}
+
+fn Solver.speed_of(s: Solver, id: u64) -> Velocity {
+    let body = bbox3d.BodyId.from_u64(id)
+    let linear = (try s.raw.body_linear_velocity(body)).ok() ?? bbox3d.Vec3 {}
+    let angular = (try s.raw.body_angular_velocity(body)).ok() ?? bbox3d.Vec3 {}
+    Velocity { linear: vec_of(linear).scaled(s.settings.units), angular: vec_of(angular) }
+}
+fn Solver.nap_of(s: Solver, m: Made) -> Nap {
+    let awake = (try s.raw.is_body_awake(bbox3d.BodyId.from_u64(m.id))).ok() ?? true
+    Nap { who: m.who, velocity: s.speed_of(m.id), awake }
+}
+fn Solver.set_speed(mut s: Solver, id: u64, v: Velocity) {
+    let body = bbox3d.BodyId.from_u64(id)
+    if !v.linear.is_finite() || !v.angular.is_finite() { return }
+    let _ = try s.raw.set_linear_velocity(body, raw_vec(v.linear.scaled(s.meters())))
+    let _ = try s.raw.set_angular_velocity(body, raw_vec(v.angular))
+}
+
+fn Solver.locks_of(s: Solver, body: Body) -> Locks {
+    if !s.settings.flat { return body.locks }
+    let turns = if body.locks.turns == .None { Turns.None } else { Turns.AboutZ }
+    Locks { x: body.locks.x, y: body.locks.y, z: true, turns }
+}
+
+fn Locks.axes(l: Locks) -> (bitey.Quat, bool, bool, bool) {
+    match l.turns {
+        .AboutX => (bitey.Quat.from_rotation_y(std.f32.HALF_PI), l.z, l.y, l.x)
+        .AboutY => (bitey.Quat.from_rotation_x(-std.f32.HALF_PI), l.x, l.z, l.y)
+        _ => (bitey.Quat {}, l.x, l.y, l.z)
+    }
+}
+
+fn Solver.set_lock(mut s: Solver, i: u64) {
+    let .Some(m) = s.made.owned(i) else { return }
+    if m.lock is .Some(old) { let _ = try s.raw.destroy_joint(bbox3d.JointId.from_u64(old), false) }
+    s.made.edit(i) { mut it => it.lock = .None }
+    let id = bbox3d.BodyId.from_u64(m.id)
+    let locks = s.locks_of(m.body)
+    let _ = try s.raw.set_fixed_rotation(id, locks.turns == .None)
+    let turning = !(locks.turns is .Free | .None)
+    if m.body.kind != .Dynamic || !(locks.x || locks.y || locks.z || turning) { return }
+    let (axes, lock_x, lock_y, lock_z) = locks.axes()
+    let .Some(still) = s.still_body() else { return }
+    let .Ok(at) = (try s.raw.body_transform(id)) else { return }
+    let place = pos_of(at.p).sub(s.still_at)
+    let def = bbox3d.MotionLockJointDef {
+        base: bbox3d.JointDef {
+            body_a: still
+            body_b: id
+            local_frame_a: bbox3d.Transform { p: raw_vec(place), q: raw_quat(axes) }
+            local_frame_b: bbox3d.Transform { p: bbox3d.Vec3 {}, q: raw_quat(quat_of(at.q).inverse().mul(axes).normalized()) }
+            collide_connected: true
+            user_data: LOCK
+        }
+        lock_linear_x: lock_x
+        lock_linear_y: lock_y
+        lock_linear_z: lock_z
+        lock_angular_xy: turning
+    }
+    if (try s.raw.create_motion_lock_joint(def)) is .Ok(joint) { s.made.edit(i) { mut it => it.lock = .Some(joint.to_u64()) } }
+}
+
+priv const LOOSE_MASS: f32 = 1.0
+
+fn Solver.weigh(mut s: Solver) {
+    let rows = std.mem.take(mut s.heavy)
+    for i in rows {
+        let .Some(m) = s.made.get(i) else { continue }
+        if m.body.kind != .Dynamic { continue }
+        let (id, wanted) = (bbox3d.BodyId.from_u64(m.id), m.body.mass)
+        let _ = try s.raw.apply_mass_from_shapes(id)
+        let .Ok(data) = (try s.raw.body_mass_data(id)) else { continue }
+        if data.mass > 0.0 {
+            let .Some(mass) = wanted else { continue }
+            let by = mass / data.mass
+            let raw = bbox3d.MassData { mass, center: data.center, inertia: data.inertia.scale(by) }
+            let _ = try s.raw.set_mass_data(id, raw)
+            continue
+        }
+        let mass = wanted ?? LOOSE_MASS
+        let _ = try s.raw.set_mass_data(id, bbox3d.MassData { mass, inertia: bbox3d.Matrix3.diagonal(mass * 0.1, mass * 0.1, mass * 0.1) })
+    }
+}

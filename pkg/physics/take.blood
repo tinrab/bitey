@@ -1,0 +1,459 @@
+namespace bitey.physics
+
+fn pose_of(engine: bitey.engine.World, i: u64) -> bitey.Transform {
+    let out = if engine.transforms.get(i) is .Some(t) { t.to_owned() } else { bitey.Transform {} }
+    let root = i
+    let up = engine.children.parent(i)
+    while up is .Some(a) {
+        if engine.transforms.get(a) is .Some(t) { out = t.mul(out) }
+        root = a
+        up = engine.children.parent(a)
+    }
+    let start = if engine.places.get(root) is .Some(place) {
+        if place.rides { return out }
+        engine.origin.start(place.cell)
+    } else {
+        engine.origin.start(bitey.IVec3 {})
+    }
+    out.translation = out.translation.add(start)
+    out
+}
+
+@derive(bitey.System)
+pub fn take(mut physics: World, engine: bitey.engine.World, solids: bitey.content.Assets<Solid>) {
+    physics.take_changes(engine, solids, .Some(engine.time.delta))
+}
+
+pub fn World.settle(mut w: World, engine: bitey.engine.World, solids: bitey.content.Assets<Solid>) { w.take_changes(engine, solids, .None) }
+
+pub fn World.teleport(mut w: World, mut engine: bitey.engine.World, i: u64, to: bitey.Transform) {
+    engine.teleport(i, to)
+    w.solver.jumps.push(engine.entities.at(i))
+}
+
+fn World.take_changes(mut w: World, engine: bitey.engine.World, solids: bitey.content.Assets<Solid>, seconds: Option<f32>) {
+    w.solver.tune(w.settings)
+    let by = w.solver.shift(engine.origin)
+    if by != bitey.Vec3.ZERO { w.shift_anchors(by) }
+    let look = w.look_at(engine, solids)
+    for i in look.clone() { w.take_body(engine, i, seconds) }
+    for i in look { w.take_collider(engine, solids, i) }
+    let again = std.mem.take(mut w.solver.again)
+    for i in again { w.take_collider(engine, solids, i) }
+    w.solver.weigh()
+    w.take_joints(engine)
+    w.solver.jumps.clear()
+    w.solver.rest_driven(w.velocities)
+}
+
+priv fn mark(mut bits: Vec<u64>, w: u64, more: u64) {
+    if more == 0 { return }
+    while bits.len() <= w { bits.push(0) }
+    bits[w] |= more
+}
+
+fn World.known_word(w: World, k: u64) -> u64 {
+    bitey.Mask.word(w.bodies, k) | bitey.Mask.word(w.colliders, k) | bitey.Mask.word(w.solver.made, k) | bitey.Mask.word(w.solver.shaped, k)
+}
+
+fn World.look_at(mut w: World, engine: bitey.engine.World, solids: bitey.content.Assets<Solid>) -> bitey.Rows {
+    let bits: Vec<u64> = []
+    let stirred: Vec<u64> = []
+    let linked = !engine.children.is_empty()
+    let own = [
+        w.bodies.news_words(mut w.solver.seen.bodies)
+        w.colliders.news_words(mut w.solver.seen.colliders)
+        w.velocities.news_words(mut w.solver.seen.velocities)
+        engine.transforms.news_words(mut w.solver.seen.transforms)
+        engine.places.news_words(mut w.solver.seen.places)
+    ]
+    for words in own { for word in words {
+        let k = word.to_u64()
+        mark(mut bits, k, w.known_word(k))
+        if linked && k < engine.children.owns.len() { mark(mut stirred, k, engine.children.owns[k]) }
+    } }
+    for i in bitey.Rows.flat(stirred) { if w.is_stirred(engine, i) { w.mark_below(engine, i, mut bits) } }
+    let slept = engine.asleep.news_words(mut w.solver.seen.asleep)
+    if slept.len() > 0 { w.solver.slept = true }
+    for words in [engine.children.news_words(mut w.solver.seen.children), move slept] {
+        for word in words {
+            let k = word.to_u64()
+            mark(mut bits, k, w.known_word(k))
+            if k >= engine.children.owns.len() { continue }
+            let left = engine.children.owns[k]
+            while left != 0 {
+                w.mark_below(engine, k * 64 + left.trailing_zeros(), mut bits)
+                left &= left - 1
+            }
+        }
+    }
+    for i in w.solver.solid.rows() {
+        let now = w.solid_version(solids, i)
+        if w.solver.solid.get(i) is .Some(was) { if was.to_owned() != now { mark(mut bits, i / 64, 1u64 << (i % 64)) } }
+    }
+    for one in w.solver.waits { mark(mut bits, one.row / 64, 1u64 << (one.row % 64)) }
+    for who in w.solver.jumps { if engine.entities.row(who) is .Some(i) { mark(mut bits, i / 64, 1u64 << (i % 64)) } }
+    bitey.Rows.flat(bits)
+}
+fn World.solid_version(w: World, solids: bitey.content.Assets<Solid>, i: u64) -> u32 {
+    if w.colliders.get(i) is .Some(c) { if c.shape is .Solid { solid } { return solids.version(solid) } }
+    0
+}
+fn World.mark_below(w: World, engine: bitey.engine.World, i: u64, mut bits: Vec<u64>) {
+    let left: Vec<u64> = []
+    engine.children.children_into(i, mut left)
+    while left.try_pop() is .Some(k) {
+        mark(mut bits, k / 64, w.known_word(k / 64) & (1u64 << (k % 64)))
+        engine.children.children_into(k, mut left)
+    }
+}
+fn World.is_stirred(w: World, engine: bitey.engine.World, i: u64) -> bool {
+    let .Some(local) = engine.transforms.get(i) else { return true }
+    if w.solver.made.get(i) is .Some(m) { return m.own != w.bodies.has(i) || m.local != local.to_owned() }
+    if w.bodies.has(i) { return true }
+    if w.solver.shaped.get(i) is .Some(shape) { return shape.local != local.to_owned() }
+    true
+}
+
+fn World.body_over(w: World, engine: bitey.engine.World, i: u64) -> Option<u64> {
+    let up = engine.children.parent(i)
+    while up is .Some(a) {
+        if w.bodies.has(a) { return .Some(a) }
+        up = engine.children.parent(a)
+    }
+    .None
+}
+
+fn Solver.blame(mut s: Solver, i: u64, who: bitey.Entity, reason: Reason, part: Part) {
+    let fault = Fault { who, reason }
+    let old = match part {
+        .Body => s.bad_bodies.owned(i)
+        .Shape => s.bad_shapes.owned(i)
+        .Joint => s.bad_joints.owned(i)
+    }
+    if old is .Some(was) { if was.fault == fault { return } }
+    match part {
+        .Body => s.bad_bodies.insert(i, Faulty { fault })
+        .Shape => s.bad_shapes.insert(i, Faulty { fault })
+        .Joint => s.bad_joints.insert(i, Faulty { fault })
+    }
+    s.news.push(fault)
+}
+
+fn World.take_body(mut w: World, engine: bitey.engine.World, i: u64, seconds: Option<f32>) {
+    let who = engine.entities.at(i)
+    if w.solver.made.owned(i) is .Some(m) { if m.who != who { w.solver.drop_body(i) } }
+    let own = w.bodies.has(i)
+    let asleep = engine.asleep.has(i)
+    let wanted = engine.transforms.has(i) && (own || (w.colliders.has(i) && w.body_over(engine, i).is_none()))
+    if !wanted || asleep {
+        if asleep && w.solver.made.owned(i) is .Some(m) { w.solver.naps.insert(i, w.solver.nap_of(m)) }
+        w.solver.drop_body(i)
+        w.solver.bad_bodies.remove(i)
+        return
+    }
+    let body = w.bodies.owned(i) ?? Body.STATIC
+    let pose = pose_of(engine, i)
+    if pose_fault(pose, w.solver.meters()) is .Some(reason) {
+        w.solver.drop_body(i)
+        w.solver.blame(i, who, reason, .Body)
+        return
+    }
+    let local = engine.transforms.owned(i) ?? bitey.Transform {}
+    if !w.solver.made.has(i) { w.make_body(i, who, body, own, local, pose) } else { w.solver.change_body(i, body, own) }
+    if !w.solver.made.has(i) { return }
+    w.solver.bad_bodies.remove(i)
+    let jumps = w.solver.jumps.contains(who) || (if seconds is .Some(s) { s <= 0.0 } else { false })
+    w.solver.move_body(i, local, pose, seconds, jumps, engine.places.pages.len() > 0)
+    if w.velocities.owned(i) is .Some(v) { w.solver.take_speed(i, v) }
+}
+
+priv fn pose_fault(pose: bitey.Transform, meters: f32) -> Option<Reason> {
+    if !pose.translation.is_finite() || !turn_is_good(pose.rotation) || !pose.scale.is_finite() { return .Some(.NotFinite) }
+    if pose.translation.abs().max_element() * meters > FARTHEST { return .Some(.Far) }
+    .None
+}
+
+fn World.make_body(mut w: World, i: u64, who: bitey.Entity, body: Body, own: bool, local: bitey.Transform, pose: bitey.Transform) {
+    let speed = w.velocities.owned(i) ?? Velocity {}
+    let awake = body.awake
+    if w.solver.naps.take(i) is .Some(nap) { if nap.who == who {
+        speed = nap.velocity
+        awake = nap.awake
+    } }
+    if body.kind == .Static { speed = Velocity {} }
+    let meters = w.solver.meters()
+    let def = bbox3d.BodyDef {
+        body_type: raw_kind(body.kind)
+        position: w.solver.raw_at(pose.translation)
+        rotation: raw_quat(pose.rotation.normalized())
+        linear_velocity: raw_vec(speed.linear.scaled(meters))
+        angular_velocity: raw_vec(speed.angular)
+        linear_damping: body.linear_damping
+        angular_damping: body.angular_damping
+        gravity_scale: body.gravity_scale
+        user_data: pack(who)
+        enable_sleep: body.sleeps
+        sleep_threshold: std.num.max(body.sleep_speed, 0.0)
+        is_awake: awake
+        is_bullet: body.bullet
+        allow_fast_rotation: body.spins
+    }
+    let .Ok(id) = (try w.solver.raw.create_body(def)) else {
+        w.solver.blame(i, who, .Refused, .Body)
+        return
+    }
+    w.solver.made.insert(i, Made { who, id: id.to_u64(), own, body, local, pose, speed })
+    w.solver.set_lock(i)
+    w.solver.heavy.push(i)
+}
+
+fn Solver.change_body(mut s: Solver, i: u64, body: Body, own: bool) {
+    let .Some(m) = s.made.owned(i) else { return }
+    if m.body == body && m.own == own { return }
+    let was = m.body
+    let id = bbox3d.BodyId.from_u64(m.id)
+    s.made.edit(i) { mut it =>
+        it.body = body
+        it.own = own
+    }
+    if was.kind != body.kind {
+        for row in s.rows_of(i) {
+            s.drop_shape(row)
+            s.again.push(row)
+        }
+        let _ = try s.raw.set_body_type(id, raw_kind(body.kind))
+        if was.kind == .Static || body.kind == .Static { s.made.edit(i) { mut it => it.speed = Velocity {} } }
+    }
+    let set = try {
+        s.raw.set_gravity_scale(id, body.gravity_scale)?
+        s.raw.set_linear_damping(id, body.linear_damping)?
+        s.raw.set_angular_damping(id, body.angular_damping)?
+        s.raw.set_bullet(id, body.bullet)?
+        s.raw.allow_fast_rotation(id, body.spins)?
+        s.raw.enable_body_sleep(id, body.sleeps)?
+        s.raw.set_sleep_threshold(id, body.sleep_speed)?
+    }
+    if set.is_err() { s.blame(i, m.who, .Refused, .Body) }
+    if was.kind != body.kind || was.locks != body.locks { s.set_lock(i) }
+    if was.kind != body.kind || was.mass != body.mass { s.heavy.push(i) }
+    s.wake_row(i)
+}
+
+fn Solver.move_body(
+    mut s: Solver,
+    i: u64,
+    local: bitey.Transform,
+    pose: bitey.Transform,
+    seconds: Option<f32>,
+    jumps: bool,
+    is_loose: bool,
+) {
+    if s.waits.len() > 0 { s.waits = [one for one in s.waits if one.row != i] }
+    let .Some(m) = s.made.owned(i) else { return }
+    if s.settings.flat {
+        m.pose.translation.z = pose.translation.z
+        s.made.edit(i) { mut it => it.pose.translation.z = pose.translation.z }
+    }
+    let slack: f32 = if is_loose { 0.0005 * s.settings.units } else { 0.0 }
+    let same_place = m.pose.translation == pose.translation || m.pose.translation.near(pose.translation, slack)
+    let turned = m.pose.rotation != pose.rotation
+    s.made.edit(i) { mut it =>
+        it.local = local
+        it.pose.scale = pose.scale
+    }
+    if m.pose.scale != pose.scale { s.loosen(bbox3d.BodyId.from_u64(m.id)) }
+    if same_place && !turned && !jumps { return }
+    if m.body.kind == .Kinematic && !jumps {
+        if seconds is .Some(span) { s.drive(i, pose, span) } else { s.waits.push(Waiting { who: m.who, row: i, pose }) }
+        return
+    }
+    if same_place && !turned { return }
+    s.jump(i, pose)
+}
+
+fn Solver.drive(mut s: Solver, i: u64, pose: bitey.Transform, seconds: f32) {
+    let .Some(m) = s.made.owned(i) else { return }
+    let to = bbox3d.WorldTransform { p: s.raw_at(pose.translation), q: raw_quat(pose.rotation.normalized()) }
+    let _ = try s.raw.set_target_transform(bbox3d.BodyId.from_u64(m.id), to, seconds, true)
+    if m.driven != s.count { s.driven.push(i) }
+    let count = s.count
+    s.made.edit(i) { mut it =>
+        it.pose = pose
+        it.driven = count
+    }
+}
+fn Solver.drive_waiting(mut s: Solver, seconds: f32) {
+    for one in std.mem.take(mut s.waits) {
+        let .Some(m) = s.made.owned(one.row) else { continue }
+        if m.who == one.who && m.body.kind == .Kinematic { s.drive(one.row, one.pose, seconds) }
+    }
+}
+
+fn Solver.take_speed(mut s: Solver, i: u64, v: Velocity) {
+    let .Some(m) = s.made.owned(i) else { return }
+    if m.speed == v || m.body.kind == .Static || m.driven == s.count { return }
+    s.set_speed(m.id, v)
+    s.made.edit(i) { mut it => it.speed = v }
+    s.wake_row(i)
+}
+
+fn Solver.rest_driven(mut s: Solver, velocities: bitey.Column<Velocity>) {
+    let old = std.mem.take(mut s.driven)
+    for i in old {
+        let .Some(m) = s.made.owned(i) else { continue }
+        if m.driven == s.count {
+            s.driven.push(i)
+            continue
+        }
+        let id = bbox3d.BodyId.from_u64(m.id)
+        let speed = velocities.owned(i) ?? Velocity {}
+        s.set_speed(m.id, speed)
+        s.made.edit(i) { mut it => it.speed = speed }
+        let _ = try s.raw.set_transform(id, s.raw_at(m.pose.translation), raw_quat(m.pose.rotation.normalized()))
+    }
+}
+
+fn World.take_collider(mut w: World, engine: bitey.engine.World, solids: bitey.content.Assets<Solid>, i: u64) {
+    let who = engine.entities.at(i)
+    if w.solver.shaped.owned(i) is .Some(old) { if old.who != who { w.solver.drop_shape(i) } }
+    let there = w.colliders.has(i) && engine.transforms.has(i) && !engine.asleep.has(i)
+    if !there {
+        w.solver.drop_shape(i)
+        w.solver.solid.remove(i)
+        w.solver.bad_shapes.remove(i)
+        return
+    }
+    let c = w.colliders.owned(i) ?? Collider {}
+    let owner = if w.bodies.has(i) { i } else { w.body_over(engine, i) ?? i }
+    let .Some(m) = w.solver.made.owned(owner) else {
+        w.solver.drop_shape(i)
+        return
+    }
+    let version = w.solid_version(solids, i)
+    if c.shape is .Solid { solid } {
+        w.solver.solid.insert(i, version)
+        if solids.get(solid).is_none() {
+            w.solver.drop_shape(i)
+            if solids.state(solid) != .Loading { w.solver.blame(i, who, .NoSolid, .Shape) }
+            return
+        }
+    } else {
+        w.solver.solid.remove(i)
+    }
+    let local = engine.transforms.owned(i) ?? bitey.Transform {}
+    let frame = collider_frame(c, frame_under(engine, i, owner, m.pose.scale), w.solver.meters())
+    frame.translation = w.solver.level(frame.translation)
+    if collider_fault(c, frame) is .Some(reason) {
+        w.solver.drop_shape(i)
+        w.solver.blame(i, who, reason, .Shape)
+        return
+    }
+    if w.solver.shaped.owned(i) is .Some(old) {
+        let same = old.owner == owner && old.owner_who == m.who && old.frame == frame && old.version == version
+        if same && old.collider == c {
+            w.solver.shaped.edit(i) { mut it => it.local = local }
+            return
+        }
+        if same && w.solver.retouch(i, old, c) { return }
+        w.solver.drop_shape(i)
+    }
+    let made = Shaped { who, owner, owner_who: m.who, collider: move c, frame, local, version }
+    if (try w.solver.make_shape(i, move made, m, solids)) is .Err(reason) {
+        w.solver.blame(i, who, reason, .Shape)
+        return
+    }
+    w.solver.bad_shapes.remove(i)
+}
+
+priv fn frame_under(engine: bitey.engine.World, i: u64, owner: u64, scale: bitey.Vec3) -> bitey.Transform {
+    if i == owner { return bitey.Transform { scale, ..bitey.Transform.IDENTITY } }
+    let out = engine.transforms.owned(i) ?? bitey.Transform {}
+    let up = engine.children.parent(i)
+    while up is .Some(a) {
+        if a == owner { break }
+        if engine.transforms.get(a) is .Some(t) { out = t.mul(out) }
+        up = engine.children.parent(a)
+    }
+    bitey.Transform { translation: out.translation.mul(scale), rotation: out.rotation, scale: out.scale.mul(scale) }
+}
+
+fn Solver.retouch(mut s: Solver, i: u64, old: Shaped, c: Collider) -> bool {
+    let was = old.collider
+    if was.shape != c.shape || was.at != c.at || was.turned != c.turned || was.sensor != c.sensor { return false }
+    if was.one_way.is_some() != c.one_way.is_some() || was.asks != c.asks || c.shape is .Solid { .. } { return false }
+    let id = bbox3d.ShapeId.from_u64(old.id)
+    let set = try {
+        s.raw.set_material(id, raw_surface(c.surface, s.meters()))?
+        if was.layers != c.layers { s.raw.set_filter(id, raw_filter(c.layers), true)? }
+        s.raw.enable_contact_events(id, c.reports.touches)?
+        s.raw.enable_hit_events(id, c.reports.hits)?
+        if was.density != c.density && !c.sensor { s.raw.set_density(id, c.density, false)? }
+    }
+    if set.is_err() { return false }
+    if was.density != c.density { s.heavy.push(old.owner) }
+    s.shaped.edit(i) { mut it => it.collider = c.clone() }
+    s.wake_row(old.owner)
+    true
+}
+
+fn Solver.make_shape(mut s: Solver, i: u64, move made: Shaped, m: Made, solids: bitey.content.Assets<Solid>) fails { Reason } {
+    let meters = s.meters()
+    if m.body.kind == .Static && stands_alone(made.collider, solids) {
+        let turned = m.pose.rotation.normalized()
+        let at = s.level(m.pose.translation).scaled(meters).add(turned.rotate(made.frame.translation))
+        let def = bbox3d.BodyDef {
+            position: raw_pos(at)
+            rotation: raw_quat(turned.mul(made.frame.rotation).normalized())
+            user_data: pack(m.who)
+        }
+        let .Ok(home) = (try s.raw.create_body(def)) else { fail .Refused }
+        let frame = bitey.Transform { scale: made.frame.scale, ..bitey.Transform.IDENTITY }
+        match try { add_shape(mut s.raw, home, made.collider, made.who, frame, meters, solids)? } {
+            .Ok(id) => {
+                made.id = id.to_u64()
+                made.home = .Some(home.to_u64())
+                made.top = s.top_of(id, made, m, solids)
+                s.keep_shape(i, move made)
+                s.homes.push(i)
+            }
+            .Err(reason) => {
+                let _ = try s.raw.destroy_body(home)
+                fail reason
+            }
+        }
+        return
+    }
+    let id = add_shape(mut s.raw, bbox3d.BodyId.from_u64(m.id), made.collider, made.who, made.frame, meters, solids)?
+    s.heavy.push(made.owner)
+    made.id = id.to_u64()
+    made.top = s.top_of(id, made, m, solids)
+    s.keep_shape(i, move made)
+}
+
+fn Solver.top_of(s: Solver, id: bbox3d.ShapeId, made: Shaped, m: Made, solids: bitey.content.Assets<Solid>) -> f32 {
+    let .Some(way) = made.collider.one_way else { return 0.0 }
+    let .Solid { solid } = made.collider.shape else { return 0.0 }
+    let along = way.normalized_or(bitey.Vec3.Y)
+    let sized = along.mul(made.frame.scale)
+    if solids.get(solid) is .Some(found) {
+        if found.geometry is .Hull { hull } { return farthest(hull.points, sized) }
+        if found.geometry is .Mesh { mesh } { return farthest(mesh.vertices, sized) }
+    }
+    let .Ok(box) = (try s.raw.shape_aabb(id)) else { return 0.0 }
+    let (lower, upper) = (vec_of(box.lower_bound), vec_of(box.upper_bound))
+    let turned = m.pose.rotation.normalized()
+    let up = turned.mul(made.frame.rotation).rotate(along)
+    let center = s.level(m.pose.translation).scaled(s.meters()).add(turned.rotate(made.frame.translation))
+    lower.add(upper).scaled(0.5).sub(center).dot(up) + upper.sub(lower).scaled(0.5).dot(up.abs())
+}
+fn farthest(points: [bbox3d.Vec3], way: bitey.Vec3) -> f32 {
+    let far = -std.f32.INFINITY
+    for p in points { far = std.num.max(far, vec_of(p).dot(way)) }
+    far
+}
+
+fn Solver.keep_shape(mut s: Solver, i: u64, move made: Shaped) {
+    if made.collider.one_way.is_some() { s.one_way.insert(i, true) }
+    s.shaped.insert(i, move made)
+}

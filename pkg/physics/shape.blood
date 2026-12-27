@@ -1,0 +1,175 @@
+namespace bitey.physics
+
+fn scale_is_even(s: bitey.Vec3) -> bool {
+    let most = s.max_element()
+    most - s.min_element() <= most * 0.001
+}
+
+fn collider_frame(c: Collider, over: bitey.Transform, meters: f32) -> bitey.Transform {
+    let turned = c.turned.normalized()
+    let scale = over.scale
+    if turned != bitey.Quat.IDENTITY {
+        scale = bitey.Vec3 {
+            x: over.scale.mul(turned.rotate(bitey.Vec3.X)).length()
+            y: over.scale.mul(turned.rotate(bitey.Vec3.Y)).length()
+            z: over.scale.mul(turned.rotate(bitey.Vec3.Z)).length()
+        }
+    }
+    bitey.Transform {
+        translation: over.point(c.at).scaled(meters)
+        rotation: over.rotation.mul(turned).normalized()
+        scale: scale.scaled(meters)
+    }
+}
+
+fn shape_def(c: Collider, who: bitey.Entity, meters: f32) -> bbox3d.ShapeDef {
+    bbox3d.ShapeDef {
+        user_data: pack(who)
+        material: raw_surface(c.surface, meters)
+        density: if c.sensor { 0.0 } else { c.density }
+        filter: raw_filter(c.layers)
+        is_sensor: c.sensor
+        enable_sensor_events: true
+        enable_contact_events: c.reports.touches
+        enable_hit_events: c.reports.hits
+        enable_pre_solve_events: c.asks || c.one_way.is_some()
+        enable_custom_filtering: c.asks
+        update_body_mass: false
+    }
+}
+
+fn collider_fault(c: Collider, frame: bitey.Transform) -> Option<Reason> {
+    if !c.at.is_finite()
+        || !turn_is_good(c.turned)
+        || !frame.translation.is_finite()
+        || !turn_is_good(frame.rotation)
+        || !frame.scale.is_finite() {
+        return .Some(.NotFinite)
+    }
+    if !(frame.scale.abs().min_element() > 0.0) { return .Some(.NoSize) }
+    let least = match c.shape {
+        .Sphere { radius } => radius
+        .Box { half } => half.min_element()
+        .Capsule { radius, half } => if half >= 0.0 { radius } else { -1.0 }
+        .Cylinder { radius, half } => std.num.min(radius, half)
+        .Cone { radius, half } => std.num.min(radius, half)
+        .Solid { .. } => 1.0
+    }
+    if !least.is_finite() { return .Some(.NotFinite) }
+    if !(least > 0.0) { return .Some(.NoSize) }
+    .None
+}
+
+fn stands_alone(c: Collider, solids: bitey.content.Assets<Solid>) -> bool {
+    let .Solid { solid } = c.shape else { return false }
+    let .Some(found) = solids.get(solid) else { return false }
+    !(found.geometry is .Hull { .. })
+}
+
+fn add_shape(
+    mut raw: bbox3d.World,
+    body: bbox3d.BodyId,
+    c: Collider,
+    who: bitey.Entity,
+    frame: bitey.Transform,
+    meters: f32,
+    solids: bitey.content.Assets<Solid>,
+) -> bbox3d.ShapeId fails { Reason } {
+    let def = shape_def(c, who, meters)
+    let place = bbox3d.Transform { p: raw_vec(frame.translation), q: raw_quat(frame.rotation) }
+    let scale = frame.scale.abs()
+    let made: Result<bbox3d.ShapeId, bbox3d.WorldError> = match c.shape {
+        .Sphere { radius } => {
+            if scale_is_even(scale) {
+                try raw.create_sphere(body, def, bbox3d.Sphere { center: place.p, radius: radius * scale.x })
+            } else {
+                add_simple(mut raw, body, def, c.shape, place, frame.scale)
+            }
+        }
+        .Capsule { radius, half } => {
+            if std.f32.abs(scale.x - scale.z) <= scale.x * 0.001 {
+                let up = frame.rotation.rotate(bitey.Vec3 { x: 0.0, y: half * scale.y, z: 0.0 })
+                let (a, b) = (frame.translation.sub(up), frame.translation.add(up))
+                try raw.create_capsule(body, def, bbox3d.Capsule { center1: raw_vec(a), center2: raw_vec(b), radius: radius * scale.x })
+            } else {
+                add_simple(mut raw, body, def, c.shape, place, frame.scale)
+            }
+        }
+        .Box { half } => {
+            let h = half.mul(scale)
+            try raw.create_hull(body, def, bbox3d.Hull.from_transformed_box(h.x, h.y, h.z, place))
+        }
+        .Cylinder { .. } | .Cone { .. } => add_simple(mut raw, body, def, c.shape, place, frame.scale)
+        .Solid { solid } => {
+            let .Some(found) = solids.get(solid) else { fail .NoSolid }
+            for s in found.surfaces { def.materials.push(raw_surface(s, meters)) }
+            add_solid(mut raw, body, def, found, frame, solids)?
+        }
+    }
+    match made {
+        .Ok(id) => id
+        .Err(e) => fail if e == .NotStatic { Reason.OnlyStill } else { Reason.Refused }
+    }
+}
+
+priv fn add_simple(
+    mut raw: bbox3d.World,
+    body: bbox3d.BodyId,
+    def: bbox3d.ShapeDef,
+    shape: Shape,
+    place: bbox3d.Transform,
+    scale: bitey.Vec3,
+) -> Result<bbox3d.ShapeId, bbox3d.WorldError> {
+    let .Some(hull) = simple_hull(shape) else { return .Err(.InvalidInput) }
+    try raw.create_transformed_hull(body, def, hull, place, raw_vec(scale))
+}
+
+priv fn add_solid(
+    mut raw: bbox3d.World,
+    body: bbox3d.BodyId,
+    def: bbox3d.ShapeDef,
+    found: Solid,
+    frame: bitey.Transform,
+    solids: bitey.content.Assets<Solid>,
+) -> Result<bbox3d.ShapeId, bbox3d.WorldError> fails { Reason } {
+    let at_origin = frame.translation == bitey.Vec3.ZERO && frame.rotation == bitey.Quat.IDENTITY
+    match found.geometry {
+        .Hull { hull } => {
+            let place = bbox3d.Transform { p: raw_vec(frame.translation), q: raw_quat(frame.rotation) }
+            try raw.create_transformed_hull(body, def, hull, place, raw_vec(frame.scale))
+        }
+        .Mesh { mesh } => {
+            if at_origin { return try raw.create_mesh(body, def, mesh, raw_vec(frame.scale)) }
+            let .Some(moved) = moved_mesh(mesh, frame) else { fail .NoSize }
+            try raw.create_mesh(body, def, moved, bbox3d.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+        }
+        .Heights { field, plan } => {
+            if !at_origin { fail .OnlyStill }
+            if frame.scale == bitey.Vec3.ONE { return try raw.create_height_field(body, def, field) }
+            let sized = plan.clone()
+            sized.scale = raw_vec(vec_of(plan.scale).mul(frame.scale))
+            let .Some(made) = bbox3d.HeightField.new(sized) else { fail .NoSize }
+            try raw.create_height_field(body, def, made)
+        }
+        .Group { group, pieces } => {
+            if !at_origin { fail .OnlyStill }
+            if frame.scale == bitey.Vec3.ONE { return try raw.create_compound(body, def, group) }
+            if !scale_is_even(frame.scale) { fail .Stretched }
+            let .Ok(sized) = (try group_of(pieces, solids, frame.scale.x)) else { fail .NoSolid }
+            try raw.create_compound(body, def, sized)
+        }
+    }
+}
+
+priv fn moved_mesh(mesh: bbox3d.Mesh, frame: bitey.Transform) -> Option<bbox3d.Mesh> {
+    let points: Vec<bbox3d.Vec3> = [raw_vec(frame.point(vec_of(v))) for v in mesh.vertices]
+    let indices: Vec<u32> = Vec.with_capacity(mesh.triangles.len() * 3)
+    let flips = frame.scale.product() < 0.0
+    for t in mesh.triangles {
+        indices.push(t.corners[0])
+        indices.push(if flips { t.corners[2] } else { t.corners[1] })
+        indices.push(if flips { t.corners[1] } else { t.corners[2] })
+    }
+    let how = bbox3d.MeshOptions { material_indices: [m for m in mesh.material_indices], identify_edges: true }
+    bbox3d.Mesh.from_triangles(points, indices, how)
+}

@@ -1,0 +1,94 @@
+namespace bitey.physics
+
+pub fn Joint.drag(engine: bitey.engine.World, who: bitey.Entity, at: bitey.Vec3, strength: f32) -> Joint {
+    let pull = Pull { place: .Some(Spring { hertz: 7.0, damping: 1.0 }), place_strength: strength, spin_strength: strength * 0.1 }
+    let j = Joint.between(engine, .None, who, at, bitey.Vec3.Z, .Pull { pull })
+    j.collide = true
+    j
+}
+pub fn Joint.drag_to(mut j: Joint, at: bitey.Vec3) { j.frame_a.at = at }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Ragdoll {
+    pub thickness: f32 = 0.2
+    pub bend: f32 = 0.7
+    pub twist: f32 = 0.4
+    pub stiffness: Option<Spring> = .None
+    pub density: f32 = 1000.0
+    pub damping: f32 = 0.2
+    pub layers: Layers = Layers {}
+}
+
+@derive(std.Eq, Default, std.Json, std.Show) pub struct Bone {
+    pub body: Option<Body> = .None
+    pub collider: Option<Collider> = .None
+    pub joint: Option<Joint> = .None
+}
+
+pub fn World.start_ragdoll(mut w: World, engine: bitey.engine.World, root: u64, how: Ragdoll = Ragdoll {}) -> u64 {
+    let count: u64 = 0
+    let left: Vec<(u64, Option<u64>)> = [(root, .None)]
+    while left.try_pop() is .Some(one) {
+        let (i, over) = one
+        let kids: Vec<u64> = []
+        engine.children.children_into(i, mut kids)
+        let own = over
+        if engine.transforms.has(i) && kids.len() > 0 {
+            if w.make_bone(engine, i, over, kids[0], how) {
+                own = .Some(i)
+                count += 1
+            }
+        }
+        for kid in kids { left.push((kid, own)) }
+    }
+    count
+}
+pub fn World.stop_ragdoll(mut w: World, engine: bitey.engine.World, root: u64) {
+    let left: Vec<u64> = [root]
+    while left.try_pop() is .Some(i) {
+        if w.bones.take(i) is .Some(was) { w.free_bone(i, move was) }
+        engine.children.children_into(i, mut left)
+    }
+}
+
+fn World.free_bone(mut w: World, i: u64, move was: Bone) {
+    if was.body is .Some(body) { w.bodies.insert(i, body) } else {
+        w.bodies.remove(i)
+        w.velocities.remove(i)
+    }
+    if was.collider is .Some(collider) { w.colliders.insert(i, collider.clone()) } else { w.colliders.remove(i) }
+    if was.joint is .Some(joint) { w.joints.insert(i, joint) } else { w.joints.remove(i) }
+}
+
+fn World.make_bone(mut w: World, engine: bitey.engine.World, i: u64, over: Option<u64>, tip: u64, how: Ragdoll) -> bool {
+    let .Some(to) = engine.transforms.owned(tip) else { return false }
+    let size = pose_of(engine, i).scale
+    let length = to.translation.mul(size).length()
+    if !(length * w.solver.meters() > 0.01) { return false }
+    let along = to.translation.normalized_or(bitey.Vec3.Y)
+    let radius = length * how.thickness
+    let grown = std.num.max(size.x, 0.000001)
+    let shape: Shape = .Capsule { radius: radius / grown, half: std.num.max(length * 0.5 - radius, 0.0) / grown }
+    if !w.bones.has(i) { w.bones.insert(i, Bone { body: w.bodies.owned(i), collider: w.colliders.owned(i), joint: w.joints.owned(i) }) }
+    w.bodies.insert(i, Body { linear_damping: how.damping, angular_damping: how.damping, ..Body.DYNAMIC })
+    let collider = Collider.new(move shape)
+    collider.at = to.translation.scaled(0.5)
+    collider.turned = bitey.Quat.from_rotation_arc(bitey.Vec3.Y, along)
+    collider.density = how.density
+    collider.layers = how.layers
+    w.colliders.insert(i, move collider)
+    if over is .Some(a) {
+        let pose = pose_of(engine, i)
+        let twist = Limits { lower: -how.twist, upper: how.twist }
+        let kind: JointKind = .Ball { cone: .Some(how.bend), twist: .Some(twist), spring: how.stiffness }
+        let joint = Joint.between(
+            engine,
+            .Some(engine.entities.at(a)),
+            engine.entities.at(i),
+            pose.translation,
+            pose.rotation.rotate(along),
+            kind,
+        )
+        w.joints.insert(i, joint)
+    }
+    true
+}

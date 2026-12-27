@@ -1,0 +1,166 @@
+namespace bitey.physics
+
+@derive(Copy, std.Eq, std.Hash, Default, std.Json, std.Show) pub struct Mask { pub bits: u64 = 0 }
+
+pub const Mask.ALL: Mask = Mask { bits: 0xFFFF_FFFF_FFFF_FFFF }
+pub const Mask.NONE: Mask = Mask { bits: 0 }
+
+@inline
+pub fn Mask.bit(n: u64) -> Mask requires n < 64 { Mask { bits: 1u64 << n } }
+
+@inline
+pub fn Mask.with(a: Mask, b: Mask) -> Mask { Mask { bits: a.bits | b.bits } }
+
+@inline
+pub fn Mask.without(a: Mask, b: Mask) -> Mask { Mask { bits: a.bits & (b.bits ^ std.u64.MAX) } }
+
+@inline
+pub fn Mask.has(a: Mask, b: Mask) -> bool { a.bits & b.bits != 0 }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Group {
+    @std.Default(default) None
+    Meets { number: u32 }
+    Ignores { number: u32 }
+}
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Layers {
+    pub on: Mask = Mask { bits: 1 }
+    pub meets: Mask = Mask { bits: 0xFFFF_FFFF_FFFF_FFFF }
+    pub group: Group = .None
+}
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum BodyKind { @std.Default(default) Dynamic, Kinematic, Static }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Turns { @std.Default(default) Free, None, AboutX, AboutY, AboutZ }
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Locks {
+    pub x: bool = false
+    pub y: bool = false
+    pub z: bool = false
+    pub turns: Turns = .Free
+}
+
+pub const Locks.FLAT: Locks = Locks { x: false, y: false, z: true, turns: .AboutZ }
+pub const Locks.UPRIGHT: Locks = Locks { x: false, y: false, z: false, turns: .AboutY }
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Body {
+    pub kind: BodyKind = .Dynamic
+    @bitey.Saved(step: "0.1", start: "1") pub gravity_scale: f32 = 1.0
+    @bitey.Saved(range: "0..", step: "0.05") pub linear_damping: f32 = 0.0
+    @bitey.Saved(range: "0..", step: "0.05") pub angular_damping: f32 = 0.0
+    pub locks: Locks = Locks {}
+    @bitey.Saved(unit: "kg", tip: "from the shapes when empty") pub mass: Option<f32> = .None
+    @bitey.Saved(tip: "also swept against other moving bodies") pub bullet: bool = false
+    @bitey.Saved(tip: "may turn very fast; for wheels and balls") pub spins: bool = false
+    pub sleeps: bool = true
+    @bitey.Saved(unit: "m/s", tip: "it falls asleep when it stays slower than this") pub sleep_speed: f32 = 0.05
+    @bitey.Saved(tip: "whether it moves from the first tick on") pub awake: bool = true
+}
+
+pub const Body.DYNAMIC: Body = Body {}
+pub const Body.KINEMATIC: Body = Body { kind: .Kinematic }
+pub const Body.STATIC: Body = Body { kind: .Static }
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Velocity {
+    pub linear: bitey.Vec3 = bitey.Vec3 {}
+    pub angular: bitey.Vec3 = bitey.Vec3 {}
+}
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Surface {
+    @bitey.Saved(range: "0..", step: "0.05", start: "0.6") pub friction: f32 = 0.6
+    @bitey.Saved(range: "0..1", step: "0.05") pub bounce: f32 = 0.0
+    @bitey.Saved(range: "0..", step: "0.01") pub rolling: f32 = 0.0
+    @bitey.Saved(tip: "moves what lies on it, as a belt does") pub belt: bitey.Vec3 = bitey.Vec3 {}
+    @bitey.Saved(tip: "a number of the game's own, for sounds and effects") pub tag: u64 = 0
+}
+
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Reports { pub touches: bool = false, pub hits: bool = false }
+
+pub const Reports.ALL: Reports = Reports { touches: true, hits: true }
+
+@derive(std.Eq, std.Json, std.Show) pub enum Shape {
+    Sphere { radius: f32 }
+    Box { half: bitey.Vec3 }
+    Capsule { radius: f32, half: f32 }
+    Cylinder { radius: f32, half: f32 }
+    Cone { radius: f32, half: f32 }
+    Solid { solid: bitey.Handle<Solid> }
+}
+impl Default for Shape { fn default() -> Shape { .Sphere { radius: 0.5 } } }
+
+@inline
+pub fn Shape.cube(size: f32) -> Shape { .Box { half: bitey.Vec3.splat(size * 0.5) } }
+
+@inline
+pub fn Shape.block(size: bitey.Vec3) -> Shape { .Box { half: size.scaled(0.5) } }
+
+@inline
+pub fn Shape.rect(size: bitey.Vec2) -> Shape {
+    .Box { half: bitey.Vec3 { x: size.x * 0.5, y: size.y * 0.5, z: std.num.max(size.x, size.y) * 0.5 } }
+}
+
+@derive(bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Collider {
+    pub shape: Shape = .Sphere { radius: 0.5 }
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub turned: bitey.Quat = bitey.Quat {}
+    pub surface: Surface = Surface {}
+    @bitey.Saved(unit: "kg/m³", range: "0..", start: "1000") pub density: f32 = 1000.0
+    pub layers: Layers = Layers {}
+    @bitey.Saved(tip: "stops nothing and says what is inside") pub sensor: bool = false
+    pub reports: Reports = Reports {}
+    @bitey.Saved(tip: "solid only from the side it points away from") pub one_way: Option<bitey.Vec3> = .None
+    @bitey.Saved(tip: "asks the `Hooks` of the game before it touches anything") pub asks: bool = false
+}
+
+pub fn Collider.new(move shape: Shape) -> Collider { Collider { shape: move shape } }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub enum Saving { @std.Default(default) Light, Exact }
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Room {
+    pub bodies: u32 = 0
+    pub shapes: u32 = 0
+    pub contacts: u32 = 0
+    pub joints: u32 = 0
+    pub islands: u32 = 0
+}
+@derive(Copy, bitey.Fields, std.Eq, Default, std.Json, std.Show) pub struct Settings {
+    @bitey.Saved(unit: "m/s²") pub gravity: bitey.Vec3 = bitey.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    @bitey.Saved(range: "1..", start: "4") pub steps: u32 = 4
+    @bitey.Saved(tip: "how many units of the game are one meter") pub units: f32 = 1.0
+    @bitey.Saved(tip: "every body stays in its plane, for 2D") pub flat: bool = false
+    pub sleep: bool = true
+    @bitey.Saved(tip: "keeps fast bodies from passing through what stands still") pub sweep: bool = true
+    @bitey.Saved(unit: "m/s", tip: "hits slower than this aren't reported") pub hit_speed: f32 = 1.0
+    @bitey.Saved(unit: "m/s", tip: "nothing bounces below this") pub bounce_speed: f32 = 1.0
+    @bitey.Saved(unit: "m/s") pub fastest: f32 = 400.0
+    pub saving: Saving = .Light
+    @bitey.Saved(tip: "how many of each to make space for at the start") pub room: Option<Room> = .None
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum Reason {
+    NotFinite
+    NoSize
+    Far
+    OnlyStill
+    Stretched
+    NoSolid
+    Refused
+    SameBody
+    BothStill
+}
+
+pub fn Reason.message(r: Reason) -> str {
+    match r {
+        .NotFinite => "has a number that isn't finite"
+        .NoSize => "has a shape or a scale without a size"
+        .Far => "is more than 100 km away from the origin"
+        .OnlyStill => "moves, but its shape can only stand still"
+        .Stretched => "has a group of shapes that is scaled unevenly"
+        .NoSolid => "names a solid that isn't loaded"
+        .Refused => "has settings that the solver doesn't take, such as a negative one"
+        .SameBody => "joins a body with itself"
+        .BothStill => "joins two bodies that never move by themselves"
+    }
+}
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub struct Fault { pub who: bitey.Entity, pub reason: Reason }

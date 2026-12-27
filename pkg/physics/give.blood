@@ -1,0 +1,126 @@
+namespace bitey.physics
+
+@derive(bitey.System)
+pub fn solve(mut physics: World, time: bitey.Time) { physics.step(time.delta) }
+
+@derive(bitey.System)
+pub fn solve_threads(mut physics: World, time: bitey.Time) needs { std.tasks.Tasks } { physics.step_threads(time.delta) }
+
+fn Settings.sub_steps(s: Settings) -> i32 { std.num.clamp(s.steps, 1, 64).to_i32() }
+
+@derive(Copy) priv struct Moved { row: u64, depth: u64, pose: bitey.Transform }
+
+@derive(bitey.System)
+pub fn give(mut physics: World, mut engine: bitey.engine.World) {
+    for fault in std.mem.take(mut physics.solver.news) {
+        let row = engine.entities.row(fault.who)
+        let name = if row is .Some(i) { if engine.names.get(i) is .Some(n) { " (${n.text})" } else { "" } } else { "" }
+        engine.logs.warn("physics", "entity ${fault.who}$name ${fault.reason.message()}")
+        physics.faults.send(fault)
+    }
+    if !physics.solver.note.is_empty() { engine.logs.warn("physics", std.mem.take(mut physics.solver.note)) }
+    if !physics.solver.fresh { return }
+    physics.solver.fresh = false
+    let linked = !engine.children.is_empty()
+    let late: Vec<Moved> = []
+    let units = physics.solver.settings.units
+    for e in physics.solver.raw.body_events() {
+        let who = unpack(e.user_data)
+        let .Some(i) = engine.entities.row(who) else { continue }
+        let .Some(m) = physics.solver.made.owned(i) else { continue }
+        if m.driven == physics.solver.count { continue }
+        let at = pos_of(e.transform.p).scaled(units)
+        if physics.solver.locks_of(m.body).z { at.z = m.pose.translation.z }
+        let pose = bitey.Transform { translation: at, rotation: quat_of(e.transform.q), scale: m.pose.scale }
+        let speed = physics.solver.speed_of(m.id)
+        physics.solver.made.edit(i) { mut it =>
+            it.pose = pose
+            it.speed = speed
+        }
+        if physics.velocities.has(i) { physics.velocities.edit(i) { mut v => v = speed } }
+        if linked && (engine.children.has(i) || engine.children.first_child(i).is_some()) {
+            late.push(Moved { row: i, depth: depth_of(engine, i), pose })
+            continue
+        }
+        physics.give_place(mut engine, i, pose)
+    }
+    if late.len() > 0 { physics.give_linked(mut engine, mut late) }
+    physics.break_joints()
+    physics.tell()
+    physics.solver.count += 1
+}
+
+priv fn depth_of(engine: bitey.engine.World, i: u64) -> u64 {
+    let n: u64 = 0
+    let up = engine.children.parent(i)
+    while up is .Some(a) {
+        n += 1
+        up = engine.children.parent(a)
+    }
+    n
+}
+
+fn World.give_place(mut w: World, mut engine: bitey.engine.World, i: u64, pose: bitey.Transform) {
+    let start = if engine.places.get(i) is .Some(place) {
+        if place.rides { bitey.Vec3 {} } else { engine.origin.start(place.cell) }
+    } else {
+        engine.origin.start(bitey.IVec3 {})
+    }
+    let local = bitey.Transform { translation: pose.translation.sub(start), rotation: pose.rotation, scale: bitey.Vec3.ONE }
+    engine.transforms.edit(i) { mut t =>
+        t.translation = local.translation
+        t.rotation = local.rotation
+        local.scale = t.scale
+    }
+    w.solver.made.edit(i) { mut it => it.local = local }
+}
+
+fn World.give_linked(mut w: World, mut engine: bitey.engine.World, mut late: Vec<Moved>) {
+    let met: Set<u64> = Set.new()
+    for one in late { let _ = met.insert(one.row) }
+    for k in 0..late.len() {
+        for row in engine.children.descendants(late[k].row) {
+            let .Some(m) = w.solver.made.owned(row) else { continue }
+            if m.body.kind == .Dynamic { if met.insert(row) { late.push(Moved { row, depth: depth_of(engine, row), pose: m.pose }) } }
+        }
+    }
+    late.sort_by { a, b => if a.depth != b.depth { a.depth.cmp(b.depth) } else { a.row.cmp(b.row) } }
+    for one in late {
+        let .Some(up) = engine.children.parent(one.row) else {
+            w.give_place(mut engine, one.row, one.pose)
+            continue
+        }
+        let over = pose_of(engine, up)
+        let turned = over.rotation.normalized().inverse()
+        let at = turned.rotate(one.pose.translation.sub(over.translation)).div(over.scale)
+        let local = bitey.Transform { translation: at, rotation: turned.mul(one.pose.rotation).normalized(), scale: bitey.Vec3.ONE }
+        if !local.translation.is_finite() { continue }
+        engine.transforms.edit(one.row) { mut t =>
+            t.translation = local.translation
+            t.rotation = local.rotation
+            local.scale = t.scale
+        }
+        let pose = pose_of(engine, one.row)
+        w.solver.made.edit(one.row) { mut it =>
+            it.local = local
+            it.pose = pose
+        }
+    }
+}
+
+fn set_pose(mut engine: bitey.engine.World, i: u64, pose: bitey.Transform) {
+    let local = pose
+    if engine.children.parent(i) is .Some(up) {
+        let over = pose_of(engine, up)
+        let turned = over.rotation.normalized().inverse()
+        local.translation = turned.rotate(pose.translation.sub(over.translation)).div(over.scale)
+        local.rotation = turned.mul(pose.rotation).normalized()
+    } else if engine.places.get(i) is .Some(place) {
+        if !place.rides { local.translation = pose.translation.sub(engine.origin.start(place.cell)) }
+    }
+    if !local.translation.is_finite() { return }
+    engine.transforms.edit(i) { mut t =>
+        t.translation = local.translation
+        t.rotation = local.rotation
+    }
+}

@@ -1,0 +1,137 @@
+namespace physics.car
+
+const COLUMNS: u64 = 81
+const SPACING: f32 = 2.0
+const TOP: f32 = 45.0
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub physics: bitey.physics.World
+    pub solids: bitey.content.Assets<bitey.physics.Solid> = bitey.content.Assets {}
+    pub car: u64 = 0
+    pub wheels: Vec<u64> = []
+    pub gas: f32 = 0.0
+    pub steer: f32 = 0.0
+}
+
+fn height(x: f32, z: f32) -> f32 {
+    let far = bitey.smoothstep(4.0, 24.0, std.f32.sqrt(x * x + z * z))
+    (std.f32.sin(x * 0.13) * 1.6 + std.f32.cos(z * 0.11 + x * 0.05) * 1.8) * far
+}
+
+fn put_back(mut w: World) {
+    for k in 0..w.wheels.len() + 1 {
+        let (row, at) = if k == 0 { (w.car, bitey.Vec3.new(0.0, 1.2, 0.0)) } else { (w.wheels[k - 1], wheel_at(k - 1)) }
+        w.physics.teleport(mut w.engine, row, bitey.Transform.from_translation(at))
+        w.physics.velocities.insert(row, bitey.physics.Velocity {})
+    }
+}
+
+fn wheel_at(k: u64) -> bitey.Vec3 { bitey.Vec3.new(if k % 2 == 0 { -0.95 } else { 0.95 }, 0.75, if k < 2 { -1.2 } else { 1.2 }) }
+
+fn hills(mut w: World, mut s: show.Stage) {
+    let half = (COLUMNS - 1).to_f32() * SPACING * 0.5
+    let heights: Vec<f32> = Vec.with_capacity(COLUMNS * COLUMNS)
+    for z in 0..COLUMNS { for x in 0..COLUMNS { heights.push(height(x.to_f32() * SPACING - half, z.to_f32() * SPACING - half)) } }
+    let mesh = bitey.content.Mesh.plane(half * 2.0, (COLUMNS - 2).to_u32())
+    for i in 0..mesh.vertex_count() {
+        let p = mesh.position(i)
+        mesh.set_position(i, bitey.Vec3 { y: height(p.x, p.z), ..p })
+    }
+    mesh.compute_normals()
+    let grass = s.assets.materials.add(bitey.content.Material { color: bitey.Color.hex(physics.kit.GREEN), roughness: 0.95 })
+    let _ = w.spawn_mesh(s.assets.meshes.add(move mesh), grass, bitey.Transform {})
+    let .Ok(solid) = (try bitey.physics.Solid.heights(heights, COLUMNS, bitey.Vec2.splat(SPACING))) else { return }
+    let land = w.engine.entities.spawn()
+    w.engine.transforms.insert(land, bitey.Transform.new(-half, 0.0, -half))
+    let collider = bitey.physics.Collider.new(.Solid { solid: w.solids.add(move solid) })
+    collider.surface.friction = 1.0
+    w.physics.colliders.insert(land, move collider)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        hills(mut w, mut s)
+        let hull = physics.kit.thing(mut s, bitey.physics.Shape.block(bitey.Vec3.new(1.7, 0.5, 3.6)), physics.kit.RED)
+        let cabin = physics.kit.thing(mut s, bitey.physics.Shape.block(bitey.Vec3.new(1.4, 0.55, 1.7)), physics.kit.WHITE)
+        let round = physics.kit.thing(mut s, .Sphere { radius: 0.42 }, 0x20242C)
+        let tire = s.assets.meshes.add(bitey.content.Mesh.cylinder(0.42, 0.3, 32))
+        w.car = physics.kit.put(mut w, hull, bitey.Transform.new(0.0, 1.2, 0.0))
+        physics.kit.give(mut w.physics, w.car, hull, bitey.physics.Body.DYNAMIC)
+        w.physics.colliders.edit(w.car) { mut c =>
+            c.density = 350.0
+            c.at.y = -0.1
+        }
+        let roof = physics.kit.put(mut w, cabin, bitey.Transform.new(0.0, 0.5, 0.2))
+        w.engine.children.attach(roof, w.car)
+        for k in 0u64..4 {
+            let front = k < 2
+            let at = wheel_at(k)
+            let i = w.engine.entities.spawn()
+            w.engine.transforms.insert(i, bitey.Transform.from_translation(at))
+            physics.kit.give(mut w.physics, i, round, bitey.physics.Body { spins: true, ..bitey.physics.Body.DYNAMIC })
+            w.physics.colliders.edit(i) { mut c =>
+                c.surface.friction = 1.6
+                c.density = 300.0
+            }
+            let look = w.spawn_mesh(tire, round.paint, bitey.Transform.from_rotation(bitey.Quat.from_rotation_z(std.f32.HALF_PI)))
+            w.engine.children.attach(look, i)
+            let wheel = bitey.physics.Wheel {
+                spring: .Some(bitey.physics.Spring { hertz: 3.0, damping: 0.6 })
+                travel: .Some(bitey.physics.Limits { lower: -0.25, upper: 0.2 })
+                spin: .Some(bitey.physics.Drive { speed: 0.0, strength: 900.0 })
+                steer: if front { .Some(bitey.physics.Spring { hertz: 10.0, damping: 0.8 }) } else { .None }
+                steer_strength: 5000.0
+                steer_limits: .Some(bitey.physics.Limits { lower: -0.6, upper: 0.6 })
+            }
+            let (car, own) = (w.engine.entities.at(w.car), w.engine.entities.at(i))
+            w.physics.joints.insert(i, bitey.physics.Joint.wheel(w.engine, car, own, at, bitey.Vec3.Y, bitey.Vec3.X, wheel))
+            w.wheels.push(i)
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let wish = w.engine.input.move_keys(bitey.Key.W, bitey.Key.A, bitey.Key.S, bitey.Key.D)
+        let dt = w.engine.time.delta
+        w.gas = bitey.damp(w.gas, wish.y * TOP, 1.5, dt)
+        w.steer = bitey.damp(w.steer, -wish.x * 0.45, 6.0, dt)
+        let (gas, steer) = (w.gas, w.steer)
+        for k in 0..w.wheels.len() {
+            w.physics.joints.edit(w.wheels[k]) { mut j =>
+                if j.kind is .Wheel { wheel } {
+                    let next = wheel
+                    next.spin = .Some(bitey.physics.Drive { speed: -gas, strength: 900.0 })
+                    if k < 2 { if next.steer is .Some(it) { next.steer = .Some(bitey.physics.Spring { rest: steer, ..it }) } }
+                    j.kind = .Wheel { wheel: next }
+                }
+            }
+        }
+        if w.engine.input.pressed(bitey.Key.R) { put_back(mut w) }
+        bitey.physics.Systems.step(mut w.physics, mut w.engine, w.solids)
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        let speed = w.physics.speed_at(w.car, w.engine.global(w.car).at).length()
+        s.note("${(speed * 3.6).to_u64()} km/h")
+        if w.engine.global_at(w.car, w.engine.time.overstep) is .Some(shown) {
+            let at = shown.parts()
+            let back = at.rotation.rotate(bitey.Vec3.Z)
+            let behind = bitey.Vec3 { x: back.x, z: back.z }.normalized_or(bitey.Vec3.Z)
+            let eye = at.translation.add(behind.scaled(8.5)).add(bitey.Vec3 { y: 3.4 })
+            let dt = w.engine.time.real_delta
+            w.engine.transforms.edit(s.eye) { mut t =>
+                t = bitey.Transform.from_translation(bitey.damp(t.translation, eye, 5.0, dt)).looking_at(at.translation, bitey.Vec3.UP)
+            }
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    show.run<World>(
+        show.Options {
+            view: .Solid { eye: bitey.Vec3 { x: 3.0, y: 4.6, z: 9.0 }, target: bitey.Vec3 { y: 1.0 } }
+            help: "WASD drives, R puts the car back"
+            script: "10 key W down\n100 key A down\n130 key A up"
+            ..show.solid("Car")
+        },
+    )
+}

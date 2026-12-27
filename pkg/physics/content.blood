@@ -1,0 +1,77 @@
+namespace bitey.physics
+
+pub fn Solid.hull_of(mesh: bitey.content.Mesh, corners: u64 = 32) -> Solid fails { Error } {
+    Solid.hull([mesh.position(i) for i in 0..mesh.vertex_count()], corners)?
+}
+pub fn Solid.mesh_of(mesh: bitey.content.Mesh, options: MeshOptions = MeshOptions {}) -> Solid fails { Error } {
+    if mesh.triangle_count() == 0 { fail .NoTriangles }
+    Solid.mesh([mesh.position(i) for i in 0..mesh.vertex_count()], mesh.indices, options)?
+}
+
+@derive(Default, std.Json) pub struct Notes { pub body: Option<Body> = .None, pub collider: Option<Collider> = .None }
+@derive(std.Json) priv struct NotesOf { physics: Option<Notes> = .None }
+
+pub fn Notes.read(extras: str) -> Option<Notes> fails { std.json.Bad } {
+    if extras.is_empty() { return .None }
+    std.json.decode<NotesOf>(extras)?.physics
+}
+pub fn World.add_notes(mut w: World, i: u64, move notes: Notes) {
+    if notes.body is .Some(body) { w.bodies.insert(i, body) }
+    if std.mem.take(mut notes.collider) is .Some(collider) { w.colliders.insert(i, move collider) }
+}
+
+priv const MAGIC: u32 = 0x44_4C_4F_53
+
+pub fn Solid.to_bytes(s: Solid) -> Option<Vec<u8>> {
+    let (out, body) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let kind: u8 = match s.geometry {
+        .Hull { hull } => {
+            hull.write_bytes(mut body)
+            0
+        }
+        .Mesh { mesh } => {
+            mesh.write_bytes(mut body)
+            1
+        }
+        .Heights { .. } | .Group { .. } => return .None
+    }
+    let surfaces = std.json.encode<Vec<Surface>>(s.surfaces)
+    out.push_u32_le(MAGIC)
+    out.push_byte(kind)
+    out.push_u32_le(surfaces.len().to_u32())
+    out.push_str(surfaces)
+    out.push_bytes(body)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+priv fn word_at(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24)
+}
+
+pub fn Solid.from_bytes(data: [u8]) -> Option<Solid> {
+    if data.len() < 9 { return .None }
+    if word_at(data, 0) != MAGIC { return .None }
+    let end = 9 + word_at(data, 5).to_u64()
+    if end > data.len() { return .None }
+    let .Ok(text) = (try std.text.from_utf8_slice(data[9..end])) else { return .None }
+    let .Ok(surfaces) = (try std.json.decode<Vec<Surface>>(text)) else { return .None }
+    match data[4] {
+        0 => {
+            let .Some(hull) = bbox3d.Hull.from_bytes(data[end..]) else { return .None }
+            .Some(Solid { geometry: .Hull { hull: move hull }, surfaces: move surfaces })
+        }
+        1 => {
+            let .Some(mesh) = bbox3d.Mesh.from_bytes(data[end..]) else { return .None }
+            .Some(Solid { geometry: .Mesh { mesh: move mesh }, surfaces: move surfaces })
+        }
+        _ => .None
+    }
+}
+
+impl bitey.content.Format for Solid {
+    fn decode(mut from: bitey.content.Reader) -> Solid fails { bitey.content.FormatError } {
+        let .Some(solid) = Solid.from_bytes(from.bytes()) else {
+            fail bitey.content.FormatError { text: "the file is not a prepared solid" }
+        }
+        solid
+    }
+}

@@ -1,0 +1,286 @@
+namespace bitey.physics
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Ground {
+    pub side: Side = Side {}
+    pub normal: bitey.Vec3 = bitey.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub speed: bitey.Vec3 = bitey.Vec3 {}
+    pub tag: u64 = 0
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Character {
+    pub wish: bitey.Vec3 = bitey.Vec3 {}
+    pub radius: f32 = 0.3
+    pub height: f32 = 1.8
+    pub up: bitey.Vec3 = bitey.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub steepest: f32 = 0.87
+    pub step: f32 = 0.35
+    pub snap: f32 = 0.2
+    pub strength: f32 = 500.0
+    pub air_grip: f32 = 5.0
+    pub gravity_scale: f32 = 1.0
+    pub flies: bool = false
+    pub meets: Mask = Mask.ALL
+    pub velocity: bitey.Vec3 = bitey.Vec3 {}
+    pub ground: Option<Ground> = .None
+}
+
+priv const SKIN: f32 = 0.01
+priv const SLIDES: u64 = 5
+priv const PLANES: u64 = 32
+
+@derive(Copy) priv struct Walker { who: bitey.Entity, up: bitey.Vec3, half: f32, radius: f32, filter: Filter, meters: f32 }
+@derive(Copy) priv struct Wall { normal: bitey.Vec3, at: bitey.Vec3, side: Side }
+
+fn World.walker(w: World, who: bitey.Entity, c: Character) -> Walker {
+    let radius = std.num.max(c.radius, 0.001 * w.solver.settings.units)
+    let half = std.num.max(c.height * 0.5 - radius, 0.0)
+    Walker {
+        who
+        up: c.up.normalized_or(bitey.Vec3.Y)
+        half
+        radius
+        filter: Filter { meets: c.meets, skip: .Some(who) }
+        meters: w.solver.meters()
+    }
+}
+fn Walker.capsule(k: Walker) -> bbox3d.Capsule {
+    let end = raw_vec(k.up.scaled(k.half * k.meters))
+    bbox3d.Capsule { center1: end.neg(), center2: end, radius: k.radius * k.meters }
+}
+
+fn World.sweep(w: World, k: Walker, at: bitey.Vec3, way: bitey.Vec3) -> f32 {
+    let done = try w.solver.raw.cast_mover(
+        w.solver.raw_at(at),
+        k.capsule(),
+        raw_vec(way.scaled(k.meters)),
+        k.filter.raw(),
+    ) { shape =>
+        w.side_for(shape, k.filter).is_some()
+    }
+    done.ok() ?? 0.0
+}
+
+fn World.slide(w: World, k: Walker, start: bitey.Vec3, way: bitey.Vec3, mut velocity: bitey.Vec3, mut walls: Vec<Wall>) -> bitey.Vec3 {
+    let at = start
+    let goal = start.add(way)
+    for _ in 0u64..SLIDES {
+        walls.clear()
+        let planes: Vec<bbox3d.CollisionPlane> = []
+        let _ = try w.solver.raw.collide_mover(w.solver.raw_at(at), k.capsule(), k.filter.raw()) { shape, found =>
+            if w.side_for(shape, k.filter) is .Some(side) {
+                for p in found {
+                    if planes.len() >= PLANES { break }
+                    planes.push(bbox3d.CollisionPlane { plane: p.plane })
+                    walls.push(Wall { normal: vec_of(p.plane.normal), at: at.add(vec_of(p.point).scaled(w.solver.settings.units)), side })
+                }
+            }
+            planes.len() < PLANES
+        }
+        let solved = bbox3d.solve_planes(mut planes[..], raw_vec(goal.sub(at).scaled(k.meters)))
+        let delta = w.solver.level(vec_of(solved.delta).scaled(w.solver.settings.units))
+        let part = w.sweep(k, at, delta)
+        at = at.add(delta.scaled(part))
+        velocity = vec_of(bbox3d.clip_vector(planes, raw_vec(velocity)))
+        if delta.length_squared() * k.meters * k.meters < 0.0000001 { break }
+    }
+    at
+}
+
+fn World.find_ground(w: World, k: Walker, at: bitey.Vec3, reach: f32) -> Option<Found> {
+    let lift = k.radius * 0.5
+    let probe = Probe {
+        shape: .Capsule { radius: k.radius * 0.95, half: k.half }
+        at: at.add(k.up.scaled(lift))
+        turned: bitey.Quat.from_rotation_arc(bitey.Vec3.Y, k.up)
+    }
+    let down = lift + k.radius * 0.05 + reach
+    let .Some(it) = w.cast_shape(probe, k.up.scaled(-down), k.filter) else { return .None }
+    .Some(Found { distance: it.distance - lift - k.radius * 0.05, ..it })
+}
+
+fn World.surface_normal(w: World, k: Walker, it: Found) -> bitey.Vec3 {
+    let from = it.at.add(k.up.scaled(k.radius)).add(it.normal.sub(k.up.scaled(it.normal.dot(k.up))).scaled(-SKIN * k.radius))
+    if w.cast_ray(bitey.Ray { origin: from, direction: k.up.neg() }, k.radius * 2.0, k.filter) is .Some(hit) {
+        if hit.collider == it.collider && hit.normal.dot(k.up) > it.normal.dot(k.up) { return hit.normal }
+    }
+    it.normal
+}
+
+@derive(bitey.System)
+pub fn walk(mut physics: World, mut engine: bitey.engine.World) {
+    if physics.characters.is_empty() || !(engine.time.delta > 0.0) { return }
+    for i in physics.characters.rows() {
+        if !engine.entities.is_alive(i) || engine.asleep.has(i) || !engine.transforms.has(i) { continue }
+        let .Some(c) = physics.characters.owned(i) else { continue }
+        let pose = pose_of(engine, i)
+        let who = engine.entities.at(i)
+        if pose_fault(pose, physics.solver.meters()).is_some() || !c.wish.is_finite() || !c.velocity.is_finite() { continue }
+        let turn = physics.walk_one(who, mut c, mut pose, engine.time.delta)
+        if turn != 0.0 {
+            pose.rotation = bitey.Quat.from_axis_angle(c.up.normalized_or(bitey.Vec3.Y), turn).mul(pose.rotation).normalized()
+        }
+        set_pose(mut engine, i, pose)
+        physics.characters.edit(i) { mut it => it = c }
+        if physics.solver.made.has(i) { physics.take_body(engine, i, .Some(engine.time.delta)) }
+    }
+}
+
+fn Shape.reach(s: Shape, way: bitey.Vec3) -> Option<f32> {
+    match s {
+        .Sphere { radius } => .Some(radius * way.length())
+        .Box { half } => .Some(half.dot(way.abs()))
+        .Capsule { radius, half } => .Some(half * std.f32.abs(way.y) + radius * way.length())
+        _ => simple_hull(s).map { move hull => farthest(hull.points, way) }
+    }
+}
+fn World.find_passing(w: World, k: Walker, at: bitey.Vec3) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in w.solver.one_way.rows() {
+        let .Some(it) = w.solver.shaped.get(i) else { continue }
+        let .Some(way) = it.collider.one_way else { continue }
+        let .Some(m) = w.solver.made.owned(it.owner) else { continue }
+        let along = way.normalized_or(bitey.Vec3.Y).mul(it.frame.scale)
+        let top = it.collider.shape.reach(along) ?? it.top
+        let up = m.pose.rotation.mul(it.frame.rotation).rotate(way).normalized_or(bitey.Vec3.Y)
+        let center = m.pose.translation.add(m.pose.rotation.rotate(it.frame.translation).scaled(w.solver.settings.units))
+        let feet = at.sub(center).dot(up) - k.half * std.f32.abs(k.up.dot(up)) - k.radius
+        if feet * k.meters < top - 2.0 * SKIN { out.push(it.id) }
+    }
+    out
+}
+
+fn World.walk_one(mut w: World, who: bitey.Entity, mut c: Character, mut pose: bitey.Transform, seconds: f32) -> f32 {
+    let k = w.walker(who, c)
+    w.solver.passing = w.find_passing(k, pose.translation)
+    let turn = w.walk_free(k, mut c, mut pose, seconds)
+    w.solver.passing.clear()
+    turn
+}
+fn World.walk_free(mut w: World, k: Walker, mut c: Character, mut pose: bitey.Transform, seconds: f32) -> f32 {
+    let start = pose.translation
+    let walls: Vec<Wall> = []
+    if c.flies {
+        c.ground = .None
+        c.velocity = c.wish
+        let speed = c.velocity
+        pose.translation = w.slide(k, start, c.velocity.scaled(seconds), mut speed, mut walls)
+        w.shove(k, c, walls)
+        c.velocity = speed
+        return 0.0
+    }
+    let gravity = w.solver.settings.gravity.scaled(c.gravity_scale * w.solver.settings.units)
+    let wish = flat(c.wish, k.up)
+    let rise = c.velocity.dot(k.up)
+    let ground = c.ground
+    if ground is .Some(g) { ground = .Some(Ground { speed: w.ground_speed(g, start.sub(k.up.scaled(k.half + k.radius))), ..g }) }
+    let calm = 0.1 * w.solver.settings.units
+    let on = if ground is .Some(g) { c.velocity.sub(g.speed).dot(g.normal) <= calm } else { false }
+    let turn: f32 = 0.0
+    if on && ground is .Some(g) {
+        let along = wish.sub(k.up.scaled(wish.dot(g.normal) / std.num.max(g.normal.dot(k.up), 0.1)))
+        c.velocity = along.add(g.speed)
+        turn = w.ground_spin(g).dot(k.up) * seconds
+    } else {
+        let grip = std.num.clamp(c.air_grip * seconds, 0.0, 1.0)
+        let level = flat(c.velocity, k.up)
+        let steered = if wish.length_squared() > 0.0 { level.add(wish.sub(level).scaled(grip)) } else { level }
+        c.velocity = steered.add(k.up.scaled(rise)).add(gravity.scaled(seconds))
+    }
+    let way = c.velocity.scaled(seconds)
+    let speed = c.velocity
+    let at = w.slide(k, start, way, mut speed, mut walls)
+    w.shove(k, c, walls)
+    let gone = flat(at.sub(start), k.up).length()
+    let asked = flat(way, k.up).length()
+    if on && c.step > 0.0 && gone < asked * 0.95 {
+        if w.climb(k, c, start, way) is .Some(higher) {
+            if flat(higher.sub(start), k.up).length() > gone + 0.001 / k.meters {
+                at = higher
+                speed = c.velocity
+            }
+        }
+    }
+    let reach = if on { c.snap } else { SKIN / k.meters }
+    c.ground = .None
+    if w.find_ground(k, at, reach) is .Some(it) {
+        let normal = w.surface_normal(k, it)
+        let g = Ground { side: Side { body: it.body, collider: it.collider }, normal, tag: it.tag }
+        let below = w.ground_speed(g, it.at)
+        if normal.dot(k.up) >= std.f32.cos(c.steepest) && (on || speed.sub(below).dot(normal) <= calm) {
+            at = at.sub(k.up.scaled(std.num.max(it.distance - SKIN * 0.5 / k.meters, 0.0)))
+            c.ground = .Some(Ground { speed: below, ..g })
+        }
+    }
+    c.velocity = speed
+    pose.translation = at
+    turn
+}
+
+fn flat(v: bitey.Vec3, up: bitey.Vec3) -> bitey.Vec3 { v.sub(up.scaled(v.dot(up))) }
+
+fn World.climb(w: World, k: Walker, c: Character, start: bitey.Vec3, way: bitey.Vec3) -> Option<bitey.Vec3> {
+    let up = k.up.scaled(c.step)
+    let raised = start.add(up.scaled(w.sweep(k, start, up)))
+    let (speed, walls): (bitey.Vec3, Vec<Wall>) = (c.velocity, [])
+    let ahead = w.slide(k, raised, flat(way, k.up), mut speed, mut walls)
+    let .Some(it) = w.find_ground(k, ahead, c.step + c.snap) else { return .None }
+    if w.surface_normal(k, it).dot(k.up) < std.f32.cos(c.steepest) { return .None }
+    .Some(ahead.sub(k.up.scaled(std.num.max(it.distance - SKIN * 0.5 / k.meters, 0.0))))
+}
+
+fn World.ground_speed(w: World, g: Ground, at: bitey.Vec3) -> bitey.Vec3 {
+    let i = g.side.body.index.to_u64()
+    if w.solver.made.get(i) is .Some(m) { if m.who == g.side.body { return w.speed_at(i, at) } }
+    bitey.Vec3 {}
+}
+fn World.ground_spin(w: World, g: Ground) -> bitey.Vec3 {
+    if w.solver.made.get(g.side.body.index.to_u64()) is .Some(m) { if m.who == g.side.body { return w.solver.speed_of(m.id).angular } }
+    bitey.Vec3 {}
+}
+
+fn World.shove(mut w: World, k: Walker, c: Character, walls: [Wall]) {
+    if !(c.strength > 0.0) { return }
+    for wall in walls {
+        let into = -c.velocity.dot(wall.normal)
+        if into <= 0.0 || wall.normal.dot(k.up) > 0.7 { continue }
+        let .Some(m) = w.solver.made.owned(wall.side.body.index.to_u64()) else { continue }
+        if m.who != wall.side.body || m.body.kind != .Dynamic { continue }
+        let moving = w.speed_at(m.who.index.to_u64(), wall.at)
+        if -moving.dot(wall.normal) < into { w.apply_force(m.who, wall.normal.scaled(-c.strength), .Some(wall.at)) }
+    }
+}
+
+pub fn World.jump(mut w: World, i: u64, speed: f32) -> bool {
+    let .Some(c) = w.characters.owned(i) else { return false }
+    let .Some(g) = c.ground else { return false }
+    let up = c.up.normalized_or(bitey.Vec3.Y)
+    w.characters.edit(i) { mut it =>
+        it.velocity = flat(it.velocity, up).add(up.scaled(speed + std.num.max(g.speed.dot(up), 0.0)))
+        it.ground = .None
+    }
+    true
+}
+
+pub fn World.resize(mut w: World, mut engine: bitey.engine.World, i: u64, height: f32) -> bool {
+    let .Some(c) = w.characters.owned(i) else { return false }
+    if height == c.height { return true }
+    let who = engine.entities.at(i)
+    let pose = pose_of(engine, i)
+    let up = c.up.normalized_or(bitey.Vec3.Y)
+    pose.translation = pose.translation.add(up.scaled((height - c.height) * 0.5))
+    if height > c.height {
+        let k = w.walker(who, Character { height: height - 2.0 * SKIN * w.solver.settings.units, ..c })
+        let turned = bitey.Quat.from_rotation_arc(bitey.Vec3.Y, k.up)
+        let probe = Probe {
+            shape: .Capsule { radius: k.radius * 0.95, half: k.half }
+            at: pose.translation.add(up.scaled(SKIN * w.solver.settings.units))
+            turned
+        }
+        if w.overlap(probe, k.filter).len() > 0 { return false }
+    }
+    set_pose(mut engine, i, pose)
+    w.characters.edit(i) { mut it => it.height = height }
+    w.colliders.edit(i) { mut it =>
+        if it.shape is .Capsule { radius, .. } { it.shape = .Capsule { radius, half: std.num.max(height * 0.5 - radius, 0.0) } }
+    }
+    true
+}

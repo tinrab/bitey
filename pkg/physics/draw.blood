@@ -1,0 +1,172 @@
+namespace bitey.physics
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct DrawOptions {
+    pub shapes: bool = true
+    pub joints: bool = true
+    pub contacts: bool = false
+    pub centers: bool = false
+    pub around: Option<bitey.Sphere> = .None
+}
+@derive(Copy, std.Eq, Default, std.Show) pub struct Line { pub from: bitey.Vec3, pub to: bitey.Vec3, pub color: bitey.Color }
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Counts {
+    pub bodies: u64 = 0
+    pub shapes: u64 = 0
+    pub joints: u64 = 0
+    pub contacts: u64 = 0
+    pub islands: u64 = 0
+}
+
+priv const ARC: u64 = 24
+priv const AWAKE: bitey.Color = bitey.Color { r: 1.0, g: 0.45, b: 0.1, a: 1.0 }
+priv const RESTING: bitey.Color = bitey.Color { r: 0.35, g: 0.4, b: 0.55, a: 1.0 }
+priv const STILL: bitey.Color = bitey.Color { r: 0.15, g: 0.6, b: 0.25, a: 1.0 }
+priv const DRIVEN: bitey.Color = bitey.Color { r: 0.2, g: 0.45, b: 1.0, a: 1.0 }
+priv const SENSING: bitey.Color = bitey.Color { r: 1.0, g: 0.85, b: 0.1, a: 1.0 }
+priv const JOINING: bitey.Color = bitey.Color { r: 0.9, g: 0.2, b: 0.9, a: 1.0 }
+priv const TOUCHING: bitey.Color = bitey.Color { r: 1.0, g: 0.1, b: 0.1, a: 1.0 }
+
+priv struct Pen { lines: Vec<Line>, units: f32, frame: bitey.Transform, color: bitey.Color }
+
+fn Pen.line(mut p: Pen, a: bitey.Vec3, b: bitey.Vec3) {
+    p.lines.push(Line { from: p.frame.point(a).scaled(p.units), to: p.frame.point(b).scaled(p.units), color: p.color })
+}
+fn Pen.arc(mut p: Pen, center: bitey.Vec3, x: bitey.Vec3, y: bitey.Vec3, sweep: f32) {
+    let last = center.add(x)
+    for k in 1..=ARC {
+        let turn = sweep * k.to_f32() / ARC.to_f32()
+        let next = center.add(x.scaled(std.f32.cos(turn))).add(y.scaled(std.f32.sin(turn)))
+        p.line(last, next)
+        last = next
+    }
+}
+fn Pen.ball(mut p: Pen, center: bitey.Vec3, r: f32) {
+    let (x, y, z) = (bitey.Vec3.X.scaled(r), bitey.Vec3.Y.scaled(r), bitey.Vec3.Z.scaled(r))
+    p.arc(center, x, y, std.f32.TAU)
+    p.arc(center, y, z, std.f32.TAU)
+    p.arc(center, z, x, std.f32.TAU)
+}
+fn Pen.pill(mut p: Pen, r: f32, half: f32) {
+    let (x, y, z) = (bitey.Vec3.X.scaled(r), bitey.Vec3.Y.scaled(r), bitey.Vec3.Z.scaled(r))
+    let up = bitey.Vec3.Y.scaled(half)
+    for side in [x, z, x.neg(), z.neg()] { p.line(side.add(up), side.sub(up)) }
+    for (end, tip) in [(up, y), (up.neg(), y.neg())] {
+        p.arc(end, x, z, std.f32.TAU)
+        p.arc(end, x, tip, std.f32.PI)
+        p.arc(end, z, tip, std.f32.PI)
+    }
+}
+fn Pen.hull(mut p: Pen, hull: bbox3d.Hull) {
+    for k in 0..hull.edges.len() / 2 {
+        let (a, b) = (hull.edges[k * 2].origin.to_u64(), hull.edges[k * 2 + 1].origin.to_u64())
+        p.line(vec_of(hull.points[a]), vec_of(hull.points[b]))
+    }
+}
+fn Pen.triangle(mut p: Pen, a: bitey.Vec3, b: bitey.Vec3, c: bitey.Vec3, around: Option<bitey.Sphere>) {
+    if around is .Some(s) {
+        let middle = p.frame.point(a.add(b).add(c).scaled(1.0 / 3.0)).scaled(p.units)
+        if middle.distance(s.center) > s.radius { return }
+    }
+    p.line(a, b)
+    p.line(b, c)
+    p.line(c, a)
+}
+
+fn Pen.solid(mut p: Pen, it: Solid, solids: bitey.content.Assets<Solid>, around: Option<bitey.Sphere>) {
+    match it.geometry {
+        .Hull { hull } => p.hull(hull)
+        .Mesh { mesh } => for t in mesh.triangles {
+            let (a, b, c) = (t.corners[0].to_u64(), t.corners[1].to_u64(), t.corners[2].to_u64())
+            p.triangle(vec_of(mesh.vertices[a]), vec_of(mesh.vertices[b]), vec_of(mesh.vertices[c]), around)
+        }
+        .Heights { field, .. } => for k in 0..field.triangle_count() {
+            let c = field.corners(k)
+            p.triangle(vec_of(c[0]), vec_of(c[1]), vec_of(c[2]), around)
+        }
+        .Group { pieces, .. } => {
+            let over = p.frame
+            for one in pieces {
+                p.frame = over.mul(bitey.Transform { translation: one.at, rotation: one.turned, scale: bitey.Vec3.ONE })
+                p.shape(one.shape, solids, around)
+            }
+            p.frame = over
+        }
+    }
+}
+fn Pen.shape(mut p: Pen, shape: Shape, solids: bitey.content.Assets<Solid>, around: Option<bitey.Sphere>) {
+    match shape {
+        .Sphere { radius } => p.ball(bitey.Vec3 {}, radius)
+        .Capsule { radius, half } => p.pill(radius, half)
+        .Solid { solid } => if solids.get(solid) is .Some(it) { p.solid(it, solids, around) }
+        _ => if simple_hull(shape) is .Some(hull) { p.hull(hull) }
+    }
+}
+
+fn Solver.color_of(s: Solver, m: Made, sensor: bool) -> bitey.Color {
+    if sensor { return SENSING }
+    match m.body.kind {
+        .Static => STILL
+        .Kinematic => DRIVEN
+        .Dynamic => if (try s.raw.is_body_awake(bbox3d.BodyId.from_u64(m.id))).ok() == .Some(false) { RESTING } else { AWAKE }
+    }
+}
+
+pub fn World.lines(w: World, solids: bitey.content.Assets<Solid>, options: DrawOptions = DrawOptions {}) -> Vec<Line> {
+    let units = w.solver.settings.units
+    let p = Pen { lines: [], units, frame: bitey.Transform {}, color: STILL }
+    if options.shapes { for i in w.solver.shaped.rows() {
+        let .Some(it) = w.solver.shaped.get(i) else { continue }
+        let .Some(m) = w.solver.made.owned(it.owner) else { continue }
+        if options.around is .Some(s) {
+            let .Ok(box) = (try w.solver.raw.shape_aabb(bbox3d.ShapeId.from_u64(it.id))) else { continue }
+            let at = s.center.clamp(vec_of(box.lower_bound).scaled(units), vec_of(box.upper_bound).scaled(units))
+            if at.distance(s.center) > s.radius { continue }
+        }
+        let over = bitey.Transform { translation: m.pose.translation.scaled(1.0 / units), rotation: m.pose.rotation, scale: bitey.Vec3.ONE }
+        p.frame = over.mul(it.frame)
+        p.color = w.solver.color_of(m, it.collider.sensor)
+        p.shape(it.collider.shape, solids, options.around)
+    } }
+    p.frame = bitey.Transform {}
+    p.color = JOINING
+    if options.joints { for i in w.solver.joined.rows() {
+        let .Some(it) = w.solver.joined.owned(i) else { continue }
+        let id = bbox3d.JointId.from_u64(it.id)
+        let .Some(b) = w.solver.anchor(bbox3d.BodyId.from_u64(it.b), (try w.solver.raw.joint_local_frame_b(id)).ok()) else { continue }
+        p.ball(b, 0.05)
+        let first = if it.a.is_some() { it.a } else { w.solver.still }
+        let .Some(body) = first else { continue }
+        if w.solver.anchor(bbox3d.BodyId.from_u64(body), (try w.solver.raw.joint_local_frame_a(id)).ok()) is .Some(a) { p.line(a, b) }
+    } }
+    p.color = TOUCHING
+    if options.contacts || options.centers { for i in w.solver.made.rows() {
+        let .Some(m) = w.solver.made.owned(i) else { continue }
+        if m.body.kind != .Dynamic { continue }
+        if options.contacts { for c in w.touching(i) {
+            let at = c.at.scaled(1.0 / units)
+            p.line(at, at.add(c.normal.scaled(0.25)))
+        } }
+        if options.centers { if (try w.solver.raw.body_world_center(bbox3d.BodyId.from_u64(m.id))) is .Ok(at) { p.ball(pos_of(at), 0.04) } }
+    } }
+    move p.lines
+}
+fn Solver.anchor(s: Solver, body: bbox3d.BodyId, frame: Option<bbox3d.Transform>) -> Option<bitey.Vec3> {
+    let .Some(f) = frame else { return .None }
+    let .Ok(at) = (try s.raw.body_transform(body)) else { return .None }
+    .Some(pos_of(at.p).add(quat_of(at.q).rotate(vec_of(f.p))))
+}
+
+fn count_of(n: i32) -> u64 { std.num.max(n, 0).to_u64() }
+
+pub fn World.counts(w: World) -> Counts {
+    let c = w.solver.raw.counters()
+    Counts {
+        bodies: count_of(c.body_count)
+        shapes: count_of(c.shape_count)
+        joints: count_of(c.joint_count)
+        contacts: count_of(c.contact_count)
+        islands: count_of(c.island_count)
+    }
+}
+
+pub fn World.start_recording(mut w: World) { w.solver.raw.start_recording() }
+pub fn World.stop_recording(mut w: World) -> Option<Vec<u8>> { w.solver.raw.stop_recording() }

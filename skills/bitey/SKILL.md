@@ -166,6 +166,7 @@ Then go on with the task, and tell the user which workaround you used and where 
 | The app, the loop, time, input, states, tests, saves, remote control | [game.md](references/game.md)                                                     |
 | The smallest program with a window                                   | [cube.blood](examples/cube.blood) and [its manifest](examples/cube_package.blood) |
 | Cameras, lights, materials, sprites, animation, shaders              | [drawing.md](references/drawing.md)                                               |
+| Bodies, collisions, joints, characters, ray casts                    | [physics.md](references/physics.md)                                               |
 | Menus, HUDs, text, themes                                            | [ui.md](references/ui.md)                                                         |
 | Files, models, scenes, sound                                         | [content.md](references/content.md)                                               |
 | Browsers, phones, shipping, GPUs, libraries                          | [platforms.md](references/platforms.md)                                           |

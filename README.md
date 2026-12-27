@@ -22,6 +22,7 @@ Features:
 - **ECS:** columns, events, hierarchies, observers, and system lists, without registering anything.
 - **3D:** physically based materials, many lights, soft shadows, fog, reflections, ray tracing, and a path tracer for still pictures.
 - **2D:** sprites, tile maps, shapes, particles, and lights with shadows.
+- **Physics:** bodies, joints, characters, cars, and ragdolls in 3D and 2D, over [bbox3d](https://github.com/Joseluk/bbox3d).
 - **Animation:** blending, masks, graphs, root motion, and clips that fit other bodies.
 - **UI:** widgets, themes, docking, and text in many scripts, from Arabic to Thai.
 - **Content:** glTF models, images, sounds, scenes, and saves.

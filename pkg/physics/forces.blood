@@ -1,0 +1,130 @@
+namespace bitey.physics
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Blast {
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub radius: f32 = 1.0
+    pub fade: f32 = 1.0
+    pub strength: f32 = 100.0
+    pub meets: Mask = Mask.ALL
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Wind {
+    pub velocity: bitey.Vec3 = bitey.Vec3 {}
+    pub drag: f32 = 1.0
+    pub lift: f32 = 0.0
+}
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Water {
+    pub surface: bitey.Vec3 = bitey.Vec3 {}
+    pub up: bitey.Vec3 = bitey.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub flow: bitey.Vec3 = bitey.Vec3 {}
+    pub density: f32 = 1000.0
+    pub drag: f32 = 2.0
+    pub turn_drag: f32 = 1.0
+}
+@derive(Copy, std.Json) priv enum Push {
+    Force { by: bitey.Vec3, at: Option<bitey.Vec3> }
+    Impulse { by: bitey.Vec3, at: Option<bitey.Vec3> }
+    Torque { by: bitey.Vec3 }
+    Spin { by: bitey.Vec3 }
+    Blow { wind: Wind }
+    Float { water: Water }
+    Burst { blast: Blast }
+}
+@derive(Copy, std.Json) priv struct Pushed { who: bitey.Entity, push: Push }
+
+fn Push.lasts(p: Push) -> bool { p is .Impulse { .. } || p is .Spin { .. } || p is .Burst { .. } }
+
+pub fn World.apply_force(mut w: World, who: bitey.Entity, force: bitey.Vec3, at: Option<bitey.Vec3> = .None) {
+    w.solver.pushes.push(Pushed { who, push: .Force { by: force, at } })
+}
+pub fn World.apply_impulse(mut w: World, who: bitey.Entity, impulse: bitey.Vec3, at: Option<bitey.Vec3> = .None) {
+    w.solver.pushes.push(Pushed { who, push: .Impulse { by: impulse, at } })
+}
+pub fn World.apply_torque(mut w: World, who: bitey.Entity, torque: bitey.Vec3) {
+    w.solver.pushes.push(Pushed { who, push: .Torque { by: torque } })
+}
+pub fn World.apply_spin(mut w: World, who: bitey.Entity, impulse: bitey.Vec3) {
+    w.solver.pushes.push(Pushed { who, push: .Spin { by: impulse } })
+}
+pub fn World.apply_wind(mut w: World, who: bitey.Entity, wind: Wind) { w.solver.pushes.push(Pushed { who, push: .Blow { wind } }) }
+pub fn World.apply_water(mut w: World, who: bitey.Entity, water: Water) { w.solver.pushes.push(Pushed { who, push: .Float { water } }) }
+pub fn World.explode(mut w: World, blast: Blast) { w.solver.pushes.push(Pushed { who: bitey.Entity {}, push: .Burst { blast } }) }
+
+pub fn World.mass(w: World, i: u64) -> Option<f32> {
+    let .Some(m) = w.solver.made.get(i) else { return .None }
+    (try w.solver.raw.body_mass(bbox3d.BodyId.from_u64(m.id))).ok()
+}
+pub fn World.speed_at(w: World, i: u64, at: bitey.Vec3) -> bitey.Vec3 {
+    let .Some(m) = w.solver.made.get(i) else { return bitey.Vec3 {} }
+    let id = bbox3d.BodyId.from_u64(m.id)
+    let .Ok(center) = (try w.solver.raw.body_world_center(id)) else { return bitey.Vec3 {} }
+    let speed = w.solver.speed_of(m.id)
+    speed.linear.add(speed.angular.cross(at.sub(pos_of(center).scaled(w.solver.settings.units))))
+}
+pub fn World.is_awake(w: World, i: u64) -> bool {
+    let .Some(m) = w.solver.made.get(i) else { return false }
+    (try w.solver.raw.is_body_awake(bbox3d.BodyId.from_u64(m.id))).ok() ?? false
+}
+pub fn World.wake(mut w: World, i: u64) { w.solver.wake_row(i) }
+
+fn World.keep_lasting(mut w: World) {
+    for one in std.mem.take(mut w.solver.pushes) { if one.push.lasts() { w.solver.pushes.push(one) } }
+}
+fn World.push_all(mut w: World) {
+    if w.solver.pushes.is_empty() { return }
+    let pushes = std.mem.take(mut w.solver.pushes)
+    for one in pushes {
+        if one.push is .Burst { blast } {
+            w.solver.burst(blast)
+            continue
+        }
+        let .Some(m) = w.solver.made.owned(one.who.index.to_u64()) else { continue }
+        if m.who == one.who && m.body.kind == .Dynamic { w.solver.push_one(one.who, bbox3d.BodyId.from_u64(m.id), one.push) }
+    }
+}
+
+fn Solver.push_one(mut s: Solver, who: bitey.Entity, id: bbox3d.BodyId, push: Push) {
+    let meters = s.meters()
+    let done: Result<(), bbox3d.WorldError> = match push {
+        .Force { by, at } => match at {
+            .Some(p) => try s.raw.apply_force(id, raw_vec(by.scaled(meters)), s.raw_at(p), true)
+            .None => try s.raw.apply_force_to_center(id, raw_vec(by.scaled(meters)), true)
+        }
+        .Impulse { by, at } => match at {
+            .Some(p) => try s.raw.apply_linear_impulse(id, raw_vec(by.scaled(meters)), s.raw_at(p), true)
+            .None => try s.raw.apply_linear_impulse_to_center(id, raw_vec(by.scaled(meters)), true)
+        }
+        .Torque { by } => try s.raw.apply_torque(id, raw_vec(by.scaled(meters * meters)), true)
+        .Spin { by } => try s.raw.apply_angular_impulse(id, raw_vec(by.scaled(meters * meters)), true)
+        .Blow { wind } => try {
+            for shape in s.raw.shapes_of(id)? {
+                s.raw.apply_wind(shape, raw_vec(wind.velocity.scaled(meters)), wind.drag, wind.lift, true)?
+            }
+        }
+        .Float { water } => try {
+            let pool = bbox3d.Water {
+                normal: raw_vec(water.up.normalized())
+                position: s.raw_at(water.surface)
+                density: water.density
+                velocity: raw_vec(water.flow.scaled(meters))
+                linear_drag: water.drag
+                angular_drag: water.turn_drag
+            }
+            for shape in s.raw.shapes_of(id)? { s.raw.apply_buoyancy(shape, pool, true)? }
+        }
+        .Burst { .. } => .Ok(())
+    }
+    if done.is_err() { s.news.push(Fault { who, reason: .Refused }) }
+}
+
+fn Solver.burst(mut s: Solver, b: Blast) {
+    let meters = s.meters()
+    let _ = try s.raw.explode(
+        bbox3d.ExplosionDef {
+            mask_bits: b.meets.bits
+            position: s.raw_at(b.at)
+            radius: std.num.max(b.radius, 0.0) * meters
+            falloff: std.num.max(b.fade, 0.0) * meters
+            impulse_per_area: b.strength
+        },
+    )
+}

@@ -1,0 +1,299 @@
+namespace joyride.yard
+
+pub const WALLS: bitey.physics.Mask = bitey.physics.Mask { bits: 2 }
+const HALF: f32 = 36.0
+const SLAB: f32 = 6.0
+const SLABS: u64 = 14
+const HIGH: f32 = 2.59
+const COLORS: [str; 4] = ["container_teal", "container_rust", "container_bone", "container_blue"]
+
+@derive(Copy, Default) pub struct Thing { pub row: u64 = 0, pub at: bitey.Transform = bitey.Transform {} }
+
+pub struct Kind {
+    pub model: str
+    pub shape: bitey.physics.Shape
+    pub mass: f32
+    pub surface: bitey.physics.Surface = bitey.physics.Surface { friction: 0.6 }
+}
+
+pub struct Kinds {
+    pub crate: Kind
+    pub carton: Kind
+    pub case: Kind
+    pub barrel: Kind
+    pub barrel_yellow: Kind
+    pub cone: Kind
+    pub pallet: Kind
+    pub tire: Kind
+    pub barrier: Kind
+}
+
+fn block(x: f32, y: f32, z: f32) -> bitey.physics.Shape { bitey.physics.Shape.block(bitey.Vec3.new(x, y, z)) }
+
+fn cone_solid(mut w: joyride.World) -> bitey.physics.Shape {
+    let points: Vec<bitey.Vec3> = []
+    for x in [-0.19f32, 0.19] {
+        for z in [-0.19f32, 0.19] { for y in [0.0f32, 0.035] { points.push(bitey.Vec3.new(x, y, z)) } }
+    }
+    for k in 0u64..8 {
+        let turn = k.to_f32() * std.f32.TAU / 8.0
+        points.push(bitey.Vec3.new(turn.cos() * 0.026, 0.7, turn.sin() * 0.026))
+    }
+    let .Ok(solid) = (try bitey.physics.Solid.hull(points)) else { return .Cone { radius: 0.19, half: 0.35 } }
+    .Solid { solid: w.solids.add(move solid) }
+}
+
+fn barrier_solid(mut w: joyride.World) -> bitey.physics.Shape {
+    let points: Vec<bitey.Vec3> = []
+    for x in [-1.0f32, 1.0] {
+        for (y, z) in [(-0.4f32, 0.3f32), (-0.32, 0.3), (-0.1, 0.155), (0.4, 0.095)] {
+            points.push(bitey.Vec3.new(x, y, z))
+            points.push(bitey.Vec3.new(x, y, -z))
+        }
+    }
+    let .Ok(solid) = (try bitey.physics.Solid.hull(points)) else { return block(2.0, 0.8, 0.4) }
+    .Solid { solid: w.solids.add(move solid) }
+}
+
+fn kinds(mut w: joyride.World) -> Kinds {
+    let round: bitey.physics.Shape = .Cylinder { radius: 0.29, half: 0.44 }
+    let steel = bitey.physics.Surface { friction: 0.45, bounce: 0.15, rolling: 0.01 }
+    Kinds {
+        crate: Kind { model: "crate", shape: block(1.0, 1.0, 1.0), mass: 14.0 }
+        carton: Kind { model: "carton", shape: block(0.6, 0.42, 0.45), mass: 2.5 }
+        case: Kind { model: "case", shape: block(1.16, 0.72, 0.8), mass: 18.0, surface: bitey.physics.Surface { friction: 0.5 } }
+        barrel: Kind { model: "barrel", shape: round.clone(), mass: 22.0, surface: steel }
+        barrel_yellow: Kind { model: "barrel_yellow", shape: round, mass: 22.0, surface: steel }
+        cone: Kind { model: "cone", shape: cone_solid(mut w), mass: 3.0 }
+        pallet: Kind { model: "pallet", shape: block(1.2, 0.144, 0.8), mass: 12.0 }
+        tire: Kind {
+            model: "tire"
+            shape: .Cylinder { radius: 0.355, half: 0.12 }
+            mass: 14.0
+            surface: bitey.physics.Surface { friction: 0.9, bounce: 0.45, rolling: 0.02 }
+        }
+        barrier: Kind { model: "barrier", shape: barrier_solid(mut w), mass: 500.0, surface: bitey.physics.Surface { friction: 0.7 } }
+    }
+}
+
+fn put(mut w: joyride.World, assets: bitey.content.World, kind: Kind, at: bitey.Transform) {
+    let i = joyride.models.spawn(mut w, assets, kind.model, at)
+    w.physics.bodies.insert(i, bitey.physics.Body { mass: .Some(kind.mass), awake: false, angular_damping: 0.15 })
+    w.physics.colliders.insert(i, bitey.physics.Collider { shape: kind.shape.clone(), surface: kind.surface })
+    w.things.push(Thing { row: i, at })
+}
+
+fn stand(x: f32, y: f32, z: f32, turn: f32) -> bitey.Transform {
+    bitey.Transform.new(x, y, z).with_rotation(bitey.Quat.from_rotation_y(turn))
+}
+
+fn wall(mut w: joyride.World, shape: bitey.physics.Shape, at: bitey.Transform, surface: bitey.physics.Surface) {
+    let i = w.engine.entities.spawn()
+    w.engine.transforms.insert(i, at)
+    w.physics.colliders.insert(
+        i,
+        bitey.physics.Collider {
+            shape: shape.clone()
+            surface
+            layers: bitey.physics.Layers { on: WALLS, ..bitey.physics.Layers {} }
+        },
+    )
+}
+
+fn ground(mut w: joyride.World, mut random: bitey.Random, assets: bitey.content.World) {
+    let kinds = ["slab_plain", "slab_worn", "slab_tracks", "slab_puddle", "slab_wet"]
+    let weights = [0.3f32, 0.25, 0.22, 0.16, 0.07]
+    for z in 0..SLABS {
+        for x in 0..SLABS {
+            let middle = (SLABS - 1).to_f32() * 0.5
+            let (px, pz) = ((x.to_f32() - middle) * SLAB, (z.to_f32() - middle) * SLAB)
+            let lane = x == 4 || x == 9
+            let name = if lane { "slab_line" } else { kinds[random.pick_weighted(weights) ?? 0] }
+            let turn = if lane { if x == 4 { 0.0 } else { std.f32.PI } } else { random.below(4).to_f32() * std.f32.HALF_PI }
+            let _ = joyride.models.spawn(mut w, assets, name, stand(px, 0.0, pz, turn))
+        }
+    }
+    wall(
+        mut w,
+        block(400.0, 2.0, 400.0),
+        bitey.Transform.new(0.0, -1.0, 0.0),
+        bitey.physics.Surface { friction: 0.95, rolling: 0.02 },
+    )
+}
+
+fn container(mut w: joyride.World, mut random: bitey.Random, assets: bitey.content.World, x: f32, z: f32, turn: f32, high: u64) {
+    for k in 0..high {
+        let flip = if random.coin() { 0.0f32 } else { std.f32.PI }
+        let slip = random.range(-0.04, 0.04)
+        let at = stand(x + slip, k.to_f32() * HIGH, z - slip, turn + flip + random.range(-0.008, 0.008))
+        let _ = joyride.models.spawn(mut w, assets, COLORS[random.below(4)], at)
+    }
+    let tall = high.to_f32() * HIGH
+    wall(
+        mut w,
+        block(2.44, tall, 6.06),
+        stand(x, tall * 0.5, z, turn),
+        bitey.physics.Surface { friction: 0.35, bounce: 0.1 },
+    )
+}
+
+fn border(mut w: joyride.World, mut random: bitey.Random, assets: bitey.content.World) {
+    let north = [2u64, 3, 2, 1, 2, 1, 1, 2, 3, 3, 2]
+    let south = [3u64, 2, 3, 2, 2, 3, 2, 3, 2, 3, 3]
+    let west = [2u64, 1, 0, 1, 2, 0, 1, 1, 0, 2, 2]
+    for k in 0u64..11 {
+        let at = (k.to_f32() - 5.0) * 6.35
+        container(mut w, mut random, assets, at, -HALF, std.f32.HALF_PI, north[k])
+        container(mut w, mut random, assets, at, HALF, std.f32.HALF_PI, south[k])
+        if west[k] > 0 { container(mut w, mut random, assets, -HALF, at, 0.0, west[k]) }
+        if k < 2 || k > 8 { container(mut w, mut random, assets, HALF, at, 0.0, 2) }
+    }
+    let _ = joyride.models.spawn(mut w, assets, "hall", stand(HALF + 1.0, 0.0, 0.0, -std.f32.HALF_PI))
+    wall(
+        mut w,
+        block(10.0, 10.0, 36.0),
+        bitey.Transform.new(HALF + 5.7, 5.0, 0.0),
+        bitey.physics.Surface { friction: 0.4 },
+    )
+    let _ = joyride.models.spawn(mut w, assets, "crane", stand(6.0, 0.0, -66.0, 0.35))
+    let _ = joyride.models.spawn(mut w, assets, "crane", stand(-52.0, 0.0, -96.0, -0.5))
+    for side in [-1.0f32, 1.0] {
+        wall(mut w, block(2.0, 30.0, 90.0), bitey.Transform.new(side * 42.0, 15.0, 0.0), bitey.physics.Surface { friction: 0.2 })
+        wall(mut w, block(90.0, 30.0, 2.0), bitey.Transform.new(0.0, 15.0, side * 42.0), bitey.physics.Surface { friction: 0.2 })
+    }
+    container(mut w, mut random, assets, -21.0, -23.5, 0.5, 1)
+    container(mut w, mut random, assets, 22.0, 25.0, 1.15, 1)
+}
+
+fn ramp(mut w: joyride.World, assets: bitey.content.World, x: f32, z: f32, turn: f32) {
+    let at = stand(x, 0.0, z, turn)
+    let points: Vec<bitey.Vec3> = []
+    for side in [-1.5f32, 1.5] {
+        for (y, long) in [(0.0f32, 2.2f32), (0.018, 2.2), (0.95, -2.2), (0.0, -2.2)] { points.push(bitey.Vec3.new(side, y, long)) }
+    }
+    let _ = joyride.models.spawn(mut w, assets, "ramp", at)
+    if (try bitey.physics.Solid.hull(points)) is .Ok(solid) {
+        let shape: bitey.physics.Shape = .Solid { solid: w.solids.add(solid) }
+        wall(mut w, shape, at, bitey.physics.Surface { friction: 0.9 })
+    }
+}
+
+fn pyramid(mut w: joyride.World, mut random: bitey.Random, assets: bitey.content.World, kind: Kind, x: f32, z: f32, wide: u64) {
+    for level in 0..wide {
+        let count = wide - level
+        for a in 0..count {
+            for b in 0..count {
+                let shift = (count - 1).to_f32() * 0.5
+                let turn = random.below(4).to_f32() * std.f32.HALF_PI + random.range(-0.03, 0.03)
+                let at = stand(
+                    x + (a.to_f32() - shift) * 1.05,
+                    0.5 + level.to_f32() * 1.001,
+                    z + (b.to_f32() - shift) * 1.05,
+                    turn,
+                )
+                put(mut w, assets, kind, at)
+            }
+        }
+    }
+}
+
+fn cartons(mut w: joyride.World, mut random: bitey.Random, assets: bitey.content.World, kind: Kind, x: f32, z: f32, turn: f32) {
+    let base = stand(x, 0.0, z, turn)
+    for level in 0u64..7 {
+        for k in 0u64..(9 - level % 2) {
+            for deep in 0u64..2 {
+                let along = (k.to_f32() - (8 - level % 2).to_f32() * 0.5) * 0.625
+                let spot = bitey.Vec3.new(along + random.range(-0.008, 0.008), 0.211 + level.to_f32() * 0.421, (deep.to_f32() - 0.5) * 0.47)
+                let own = stand(0.0, 0.0, 0.0, turn + random.range(-0.02, 0.02) + (if random.coin() { std.f32.PI } else { 0.0 }))
+                put(mut w, assets, kind, own.with_translation(base.point(spot)))
+            }
+        }
+    }
+}
+
+fn barrels(mut w: joyride.World, mut random: bitey.Random, assets: bitey.content.World, kinds: Kinds, x: f32, z: f32) {
+    for level in 0u64..3 {
+        for row in 0..(5 - level) {
+            for k in 0..=row {
+                let at = stand(
+                    x + (k.to_f32() - row.to_f32() * 0.5) * 0.64
+                    0.441 + level.to_f32() * 0.882
+                    z - (row.to_f32() + level.to_f32() * 0.66) * 0.56
+                    random.angle()
+                )
+                put(mut w, assets, if random.chance(0.35) { kinds.barrel_yellow } else { kinds.barrel }, at)
+            }
+        }
+    }
+}
+
+fn piles(mut w: joyride.World, mut random: bitey.Random, assets: bitey.content.World, kinds: Kinds) {
+    for k in 0u64..9 {
+        let side = if k % 2 == 0 { -1.0f32 } else { 1.0 }
+        put(mut w, assets, kinds.cone, stand(-9.0 + side * 1.1, 0.001, 24.0 - k.to_f32() * 4.6, random.angle()))
+        put(mut w, assets, kinds.cone, stand(9.6 + side * 0.4, 0.001, 27.0 - k.to_f32() * 3.0, random.angle()))
+    }
+    for (x, z) in [(17.0f32, 9.0f32), (17.8, 9.3), (17.3, 10.1), (18.2, 10.0), (-17.5, 17.0), (-18.3, 17.2), (-17.9, 17.9)] {
+        for level in 0u64..(3 + random.below(4)) {
+            let slip = random.range(-0.03, 0.03)
+            put(mut w, assets, kinds.tire, stand(x + slip, 0.121 + level.to_f32() * 0.242, z - slip, random.angle()))
+        }
+    }
+    for (x, z, high) in [(-19.0f32, 3.0f32, 8u64), (-20.6, 3.3, 5), (23.0, -16.0, 9), (24.8, -15.4, 4)] {
+        for level in 0..high {
+            put(mut w, assets, kinds.pallet, stand(x, 0.073 + level.to_f32() * 0.1445, z, random.range(-0.06, 0.06)))
+        }
+    }
+    for k in 0u64..12 {
+        let level = k / 4
+        let at = stand(
+            21.0 + (k % 2).to_f32() * 1.3,
+            0.361 + level.to_f32() * 0.722,
+            -4.0 + (k % 4 / 2).to_f32() * 0.95,
+            random.range(-0.05, 0.05) + (if random.coin() { std.f32.PI } else { 0.0 }),
+        )
+        put(mut w, assets, kinds.case, at)
+    }
+    for k in 0u64..5 {
+        put(mut w, assets, kinds.barrier, stand(-26.0, 0.401, 25.0 - k.to_f32() * 2.3, std.f32.HALF_PI + random.range(-0.05, 0.05)))
+        put(mut w, assets, kinds.barrier, stand(26.5, 0.401, 14.0 - k.to_f32() * 2.3, std.f32.HALF_PI + random.range(-0.05, 0.05)))
+    }
+    for (x, z, turn) in [
+        (4.4f32, 22.0f32, 0.4f32),
+        (-4.8, 18.5, 1.1),
+        (5.2, 13.5, 0.2),
+        (-13.5, 9.0, 0.7),
+        (13.0, 18.0, 1.3),
+        (-24.0, -6.0, 0.3),
+    ] {
+        put(mut w, assets, kinds.crate, stand(x, 0.501, z, turn))
+        if random.coin() { put(mut w, assets, kinds.carton, stand(x + 0.1, 1.213, z - 0.1, turn + 0.5)) }
+        put(mut w, assets, kinds.carton, stand(x + 1.0, 0.211, z + 0.5, turn * 2.0))
+        put(mut w, assets, kinds.carton, stand(x - 0.9, 0.211, z + 0.7, turn * 3.0))
+    }
+}
+
+fn masts(mut w: joyride.World, assets: bitey.content.World) {
+    for (x, z) in joyride.light.MASTS {
+        let turn = std.f32.atan2(x, z)
+        let _ = joyride.models.spawn(mut w, assets, "mast", stand(x, 0.0, z, turn))
+        wall(mut w, block(0.9, 9.0, 0.9), stand(x, 4.5, z, turn), bitey.physics.Surface { friction: 0.5 })
+    }
+}
+
+pub fn build(mut w: joyride.World, assets: bitey.content.World) {
+    let random = bitey.Random.seeded(11)
+    ground(mut w, mut random, assets)
+    border(mut w, mut random, assets)
+    masts(mut w, assets)
+    let kinds = kinds(mut w)
+    ramp(mut w, assets, 0.0, 6.0, 0.0)
+    ramp(mut w, assets, -14.0, -2.0, 0.0)
+    pyramid(mut w, mut random, assets, kinds.crate, 0.0, -7.0, 5)
+    pyramid(mut w, mut random, assets, kinds.crate, 15.0, -24.0, 3)
+    cartons(mut w, mut random, assets, kinds.carton, -14.0, -13.0, 0.0)
+    cartons(mut w, mut random, assets, kinds.carton, 12.5, 4.0, 0.7)
+    barrels(mut w, mut random, assets, kinds, 11.0, -11.0)
+    barrels(mut w, mut random, assets, kinds, -3.0, -22.0)
+    piles(mut w, mut random, assets, kinds)
+}

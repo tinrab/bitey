@@ -1,0 +1,193 @@
+namespace bitey.physics
+
+pub enum Geometry {
+    Hull { hull: bbox3d.Hull }
+    Mesh { mesh: bbox3d.Mesh }
+    Heights { field: bbox3d.HeightField, plan: bbox3d.HeightFieldDef }
+    Group { group: bbox3d.Compound, pieces: Vec<Piece> }
+}
+pub struct Solid { pub geometry: Geometry, pub surfaces: Vec<Surface> = [] }
+impl bitey.Linked for Solid { fn link_kind() -> str { "solid" } }
+
+@derive(Copy, std.Eq, std.Show) pub enum Error { TooFewPoints, NoTriangles, BadIndices, BadHeights, NotFinite, EmptyGroup }
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .TooFewPoints => "a hull needs four points that don't lie in one plane"
+        .NoTriangles => "a mesh needs a triangle with an area"
+        .BadIndices => "a triangle names a point that isn't there, or the materials don't fit the triangles"
+        .BadHeights => "a field of heights needs two rows and two columns, and as many heights as it has corners"
+        .NotFinite => "a number isn't finite"
+        .EmptyGroup => "a group needs a shape"
+    }
+}
+
+pub const MOST_CORNERS: u64 = 128
+pub const HOLE: u8 = 255
+
+@derive(Default) pub struct MeshOptions {
+    pub surfaces: Vec<Surface> = []
+    pub triangle_surfaces: Vec<u8> = []
+    pub weld: f32 = 0.0
+}
+@derive(Default) pub struct HeightOptions {
+    pub surfaces: Vec<Surface> = []
+    pub cell_surfaces: Vec<u8> = []
+}
+
+priv fn raw_points(points: [bitey.Vec3]) -> Vec<bbox3d.Vec3> fails { Error } {
+    let out: Vec<bbox3d.Vec3> = Vec.with_capacity(points.len())
+    for p in points {
+        if !p.is_finite() { fail .NotFinite }
+        out.push(raw_vec(p))
+    }
+    out
+}
+
+pub fn Solid.hull(points: [bitey.Vec3], corners: u64 = 32) -> Solid fails { Error } {
+    let raw = raw_points(points)?
+    let .Some(hull) = bbox3d.Hull.from_points(raw, std.num.clamp(corners, 4, MOST_CORNERS)) else { fail .TooFewPoints }
+    Solid { geometry: .Hull { hull: move hull } }
+}
+
+pub fn Solid.mesh(points: [bitey.Vec3], indices: [u32], options: MeshOptions = MeshOptions {}) -> Solid fails { Error } {
+    let raw = raw_points(points)?
+    let triangles = indices.len() / 3
+    if indices.len() % 3 != 0 || (options.triangle_surfaces.len() != 0 && options.triangle_surfaces.len() != triangles) { fail .BadIndices }
+    for i in indices { if i.to_u64() >= points.len() { fail .BadIndices } }
+    let how = bbox3d.MeshOptions {
+        material_indices: options.triangle_surfaces.clone()
+        weld_tolerance: options.weld
+        identify_edges: true
+    }
+    let .Some(mesh) = bbox3d.Mesh.from_triangles(raw, indices, how) else { fail .NoTriangles }
+    Solid { geometry: .Mesh { mesh: move mesh }, surfaces: options.surfaces.clone() }
+}
+
+pub fn Solid.heights(
+    heights: [f32],
+    columns: u64,
+    spacing: bitey.Vec2,
+    options: HeightOptions = HeightOptions {},
+) -> Solid fails { Error } {
+    if columns < 2 || heights.len() < columns * 2 || heights.len() % columns != 0 { fail .BadHeights }
+    let rows = heights.len() / columns
+    if options.cell_surfaces.len() != 0 && options.cell_surfaces.len() != (columns - 1) * (rows - 1) { fail .BadHeights }
+    if !spacing.is_finite() { fail .NotFinite }
+    if !(spacing.x > 0.0) || !(spacing.y > 0.0) { fail .BadHeights }
+    let (low, high) = (heights[0], heights[0])
+    for h in heights {
+        if !h.is_finite() { fail .NotFinite }
+        low = std.num.min(low, h)
+        high = std.num.max(high, h)
+    }
+    let def = bbox3d.HeightFieldDef {
+        heights: heights.to_vec()
+        material_indices: options.cell_surfaces.clone()
+        scale: bbox3d.Vec3 { x: spacing.x, y: 1.0, z: spacing.y }
+        count_x: columns.to_i32()
+        count_z: rows.to_i32()
+        min_height: low
+        max_height: if high > low { high } else { low + 1.0 }
+    }
+    let .Some(field) = bbox3d.HeightField.new(def) else { fail .BadHeights }
+    Solid { geometry: .Heights { field: move field, plan: move def }, surfaces: options.surfaces.clone() }
+}
+
+pub struct Piece {
+    pub shape: Shape
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub turned: bitey.Quat = bitey.Quat {}
+    pub surface: Surface = Surface {}
+}
+
+pub fn Solid.group(pieces: [Piece], solids: bitey.content.Assets<Solid>) -> Solid fails { Error } {
+    let group = group_of(pieces, solids, 1.0)?
+    Solid { geometry: .Group { group: move group, pieces: [p.clone() for p in pieces] } }
+}
+fn group_of(pieces: [Piece], solids: bitey.content.Assets<Solid>, scale: f32) -> bbox3d.Compound fails { Error } {
+    let made = bbox3d.CompoundBuilder.new()
+    for p in pieces { add_piece(mut made, p, solids, scale)? }
+    let .Some(group) = (move made).build() else { fail .EmptyGroup }
+    move group
+}
+priv fn add_piece(mut made: bbox3d.CompoundBuilder, p: Piece, solids: bitey.content.Assets<Solid>, scale: f32) fails { Error } {
+    if !p.at.is_finite() || !turn_is_good(p.turned) { fail .NotFinite }
+    let sized = bbox3d.Vec3 { x: scale, y: scale, z: scale }
+    let surface = raw_surface(p.surface, scale)
+    let turned = p.turned.normalized()
+    let at = p.at.scaled(scale)
+    let frame = bbox3d.Transform { p: raw_vec(at), q: raw_quat(turned) }
+    match p.shape {
+        .Sphere { radius } => made.add_sphere(bbox3d.Sphere { center: raw_vec(at), radius: radius * scale }, surface)
+        .Capsule { radius, half } => {
+            let up = turned.rotate(bitey.Vec3 { x: 0.0, y: half * scale, z: 0.0 })
+            made.add_capsule(bbox3d.Capsule { center1: raw_vec(at.sub(up)), center2: raw_vec(at.add(up)), radius: radius * scale }, surface)
+        }
+        .Solid { solid } => {
+            let .Some(found) = solids.get(solid) else { fail .EmptyGroup }
+            match found.geometry {
+                .Hull { hull } => {
+                    let .Some(fit) = hull.transformed(bbox3d.Transform.IDENTITY, sized) else { fail .EmptyGroup }
+                    made.add_hull(fit, frame, surface)
+                }
+                .Mesh { mesh } => {
+                    let surfaces = [raw_surface(s, scale) for s in found.surfaces]
+                    if surfaces.len() == 0 { surfaces.push(surface) }
+                    made.add_mesh(mesh, frame, sized, surfaces)
+                }
+                _ => fail .EmptyGroup
+            }
+        }
+        _ => {
+            let .Some(hull) = simple_hull(p.shape) else { fail .EmptyGroup }
+            let .Some(fit) = hull.transformed(bbox3d.Transform.IDENTITY, sized) else { fail .EmptyGroup }
+            made.add_hull(fit, frame, surface)
+        }
+    }
+}
+
+priv const ROUND_SIDES: u64 = 16
+
+fn simple_hull(shape: Shape) -> Option<bbox3d.Hull> {
+    match shape {
+        .Box { half } => if half.min_element() > 0.0 { .Some(bbox3d.Hull.from_box(half.x, half.y, half.z)) } else { .None }
+        .Cylinder { radius, half } => {
+            if !(radius > 0.0) || !(half > 0.0) { return .None }
+            bbox3d.Hull.from_cylinder(half * 2.0, radius, -half, ROUND_SIDES)
+        }
+        .Cone { radius, half } => {
+            if !(radius > 0.0) || !(half > 0.0) { return .None }
+            let rim: Vec<bbox3d.Vec3> = [bbox3d.Vec3 { x: 0.0, y: half, z: 0.0 }]
+            for k in 0..ROUND_SIDES {
+                let a = k.to_f32() * (std.f32.TAU / ROUND_SIDES.to_f32())
+                rim.push(bbox3d.Vec3 { x: std.f32.cos(a) * radius, y: -half, z: std.f32.sin(a) * radius })
+            }
+            bbox3d.Hull.from_points(rim, ROUND_SIDES + 1)
+        }
+        .Sphere { radius } => round_hull(radius, 0.0)
+        .Capsule { radius, half } => round_hull(radius, half)
+        .Solid { .. } => .None
+    }
+}
+priv fn round_hull(radius: f32, half: f32) -> Option<bbox3d.Hull> {
+    if !(radius > 0.0) || half < 0.0 { return .None }
+    let points: Vec<bbox3d.Vec3> = []
+    let (rings, sides): (u64, u64) = (6, 12)
+    for r in 0..=rings {
+        let tilt = (r.to_f32() / rings.to_f32() - 0.5) * std.f32.PI
+        let (y, out) = (std.f32.sin(tilt) * radius, std.f32.cos(tilt) * radius)
+        for lift in [-half, half] {
+            if (lift > 0.0 && tilt < 0.0) || (lift < 0.0 && tilt > 0.0) { continue }
+            if r == 0 || r == rings {
+                points.push(bbox3d.Vec3 { x: 0.0, y: y + lift, z: 0.0 })
+                continue
+            }
+            for s in 0..sides {
+                let a = s.to_f32() * (std.f32.TAU / sides.to_f32())
+                points.push(bbox3d.Vec3 { x: std.f32.cos(a) * out, y: y + lift, z: std.f32.sin(a) * out })
+            }
+        }
+    }
+    bbox3d.Hull.from_points(points, MOST_CORNERS)
+}

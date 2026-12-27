@@ -84,4 +84,4 @@ In `surface`, start from `standard_surface(in)` or `blank_surface()`; a zeroed `
 ## Clicking on things
 
 `bitey.render.Picker` finds the mesh, sprite, tile, or text under the pointer, and `ui.point` does that while it respects the UI on top; see `examples/picking`.
-`bitey.Ray` and the shapes in `bitey` cover the rest; there is no physics engine.
+`bitey.Ray` and the shapes in `bitey` cover the rest; [physics.md](physics.md) is for bodies that fall, collide, and hang from joints.

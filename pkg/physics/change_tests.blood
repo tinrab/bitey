@@ -1,0 +1,184 @@
+namespace bitey.physics.tests
+
+fn Game.settle(mut g: Game) { g.w.physics.settle(g.w.engine, g.solids) }
+fn Game.free(mut g: Game, x: f32, y: f32, z: f32) -> u64 {
+    g.w.physics.settings.gravity = bitey.Vec3.ZERO
+    g.crate(x, y, z)
+}
+fn near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) < by }
+
+test "settling keeps forces, and a lift that moved still carries" {
+    let g = Game.new()
+    let lift = g.put(0.0, -0.5, 0.0, .Box { half: bitey.Vec3.new(3.0, 0.5, 3.0) })
+    g.w.physics.bodies.insert(lift, bitey.physics.Body.KINEMATIC)
+    let crate = g.crate(0.0, 0.5, 0.0)
+    let pushed = g.crate(20.0, 5.0, 0.0)
+    g.run(30)
+    for k in 0u64..60 {
+        g.w.engine.transforms.edit(lift) { mut t => t.translation.x += 0.03 }
+        g.w.physics.apply_force(g.w.engine.entities.at(pushed), bitey.Vec3.new(1000.0, 0.0, 0.0))
+        g.settle()
+        if k % 2 == 0 { g.run(1) } else {
+            g.w.physics.step(1.0 / 60.0)
+            bitey.physics.give(mut g.w.physics, mut g.w.engine)
+        }
+    }
+    assert near(g.at(lift).x, 1.8, 0.01) && g.at(crate).x > 1.4
+    assert near(g.at(pushed).x, 20.5, 0.1)
+}
+
+test "a joint to the world stays in its place when the origin moves" {
+    let g = Game.new()
+    let crate = g.crate(1.0, 3.0, 0.0)
+    let who = g.w.engine.entities.at(crate)
+    let hook = g.w.engine.entities.spawn()
+    g.w.physics.joints.insert(
+        hook,
+        bitey.physics.Joint.between(g.w.engine, .None, who, bitey.Vec3.new(0.0, 3.0, 0.0), bitey.Vec3.Z, bitey.physics.JointKind.HINGE),
+    )
+    g.run(5)
+    g.w.engine.origin.cell.x = 1
+    g.run(5)
+    g.w.physics.joints.edit(hook) { mut j =>
+        j.kind = .Hinge { limits: .None, motor: .Some(bitey.physics.Drive { speed: 1.0, strength: 5.0 }), spring: .None }
+    }
+    g.run(30)
+    let .Some(t) = g.w.engine.transforms.get(crate) else { assert false }
+    assert near(t.translation.distance(bitey.Vec3.new(0.0, 3.0, 0.0)), 1.0, 0.02)
+}
+
+test "a joint waits for a body that moves, and locks only the turns it names" {
+    let g = Game.new()
+    let post = g.put(0.0, 3.0, 0.0, bitey.physics.Shape.cube(0.2))
+    let door = g.crate(1.0, 3.0, 0.0)
+    g.w.physics.bodies.edit(door) { mut b => b.kind = .Static }
+    let (a, b) = (g.w.engine.entities.at(post), g.w.engine.entities.at(door))
+    let joint = bitey.physics.Joint.between(
+        g.w.engine,
+        .Some(a),
+        b,
+        bitey.Vec3.new(0.0, 3.0, 0.0),
+        bitey.Vec3.Y,
+        bitey.physics.JointKind.HINGE,
+    )
+    g.w.physics.joints.insert(door, joint)
+    g.run(5)
+    g.w.physics.bodies.edit(door) { mut b => b.kind = .Dynamic }
+    g.run(60)
+    assert near(g.at(door).y, 3.0, 0.05)
+    let axes = [bitey.Vec3.X, bitey.Vec3.Y, bitey.Vec3.Z]
+    let kinds: [(bitey.physics.Turns, [bool; 3]); 5] = [
+        (.Free, [true, true, true])
+        (.None, [false, false, false])
+        (.AboutX, [true, false, false])
+        (.AboutY, [false, true, false])
+        (.AboutZ, [false, false, true])
+    ]
+    for (turns, free) in kinds {
+        for k in 0u64..3 {
+            let h = Game.new()
+            let i = h.free(0.0, 0.0, 0.0)
+            let locks = bitey.physics.Locks { x: true, y: true, z: true, turns }
+            h.w.physics.joints.insert(i, bitey.physics.Joint { b: h.w.engine.entities.at(i), kind: .Locks { locks } })
+            h.w.physics.velocities.insert(i, bitey.physics.Velocity { linear: axes[k], angular: axes[k] })
+            h.run(20)
+            let .Some(v) = h.w.physics.velocities.owned(i) else { assert false }
+            assert near(v.angular.length(), if free[k] { 1.0 } else { 0.0 }, 0.02) && h.at(i).length() < 0.02
+        }
+    }
+}
+
+test "flat bodies meet whatever their z is, and so do probes, joints, and figures" {
+    let g = Game.new()
+    g.w.physics.settings.flat = true
+    let far = g.put(3.0, 0.0, 50.0, bitey.physics.Shape.rect(bitey.Vec2.ONE))
+    let ball = g.free(0.0, 0.0, 0.0)
+    g.w.physics.velocities.insert(ball, bitey.physics.Velocity { linear: bitey.Vec3.new(5.0, 0.0, 0.0), angular: bitey.Vec3.ZERO })
+    let walker = g.walker(-6.0, 0.0, 9.0, bitey.Vec3.ZERO)
+    g.w.physics.characters.edit(walker) { mut c =>
+        c.flies = true
+        c.wish.x = -5.0
+    }
+    let _ = g.put(-9.0, 0.0, 0.0, bitey.physics.Shape.rect(bitey.Vec2.new(1.0, 4.0)))
+    g.run(60)
+    assert g.at(ball).x < 2.1 && g.at(far).z == 50.0 && g.at(walker).z == 9.0 && g.at(walker).x > -8.3
+    assert g.w.physics.at_point(bitey.Vec2.new(3.0, 0.0)).len() == 1
+    assert g.w.physics.cast_ray(
+        bitey.Ray { origin: bitey.Vec3.new(3.0, 5.0, 50.0), direction: bitey.Vec3.new(0.0, -1.0, 0.0) },
+        9.0,
+    ).is_some()
+}
+
+test "hulls probe, and meshes tell their tag and let a figure through from below" {
+    let g = Game.new()
+    let (points, indices) = grid(4, 1.0)
+    let .Ok(mesh) = (try bitey.physics.Solid.mesh(points, indices)) else { assert false }
+    let .Ok(hull) = (
+        try bitey.physics.Solid.hull(
+            [v.scaled(0.5) for v in [bitey.Vec3.X, bitey.Vec3.Y, bitey.Vec3.Z, bitey.Vec3.X.neg(), bitey.Vec3.Y.neg()]],
+        )
+    ) else {
+        assert false
+    }
+    let ground = g.solid(-2.0, 0.0, -2.0, move mesh)
+    g.w.physics.colliders.edit(ground) { mut c => c.surface.tag = 7 }
+    let deck = bitey.physics.Collider.new(.Solid { solid: g.solids.add(move hull) })
+    let probe = bitey.physics.Probe { shape: deck.shape.clone() }
+    deck.one_way = .Some(bitey.Vec3.Y)
+    let slab = g.w.engine.entities.spawn()
+    g.w.engine.transforms.insert(
+        slab,
+        bitey.Transform { translation: bitey.Vec3.new(0.0, 2.4, 0.0), rotation: bitey.Quat.IDENTITY, scale: bitey.Vec3.splat(2.0) },
+    )
+    g.w.physics.colliders.insert(slab, move deck)
+    let one = g.walker(0.0, 0.92, 0.0, bitey.Vec3.ZERO)
+    g.run(10)
+    assert g.w.physics.overlap(probe, bitey.physics.Filter {}, .Some(g.solids)).len() == 1
+    let .Some(near) = g.w.physics.nearest(bitey.Vec3.new(1.5, 0.4, 1.5), 1.0) else { assert false }
+    assert near.tag == 7
+    assert g.w.physics.jump(one, 7.5)
+    g.run(40)
+    assert g.at(one).y > 2.5
+}
+
+test "speeds outlive a new size, a nap in an exact save, and a time spent still" {
+    let g = Game.new()
+    let one = g.free(0.0, 0.0, 0.0)
+    let napping = g.crate(0.0, 9.0, 0.0)
+    let still = g.crate(0.0, 20.0, 0.0)
+    g.w.physics.bodies.edit(still) { mut b => b.kind = .Static }
+    for i in [one, napping, still] { g.w.physics.apply_impulse(g.w.engine.entities.at(i), bitey.Vec3.new(2000.0, 0.0, 0.0)) }
+    g.w.physics.velocities.insert(still, bitey.physics.Velocity { linear: bitey.Vec3.new(2.0, 0.0, 0.0), angular: bitey.Vec3.ZERO })
+    g.run(1)
+    g.w.engine.asleep.insert(napping, bitey.Asleep {})
+    g.w.physics.settings.room = .Some(bitey.physics.Room { bodies: 100 })
+    g.w.physics.settings.saving = .Exact
+    g.w.physics.bodies.edit(still) { mut b => b.kind = .Dynamic }
+    g.run(60)
+    assert near(g.at(one).x, 2.03, 0.05) && near(g.at(still).x, 2.0, 0.05)
+    let .Ok(text) = (try bitey.save(g.w)) else { assert false }
+    let b = World.default()
+    assert (try bitey.load(mut b, text)).is_ok()
+    b.engine.asleep.remove(napping)
+    for _ in 0u64..60 { Tick.step(mut b, g.solids) }
+    assert near(b.engine.global(napping).at.x, 2.03, 0.05)
+}
+
+test "a ragdoll gives back what its bones had" {
+    let g = Game.new()
+    let bones: Vec<u64> = []
+    for k in 0u64..3 {
+        let i = g.w.engine.entities.spawn()
+        g.w.engine.transforms.insert(i, bitey.Transform.new(0.0, 0.5, 0.0))
+        if k > 0 { g.w.engine.children.attach(i, bones[k - 1]) }
+        bones.push(i)
+    }
+    let box = bitey.physics.Collider.new(bitey.physics.Shape.cube(0.3))
+    g.w.physics.colliders.insert(bones[2], box.clone())
+    g.w.physics.colliders.insert(bones[1], box.clone())
+    assert g.w.physics.start_ragdoll(g.w.engine, bones[0]) == 2
+    g.run(5)
+    g.w.physics.stop_ragdoll(g.w.engine, bones[0])
+    assert g.w.physics.colliders.owned(bones[1]) == .Some(box.clone()) && g.w.physics.colliders.has(bones[2])
+    assert !g.w.physics.colliders.has(bones[0]) && !g.w.physics.bodies.has(bones[1]) && !g.w.physics.joints.has(bones[1])
+}

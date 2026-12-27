@@ -1,0 +1,117 @@
+namespace joyride
+
+const ASSETS: str = "examples/joyride/assets"
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub physics: bitey.physics.World
+    pub solids: bitey.content.Assets<bitey.physics.Solid> = bitey.content.Assets {}
+    pub models: Vec<joyride.models.Loaded> = []
+    pub placed: bool = false
+    pub things: Vec<joyride.yard.Thing> = []
+    pub car: joyride.car.Car = joyride.car.Car {}
+    pub chase: joyride.chase.Chase = joyride.chase.Chase {}
+    pub lamps: joyride.light.Lamps = joyride.light.Lamps {}
+    pub night: bool = false
+    pub traced: bool = false
+    pub slow: bool = false
+    pub misty: bool = true
+    pub panel: bool = true
+}
+
+fn place(mut w: World, mut s: show.Stage) {
+    if w.placed || !joyride.models.are_ready(w.models, s.assets) { return }
+    joyride.yard.build(mut w, s.assets)
+    joyride.car.build(mut w, mut s)
+    joyride.light.build(mut w, s.assets)
+    w.placed = true
+}
+
+pub fn World.put_still(mut w: World, row: u64, at: bitey.Transform) {
+    w.physics.teleport(mut w.engine, row, at)
+    w.physics.velocities.insert(row, bitey.physics.Velocity {})
+}
+
+fn reset(mut w: World) {
+    for thing in w.things { w.put_still(thing.row, thing.at) }
+    joyride.car.put(mut w, joyride.car.START)
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        s.assets.cache = "$ASSETS/imported"
+        s.assets.pack = .Small
+        w.models = joyride.models.load(mut s.assets)
+        joyride.light.prepare(mut w, mut s)
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        place(mut w, mut s)
+        if !w.placed { return }
+        joyride.car.drive(mut w)
+        bitey.physics.Systems.step(mut w.physics, mut w.engine, w.solids)
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        if w.engine.input.pressed(bitey.Key.H) { w.panel = !w.panel }
+        if w.engine.input.pressed(bitey.Key.N) { w.night = !w.night }
+        if w.engine.input.pressed(bitey.Key.T) { w.slow = !w.slow }
+        if w.engine.input.pressed(bitey.Key.F11) { w.engine.window.fullscreen = !w.engine.window.fullscreen }
+        w.engine.time.scale = if w.slow { 0.25 } else { 1.0 }
+        if !w.placed {
+            s.note("Loading the yard; the first start packs its textures and takes a while")
+            return
+        }
+        if w.engine.input.pressed(bitey.Key.R) { reset(mut w) }
+        if w.engine.input.pressed(bitey.Key.F) { joyride.car.turn_over(mut w) }
+        joyride.car.show(mut w, mut s)
+        joyride.chase.follow(mut w, s.eye)
+        joyride.light.show(mut w, mut s.assets, s.eye)
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        if !w.panel || !w.placed { return }
+        s.panel("Joyride") { s =>
+            s.ui.segments(1, [(false, "Evening"), (true, "Night")], mut w.night)
+            s.ui.checkbox("Trace the light with rays", mut w.traced)
+            s.ui.checkbox("Mist", mut w.misty)
+            s.ui.checkbox("Slow motion", mut w.slow)
+        }
+    }
+}
+
+fn play() -> u8 needs { std.sys.Host, bitey.app.Kit } {
+    let bare = show.wants("bare")
+    let w = World { night: show.wants("night"), traced: show.wants("traced"), panel: !bare, ..World.default() }
+    let start = joyride.car.START.translation
+    show.play(
+        move w,
+        show.Options {
+            view: .Solid { eye: start.add(bitey.Vec3 { x: 3.5, y: 2.6, z: 7.5 }), target: start.add(bitey.Vec3 { y: 1.0 }) }
+            sun: false
+            drawn: std.u64.MAX
+            assets: ASSETS
+            help: if bare { "" } else {
+                "WASD or a gamepad drives, Space pulls the handbrake, drag to look around, F11 fills the screen\nR puts everything back, F turns the car over, N switches between evening and night, T slows time, H hides the panel"
+            }
+            ..show.solid("Joyride")
+        },
+    )
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bitey.app.Native } {
+        let missing = joyride.models.missing(ASSETS)
+        if missing.len() > 0 {
+            std.sys.Stdio.eprintln(
+                "these models are missing: ${std.text.join(missing, ", ")}\nrun `just examples/joyride --missing` in the root of the repository, which needs Blender",
+            )
+            return 1
+        }
+        provide { bitey.host.Extended } {
+            if show.takes_picture() {
+                provide { bitey.app.Picture } { return play() }
+            }
+            provide { bitey.app.Window } { return play() }
+        }
+    }
+    1
+}

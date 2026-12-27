@@ -1,0 +1,148 @@
+namespace bitey.physics
+
+pub trait Hooks {
+    fn meets(h: Self, a: Side, b: Side) -> bool { true }
+    fn solves(h: Self, a: Side, b: Side, at: bitey.Vec3, normal: bitey.Vec3) -> bool { true }
+    fn friction(h: Self, a: f32, tag_a: u64, b: f32, tag_b: u64) -> f32 { (a * b).sqrt() }
+    fn bounce(h: Self, a: f32, tag_a: u64, b: f32, tag_b: u64) -> f32 { std.num.max(a, b) }
+}
+@derive(Copy, Default) pub struct Plain {}
+impl Hooks for Plain {}
+
+priv const RISING: f32 = 0.25
+priv const LEANING: f32 = 0.5
+priv const NEAR: f32 = 0.5
+
+@derive(Copy) priv struct OneWay { side: Side, up: bitey.Vec3, speed: bitey.Vec3 }
+priv struct Rules<H> {
+    hooks: H
+    units: f32
+    ways: Map<u64, OneWay>
+    speeds: Map<u64, bitey.Vec3>
+    sides: Map<u64, Side>
+}
+
+fn Rules.side<H>(r: Rules<H>, id: bbox3d.ShapeId) -> Side { r.sides.lookup(id.to_u64()) ?? Side {} }
+fn Rules.passes<H>(r: Rules<H>, way: bbox3d.ShapeId, other: bbox3d.ShapeId, normal: bitey.Vec3) -> bool {
+    let .Some(it) = r.ways.lookup(way.to_u64()) else { return false }
+    if normal.dot(it.up) < LEANING { return true }
+    let speed = r.speeds.lookup(other.to_u64()) ?? bitey.Vec3 {}
+    speed.sub(it.speed).dot(it.up) > RISING
+}
+
+impl<H: Hooks> bbox3d.StepHooks for Rules<H> {
+    fn should_collide(mut r: Self, a: bbox3d.ShapeId, b: bbox3d.ShapeId) -> bool { r.hooks.meets(r.side(a), r.side(b)) }
+    fn pre_solve(mut r: Self, a: bbox3d.ShapeId, b: bbox3d.ShapeId, point: bbox3d.Pos, normal: bbox3d.Vec3) -> bool {
+        let up = vec_of(normal)
+        if r.passes(a, b, up) || r.passes(b, a, up.neg()) { return false }
+        r.hooks.solves(r.side(a), r.side(b), pos_of(point).scaled(r.units), up)
+    }
+    fn mix_friction(mut r: Self, a: f32, tag_a: u64, b: f32, tag_b: u64) -> f32 { r.hooks.friction(a, tag_a, b, tag_b) }
+    fn mix_restitution(mut r: Self, a: f32, tag_a: u64, b: f32, tag_b: u64) -> f32 { r.hooks.bounce(a, tag_a, b, tag_b) }
+}
+
+fn Solver.speed_raw(s: Solver, body: bbox3d.BodyId) -> bitey.Vec3 {
+    vec_of((try s.raw.body_linear_velocity(body)).ok() ?? bbox3d.Vec3 {})
+}
+
+fn World.rules<H>(w: World, move hooks: H, all: bool) -> Rules<H> {
+    let r = Rules<H> { hooks: move hooks, units: w.solver.settings.units, ways: Map.new(), speeds: Map.new(), sides: Map.new() }
+    if all {
+        for i in w.solver.shaped.rows() {
+            if w.solver.shaped.get(i) is .Some(it) { r.sides.insert(it.id, Side { body: it.owner_who, collider: it.who }) }
+        }
+    }
+    for i in w.solver.one_way.rows() {
+        let .Some(it) = w.solver.shaped.get(i) else { continue }
+        let .Some(up) = it.collider.one_way else { continue }
+        let id = bbox3d.ShapeId.from_u64(it.id)
+        let .Ok(body) = (try w.solver.raw.shape_body(id)) else { continue }
+        let .Ok(place) = (try w.solver.raw.body_transform(body)) else { continue }
+        let turned = quat_of(place.q).mul(it.frame.rotation)
+        let side = Side { body: it.owner_who, collider: it.who }
+        r.ways.insert(it.id, OneWay { side, up: turned.rotate(up).normalized_or(bitey.Vec3.Y), speed: w.solver.speed_raw(body) })
+        let .Ok(bounds) = (try w.solver.raw.shape_aabb(id)) else { continue }
+        let wide = bbox3d.AABB {
+            lower_bound: raw_vec(vec_of(bounds.lower_bound).sub(bitey.Vec3.splat(NEAR)))
+            upper_bound: raw_vec(vec_of(bounds.upper_bound).add(bitey.Vec3.splat(NEAR)))
+        }
+        let _ = try w.solver.raw.overlap_aabb(wide, bbox3d.QueryFilter {}) { shape =>
+            if (try w.solver.raw.shape_body(shape)) is .Ok(owner) { r.speeds.insert(shape.to_u64(), w.solver.speed_raw(owner)) }
+            true
+        }
+    }
+    move r
+}
+
+fn World.begins(mut w: World, seconds: f32) -> bool {
+    if !(seconds > 0.0) {
+        w.keep_lasting()
+        return false
+    }
+    w.solver.drive_waiting(seconds)
+    w.push_all()
+    true
+}
+
+pub fn World.step_with<H: Hooks>(mut w: World, seconds: f32, move hooks: H) {
+    if !w.begins(seconds) { return }
+    let rules = w.rules(move hooks, true)
+    w.solver.fresh = (try w.solver.raw.step_with(mut rules, seconds, w.settings.sub_steps())).is_ok()
+}
+
+pub fn World.step(mut w: World, seconds: f32) {
+    if !w.begins(seconds) { return }
+    if !w.solver.one_way.is_empty() {
+        let rules = w.rules(Plain {}, false)
+        w.solver.fresh = (try w.solver.raw.step_with(mut rules, seconds, w.settings.sub_steps())).is_ok()
+        return
+    }
+    w.solver.fresh = (try w.solver.raw.step(seconds, w.settings.sub_steps())).is_ok()
+}
+
+pub fn World.step_threads(mut w: World, seconds: f32) needs { std.tasks.Tasks } {
+    if !w.begins(seconds) { return }
+    let threads = std.num.max(std.tasks.Tasks.width(), 1)
+    if !w.solver.one_way.is_empty() {
+        let rules = [w.rules(Plain {}, false) for _ in 0..threads]
+        w.solver.fresh = (try w.solver.raw.step_threads_with(mut rules, seconds, w.settings.sub_steps())).is_ok()
+        return
+    }
+    w.solver.fresh = (try w.solver.raw.step_threads(threads, seconds, w.settings.sub_steps())).is_ok()
+}
+
+@derive(Copy, std.Eq, Default, std.Json, std.Show) pub struct Contact {
+    pub other: Side = Side {}
+    pub at: bitey.Vec3 = bitey.Vec3 {}
+    pub normal: bitey.Vec3 = bitey.Vec3 {}
+    pub depth: f32 = 0.0
+}
+pub fn World.touching(w: World, i: u64) -> Vec<Contact> {
+    let out: Vec<Contact> = []
+    let .Some(m) = w.solver.made.get(i) else { return out }
+    let id = bbox3d.BodyId.from_u64(m.id)
+    let .Ok(contacts) = (try w.solver.raw.body_contacts(id)) else { return out }
+    let units = w.solver.settings.units
+    for c in contacts {
+        let .Ok(first) = (try w.solver.raw.shape_body(c.shape_a)) else { continue }
+        let own_first = first == id
+        let other = w.solver.side(if own_first { c.shape_b } else { c.shape_a })
+        let .Ok(center) = (try w.solver.raw.body_world_center(first)) else { continue }
+        let .Ok(manifolds) = (try w.solver.raw.contact_manifolds(c.id)) else { continue }
+        for f in manifolds {
+            let normal = vec_of(f.normal)
+            for p in f.points {
+                let at = pos_of(center).add(vec_of(p.anchor_a)).scaled(units)
+                out.push(
+                    Contact {
+                        other
+                        at
+                        normal: if own_first { normal.neg() } else { normal }
+                        depth: std.num.max(-p.separation, 0.0) * units
+                    },
+                )
+            }
+        }
+    }
+    out
+}

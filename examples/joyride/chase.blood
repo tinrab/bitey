@@ -1,0 +1,49 @@
+namespace joyride.chase
+
+const LOOK: bitey.Vec3 = bitey.Vec3 { y: 1.05 }
+
+@derive(Copy, Default) pub struct Chase {
+    pub heading: f32 = 0.0
+    pub around: f32 = 0.0
+    pub lift: f32 = 0.0
+    pub back: f32 = 6.4
+    pub fov: f32 = 0.8
+    pub started: bool = false
+}
+
+pub fn follow(mut w: joyride.World, eye: u64) {
+    let .Some(shown) = w.engine.global_at(w.car.row, w.engine.time.overstep) else { return }
+    let at = shown.parts()
+    let dt = w.engine.time.real_delta * w.engine.time.scale
+    let ahead = at.rotation.rotate(bitey.Vec3.FORWARD)
+    let speed = w.car.speed
+    let heading = std.f32.atan2(-ahead.x, -ahead.z)
+    if !w.chase.started { w.chase = Chase { heading, around: if w.night { 0.35 } else { 0.42 }, started: true, ..Chase {} } }
+    let chase = w.chase
+    let away = bitey.wrap_angle(heading - chase.heading)
+    chase.heading = bitey.wrap_angle(chase.heading + away * (1.0 - (-dt * 4.0).exp()))
+    let input = w.engine.input
+    if input.button_held(bitey.Button.LEFT) {
+        chase.around = bitey.wrap_angle(chase.around - input.fresh.pointer_by.x * 0.006)
+        chase.lift = std.num.clamp(chase.lift + input.fresh.pointer_by.y * 0.004, -0.18, 1.1)
+    } else if speed.abs() > 4.0 {
+        chase.around = bitey.damp(chase.around, 0.0, 1.4, dt)
+        chase.lift = bitey.damp(chase.lift, 0.0, 1.4, dt)
+    }
+    chase.back = std.num.clamp(chase.back - input.fresh.wheel.y * 0.5, 4.0, 14.0)
+    chase.fov = bitey.damp(chase.fov, 0.78 + std.num.clamp(speed.abs() / 25.0, 0.0, 1.0) * 0.3, 3.0, dt)
+    let turn = bitey.Quat.from_rotation_y(chase.heading + chase.around).mul(bitey.Quat.from_rotation_x(-0.2 - chase.lift))
+    let target = at.translation.add(LOOK)
+    let way = turn.rotate(bitey.Vec3.Z)
+    let reach = chase.back
+    let filter = bitey.physics.Filter { meets: joyride.yard.WALLS, ..bitey.physics.Filter {} }
+    if w.physics.cast_ray(bitey.Ray { origin: target, direction: way }, reach + 0.4, filter) is .Some(hit) {
+        reach = std.num.max(hit.distance - 0.4, 1.2)
+    }
+    let place = target.add(way.scaled(reach))
+    place.y = std.num.max(place.y, 0.35)
+    w.chase = chase
+    w.engine.transforms.insert(eye, bitey.Transform.from_translation(place).looking_at(target, bitey.Vec3.UP))
+    let fov = chase.fov
+    w.scene.cameras.edit(eye) { mut c => c.projection = .Perspective { fov_y: fov, near: 0.08 } }
+}

@@ -1,0 +1,199 @@
+namespace bitey.physics.tests
+
+test "impulses, explosions, and water reach bodies of the same tick" {
+    let g = Game.new()
+    g.w.physics.settings.gravity = bitey.Vec3.ZERO
+    let a = g.crate(0.0, 0.0, 0.0)
+    let b = g.crate(10.0, 0.0, 0.0)
+    let mass = 1000.0
+    g.w.physics.apply_impulse(g.w.engine.entities.at(a), bitey.Vec3.new(0.0, 0.0, 2.0 * mass))
+    g.w.physics.explode(bitey.physics.Blast { at: bitey.Vec3.new(8.0, 0.0, 0.0), radius: 3.0, strength: 2000.0 })
+    g.run(60)
+    assert std.f32.abs(g.at(a).z - 2.0) < 0.05
+    assert g.at(b).x > 10.5
+    assert std.f32.abs((g.w.physics.mass(a) ?? 0.0) - mass) < 1.0
+    g.w.physics.settings.gravity = bitey.Vec3.new(0.0, -9.81, 0.0)
+    let wood = g.crate(30.0, -3.0, 0.0)
+    g.w.physics.colliders.edit(wood) { mut c => c.density = 500.0 }
+    for _ in 0u64..600 {
+        g.w.physics.apply_water(g.w.engine.entities.at(wood), bitey.physics.Water {})
+        g.run(1)
+    }
+    assert std.f32.abs(g.at(wood).y) < 0.1
+}
+
+test "queries find the nearest, skip what is asked, and take odd rays" {
+    let g = Game.new()
+    let floor = g.floor()
+    let crate = g.crate(0.0, 0.5, 0.0)
+    g.run(1)
+    let down = bitey.Ray { origin: bitey.Vec3.new(0.0, 5.0, 0.0), direction: bitey.Vec3.new(0.0, -3.0, 0.0) }
+    let at = g.w.engine.entities.at(crate)
+    let .Some(hit) = g.w.physics.cast_ray(down, 100.0) else { assert false }
+    assert hit.body == at && std.f32.abs(hit.distance - 4.0) < 0.02 && hit.normal.y > 0.99
+    let .Some(below) = g.w.physics.cast_ray(down, 100.0, bitey.physics.Filter { skip: .Some(at) }) else { assert false }
+    assert below.body == g.w.engine.entities.at(floor)
+    assert g.w.physics.cast_ray(down, 3.0).is_none()
+    assert g.w.physics.cast_ray(down, 1.0e30).is_some()
+    assert g.w.physics.cast_ray(bitey.Ray { direction: bitey.Vec3.ZERO, ..down }, 5.0).is_none()
+    let ball = bitey.physics.Probe { shape: .Sphere { radius: 0.5 }, at: bitey.Vec3.new(3.0, 4.0, 0.0) }
+    let .Some(swept) = g.w.physics.cast_shape(ball, bitey.Vec3.new(0.0, -10.0, 0.0)) else { assert false }
+    assert std.f32.abs(swept.distance - 3.5) < 0.05
+    assert g.w.physics.overlap(bitey.physics.Probe { shape: bitey.physics.Shape.cube(1.0), at: bitey.Vec3.new(0.0, 1.0, 0.0) }).len() == 1
+    let .Some(near) = g.w.physics.nearest(bitey.Vec3.new(0.0, 3.0, 0.0), 5.0) else { assert false }
+    assert near.body == at && std.f32.abs(near.distance - 2.0) < 0.05
+}
+
+test "a hinge holds, a motor turns, a weak joint breaks, and a lost body is told" {
+    let g = Game.new()
+    let door = g.crate(1.0, 3.0, 0.0)
+    let pin = g.w.engine.entities.spawn()
+    let who = g.w.engine.entities.at(door)
+    let hinge = bitey.physics.Joint.between(
+        g.w.engine,
+        .None,
+        who,
+        bitey.Vec3.new(0.0, 3.0, 0.0),
+        bitey.Vec3.Y,
+        bitey.physics.JointKind.HINGE,
+    )
+    g.w.physics.joints.insert(pin, hinge)
+    g.run(60)
+    assert g.at(door).distance(bitey.Vec3.new(1.0, 3.0, 0.0)) < 0.05
+    g.w.physics.joints.edit(pin) { mut j =>
+        j.kind = .Hinge { limits: .None, motor: .Some(bitey.physics.Drive { speed: 1.0, strength: 1.0e6 }), spring: .None }
+    }
+    g.run(60)
+    let turned = (g.w.physics.strain(pin) ?? bitey.physics.Strain {}).angle ?? 0.0
+    assert std.f32.abs(turned - 1.0) < 0.05
+    let load = g.crate(20.0, 3.0, 0.0)
+    let rope = g.w.engine.entities.spawn()
+    let tied = bitey.physics.Joint.between(
+        g.w.engine,
+        .None,
+        g.w.engine.entities.at(load),
+        bitey.Vec3.new(20.0, 3.0, 0.0),
+        bitey.Vec3.Y,
+        bitey.physics.JointKind.FIXED,
+    )
+    g.w.physics.joints.insert(rope, bitey.physics.Joint { breaks_at: .Some(100.0), ..tied })
+    for k in 0u64..60 {
+        if k == 30 { g.w.engine.entities.despawn(door) }
+        g.run(1)
+    }
+    assert g.w.notes.strained == 1 && g.w.notes.lost == 1
+    assert g.at(load).y < 2.0
+}
+
+test "touches, hits, and sensors come in pairs, also when one side is despawned" {
+    let g = Game.new()
+    let _ = g.floor()
+    let gate = g.put(0.0, 2.0, 0.0, bitey.physics.Shape.cube(1.0))
+    g.w.physics.colliders.edit(gate) { mut c => c.sensor = true }
+    let crate = g.crate(0.0, 4.0, 0.0)
+    g.w.physics.colliders.edit(crate) { mut c => c.reports = bitey.physics.Reports.ALL }
+    g.run(90)
+    assert g.w.notes.entered == 1 && g.w.notes.left == 1
+    assert g.w.notes.began >= 1 && g.w.notes.hits >= 1
+    g.w.engine.entities.despawn(crate)
+    g.run(5)
+    assert g.w.notes.ended == g.w.notes.began
+    assert g.at(gate).y == 2.0
+}
+
+test "a one-way platform lets a body up and holds it there, on many threads too" {
+    let g = Game.new()
+    let deck = g.put(0.0, 2.0, 0.0, .Box { half: bitey.Vec3.new(3.0, 0.1, 3.0) })
+    g.w.physics.colliders.edit(deck) { mut c => c.one_way = .Some(bitey.Vec3.Y) }
+    let ball = g.crate(0.0, 0.5, 0.0)
+    g.w.physics.velocities.insert(ball, bitey.physics.Velocity { linear: bitey.Vec3.new(0.0, 9.0, 0.0), angular: bitey.Vec3.ZERO })
+    let twin = g.w.clone()
+    g.run(50)
+    assert g.at(ball).y > 3.0
+    g.run(200)
+    assert std.f32.abs(g.at(ball).y - 2.6) < 0.05
+    assert g.w.physics.touching(ball).len() >= 3
+    provide { std.tasks.PoolTasks } { for _ in 0u64..250 { ThreadTick.step(mut twin, g.solids) } }
+    assert places_digest(g.w) == places_digest(twin)
+}
+
+test "a drag pulls a crate along, and a ragdoll falls in one piece and gets up" {
+    let g = Game.new()
+    let _ = g.floor()
+    let crate = g.crate(0.0, 0.5, 0.0)
+    let hand = g.w.engine.entities.spawn()
+    g.w.physics.joints.insert(
+        hand,
+        bitey.physics.Joint.drag(g.w.engine, g.w.engine.entities.at(crate), bitey.Vec3.new(0.0, 0.5, 0.0), 50_000.0),
+    )
+    for k in 0u64..120 {
+        g.w.physics.joints.edit(hand) { mut j => j.drag_to(bitey.Vec3.new(k.to_f32() * 0.03, 2.0, 0.0)) }
+        g.run(1)
+    }
+    assert std.f32.abs(g.at(crate).y - 2.0) < 0.15 && g.at(crate).x > 3.0
+    let bones: Vec<u64> = []
+    for k in 0u64..6 {
+        let i = g.w.engine.entities.spawn()
+        g.w.engine.transforms.insert(i, if k == 0 { bitey.Transform.new(20.0, 1.0, 0.0) } else { bitey.Transform.new(0.05, 0.4, 0.0) })
+        if k > 0 { g.w.engine.children.attach(i, bones[k - 1]) }
+        bones.push(i)
+    }
+    assert g.w.physics.start_ragdoll(g.w.engine, bones[0]) == 5
+    g.run(240)
+    assert g.at(bones[4]).y < 0.6
+    for k in 1u64..5 { assert std.f32.abs(g.at(bones[k]).distance(g.at(bones[k - 1])) - 0.403) < 0.03 }
+    g.w.physics.stop_ragdoll(g.w.engine, bones[0])
+    g.run(2)
+    assert g.w.physics.counts().joints == 1
+}
+
+@derive(Copy) struct NoCrates { floor: bitey.Entity }
+impl bitey.physics.Hooks for NoCrates {
+    fn meets(h: Self, a: bitey.physics.Side, b: bitey.physics.Side) -> bool { a.body != h.floor && b.body != h.floor }
+}
+
+test "the hooks of a game decide what meets" {
+    let g = Game.new()
+    let floor = g.floor()
+    let ghost = g.crate(0.0, 2.0, 0.0)
+    let crate = g.crate(5.0, 2.0, 0.0)
+    g.w.physics.colliders.edit(ghost) { mut c => c.asks = true }
+    let hooks = NoCrates { floor: g.w.engine.entities.at(floor) }
+    for _ in 0u64..90 {
+        g.w.physics.settle(g.w.engine, g.solids)
+        g.w.physics.step_with(1.0 / 60.0, hooks)
+        bitey.physics.give(mut g.w.physics, mut g.w.engine)
+    }
+    assert g.at(ghost).y < -2.0
+    assert std.f32.abs(g.at(crate).y - 0.5) < 0.05
+}
+
+test "a copied lamp hangs on its own hook, and a cleared world starts anew" {
+    let g = Game.new()
+    let hook = g.put(0.0, 5.0, 0.0, bitey.physics.Shape.cube(0.2))
+    let lamp = g.crate(0.0, 0.0, 0.0)
+    g.w.engine.transforms.edit(lamp) { mut t => t.translation = bitey.Vec3.new(1.0, -0.5, 0.0) }
+    g.w.engine.children.attach(lamp, hook)
+    let (a, b) = (g.w.engine.entities.at(hook), g.w.engine.entities.at(lamp))
+    let joint = bitey.physics.Joint.between(
+        g.w.engine,
+        .Some(a),
+        b,
+        bitey.Vec3.new(0.0, 5.0, 0.0),
+        bitey.Vec3.Z,
+        bitey.physics.JointKind.HINGE,
+    )
+    g.w.physics.joints.insert(lamp, joint)
+    let .Some(all) = bitey.copy_tree(mut g.w, hook) else { assert false }
+    assert bitey.relink(mut g.w, all).is_empty()
+    let twin = all.of(lamp)
+    assert twin != lamp
+    let .Some(copied) = g.w.physics.joints.owned(twin) else { assert false }
+    assert copied.b == g.w.engine.entities.at(twin) && copied.a == .Some(g.w.engine.entities.at(all.of(hook)))
+    g.run(60)
+    assert g.w.notes.faults == 0 && g.w.physics.counts().joints == 2
+    bitey.World.clear(mut g.w)
+    let crate = g.crate(0.0, 9.0, 0.0)
+    g.run(2)
+    assert g.w.physics.counts().joints == 0 && g.at(crate).y < 9.0
+}

@@ -7,16 +7,17 @@ SKIPPED = {".blood", ".git", ".direnv", "build", "wip"}
 WORD = re.compile(r"(?<![\w.])[a-z_]\w*(?:\.[A-Za-z_]\w*)+")
 SERVICE = re.compile(r"\bstd\.sys\.(Clock|Db|Env|Fs|Net|Process|Random|Scheduler|Stdio|Tty)\b")
 THREADS = re.compile(r"\bfork\b")
+GRANTS = re.compile(r"^    grants: \[", re.M)
 BLOCK = re.compile(r"^    deps: \[\n.*?^    \]\n", re.M | re.S)
 
 
-def closing(text, at):
+def closing(text, at, pair="{}"):
     depth = 0
     for k in range(at, len(text)):
-        depth += {"{": 1, "}": -1}.get(text[k], 0)
+        depth += (text[k] == pair[0]) - (text[k] == pair[1])
         if depth == 0:
             return k
-    sys.exit("a Dep in the manifest has no end")
+    sys.exit("a list or a Dep in a manifest has no end")
 
 
 def deps_in(manifest):
@@ -116,6 +117,32 @@ def written(folder, manifest, packages, caps):
     return BLOCK.sub(lambda _: f"    deps: [\n{''.join(lines)}    ]\n", manifest, count=1)
 
 
+def approvals(manifest, packages):
+    listed = deps_in(BLOCK.search(manifest)[0])
+    lines = []
+    for name in sorted(set(listed) & set(packages)):
+        if "source:" not in listed[name]:
+            continue
+        for inner, dep in sorted(packages[name][1].items()):
+            caps = re.search(r"\bcaps: \[([^\]]+)\]", dep)
+            if inner not in packages and caps:
+                lines.append(f'        Grant {{ via: ["{name}", "{inner}"], caps: [{caps[1]}] }}\n')
+    return lines
+
+
+def approved(workspace, lines):
+    missing = "".join(line for line in lines if line.strip() not in workspace)
+    if not missing:
+        return workspace
+    if found := GRANTS.search(workspace):
+        end = closing(workspace, found.end() - 1, "[]")
+        listed = workspace[found.end() : end].strip()
+        if listed:
+            missing += f"        {listed.rstrip(',')}\n"
+        return f"{workspace[: found.end()]}\n{missing}    {workspace[end:]}"
+    return re.sub(r"\}\s*\Z", lambda _: f"    grants: [\n{missing}    ]\n}}\n", workspace)
+
+
 def main():
     asked = sys.argv[1:]
     is_check = "--check" in asked
@@ -133,14 +160,20 @@ def main():
         if not BLOCK.search(manifest):
             sys.exit(f"{path} has no list of deps")
         made = written(folder, manifest, packages, caps)
-        if made == manifest:
-            continue
-        if is_check:
-            print(f"{path} doesn't list what the code names; run: tools/game/deps {folder}", file=sys.stderr)
-            stale = True
-        else:
-            path.write_text(made)
-            print(f"wrote {path}")
+        changes = [(path, manifest, made)]
+        workspace = folder / "workspace.blood"
+        if workspace.exists():
+            text = workspace.read_text()
+            changes.append((workspace, text, approved(text, approvals(made, packages))))
+        for file, old, new in changes:
+            if new == old:
+                continue
+            if is_check:
+                print(f"{file} doesn't list what the code names; run: tools/game/deps {folder}", file=sys.stderr)
+                stale = True
+            else:
+                file.write_text(new)
+                print(f"wrote {file}")
     sys.exit(stale)
 
 
