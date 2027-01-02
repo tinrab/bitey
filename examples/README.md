@@ -11,14 +11,15 @@ Further words change it: `light` or `contrast` for another theme, `x2` for a sha
 
 ## Start here
 
-| Folder    | What it shows                                                     |
-| --------- | ----------------------------------------------------------------- |
-| `hello`   | The smallest program that uses the engine.                        |
-| `falling` | The smallest world: three balls and one system, without a window. |
-| `cube`    | The smallest program with a window: one cube.                     |
-| `ecs`     | Worlds, systems, lists, events, hierarchies, and queries.         |
-| `app`     | Game loops, plugins, and settings of the program.                 |
-| `usage`   | Common parts of a game, small enough to copy.                     |
+| Folder     | What it shows                                                     |
+| ---------- | ----------------------------------------------------------------- |
+| `hello`    | The smallest program that uses the engine.                        |
+| `starters` | The three programs to start from: 2D, 3D, and an interface.       |
+| `falling`  | The smallest world: three balls and one system, without a window. |
+| `cube`     | The smallest program with a window: one cube.                     |
+| `ecs`      | Worlds, systems, lists, events, hierarchies, and queries.         |
+| `app`      | Game loops, plugins, and settings of the program.                 |
+| `usage`    | Common parts of a game, small enough to copy.                     |
 
 ## Whole games and scenes
 
@@ -84,6 +85,7 @@ Further words change it: `light` or `contrast` for another theme, `x2` for a sha
 | `diagnostics` | Numbers about the running game.                    |
 | `inspector`   | Looking into a world and changing it.              |
 | `remote`      | Steering a game from another program.              |
+| `save_models` | Writes the models of `models` as glTF files.       |
 | `viewers`     | Viewers for models and gamepads.                   |
 | `stress`      | Very many of one thing.                            |
 
@@ -98,7 +100,8 @@ These are in the folder `tests` beside this one, and they run like examples.
 
 ## Used by the others
 
-| Folder   | What it shows                             |
-| -------- | ----------------------------------------- |
-| `show`   | The frame that the small examples run in. |
-| `models` | Models made in code.                      |
+| Folder        | What it shows                                                |
+| ------------- | ------------------------------------------------------------ |
+| `show`        | The frame that the small examples run in.                    |
+| `models`      | Models made in code.                                         |
+| `small_world` | A world that `remote` and `inspector` change through a port. |

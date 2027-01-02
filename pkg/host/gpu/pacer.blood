@@ -1,0 +1,65 @@
+namespace bitey.host
+
+priv const HITCH: u64 = 250_000_000
+priv const HITCH_GAPS: f64 = 4.0
+priv const GAP_WEIGHT: f64 = 0.125
+priv const SCREEN_ROOM: f64 = 1.06
+priv const RATIO_WEIGHT: f64 = 0.1
+priv const MORE_ABOVE: f64 = 0.15
+priv const FEWER_BELOW: f64 = 0.05
+priv const STEADY_FRAMES: u32 = 20
+
+@derive(Copy, std.Eq, std.Show) struct Pace { first: u64, step: u64, late: bool = false }
+
+@derive(Copy) struct Pacer {
+    done: u64 = 0
+    due: u64 = 0
+    gap: f64 = 0.0
+    wobble: f64 = 0.0
+}
+
+fn Pacer.plan(mut p: Pacer, done: u64, count: u32, screen: u64) -> Pace {
+    let real = if done > p.done { (done - p.done).to_f64() } else { 0.0 }
+    let late = p.done == 0 || real > HITCH.to_f64() || (p.gap > 0.0 && real > p.gap * HITCH_GAPS)
+    if late {
+        p = Pacer { done, due: done }
+        return Pace { first: done, step: 0, late: true }
+    }
+    p.done = done
+    if p.gap == 0.0 { p.gap = real }
+    p.wobble += ((real - p.gap).abs() - p.wobble) * GAP_WEIGHT
+    p.gap += (real - p.gap) * GAP_WEIGHT
+    let step = p.gap / std.num.max(count, 1).to_f64()
+    if count < 2 || (screen > 0 && step < screen.to_f64() * SCREEN_ROOM) {
+        p.due = done
+        return Pace { first: done, step: 0 }
+    }
+    let wanted = done.to_f64() + std.num.min(p.wobble * 2.0, step * 0.5)
+    let even = p.due.to_f64() + step
+    let off = wanted - even
+    let first = if off > step { wanted } else { even + std.num.max(off * GAP_WEIGHT, step * -0.25) }
+    let at = std.num.max(first.to_u64(), done)
+    p.due = at + (step * (count - 1).to_f64()).to_u64()
+    Pace { first: at, step: step.to_u64() }
+}
+
+@derive(Copy) struct Chooser { shown: u32 = 0, ratio: f64 = 0.0, waited: u32 = 0 }
+
+fn Chooser.choose(mut c: Chooser, work: u64, screen: u64, most: u32) -> u32 {
+    if screen == 0 {
+        c = Chooser { shown: std.num.min(most, 2) }
+        return c.shown
+    }
+    let ratio = work.to_f64() / screen.to_f64()
+    if c.shown == 0 { c = Chooser { shown: 1, ratio } }
+    c.ratio += (std.num.min(ratio, c.ratio * 4.0 + 1.0) - c.ratio) * RATIO_WEIGHT
+    let now = c.shown.to_f64()
+    let moves = c.ratio > now + MORE_ABOVE || c.ratio < now - 1.0 + FEWER_BELOW
+    c.waited = if moves { c.waited + 1 } else { 0 }
+    if c.waited >= STEADY_FRAMES {
+        c.waited = 0
+        c.shown = std.num.max((c.ratio - MORE_ABOVE).ceil(), 1.0).to_u32()
+    }
+    c.shown = std.num.clamp(c.shown, 1, most)
+    c.shown
+}

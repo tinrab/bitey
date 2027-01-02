@@ -169,5 +169,5 @@ Then go on with the task, and tell the user which workaround you used and where 
 | Bodies, collisions, joints, characters, ray casts                    | [physics.md](references/physics.md)                                               |
 | Menus, HUDs, text, themes                                            | [ui.md](references/ui.md)                                                         |
 | Files, models, scenes, sound                                         | [content.md](references/content.md)                                               |
-| Browsers, phones, shipping, GPUs, libraries                          | [platforms.md](references/platforms.md)                                           |
+| Browsers, phones, shipping, GPUs, libraries, DLSS                    | [platforms.md](references/platforms.md)                                           |
 | Something compiles and is wrong, or is refused for no clear reason   | [traps.md](references/traps.md)                                                   |

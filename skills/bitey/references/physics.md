@@ -6,7 +6,7 @@
 ## Setup
 
 Name `bitey.physics` in your code, and `"$BITEY_TOOLS/game/deps" .` adds the package to `package.blood`, and the approval that its solver needs to `workspace.blood`; then run `blood pkg lock`.
-By hand, the approval is `Grant { via: ["bitey.physics", "bbox3d"], caps: [.Scheduler] }` in the `grants` of the workspace.
+By hand, the approval is `Grant { source: .Git { url: "https://github.com/Joseluk/bbox3d.git", path: "pkg/bbox3d" }, via: ["bitey.physics", "bbox3d"], caps: [.Scheduler] }` in the `grants` of the workspace.
 
 The world of the package goes into your world, and its solids stay outside, like other assets:
 

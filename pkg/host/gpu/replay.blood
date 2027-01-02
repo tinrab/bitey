@@ -149,7 +149,7 @@ fn Rig.set_pipeline(mut r: Rig, mut p: Replay, id: bitey.gpu.PipelineId) needs {
     if !known { r.note("a pass uses a stale pipeline") }
     let done = false
     if known {
-        r.settle(id.index)
+        r.settle(id)
         match r.pipelines.rows[id.index] {
             .Render { raw, groups } => if p.render is .Some(pass) {
                 webgpu.Api.render_pass_encoder_set_pipeline(pass, raw)
@@ -161,7 +161,7 @@ fn Rig.set_pipeline(mut r: Rig, mut p: Replay, id: bitey.gpu.PipelineId) needs {
                 p.wanted = groups
                 done = true
             }
-            .Making { .. } | .Refused => {
+            .Making | .Refused => {
                 p.flag(REPLAY_PIPELINE, true)
                 return
             }
@@ -309,19 +309,19 @@ fn Rig.draw_meshes(mut r: Rig, pass: webgpu.RenderPassEncoder, c: bitey.gpu.Comm
         return
     }
     match c {
-        .DrawMeshTasks { x, y, z } => webgpu.Extension.render_pass_encoder_draw_mesh_tasks(pass, x, y, z)
+        .DrawMeshTasks { x, y, z } => webgpu.Extension.mesh_draw(pass, x, y, z)
         .DrawMeshTasksIndirect { id, offset, count } => {
             let .Some(raw) = r.raw_buffer(id, "an indirect draw") else { return }
-            if count > 0 { webgpu.Extension.render_pass_encoder_draw_mesh_tasks_indirect(pass, raw, offset, count) }
+            if count > 0 { webgpu.Extension.mesh_draw_indirect(pass, raw, offset, count) }
         }
         .DrawMeshTasksIndirectCount { id, offset, count_id, count_offset, most } => {
             let .Some(raw) = r.raw_buffer(id, "an indirect draw") else { return }
             let .Some(count) = r.raw_buffer(count_id, "an indirect draw") else { return }
             if most == 0 { return }
             if r.limits.indirect_count {
-                webgpu.Extension.render_pass_encoder_draw_mesh_tasks_indirect_count(pass, raw, offset, count, count_offset, most)
+                webgpu.Extension.mesh_draw_indirect_count(pass, raw, offset, count, count_offset, most)
             } else {
-                webgpu.Extension.render_pass_encoder_draw_mesh_tasks_indirect(pass, raw, offset, most)
+                webgpu.Extension.mesh_draw_indirect(pass, raw, offset, most)
             }
         }
         _ => {}
@@ -352,6 +352,8 @@ fn Rig.replay(mut r: Rig, mut p: Replay, c: bitey.gpu.Command, mut s: bitey.host
         .EndRender | .EndCompute => p.end()
         .CopyBuffer { .. } | .CopyTexture { .. } | .ClearBuffer { .. } | .ClearTexture { .. } => r.transfer(p, c)
         .BuildRayMesh { .. } | .BuildScene { .. } => r.build(p, c)
+        .Upscale { id, work } => r.upscale(mut p, id, work.view())
+        .Generate { id, work } => r.generate(mut p, id, work.view())
         .Timestamp { index } => r.stamp(p, index)
         _ => {
             if p.skipping { return }
@@ -418,12 +420,18 @@ fn Rig.inside(mut r: Rig, mut p: Replay, c: bitey.gpu.Command) needs { webgpu.Li
     }
 }
 
-fn Rig.finish(mut r: Rig, encoder: webgpu.CommandEncoder, before: u32) needs { webgpu.Live } {
-    let made = webgpu.Api.command_encoder_finish(encoder, .None)
+fn Rig.end_encoder(mut r: Rig, encoder: webgpu.CommandEncoder) needs { webgpu.Live } {
+    if webgpu.Api.command_encoder_finish(encoder, .None) is .Some(commands) { r.recorded.push(commands) }
     webgpu.Api.command_encoder_release(encoder)
-    let .Some(commands) = made else { return }
-    if r.errors.head().count == before { webgpu.Api.queue_submit(r.queue, std.ffi.CSize.from_u64(1), [commands]) }
-    webgpu.Api.command_buffer_release(commands)
+}
+
+fn Rig.finish(mut r: Rig, encoder: webgpu.CommandEncoder, before: u32) needs { webgpu.Live } {
+    r.end_encoder(encoder)
+    if r.errors.head().count == before {
+        webgpu.Api.queue_submit(r.queue, std.ffi.CSize.from_u64(r.recorded.len()), r.recorded)
+    }
+    for commands in r.recorded { webgpu.Api.command_buffer_release(commands) }
+    r.recorded.clear()
 }
 
 fn Rig.submit(mut r: Rig, commands: [bitey.gpu.Command]) needs { webgpu.Live } {
@@ -438,8 +446,8 @@ fn Rig.submit(mut r: Rig, commands: [bitey.gpu.Command]) needs { webgpu.Live } {
         r.note("a pass was not ended")
         p.end()
     }
-    r.resolve_clock(encoder)
-    r.finish(encoder, before)
+    r.resolve_clock(p.encoder)
+    r.finish(p.encoder, before)
     r.read_clock()
     if r.errors.head().count == before { r.shrink() } else { r.built.clear() }
     let _ = webgpu.Api.device_poll(r.device, 0, .None)

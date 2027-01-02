@@ -47,10 +47,10 @@ struct MaterialVarying {
 }
 
 fn placed_vertex(entity: u32, instance: Instance, index: u32) -> VertexIn {
-    return placed_as(entity, instance, index, read_vertex(index));
+    return placed_as(entity, instance, index, read_vertex(index), view.time);
 }
 
-fn placed_as(entity: u32, instance: Instance, index: u32, vertex: Vertex) -> VertexIn {
+fn placed_as(entity: u32, instance: Instance, index: u32, vertex: Vertex, time: f32) -> VertexIn {
     var in: VertexIn;
     in.position = instance_point(instance, vertex.position);
     in.local = vertex.position;
@@ -61,6 +61,7 @@ fn placed_as(entity: u32, instance: Instance, index: u32, vertex: Vertex) -> Ver
     in.index = index - meshes[instance.mesh].first_vertex;
     in.instance = entity;
     in.material = instance.material;
+    in.time = time;
     in = moved_vertex(in);
 #if DISPLACE
     in = displace(in, kind_row(in.material));
@@ -105,7 +106,8 @@ fn material_vertex(@builtin(vertex_index) index: u32, @builtin(instance_index) d
 #endif
 #if MOTION
     let entity = entity_at(drawn);
-    let last = placed_as(entity, instance_faced(instance_before(entity, instance), view.previous_up.xyz, view.previous_back.xyz), index, vertex_before(entity, instance, index));
+    let before = instance_faced(instance_before(entity, instance), view.previous_up.xyz, view.previous_back.xyz);
+    let last = placed_as(entity, before, index, vertex_before(entity, instance, index), view.time - view.delta);
     out.now = out.clip.xyw;
     out.last = (view.previous_world_to_clip * vec4f(last.position, 1.0)).xyw;
 #endif
@@ -357,9 +359,44 @@ fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> 
 }
 #endif
 
+#if GUIDES
+struct GuidedOut {
+    @location(0) color: vec4f,
+    @location(1) diffuse: vec4f,
+    @location(2) specular: vec4f,
+}
+
+var<private> guide_diffuse: vec3f = vec3f(0.5);
+var<private> guide_specular: vec3f;
+
+fn guide(surface: Surface) {
+    if (surface.flags & MATERIAL_UNLIT) != 0u {
+        return;
+    }
+    let albedos = albedos_of(brdf_of(surface));
+    guide_diffuse = albedos.diffuse;
+    guide_specular = albedos.specular;
+}
+
+fn guided(color: vec4f) -> GuidedOut {
+    return GuidedOut(color, vec4f(guide_diffuse, 1.0), vec4f(guide_specular, 1.0));
+}
+#endif
+
 #if RESOLVE
+#if GUIDES
+@fragment
+fn resolve_fragment(@builtin(position) at: vec4f) -> GuidedOut {
+    return guided(resolved(at));
+}
+#else
 @fragment
 fn resolve_fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    return resolved(at);
+}
+#endif
+
+fn resolved(at: vec4f) -> vec4f {
     screen_pixel = at.xy;
     screen_solid = true;
     let normals = textureLoad(held_normals, vec2i(at.xy), 0);
@@ -370,11 +407,17 @@ fn resolve_fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
         discard;
     }
 #if SHADE
+#if GUIDES
+    guide(found);
+#endif
     return painted(vec4f(shade(found, kind_row(found.material)).rgb - found.emissive, 0.0));
 #else
     if !held_by_entity(at.xy) {
         found = marked(found, across, down);
     }
+#if GUIDES
+    guide(found);
+#endif
     return painted(vec4f(full_lighting(found) + found.emissive, 0.0));
 #endif
 }
@@ -407,6 +450,9 @@ fn lit_surface(in: SurfaceIn) -> vec4f {
     }
 #endif
     found = marked(found, across, down);
+#if GUIDES
+    guide(found);
+#endif
 #if SHADE
     let shaded = shade(found, kind_row(in.material));
     let color = shaded.rgb;
@@ -450,8 +496,7 @@ fn lit_surface(in: SurfaceIn) -> vec4f {
 }
 
 #if !CLUSTERS
-@fragment
-fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+fn lit_fragment(v: MaterialVarying, front: bool) -> vec4f {
 #if FADE
     if faded_out(v.fade, v.clip.xy) {
         discard;
@@ -463,6 +508,18 @@ fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> 
 #endif
     return lit_surface(surface_in(v, front));
 }
+
+#if GUIDES
+@fragment
+fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> GuidedOut {
+    return guided(lit_fragment(v, front));
+}
+#else
+@fragment
+fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return lit_fragment(v, front);
+}
+#endif
 #endif
 #endif
 

@@ -1,0 +1,110 @@
+namespace solid3d_effects.frame_generation
+
+const WIDE: f32 = 240.0
+const TALL: f32 = 48.0
+const SLOWEST: f64 = 50.0
+
+@derive(bitey.World, bitey.render.Staged, Default) pub struct World {
+    pub engine: bitey.engine.World
+    pub scene: bitey.render.World
+    pub support: bitey.gpu.Dlss = bitey.gpu.Dlss {}
+    pub on: bool = true
+    pub auto: bool = false
+    pub count: u32 = 1
+    pub keeps: bool = true
+    pub waits: bool = true
+    pub limit: f32 = 60.0
+    pub numbers: bitey.Diagnostics = bitey.Diagnostics.new()
+    pub turns: bitey.Column<f32>
+}
+
+fn wish(w: World) -> Option<bitey.render.FrameGeneration> {
+    if !w.on { return .None }
+    .Some(
+        bitey.render.FrameGeneration {
+            frames: if w.auto { .Auto } else { .Frames { count: w.count } }
+            keeps_interface: w.keeps
+        },
+    )
+}
+
+fn graph(mut u: bitey.ui.Ui, key: u64, name: str, frames: Option<view bitey.Series>, ink: u32) {
+    let .Some(times) = frames else { return }
+    let average = times.average()
+    u.label("$name: ${std.text.fmt_f64_fixed(if average > 0.0 { 1000.0 / average } else { 0.0 }, 0)} FPS")
+    let look = u.look(bitey.render.QuadLook { fill: bitey.ui.ink(ink) })
+    u.stack(key, w: .Fixed(WIDE), h: .Fixed(TALL)) { u =>
+        for i in 0..times.len() {
+            let high = std.num.clamp((times.at(i) / SLOWEST).to_f32(), 0.02, 1.0) * TALL
+            let x = i.to_f32() * 2.0
+            u.rect_at(bitey.Rect { min: bitey.Vec2 { x, y: TALL - high }, max: bitey.Vec2 { x: x + 1.5, y: TALL } }, look)
+        }
+    }
+}
+
+impl show.Example for World {
+    fn start(mut w: World, mut s: show.Stage) {
+        s.surround(mut w.scene, show.Sky { ground: bitey.Color.hex(0x4A5560) })
+        let ground = s.assets.meshes.add(bitey.content.Mesh.plane(80.0, 1))
+        let tiles = s.assets.images.add(bitey.content.Image.checker(512))
+        let stone = s.assets.materials.add(
+            bitey.content.Material { color: bitey.Color.hex(0x8C97A3), color_image: tiles, roughness: 0.8 },
+        )
+        let _ = w.spawn_mesh(ground, stone, bitey.Transform.IDENTITY)
+        let pillar = s.assets.meshes.add(bitey.content.Mesh.cylinder(0.35, 4.0, 32))
+        let knot = s.assets.meshes.add(bitey.content.Mesh.torus(0.7, 0.22, 32, 64))
+        for n in 0..24u64 {
+            let along = n.to_f32() / 24.0 * std.f32.TAU
+            let far = if n % 2 == 0 { 6.0f32 } else { 11.0f32 }
+            let at = bitey.Vec3 { x: along.cos() * far, y: 2.0, z: along.sin() * far }
+            let paint = s.assets.materials.add(
+                bitey.content.Material { color: bitey.Color.oklch(0.7, 0.14, n.to_f32() * 31.0), roughness: 0.35 },
+            )
+            if n % 2 == 0 {
+                w.turns.insert(w.spawn_mesh(knot, paint, bitey.Transform.from_translation(at)), 0.6 + n.to_f32() * 0.08)
+            } else {
+                let _ = w.spawn_mesh(pillar, paint, bitey.Transform.from_translation(at))
+            }
+        }
+    }
+    fn tick(mut w: World, mut s: show.Stage) {
+        let now = w.engine.time.elapsed.to_f32()
+        for i in w.turns.rows() {
+            let .Some(speed) = w.turns.get(i) else { continue }
+            w.engine.transforms.edit(i) { mut t => t.rotation = bitey.Quat.from_euler_yxz(now * speed, 0.6, 0.0) }
+        }
+    }
+    fn frame(mut w: World, mut s: show.Stage) {
+        w.numbers.frame(w.engine.time)
+        w.engine.window.frames_ahead = if w.waits { 0 } else { 2 }
+        w.engine.window.frame_limit = if w.limit < 200.0 { .Some(w.limit.to_u32()) } else { .None }
+        let around = w.engine.time.elapsed.to_f32() * 0.4
+        let eye = bitey.Vec3 { x: around.cos() * 3.0, y: 2.2, z: around.sin() * 3.0 }
+        let target = bitey.Vec3 { x: (around + 0.9).cos() * 11.0, y: 1.8, z: (around + 0.9).sin() * 11.0 }
+        w.engine.transforms.insert(s.eye, bitey.Transform.from_translation(eye).looking_at(target, bitey.Vec3.UP))
+        let generation = wish(w)
+        w.scene.cameras.edit(s.eye) { mut c =>
+            c.generation = generation
+            c.sharpness = .Dlss { mode: .Auto }
+        }
+    }
+    fn paint(mut w: World, mut s: show.Stage, mut r: bitey.render.Renderer) {
+        w.support = r.dlss()
+        w.numbers.shown_frames(r.shown)
+    }
+    fn ui(mut w: World, mut s: show.Stage) {
+        s.panel("Frame generation") { s =>
+            if w.support.frames is .Missing { reason } { s.ui.label("Unavailable: ${reason.message()}") }
+            s.ui.checkbox("Frame generation", mut w.on)
+            s.ui.checkbox("Auto (match refresh rate)", mut w.auto)
+            s.ui.segments(1, [(1u32, "2x"), (2, "3x"), (3, "4x"), (4, "5x"), (5, "6x")], mut w.count)
+            s.ui.checkbox("Protect the UI", mut w.keeps)
+            s.ui.checkbox("Low latency", mut w.waits)
+            s.dial("Frame rate limit (200 = off)", mut w.limit, 20.0, 200.0)
+            graph(mut s.ui, 2, "Rendered", w.numbers.get("frame time"), 0xF2B84B)
+            graph(mut s.ui, 3, "Displayed", w.numbers.get("shown frame time"), 0x7FD962)
+        }
+    }
+}
+
+pub fn run() -> u8 needs { std.sys.Host, bitey.app.Kit } { show.run<World>(show.solid("Frame generation")) }

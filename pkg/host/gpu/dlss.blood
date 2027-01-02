@@ -1,0 +1,203 @@
+namespace bitey.host
+
+priv const NVIDIA: u32 = 0x10DE
+priv const GUID_PARTS: [u64; 5] = [8, 4, 4, 4, 12]
+
+pub layer Dlss(project: str): webgpu.Wishes { fn dlss() -> Option<str> { .Some(project.clone()) } }
+
+priv fn is_guid(t: str) -> bool {
+    let parts = t.split("-")
+    if parts.len() != 5 { return false }
+    for i in 0..5 {
+        if parts[i].len() != GUID_PARTS[i] { return false }
+        for c in parts[i].chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false } }
+    }
+    true
+}
+
+priv const MISSING: [(webgpu.BiteyMissing, bitey.gpu.Missing); 5] = [
+    (webgpu.BiteyMissing.Backend, .Backend)
+    (webgpu.BiteyMissing.Library, .Library)
+    (webgpu.BiteyMissing.Vendor, .Maker)
+    (webgpu.BiteyMissing.NewerCard, .Card)
+    (webgpu.BiteyMissing.NewerDriver, .Driver)
+]
+
+priv fn gpu_support(found: webgpu.BiteyMissing, code: u32) -> bitey.gpu.Support {
+    if found == webgpu.BiteyMissing.Nothing { return .Ready }
+    for (missing, reason) in MISSING { if found == missing { return .Missing { reason } } }
+    .Missing { reason: .Refused { code } }
+}
+
+priv fn gpu_mode(mode: bitey.gpu.UpscaleMode) -> u32 {
+    match mode { .Performance => 0, .Balanced => 1, .Quality => 2, .UltraPerformance => 3, .Dlaa => 5 }
+}
+
+priv fn gpu_upscaler(rays: bool) -> webgpu.BiteyModelKind {
+    if rays { webgpu.BiteyModelKind.RayUpscaler } else { webgpu.BiteyModelKind.Upscaler }
+}
+
+priv fn dlss_folder() -> str needs { sdl.Api } {
+    let named = hint_text(c"BITEY_DLSS")
+    if !named.is_empty() { return named }
+    let .Some(own) = sdl.Api.get_base_path() else { return "" }
+    own.to_str() ?? ""
+}
+
+fn Rig.open_dlss(mut r: Rig) -> Result<webgpu.BiteyDlss, bitey.gpu.Missing> needs { webgpu.Live, sdl.Api } {
+    let .Some(project) = webgpu.Wishes.dlss() else { return .Err(.Request) }
+    if !is_guid(project) {
+        r.note("DLSS is off, because '$project' isn't a GUID such as 01234567-89ab-cdef-0123-456789abcdef")
+        return .Err(.Project)
+    }
+    if r.options.level != .Full || !webgpu.Extension.found() { return .Err(.Extended) }
+    let folder = dlss_folder()
+    let notes = own_folder("bitey-dlss") ?? ""
+    let s = bitey.host.c.Scratch.new(project.len() + folder.len() + notes.len() + 256)
+    defer bitey.host.c.Scratch.drop(move s)
+    let opened = webgpu.Extension.open_dlss(webgpu.BiteyDlssDescriptor {
+        project: webgpu.text(project, mut s)
+        version: webgpu.text(bitey.VERSION, mut s)
+        folder: webgpu.text(folder, mut s)
+        notes: webgpu.text(notes, mut s)
+    })
+    match opened { .Some(dlss) => .Ok(dlss), .None => .Err(.Library) }
+}
+
+fn Rig.start_dlss(r: Rig) -> bitey.gpu.Dlss needs { webgpu.Live } {
+    let dlss = match r.dlss { .Ok(dlss) => dlss, .Err(reason) => { return bitey.gpu.Dlss.missing(reason) } }
+    let found = webgpu.BiteyModels {}
+    webgpu.Extension.dlss_start(dlss, r.device, mut found)
+    bitey.gpu.Dlss {
+        upscaling: gpu_support(found.upscaler, found.upscaler_code)
+        rays: gpu_support(found.ray_upscaler, found.ray_upscaler_code)
+        frames: gpu_support(found.generator, found.generator_code)
+        most_frames: found.most_generated
+    }
+}
+
+fn Rig.upscale_sizes(
+    r: Rig,
+    mode: bitey.gpu.UpscaleMode,
+    rays: bool,
+    output: bitey.UVec2,
+) -> Option<bitey.gpu.UpscaleSizes> needs { webgpu.Live } {
+    if !r.open || r.limits.dlss.upscaler(rays) != .Ready { return .None }
+    let .Ok(dlss) = r.dlss else { return .None }
+    let size = webgpu.BiteyModelSize {}
+    let kind = gpu_upscaler(rays)
+    if webgpu.Extension.dlss_get_model_size(dlss, kind, gpu_mode(mode), output.x, output.y, mut size) == 0 { return .None }
+    .Some(bitey.gpu.UpscaleSizes {
+        best: bitey.UVec2 { x: size.width, y: size.height }
+        least: bitey.UVec2 { x: size.least_width, y: size.least_height }
+        most: bitey.UVec2 { x: size.most_width, y: size.most_height }
+    })
+}
+
+fn Rig.ready_dlss(r: Rig, support: bitey.gpu.Support) -> Result<webgpu.BiteyDlss, bitey.gpu.Error> {
+    if support is .Missing { reason } { return .Err(.Refused { text: reason.message() }) }
+    match r.dlss { .Ok(dlss) => .Ok(dlss), .Err(reason) => .Err(.Refused { text: reason.message() }) }
+}
+
+fn Rig.create_upscaler(
+    mut r: Rig,
+    desc: bitey.gpu.UpscalerDesc,
+) -> Result<bitey.gpu.UpscalerId, bitey.gpu.Error> needs { webgpu.Live } {
+    if !r.open || r.lost() { return .Err(.Lost) }
+    let dlss = r.ready_dlss(r.limits.dlss.upscaler(desc.rays))?
+    let made = webgpu.Extension.dlss_create_model(dlss, webgpu.BiteyModelDescriptor {
+        kind: gpu_upscaler(desc.rays)
+        mode: gpu_mode(desc.mode)
+        width: desc.size.x
+        height: desc.size.y
+        output_width: desc.output.x
+        output_height: desc.output.y
+        own_exposure: if desc.exposure { 1 } else { 0 }
+    })
+    match made {
+        .Some(raw) => .Ok(r.upscalers.add(raw))
+        .None => .Err(.Refused { text: "DLSS can't make a picture of ${desc.output.x} by ${desc.output.y}" })
+    }
+}
+
+fn Rig.release_upscaler(mut r: Rig, id: bitey.gpu.UpscalerId) needs { webgpu.Live } {
+    if !r.upscalers.has(id) {
+        r.note("a stale upscaler was released")
+        return
+    }
+    webgpu.Extension.model_release(r.upscalers.rows[id.index])
+    r.upscalers.remove(id)
+}
+
+fn Rig.upscaler_bytes(r: Rig) -> u64 needs { webgpu.Live } {
+    let .Ok(dlss) = r.dlss else { return 0 }
+    webgpu.Extension.dlss_get_model_bytes(dlss)
+}
+
+fn Rig.model_picture(
+    mut r: Rig,
+    part: webgpu.BiteyPart,
+    id: bitey.gpu.TextureId,
+    mut out: Vec<webgpu.BiteyPicture>,
+) needs { webgpu.Live } {
+    if !r.textures.has(id) { return }
+    let format = r.textures.rows[id.index].format
+    let key = GpuViewKey { depth_only: format.has_stencil(), plain: format.is_srgb() }
+    if r.view(id.index, key) is .Some(view_) {
+        out.push(webgpu.BiteyPicture { part, texture: r.textures.rows[id.index].raw, view_ })
+    }
+}
+
+fn Rig.upscale(mut r: Rig, mut p: Replay, id: bitey.gpu.UpscalerId, work: bitey.gpu.Upscaled) needs { webgpu.Live } {
+    if p.render.is_some() || p.compute.is_some() {
+        r.note("an upscale inside a pass")
+        return
+    }
+    if !r.upscalers.has(id) {
+        r.note("a stale upscaler")
+        return
+    }
+    let pictures: Vec<webgpu.BiteyPicture> = []
+    let wanted = work.sources().len() + 1
+    r.model_picture(webgpu.BiteyPart.Color, work.color, mut pictures)
+    r.model_picture(webgpu.BiteyPart.Depth, work.depth, mut pictures)
+    r.model_picture(webgpu.BiteyPart.Motion, work.motion, mut pictures)
+    r.model_picture(webgpu.BiteyPart.Output, work.output, mut pictures)
+    if work.exposure is .Some(at) { r.model_picture(webgpu.BiteyPart.Exposure, at, mut pictures) }
+    if work.mask is .Some(at) { r.model_picture(webgpu.BiteyPart.Mask, at, mut pictures) }
+    if work.rays is .Some(rays) {
+        r.model_picture(webgpu.BiteyPart.Diffuse, rays.diffuse, mut pictures)
+        r.model_picture(webgpu.BiteyPart.Specular, rays.specular, mut pictures)
+        r.model_picture(webgpu.BiteyPart.Normals, rays.normals, mut pictures)
+        r.model_picture(webgpu.BiteyPart.Distance, rays.distance, mut pictures)
+    }
+    if pictures.len() != wanted {
+        r.note("an upscale uses a stale texture")
+        return
+    }
+    let how = webgpu.BiteyUpscale {
+        width: work.size.x
+        height: work.size.y
+        jitter: [work.jitter.x, work.jitter.y]
+        motion_scale: [-work.size.x.to_f32(), -work.size.y.to_f32()]
+        milliseconds: work.seconds * 1000.0
+        reset: if work.fresh { 1 } else { 0 }
+        view_: if work.rays is .Some(rays) { rays.world_to_view.words() } else { [0.0; 16] }
+        projection: if work.rays is .Some(rays) { rays.view_to_clip.words() } else { [0.0; 16] }
+    }
+    let .Some(next) = webgpu.Api.device_create_command_encoder(r.device, .None) else { return }
+    let model = r.upscalers.rows[id.index]
+    let made = webgpu.Extension.model_upscale(model, p.encoder, how, std.ffi.CSize.from_u64(pictures.len()), pictures)
+    r.split(mut p, next, made)
+}
+
+fn Rig.split(
+    mut r: Rig,
+    mut p: Replay,
+    next: webgpu.CommandEncoder,
+    between: Option<webgpu.CommandBuffer>,
+) needs { webgpu.Live } {
+    r.end_encoder(p.encoder)
+    if between is .Some(commands) { r.recorded.push(commands) }
+    p.encoder = next
+}

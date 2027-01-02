@@ -1,0 +1,164 @@
+namespace bitey.host
+
+const SHOW_SLICE: u64 = 100_000_000
+
+enum GpuJob { Draw { rig: Rig, commands: Vec<bitey.gpu.Command>, shows: bool }, Stop }
+@derive(Copy) struct ShowBatch {
+    presenter: webgpu.BiteyPresenter
+    set: u64
+    pictures: [webgpu.Texture; 6]
+    count: u32
+    mark: u64
+    began: u64
+    screen: u64
+}
+@derive(Copy) enum ShowJob { Show { batch: ShowBatch }, Rest, Stop }
+@derive(Copy) struct ShowResult { set: u64, work: u64 = 0, count: u64 = 0, times: [u64; 6] = [0; 6] }
+@derive(Copy) enum ShowNews { Done { result: ShowResult }, Outdated, Broken, Rested }
+
+struct GpuSignals { away: std.sync.Atomic<bool>, hurry: std.sync.Atomic<bool> }
+fn GpuSignals.new() -> GpuSignals { GpuSignals { away: std.sync.Atomic.new(false), hurry: std.sync.Atomic.new(false) } }
+
+fn gpu_cell() -> std.sync.Channel<Rig> needs { Screens } {
+    let cell: std.sync.Channel<Rig> = std.sync.Channel.new(1)
+    let _ = cell.send(Rig { options: Screens.options(), errors: webgpu.Errors.none() })
+    cell
+}
+fn gpu_jobs() -> std.sync.Channel<GpuJob> { std.sync.Channel.new(1) }
+fn gpu_spares() -> std.sync.Channel<Vec<bitey.gpu.Command>> { std.sync.Channel.new(1) }
+fn gpu_show_jobs() -> std.sync.Channel<ShowJob> { std.sync.Channel.unbounded() }
+fn gpu_show_news() -> std.sync.Channel<ShowNews> { std.sync.Channel.unbounded() }
+
+fn gpu_take(cell: std.sync.Channel<Rig>) -> Rig {
+    match move (try cell.recv()) { .Ok(r) => r, .Err(_) => Rig { errors: webgpu.Errors.none() } }
+}
+fn gpu_put(cell: std.sync.Channel<Rig>, move r: Rig) { let _ = cell.send(move r) }
+
+fn gpu_shut(
+    move cell: std.sync.Channel<Rig>,
+    move jobs: std.sync.Channel<GpuJob>,
+    move spares: std.sync.Channel<Vec<bitey.gpu.Command>>,
+    move shows: std.sync.Channel<ShowJob>,
+    move news: std.sync.Channel<ShowNews>,
+) needs { webgpu.Live } {
+    let r = gpu_take(cell)
+    r.close()
+    std.sync.Channel.release(move cell)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move spares)
+    std.sync.Channel.release(move shows)
+    std.sync.Channel.release(move news)
+}
+
+fn gpu_open_hands(signals: GpuSignals) {
+    signals.hurry.store(false, .Release)
+    signals.away.store(true, .Release)
+}
+
+fn gpu_close_hands(jobs: std.sync.Channel<GpuJob>, signals: GpuSignals) {
+    signals.away.store(false, .Release)
+    signals.hurry.store(true, .Release)
+    let _ = jobs.send(.Stop)
+}
+
+fn gpu_finish(
+    cell: std.sync.Channel<Rig>,
+    jobs: std.sync.Channel<GpuJob>,
+    spares: std.sync.Channel<Vec<bitey.gpu.Command>>,
+    shown: std.sync.Channel<ShowJob>,
+    signals: GpuSignals,
+    mut commands: Vec<bitey.gpu.Command>,
+    shows: bool,
+) needs { webgpu.Live, sdl.Api } {
+    let r = gpu_take(cell)
+    if signals.away.load(.Acquire) {
+        let spare: Vec<bitey.gpu.Command> = match move spares.try_recv() { .Ok(old) => old, .Err(_) => [] }
+        let _ = jobs.send(.Draw { rig: move r, commands: std.mem.replace(mut commands, move spare), shows })
+        return
+    }
+    r.submit(commands)
+    if shows { r.present(shown) }
+    gpu_put(cell, move r)
+}
+
+fn gpu_work(
+    cell: std.sync.Channel<Rig>,
+    jobs: std.sync.Channel<GpuJob>,
+    spares: std.sync.Channel<Vec<bitey.gpu.Command>>,
+    shown: std.sync.Channel<ShowJob>,
+) needs { webgpu.Live, sdl.Api } {
+    while true {
+        let job = match move (try jobs.recv()) { .Ok(got) => got, .Err(_) => { return } }
+        match move job {
+            .Draw { rig, commands, shows } => {
+                let r = move rig
+                let used = move commands
+                r.screen.flow.began = sdl.Api.get_ticks_ns()
+                r.submit(used)
+                if shows { r.present(shown) }
+                gpu_put(cell, move r)
+                used.clear()
+                let _ = spares.try_send(move used)
+            }
+            .Stop => {
+                let _ = shown.send(.Stop)
+                return
+            }
+        }
+    }
+}
+
+fn gpu_show(
+    shows: std.sync.Channel<ShowJob>,
+    news: std.sync.Channel<ShowNews>,
+    signals: GpuSignals,
+) needs { webgpu.Live, sdl.Api } {
+    let pacer = Pacer {}
+    while true {
+        let job = match move (try shows.recv()) { .Ok(got) => got, .Err(_) => { return } }
+        match job {
+            .Show { batch } => { let _ = news.send(signals.show(mut pacer, batch)) }
+            .Rest => {
+                pacer = Pacer {}
+                let _ = news.send(.Rested)
+            }
+            .Stop => { return }
+        }
+    }
+}
+
+priv fn GpuSignals.until(s: GpuSignals, ask: || -> webgpu.BiteyShown) -> Option<webgpu.BiteyShown> {
+    while !s.hurry.load(.Acquire) {
+        let got = ask()
+        if got != webgpu.BiteyShown.Timeout { return .Some(got) }
+    }
+    .None
+}
+
+priv fn show_end(how: webgpu.BiteyShown) -> ShowNews { if how == webgpu.BiteyShown.Outdated { .Outdated } else { .Broken } }
+
+priv fn GpuSignals.show(s: GpuSignals, mut pacer: Pacer, b: ShowBatch) -> ShowNews needs { webgpu.Live, sdl.Api } {
+    let out = ShowResult { set: b.set }
+    let .Some(ready) = s.until() { webgpu.Extension.presenter_wait(b.presenter, b.mark, SHOW_SLICE) } else { return .Done { result: out } }
+    if ready != webgpu.BiteyShown.Good { return show_end(ready) }
+    let done = sdl.Api.get_ticks_ns()
+    let since = std.num.max(b.began, pacer.done)
+    out.work = if done > since { done - since } else { 0 }
+    let pace = pacer.plan(done, b.count, b.screen)
+    let first = if pace.late { b.count - 1 } else { 0 }
+    for k in first..b.count {
+        let prepared = s.until() { webgpu.Extension.presenter_prepare(b.presenter, b.pictures[k], b.mark, SHOW_SLICE) }
+        let .Some(made) = prepared else { return .Done { result: out } }
+        if made != webgpu.BiteyShown.Good { return show_end(made) }
+        let due = pace.first + pace.step * (k - first).to_u64()
+        let now = sdl.Api.get_ticks_ns()
+        if due > now { sdl.Api.delay_precise(due - now) }
+        let shown = webgpu.Extension.presenter_present(b.presenter)
+        if shown != webgpu.BiteyShown.Good { return show_end(shown) }
+        out.times[out.count] = sdl.Api.get_ticks_ns()
+        out.count += 1
+    }
+    let settled = s.until() { webgpu.Extension.presenter_settle(b.presenter, SHOW_SLICE) }
+    if settled is .Some(how) && how != webgpu.BiteyShown.Good { return show_end(how) }
+    .Done { result: out }
+}

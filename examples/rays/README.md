@@ -3,7 +3,7 @@
 Light, bounces, and mirrors that follow rays through the scene.
 All meshes are made in code.
 
-The hardware's ray tracing needs the `wgpu-native` with our file in it, which the root README describes.
+The hardware's ray tracing needs the graphics library that `tools/libraries/build` makes.
 Where the GPU has no such hardware, the same light follows a tree of our own in compute.
 A browser that allows only 16 textures in one shader, which is all that WebGPU promises, draws without this light and says so.
 

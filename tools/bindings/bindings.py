@@ -49,37 +49,45 @@ LIMITS = {"UINT32_MAX": "0xFFFF_FFFF", "SIZE_MAX": "0xFFFF_FFFF_FFFF_FFFF", "UIN
 WIDENS = {
     "WGPUNativeSType": "WGPUSType",
     "WGPUNativeFeature": "WGPUFeatureName",
-    "WGPUBiteyFeature": "WGPUFeatureName",
     "WGPUNativeAddressMode": "WGPUAddressMode",
-    "WGPUBiteyTextureFormat": "WGPUTextureFormat",
 }
+RENAMES = {"BGPUInstance": "TlasInstance"}
 MAY_BE_NULL = {("SDL_SetWindowFullscreenMode", "mode"), ("SDL_SetWindowShape", "shape")}
 OPAQUE = {"SDL_Surface"}
-OURS = "wgpuBitey"
+CHAINED_ANSWERS = {"WGPUNativeLimits"}
+OPTIONAL = ("wgpuBitey", "bgpu_native_")
+OPTIONAL_HEADERS = ("atomic", "format", "mesh", "options", "rays", "spirv", "surface")
 
 
 @dataclass
 class Library:
     header: str
-    types: str
-    functions: str
+    types: tuple
+    functions: tuple
     name: str
     beside: tuple = ()
     only: frozenset | None = None
 
 
 LIBRARIES = [
-    Library("webgpu/wgpu_bitey.h", "WGPU", "wgpu", "webgpu", beside=("wgpu.h", "webgpu.h")),
-    Library("SDL3/SDL.h", "SDL_", "SDL_", "sdl", only=frozenset((ROOT / "tools/bindings/sdl.txt").read_text().split())),
+    Library(
+        "webgpu/wgpu_bitey.h",
+        ("WGPU", "BGPU"),
+        ("wgpu", "bgpu_native_"),
+        "webgpu",
+        beside=("wgpu.h", "webgpu.h", *(f"bgpu_{name}.h" for name in OPTIONAL_HEADERS)),
+    ),
+    Library("SDL3/SDL.h", ("SDL_",), ("SDL_",), "sdl", only=frozenset((ROOT / "tools/bindings/sdl.txt").read_text().split())),
 ]
 
 
 @dataclass
 class Header:
-    prefix: str
+    prefixes: tuple
     text: str
     handles: set = field(default_factory=set)
     enums: dict = field(default_factory=dict)
+    unnamed: dict = field(default_factory=dict)
     structs: dict = field(default_factory=dict)
     unions: set = field(default_factory=set)
     flags: dict = field(default_factory=dict)
@@ -89,13 +97,17 @@ class Header:
     functions: list = field(default_factory=list)
 
     def bare(self, name):
-        return name[len(self.prefix) :].lstrip("_") if name.startswith(self.prefix) else name
+        if name in RENAMES:
+            return RENAMES[name]
+        prefix = next((one for one in self.prefixes if name.startswith(one)), "")
+        return name[len(prefix) :].lstrip("_")
 
     def member(self, owner, constant):
         for one in (owner, *(more for more, base in WIDENS.items() if base == owner)):
-            if constant.startswith(one + "_"):
-                return constant[len(one) + 1 :]
-        return constant[len(self.prefix) :]
+            start = self.unnamed.get(one, one) + "_"
+            if constant.startswith(start):
+                return constant[len(start) :]
+        return self.bare(constant)
 
     def calls_back(self, struct):
         return any("(*)" in self.callbacks.get(t, t) or self.calls_back(t) for _, t in self.structs.get(struct, []))
@@ -127,8 +139,13 @@ def read_header(library):
         name = node.get("name", "")
         if node["kind"] == "FunctionDecl" and name.startswith(library.functions):
             header.functions.append(node)
-        elif name.startswith(header.prefix) and node["kind"] in READERS:
+        elif not name and node["kind"] == "EnumDecl":
+            read_unnamed(header, node)
+        elif name.startswith(header.prefixes) and node["kind"] in READERS:
             READERS[node["kind"]](header, name, node)
+    for constant, owner, value in re.findall(r"^#define (\w+) \(\((\w+)\)(\d+)\)", text, re.M):
+        if owner in header.flags:
+            header.flags[owner].append((constant, int(value)))
     for name in OPAQUE:
         header.structs.pop(name, None)
     widen(header)
@@ -150,6 +167,15 @@ def read_enum(header, name, node):
             following = value + 1
             values.append((one["name"], value))
     header.enums[name] = values
+
+
+def read_unnamed(header, node):
+    read_enum(header, "", node)
+    values = header.enums.pop("")
+    start = values[0][0].split("_")[0]
+    if start.startswith(header.prefixes):
+        header.enums[start + "Flags"] = values
+        header.unnamed[start + "Flags"] = start
 
 
 def read_record(header, name, node):
@@ -207,7 +233,7 @@ class Writer:
         self.constants = set()
         self.needed = []
         self.pointed = set()
-        self.written_by_c = set()
+        self.written_by_c = set(CHAINED_ANSWERS)
         self.done = set()
         self.body = []
         self.memory = []
@@ -229,7 +255,7 @@ class Writer:
         spelled = spelled.replace("restrict", "").strip()
         nullable = "_Nullable" in spelled
         spelled = spelled.replace("_Nullable", "").strip()
-        if self.header.prefix == "SDL_" and spelled == "const char *" and place in ("param", "ret"):
+        if self.library.name == "sdl" and spelled == "const char *" and place in ("param", "ret"):
             return "std.ffi.CStr" if place == "param" else "Option<std.ffi.CStr>"
         if array := re.match(r"(.*)\[(\d+)\]$", spelled):
             return f"[{self.type_of(array[1].strip(), 'elem')}; {array[2]}]"
@@ -319,10 +345,11 @@ class Writer:
             if result.endswith("*"):
                 self.written_by_c.add(re.sub(r"^(const|struct) ", "", result[:-1].strip()))
             result = "" if result == "void" else " -> " + self.type_of(result, "ret")
-            if name.startswith(OURS):
-                self.extra.append((snake(name[len(OURS) :]), params, result, name))
+            prefix = next((one for one in (*OPTIONAL, *self.library.functions) if name.startswith(one)))
+            if prefix in OPTIONAL:
+                self.extra.append((snake(name[len(prefix) :]), params, result, name))
             else:
-                self.api.append(f'    pub fn {snake(name[len(self.library.functions) :])}({params}){result} = "{name}"')
+                self.api.append(f'    pub fn {snake(name[len(prefix) :])}({params}){result} = "{name}"')
 
     def params(self, function, node):
         given = [(p["name"], p["type"]["qualType"]) for p in node.get("inner", []) if p["kind"] == "ParmVarDecl" and "name" in p]
@@ -524,6 +551,7 @@ pub fn {blood}.put(x: {blood}, mut s: bitey.host.c.Scratch) -> {blood}.At needs 
 
     def text(self):
         self.functions()
+        self.needed += self.header.unnamed
         self.reach_fields()
         self.declare_needed()
         if self.library.only is None:
@@ -573,7 +601,12 @@ def passed(params):
 def blank(result):
     if not result:
         return "{}"
-    return "{ .None }" if "Option<" in result else "{ 0 }"
+    if "Option<" in result:
+        return "{ .None }"
+    name = result.removeprefix(" -> ")
+    if name == "Future":
+        return "{ Future {} }"
+    return "{ 0 }" if name in ("u32", "u64") else f"{{ {name} {{ bits: 0 }} }}"
 
 
 def measured(library, structs, constants, text):

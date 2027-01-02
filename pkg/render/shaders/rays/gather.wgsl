@@ -14,6 +14,7 @@ struct GatherParams {
     turn: vec4f,
     backdrop: vec3f,
     focus: f32,
+    seed: u32,
 }
 
 @group(2) @binding(0) var<uniform> gather: GatherParams;
@@ -21,6 +22,11 @@ struct GatherParams {
 @group(2) @binding(2) var<storage, read> lamp_of: array<u32>;
 @group(2) @binding(3) var sky_cube: texture_cube<f32>;
 @group(2) @binding(4) var sky_sampler: sampler;
+#if GUIDES
+@group(2) @binding(5) var diffuse_out: texture_storage_2d<rgba8unorm, write>;
+@group(2) @binding(6) var specular_out: texture_storage_2d<rgba8unorm, write>;
+@group(2) @binding(7) var shine_out: texture_storage_2d<rgba16float, write>;
+#endif
 
 const GATHER_GLASS: u32 = 1u;
 const GATHER_SKY_SHOWN: u32 = 2u;
@@ -435,6 +441,30 @@ fn path_light(from_eye: vec3f, along: vec3f) -> Taken {
     return out;
 }
 
+#if GUIDES
+const GUIDED_MIRROR: f32 = 0.5;
+
+fn guide(pixel: vec2u, from_eye: vec3f, along: vec3f) {
+    var albedos = Albedos(vec3f(0.5), vec3f(0.0));
+    var away = 0.0;
+    let hit = first_hit(from_eye, along).hit;
+    if hit.found {
+        let met = met_surface(hit, along);
+        let s = met.surface;
+        if !met.unlit {
+            albedos = albedos_of(brdf_of(s));
+        }
+        if s.roughness < GUIDED_MIRROR {
+            let seen = trace_ray(ray_start(s.position, s.normal), reflect(along, s.normal), RAY_FAR);
+            away = select(10000.0, seen.distance, seen.found);
+        }
+    }
+    textureStore(diffuse_out, pixel, vec4f(albedos.diffuse, 1.0));
+    textureStore(specular_out, pixel, vec4f(albedos.specular, 1.0));
+    textureStore(shine_out, pixel, vec4f(0.0, 0.0, 0.0, away));
+}
+#endif
+
 @compute @workgroup_size(8, 8)
 fn gather_compute(@builtin(global_invocation_id) id: vec3u) {
     if any(id.xy >= gather.size) {
@@ -442,13 +472,22 @@ fn gather_compute(@builtin(global_invocation_id) id: vec3u) {
     }
     let at = id.y * gather.size.x + id.x;
     var mean = gathered[at];
+#if GUIDES
+    let middle = (vec2f(id.xy) + 0.5) / vec2f(gather.size);
+    let eye_there = world_at(middle, 1.0);
+    guide(id.xy, eye_there, normalize(world_at(middle, 0.5) - eye_there));
+#endif
     for (var k = 0u; k < gather.samples; k += 1u) {
         let turn = gather.done + k;
-        luck_begin(id.xy, turn, 5u);
+        luck_begin(id.xy, gather.seed + k, 5u);
         ray_luck = luck_next();
         ray_meets_glass = true;
         ray_meets_films = true;
+#if GUIDES
+        let uv = middle;
+#else
         let uv = (vec2f(id.xy) + luck_pair()) / vec2f(gather.size);
+#endif
         var from_eye = world_at(uv, 1.0);
         var along = normalize(world_at(uv, 0.5) - from_eye);
         if gather.lens > 0.0 {

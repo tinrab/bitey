@@ -6,6 +6,8 @@ pub struct RecordedTexture { pub desc: TextureDesc, pub writes: Vec<TextureWrite
 pub enum PipelineDesc { Render { desc: RenderDesc }, Compute { desc: ComputeDesc }, Mesh { desc: MeshDesc } }
 pub struct RecordedRayMesh { pub desc: RayMeshDesc, pub builds: u64 = 0 }
 pub struct RecordedScene { pub desc: SceneDesc, pub instances: Vec<RayInstance> = [], pub builds: u64 = 0 }
+@derive(Copy) pub struct RecordedUpscaler { pub desc: UpscalerDesc, pub runs: u64 = 0 }
+@derive(Copy) pub struct RecordedGenerator { pub desc: GeneratorDesc, pub runs: u64 = 0 }
 
 @derive(Default) pub struct Recording {
     pub buffers: Table<BufferId, RecordedBuffer> = Table {}
@@ -15,6 +17,9 @@ pub struct RecordedScene { pub desc: SceneDesc, pub instances: Vec<RayInstance> 
     pub pipelines: Table<PipelineId, PipelineDesc> = Table {}
     pub ray_meshes: Table<RayMeshId, RecordedRayMesh> = Table {}
     pub scenes: Table<SceneId, RecordedScene> = Table {}
+    pub upscalers: Table<UpscalerId, RecordedUpscaler> = Table {}
+    pub generators: Table<GeneratorId, RecordedGenerator> = Table {}
+    pub between: Vec<TextureId> = []
     pub times: Vec<u64> = []
     pub reads: Vec<Vec<u8>> = []
     pub submits: Vec<Vec<Command>> = []
@@ -32,12 +37,13 @@ pub service Recorder {
 
 priv const RECORD_WIDTH: u32 = 1280
 priv const RECORD_HEIGHT: u32 = 720
+priv const RECORD_GENERATED: u32 = 3
 
 pub layer Gpu.Record: Gpu, Recorder {
     let state: std.sync.Shared<std.sync.Mutex<Recording>> = std.sync.Shared.new_mutex<Recording>(Recording {})
     fn recording() -> Recording { loop { if (state.try_with_mutex { mut r => r.clone() }) is .Some(got) { return move got } } }
     fn clear_submits() { bitey.locked(state) { mut r => r.submits.clear() } }
-    fn limits() -> Limits { Limits {} }
+    fn limits() -> Limits { Limits { dlss: Dlss { upscaling: .Ready, rays: .Ready, frames: .Ready, most_frames: RECORD_GENERATED } } }
     fn create_buffer(desc: BufferDesc) -> BufferId { bitey.locked(state) { mut r => record_buffer(mut r, desc) } }
     fn create_texture(desc: TextureDesc) -> TextureId { bitey.locked(state) { mut r => record_texture(mut r, desc) } }
     fn create_sampler(desc: SamplerDesc) -> SamplerId { bitey.locked(state) { mut r => r.samplers.add(desc) } }
@@ -59,6 +65,14 @@ pub layer Gpu.Record: Gpu, Recorder {
     }
     fn create_ray_mesh(desc: RayMeshDesc) -> RayMeshId { bitey.locked(state) { mut r => record_ray_mesh(mut r, desc) } }
     fn create_scene(desc: SceneDesc) -> SceneId { bitey.locked(state) { mut r => record_scene(mut r, desc) } }
+    fn upscale_sizes(mode: UpscaleMode, rays: bool, output: bitey.UVec2) -> Option<UpscaleSizes> { recorded_sizes(mode, output) }
+    fn create_upscaler(desc: UpscalerDesc) -> Result<UpscalerId, Error> {
+        .Ok(bitey.locked(state) { mut r => record_upscaler(mut r, desc) })
+    }
+    fn create_generator(desc: GeneratorDesc) -> Result<GeneratorId, Error> {
+        .Ok(bitey.locked(state) { mut r => r.generators.add(RecordedGenerator { desc }) })
+    }
+    fn upscaler_bytes() -> u64 { 0 }
     fn write_buffer(id: BufferId, offset: u64, words: [u32]) { bitey.locked(state) { mut r => record_write(mut r, id, offset, words) } }
     fn write_texture(id: TextureId, at: TextureRegion, bytes: [u8]) {
         bitey.locked(state) { mut r => record_pixels(mut r, id, TextureWrite { at, bytes: bytes.to_vec() }) }
@@ -93,7 +107,18 @@ pub layer Gpu.Record: Gpu, Recorder {
             if r.scenes.has(id) { r.scenes.remove(id) } else { r.errors.push("release_scene: stale scene ${id.index}") }
         }
     }
-    fn acquire() -> Surface { bitey.locked(state) { mut r => record_acquire(mut r) } }
+    fn release_upscaler(id: UpscalerId) {
+        bitey.locked(state) { mut r =>
+            if r.upscalers.has(id) { r.upscalers.remove(id) } else { r.errors.push("release_upscaler: stale upscaler ${id.index}") }
+        }
+    }
+    fn release_generator(id: GeneratorId) {
+        bitey.locked(state) { mut r =>
+            if r.generators.has(id) { r.generators.remove(id) } else { r.errors.push("release_generator: stale generator ${id.index}") }
+        }
+    }
+    fn wait() {}
+    fn acquire(wish: Option<Generated>) -> Surface { bitey.locked(state) { mut r => record_acquire(mut r, wish) } }
     fn acquire_window(window: bitey.WindowId, size: bitey.UVec2) -> Surface {
         bitey.locked(state) { mut r => record_acquire_window(mut r, window, size) }
     }
@@ -126,6 +151,7 @@ pub layer Gpu.Record: Gpu, Recorder {
         loop { if (state.try_with_mutex { mut r => recorded_answer(mut r, id) }) is .Some(got) { return .Some(move got) } }
     }
     fn timestamps() -> Vec<u64> { loop { if (state.try_with_mutex { mut r => r.times.clone() }) is .Some(got) { return move got } } }
+    fn shown_times() -> Vec<u64> { [] }
     fn errors() -> Vec<str> { loop { if (state.try_with_mutex { mut r => std.mem.take(mut r.errors) }) is .Some(got) { return move got } } }
 }
 
@@ -273,6 +299,20 @@ priv fn record_scene(mut r: Recording, desc: SceneDesc) -> SceneId {
     r.scenes.add(RecordedScene { desc: desc.clone() })
 }
 
+priv fn recorded_sizes(mode: UpscaleMode, output: bitey.UVec2) -> Option<UpscaleSizes> {
+    if output.x < 32 || output.y < 32 { return .None }
+    let part = mode.scale()
+    let best = bitey.UVec2 { x: (output.x.to_f32() * part + 0.5).to_u32(), y: (output.y.to_f32() * part + 0.5).to_u32() }
+    .Some(UpscaleSizes { best, least: bitey.UVec2 { x: (output.x + 1) / 2, y: (output.y + 1) / 2 }, most: output })
+}
+
+priv fn record_upscaler(mut r: Recording, desc: UpscalerDesc) -> UpscalerId {
+    if desc.size.x == 0 || desc.size.y == 0 || desc.size.x > desc.output.x || desc.size.y > desc.output.y {
+        r.errors.push("create_upscaler: ${desc.size.x} by ${desc.size.y} can't become ${desc.output.x} by ${desc.output.y}")
+    }
+    r.upscalers.add(RecordedUpscaler { desc })
+}
+
 priv fn record_write(mut r: Recording, id: BufferId, offset: u64, words: [u32]) {
     if !r.buffers.has(id) {
         r.errors.push("write_buffer: stale buffer ${id.index}")
@@ -313,7 +353,12 @@ priv fn record_pixels(mut r: Recording, id: TextureId, write: TextureWrite) {
     }
 }
 
-priv fn record_acquire(mut r: Recording) -> Surface {
+priv fn record_acquire(mut r: Recording, wish: Option<Generated>) -> Surface {
+    let generated = match wish {
+        .None => 0
+        .Some(.Auto) => 1
+        .Some(.Frames { count }) => std.num.min(count, RECORD_GENERATED)
+    }
     let texture = r.surface ?? record_texture(
         mut r,
         TextureDesc {
@@ -321,15 +366,32 @@ priv fn record_acquire(mut r: Recording) -> Surface {
             width: RECORD_WIDTH
             height: RECORD_HEIGHT
             format: .Bgra8Srgb
-            usage: TextureUsage { target: true, copied: true }
+            usage: TextureUsage { target: true, sampled: true, copied: true }
         },
     )
     r.surface = .Some(texture)
-    Surface { texture, format: .Bgra8Srgb, width: RECORD_WIDTH, height: RECORD_HEIGHT, ready: true }
+    let out = Surface { texture, format: .Bgra8Srgb, width: RECORD_WIDTH, height: RECORD_HEIGHT, ready: true, generated }
+    for k in 0..generated.to_u64() {
+        if k == r.between.len() {
+            let made = record_texture(
+                mut r,
+                TextureDesc {
+                    label: "generated"
+                    width: RECORD_WIDTH
+                    height: RECORD_HEIGHT
+                    format: .Bgra8Unorm
+                    usage: TextureUsage { writable: true, sampled: true, copied: true }
+                },
+            )
+            r.between.push(made)
+        }
+        out.between[k] = r.between[k]
+    }
+    out
 }
 
 priv fn record_acquire_window(mut r: Recording, window: bitey.WindowId, size: bitey.UVec2) -> Surface {
-    if window.is_main() { return record_acquire(mut r) }
+    if window.is_main() { return record_acquire(mut r, .None) }
     let (width, height) = (std.num.max(size.x, 1), std.num.max(size.y, 1))
     let at = r.sides.len()
     for k in 0..r.sides.len() { if r.sides[k].window == window { at = k } }

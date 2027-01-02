@@ -1807,7 +1807,7 @@ struct ClusterPoint {
 struct ClusterTriangle {
     @builtin(triangle_indices) corners: vec3u,
 #if !DEPTH
-    @per_primitive @location(0) id: u32,
+    @per_primitive @location(0) @interpolate(flat) id: u32,
 #endif
 }
 
@@ -2168,8 +2168,19 @@ fn cluster_fragment(in: ClusterCorner) -> GBufferOut {
 #endif
 
 #if !NORMALS && !MOTIONS && !SURFACES
+#if GUIDES
+@fragment
+fn cluster_fragment(in: ClusterCorner) -> GuidedOut {
+    return guided(cluster_color(in));
+}
+#else
 @fragment
 fn cluster_fragment(in: ClusterCorner) -> @location(0) vec4f {
+    return cluster_color(in);
+}
+#endif
+
+fn cluster_color(in: ClusterCorner) -> vec4f {
     let id = textureLoad(cluster_ids, vec2u(in.clip.xy), 0).r;
     if id == 0u {
         discard;
@@ -3482,6 +3493,11 @@ fn effect_ndc(uv: vec2f) -> vec2f {
     return vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 }
 
+fn effect_source(pixel: vec2i, size: vec2u) -> vec2i {
+    let place = (vec2f(pixel) + 0.5) * effect.texel + effect.jitter * vec2f(0.5, -0.5);
+    return clamp(vec2i(floor(place * vec2f(size))), vec2i(0), vec2i(size) - 1);
+}
+
 fn effect_world(uv: vec2f, depth: f32) -> vec3f {
     let point = effect.clip_to_world * vec4f(effect_ndc(uv), depth, 1.0);
     return point.xyz / point.w;
@@ -4608,7 +4624,8 @@ const FOCUS_MOST_TAPS: f32 = 160.0;
 const FOCUS_SOFT: u32 = 0u;
 const FOCUS_HEXAGON: u32 = 2u;
 
-fn focus_circle(depth: f32) -> f32 {
+fn focus_circle(pixel: vec2i) -> f32 {
+    let depth = textureLoad(focus_depth, effect_source(pixel, textureDimensions(focus_depth)), 0);
     let lens = effect.view_to_clip;
     var circle = focus.scale;
     if (effect.flags & EFFECT_ORTHOGRAPHIC) != 0u {
@@ -4630,7 +4647,7 @@ fn focus_half(in: ScreenOut) -> @location(0) vec4f {
     for (var i = 0; i < 4; i += 1) {
         let at = min(corner + vec2i(i & 1, i >> 1u), last);
         colors[i] = effect_finite(textureLoad(focus_first, at, 0).rgb);
-        circles[i] = focus_circle(textureLoad(focus_depth, at, 0));
+        circles[i] = focus_circle(at);
         least = min(least, circles[i]);
     }
     var sum = vec3f(0.0);
@@ -4807,7 +4824,7 @@ fn focus_fill_near(in: ScreenOut) -> @location(0) vec4f {
 
 @fragment
 fn focus_join(in: ScreenOut) -> @location(0) vec4f {
-    let circle = focus_circle(textureLoad(focus_depth, vec2i(in.position.xy), 0));
+    let circle = focus_circle(vec2i(in.position.xy));
     let step = effect.texel;
     var far = vec4f(0.0);
     var near = vec4f(0.0);
@@ -6397,10 +6414,10 @@ struct MaterialVarying {
 }
 
 fn placed_vertex(entity: u32, instance: Instance, index: u32) -> VertexIn {
-    return placed_as(entity, instance, index, read_vertex(index));
+    return placed_as(entity, instance, index, read_vertex(index), view.time);
 }
 
-fn placed_as(entity: u32, instance: Instance, index: u32, vertex: Vertex) -> VertexIn {
+fn placed_as(entity: u32, instance: Instance, index: u32, vertex: Vertex, time: f32) -> VertexIn {
     var in: VertexIn;
     in.position = instance_point(instance, vertex.position);
     in.local = vertex.position;
@@ -6411,6 +6428,7 @@ fn placed_as(entity: u32, instance: Instance, index: u32, vertex: Vertex) -> Ver
     in.index = index - meshes[instance.mesh].first_vertex;
     in.instance = entity;
     in.material = instance.material;
+    in.time = time;
     in = moved_vertex(in);
 #if DISPLACE
     in = displace(in, kind_row(in.material));
@@ -6455,7 +6473,8 @@ fn material_vertex(@builtin(vertex_index) index: u32, @builtin(instance_index) d
 #endif
 #if MOTION
     let entity = entity_at(drawn);
-    let last = placed_as(entity, instance_faced(instance_before(entity, instance), view.previous_up.xyz, view.previous_back.xyz), index, vertex_before(entity, instance, index));
+    let before = instance_faced(instance_before(entity, instance), view.previous_up.xyz, view.previous_back.xyz);
+    let last = placed_as(entity, before, index, vertex_before(entity, instance, index), view.time - view.delta);
     out.now = out.clip.xyw;
     out.last = (view.previous_world_to_clip * vec4f(last.position, 1.0)).xyw;
 #endif
@@ -6707,9 +6726,44 @@ fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> 
 }
 #endif
 
+#if GUIDES
+struct GuidedOut {
+    @location(0) color: vec4f,
+    @location(1) diffuse: vec4f,
+    @location(2) specular: vec4f,
+}
+
+var<private> guide_diffuse: vec3f = vec3f(0.5);
+var<private> guide_specular: vec3f;
+
+fn guide(surface: Surface) {
+    if (surface.flags & MATERIAL_UNLIT) != 0u {
+        return;
+    }
+    let albedos = albedos_of(brdf_of(surface));
+    guide_diffuse = albedos.diffuse;
+    guide_specular = albedos.specular;
+}
+
+fn guided(color: vec4f) -> GuidedOut {
+    return GuidedOut(color, vec4f(guide_diffuse, 1.0), vec4f(guide_specular, 1.0));
+}
+#endif
+
 #if RESOLVE
+#if GUIDES
+@fragment
+fn resolve_fragment(@builtin(position) at: vec4f) -> GuidedOut {
+    return guided(resolved(at));
+}
+#else
 @fragment
 fn resolve_fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    return resolved(at);
+}
+#endif
+
+fn resolved(at: vec4f) -> vec4f {
     screen_pixel = at.xy;
     screen_solid = true;
     let normals = textureLoad(held_normals, vec2i(at.xy), 0);
@@ -6720,11 +6774,17 @@ fn resolve_fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
         discard;
     }
 #if SHADE
+#if GUIDES
+    guide(found);
+#endif
     return painted(vec4f(shade(found, kind_row(found.material)).rgb - found.emissive, 0.0));
 #else
     if !held_by_entity(at.xy) {
         found = marked(found, across, down);
     }
+#if GUIDES
+    guide(found);
+#endif
     return painted(vec4f(full_lighting(found) + found.emissive, 0.0));
 #endif
 }
@@ -6757,6 +6817,9 @@ fn lit_surface(in: SurfaceIn) -> vec4f {
     }
 #endif
     found = marked(found, across, down);
+#if GUIDES
+    guide(found);
+#endif
 #if SHADE
     let shaded = shade(found, kind_row(in.material));
     let color = shaded.rgb;
@@ -6800,8 +6863,7 @@ fn lit_surface(in: SurfaceIn) -> vec4f {
 }
 
 #if !CLUSTERS
-@fragment
-fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+fn lit_fragment(v: MaterialVarying, front: bool) -> vec4f {
 #if FADE
     if faded_out(v.fade, v.clip.xy) {
         discard;
@@ -6813,6 +6875,18 @@ fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> 
 #endif
     return lit_surface(surface_in(v, front));
 }
+
+#if GUIDES
+@fragment
+fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> GuidedOut {
+    return guided(lit_fragment(v, front));
+}
+#else
+@fragment
+fn material_fragment(v: MaterialVarying, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return lit_fragment(v, front);
+}
+#endif
 #endif
 #endif
 
@@ -7145,6 +7219,7 @@ struct VertexIn {
     custom: vec4f,
     uv: vec2f,
     uv2: vec2f,
+    time: f32,
 }
 
 struct SurfaceIn {
@@ -7630,8 +7705,12 @@ fn standard_surface(in: SurfaceIn) -> Surface {
 
 const MOTION_TILE: i32 = 32;
 
+fn motion_depth_at(pixel: vec2i) -> f32 {
+    return textureLoad(motion_depth, effect_source(pixel, textureDimensions(motion_depth)), 0);
+}
+
 fn camera_moved(in: ScreenOut) -> vec4f {
-    let depth = textureLoad(motion_depth, vec2i(in.position.xy), 0);
+    let depth = motion_depth_at(vec2i(in.position.xy));
     let point = effect_ndc(in.uv);
     let last = motion.last_from_now * vec4f(point, depth, 1.0);
     return vec4f(motion_pixels(vec3f(point, 1.0), last.xyw, effect.size, motion.shutter, motion.most), 0.0, 0.0);
@@ -7644,7 +7723,7 @@ fn motion_camera(in: ScreenOut) -> @location(0) vec4f {
 
 @fragment
 fn motion_scene(in: ScreenOut) -> @location(0) vec4f {
-    let held = textureLoad(motion_first, vec2i(in.uv * vec2f(textureDimensions(motion_first))), 0).xy;
+    let held = textureLoad(motion_first, effect_source(vec2i(in.position.xy), textureDimensions(motion_first)), 0).xy;
     if any(abs(held) >= vec2f(4.0)) {
         return camera_moved(in);
     }
@@ -7691,7 +7770,7 @@ fn motion_wide(in: ScreenOut) -> @location(0) vec4f {
 }
 
 fn motion_away(pixel: vec2i) -> f32 {
-    let depth = textureLoad(motion_depth, pixel, 0);
+    let depth = motion_depth_at(pixel);
     let lens = effect.view_to_clip;
     if (effect.flags & EFFECT_ORTHOGRAPHIC) != 0u {
         return max((lens[3].z - depth) / lens[2].z, 0.0001);
@@ -7755,6 +7834,18 @@ fn motion_pixels(now: vec3f, last: vec3f, size: vec2f, shutter: f32, most: f32) 
     let moved = (now.xy / now.z - last.xy / last.z) * vec2f(0.5, -0.5) * size * shutter;
     let length = length(moved);
     return moved * min(1.0, most / max(length, 0.0001));
+}
+"#)
+    modules.insert("bitey::moved", r#"#import bitey::effect
+
+fn moved_by_camera(last_from_now: mat4x4f, jitter: vec2f, size: vec2f, at: vec2i, depth: f32) -> vec2f {
+    let last = last_from_now * vec4f(effect_ndc((vec2f(at) + 0.5) / size), max(depth, 0.0000001), 1.0);
+    let spot = last.xy / max(last.w, 0.000001);
+    return (vec2f(at) + 0.5 - jitter) / size - vec2f(spot.x * 0.5 + 0.5, 0.5 - spot.y * 0.5);
+}
+
+fn moved_is_held(held: vec2f, depth: f32) -> bool {
+    return depth > 0.0 && all(abs(held) < vec2f(4.0));
 }
 "#)
     modules.insert("bitey::noise", r#"fn pixel_noise(pixel: vec2f) -> f32 {
@@ -9451,6 +9542,16 @@ fn directional_albedo(brdf: Brdf) -> vec3f {
     return brdf.f0 * brdf.terms.x + brdf.f90 * brdf.terms.y;
 }
 
+struct Albedos {
+    diffuse: vec3f,
+    specular: vec3f,
+}
+
+fn albedos_of(brdf: Brdf) -> Albedos {
+    let single = directional_albedo(brdf);
+    return Albedos(saturate(brdf.diffuse * (vec3f(1.0) - single)), saturate(single * brdf.energy));
+}
+
 fn ambient_light(surface: Surface, brdf: Brdf, irradiance: vec3f, reflected: vec3f) -> vec3f {
     let single = directional_albedo(brdf);
     let specular = reflected * single * brdf.energy * specular_occlusion(brdf.n_dot_v, surface.occlusion, brdf.alpha);
@@ -9556,6 +9657,33 @@ fn sky_fragment(in: SkyMotion) -> PrepassOut {
     let side = select(last.xy + (lens[2].xy + moved) * ahead, last.xy, flat) / vec2f(lens[0].x, lens[1].y);
     out.motion = motion_between(now, vec3f(side / reach - (middle + moved) * ahead, ahead));
     return out;
+}
+"#)
+    modules.insert("bitey::ray_guides", r#"#import bitey::screen
+#import bitey::octahedral
+
+@group(0) @binding(0) var guide_held: texture_2d<f32>;
+@group(0) @binding(1) var guide_shine: texture_2d<f32>;
+
+struct GuidesOut {
+    @location(0) normals: vec4f,
+    @location(1) distance: vec4f,
+}
+
+const FARTHEST: f32 = 65504.0;
+
+@fragment
+fn ray_guides(in: ScreenOut) -> GuidesOut {
+    let at = vec2i(in.position.xy);
+    let held = textureLoad(guide_held, at, 0);
+    if held.a <= 0.0 {
+        return GuidesOut(vec4f(0.0), vec4f(FARTHEST));
+    }
+    var away = 0.0;
+    if all(textureDimensions(guide_shine) == textureDimensions(guide_held)) {
+        away = clamp(textureLoad(guide_shine, at, 0).a, 0.0, FARTHEST);
+    }
+    return GuidesOut(vec4f(octahedral(held.xy), held.z), vec4f(away));
 }
 "#)
     modules.insert("bitey::ray_light", r#"#import bitey::core
@@ -9979,6 +10107,7 @@ struct GatherParams {
     turn: vec4f,
     backdrop: vec3f,
     focus: f32,
+    seed: u32,
 }
 
 @group(2) @binding(0) var<uniform> gather: GatherParams;
@@ -9986,6 +10115,11 @@ struct GatherParams {
 @group(2) @binding(2) var<storage, read> lamp_of: array<u32>;
 @group(2) @binding(3) var sky_cube: texture_cube<f32>;
 @group(2) @binding(4) var sky_sampler: sampler;
+#if GUIDES
+@group(2) @binding(5) var diffuse_out: texture_storage_2d<rgba8unorm, write>;
+@group(2) @binding(6) var specular_out: texture_storage_2d<rgba8unorm, write>;
+@group(2) @binding(7) var shine_out: texture_storage_2d<rgba16float, write>;
+#endif
 
 const GATHER_GLASS: u32 = 1u;
 const GATHER_SKY_SHOWN: u32 = 2u;
@@ -10400,6 +10534,30 @@ fn path_light(from_eye: vec3f, along: vec3f) -> Taken {
     return out;
 }
 
+#if GUIDES
+const GUIDED_MIRROR: f32 = 0.5;
+
+fn guide(pixel: vec2u, from_eye: vec3f, along: vec3f) {
+    var albedos = Albedos(vec3f(0.5), vec3f(0.0));
+    var away = 0.0;
+    let hit = first_hit(from_eye, along).hit;
+    if hit.found {
+        let met = met_surface(hit, along);
+        let s = met.surface;
+        if !met.unlit {
+            albedos = albedos_of(brdf_of(s));
+        }
+        if s.roughness < GUIDED_MIRROR {
+            let seen = trace_ray(ray_start(s.position, s.normal), reflect(along, s.normal), RAY_FAR);
+            away = select(10000.0, seen.distance, seen.found);
+        }
+    }
+    textureStore(diffuse_out, pixel, vec4f(albedos.diffuse, 1.0));
+    textureStore(specular_out, pixel, vec4f(albedos.specular, 1.0));
+    textureStore(shine_out, pixel, vec4f(0.0, 0.0, 0.0, away));
+}
+#endif
+
 @compute @workgroup_size(8, 8)
 fn gather_compute(@builtin(global_invocation_id) id: vec3u) {
     if any(id.xy >= gather.size) {
@@ -10407,13 +10565,22 @@ fn gather_compute(@builtin(global_invocation_id) id: vec3u) {
     }
     let at = id.y * gather.size.x + id.x;
     var mean = gathered[at];
+#if GUIDES
+    let middle = (vec2f(id.xy) + 0.5) / vec2f(gather.size);
+    let eye_there = world_at(middle, 1.0);
+    guide(id.xy, eye_there, normalize(world_at(middle, 0.5) - eye_there));
+#endif
     for (var k = 0u; k < gather.samples; k += 1u) {
         let turn = gather.done + k;
-        luck_begin(id.xy, turn, 5u);
+        luck_begin(id.xy, gather.seed + k, 5u);
         ray_luck = luck_next();
         ray_meets_glass = true;
         ray_meets_films = true;
+#if GUIDES
+        let uv = middle;
+#else
         let uv = (vec2f(id.xy) + luck_pair()) / vec2f(gather.size);
+#endif
         var from_eye = world_at(uv, 1.0);
         var along = normalize(world_at(uv, 0.5) - from_eye);
         if gather.lens > 0.0 {
@@ -11470,6 +11637,7 @@ struct RayParams {
     history: f32,
     backdrop: vec3f,
     beyond: u32,
+    lift: f32,
 }
 
 @group(2) @binding(0) var<uniform> ray: RayParams;
@@ -11522,6 +11690,7 @@ fn pixel_at(pixel: vec2u) -> Pixel {
     let forward = view_forward();
     out.depth = max(dot(out.position - view.eye, forward), 0.0001);
     out.normal = octahedral(normals.rg);
+    out.position += out.normal * ray.lift * select(out.depth, 1.0, has(RAYS_FLAT));
     out.roughness = clamp(normals.b, 0.0, 1.0);
     out.eye = select(normalize(view.eye - out.position), -forward, has(RAYS_FLAT));
     return out;
@@ -13659,6 +13828,10 @@ struct SpriteVertex {
     @location(4) @interpolate(flat) region: vec4f,
     @location(5) @interpolate(flat) right: vec3f,
     @location(6) @interpolate(flat) up: vec3f,
+#if MOTION
+    @location(7) now: vec3f,
+    @location(8) last: vec3f,
+#endif
 }
 
 struct SpriteIn {
@@ -13696,6 +13869,24 @@ fn sprite_safe(v: vec3f, other: vec3f) -> vec3f {
     return select(other, v / size, size > 0.00001);
 }
 
+struct SpriteAxes {
+    right: vec3f,
+    up: vec3f,
+}
+
+fn sprite_faced(axes: SpriteAxes, flags: u32, view_right: vec3f, view_up: vec3f, view_back: vec3f) -> SpriteAxes {
+    var out = axes;
+    if (flags & SPRITE_CAMERA) != 0u {
+        out.right = view_right * length(axes.right);
+        out.up = view_up * length(axes.up);
+    } else if (flags & SPRITE_UPRIGHT) != 0u {
+        let pole = vec3f(0.0, 1.0, 0.0);
+        out.right = sprite_safe(cross(pole, view_back), view_right) * length(axes.right);
+        out.up = pole * length(axes.up);
+    }
+    return out;
+}
+
 fn sprite_texel_size(slot: u32, region: vec4f, more: u32) -> vec2f {
     let size = texture_size(slot);
     let texels = max(abs(region.zw - region.xy) * size, vec2f(0.0001));
@@ -13713,10 +13904,13 @@ fn sprite_texel_size(slot: u32, region: vec4f, more: u32) -> vec2f {
 
 @vertex
 fn sprite_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> SpriteVertex {
+#if MOTION
+    let pose = sprite_words[instance];
+    let at = sprite_words[pose];
+#else
     let at = sprite_words[instance];
+#endif
     var center = flat_three(at);
-    var right = flat_three(at + 3u);
-    var up = flat_three(at + 6u);
     let anchor = flat_pair(at + 9u);
     var region = flat_four(at + 11u);
     let slot = sprite_words[at + 19u];
@@ -13734,15 +13928,10 @@ fn sprite_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) in
 #endif
     let view_right = vec3f(view.world_to_view[0].x, view.world_to_view[1].x, view.world_to_view[2].x);
     let view_up = vec3f(view.world_to_view[0].y, view.world_to_view[1].y, view.world_to_view[2].y);
-    if (flags & SPRITE_CAMERA) != 0u {
-        right = view_right * length(right);
-        up = view_up * length(up);
-    } else if (flags & SPRITE_UPRIGHT) != 0u {
-        let pole = vec3f(0.0, 1.0, 0.0);
-        let back = vec3f(view.world_to_view[0].z, view.world_to_view[1].z, view.world_to_view[2].z);
-        right = sprite_safe(cross(pole, back), view_right) * length(right);
-        up = pole * length(up);
-    }
+    let view_back = vec3f(view.world_to_view[0].z, view.world_to_view[1].z, view.world_to_view[2].z);
+    let faced = sprite_faced(SpriteAxes(flat_three(at + 3u), flat_three(at + 6u)), flags, view_right, view_up, view_back);
+    var right = faced.right;
+    var up = faced.up;
     if (flags & SPRITE_PIXELS) != 0u {
         let reach = max((view.world_to_clip * vec4f(center, 1.0)).w, 0.0) * 2.0 / (view.view_to_clip[1].y * view.size.y);
         right *= reach;
@@ -13758,7 +13947,7 @@ fn sprite_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) in
             right *= grown;
             up *= grown;
         } else {
-            center -= vec3f(view.world_to_view[0].z, view.world_to_view[1].z, view.world_to_view[2].z) * half;
+            center -= view_back * half;
         }
     }
 #endif
@@ -13788,6 +13977,14 @@ fn sprite_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) in
     out.region = region;
     out.right = right;
     out.up = up;
+#if MOTION
+    let last_up = view.previous_up.xyz;
+    let last_back = view.previous_back.xyz;
+    let last = sprite_faced(SpriteAxes(flat_three(pose + 4u), flat_three(pose + 7u)), flags, cross(last_up, last_back), last_up, last_back);
+    let there = flat_three(pose + 1u) + last.right * (corner.x - anchor.x) + last.up * (corner.y - anchor.y);
+    out.now = out.position.xyw;
+    out.last = (view.previous_world_to_clip * vec4f(there, 1.0)).xyw;
+#endif
     return out;
 }
 
@@ -13981,13 +14178,27 @@ fn sprite_cutoff(in: SpriteIn) -> f32 {
 }
 
 #if DEPTH
+fn sprite_leaves_out(v: SpriteVertex) -> bool {
+    let in = sprite_in(v);
+    return sprite_found(in).color.a * sprite_clip(in) < sprite_cutoff(in);
+}
+
+#if MOTION
+@fragment
+fn sprite_fragment(v: SpriteVertex) -> @location(0) vec2f {
+    if sprite_leaves_out(v) {
+        discard;
+    }
+    return motion_between(v.now, v.last);
+}
+#else
 @fragment
 fn sprite_fragment(v: SpriteVertex) {
-    let in = sprite_in(v);
-    if sprite_found(in).color.a * sprite_clip(in) < sprite_cutoff(in) {
+    if sprite_leaves_out(v) {
         discard;
     }
 }
+#endif
 #else
 #if FLAT_LIGHT || LIT
 fn sprite_normal(in: SpriteIn, v: SpriteVertex, missing: vec3f) -> vec3f {
@@ -14225,6 +14436,7 @@ fn gloss_table_at(place: vec2f) -> vec2f {
 "#)
     modules.insert("bitey::temporal", r#"#import bitey::screen
 #import bitey::effect
+#import bitey::moved
 
 struct TemporalRow {
     last_from_now: mat4x4f,
@@ -14269,13 +14481,10 @@ fn temporal_unpack(color: vec3f) -> vec3f {
 
 fn temporal_past(at: vec2i, uv: vec2f, depth: f32) -> vec2f {
     let moved = textureLoad(temporal_motion, at, 0).xy;
-    if depth > 0.0 && all(abs(moved) < vec2f(4.0)) {
+    if moved_is_held(moved, depth) {
         return uv - moved;
     }
-    let last = temporal.last_from_now * vec4f(effect_ndc((vec2f(at) + 0.5) / temporal.source_size), max(depth, 0.0000001), 1.0);
-    let spot = last.xy / max(last.w, 0.000001);
-    let here = (vec2f(at) + 0.5 - temporal.jitter) / temporal.source_size;
-    return uv + vec2f(spot.x * 0.5 + 0.5, 0.5 - spot.y * 0.5) - here;
+    return uv - moved_by_camera(temporal.last_from_now, temporal.jitter, temporal.source_size, at, depth);
 }
 
 fn temporal_recall(uv: vec2f) -> vec3f {
@@ -15515,6 +15724,31 @@ fn volume_march(@builtin(global_invocation_id) id: vec3u) {
 fn volume_depth(row: VolumeRow, slice: f32) -> f32 {
     let part = slice / row.size.z;
     return row.near + (row.reach - row.near) * part * part;
+}
+"#)
+    modules.insert("bitey::whole_motion", r#"#import bitey::screen
+#import bitey::effect
+#import bitey::moved
+
+struct WholeRow {
+    last_from_now: mat4x4f,
+    jitter: vec2f,
+    size: vec2f,
+}
+
+@group(0) @binding(1) var<uniform> whole: WholeRow;
+@group(0) @binding(2) var whole_depth: texture_depth_2d;
+@group(0) @binding(3) var whole_held: texture_2d<f32>;
+
+@fragment
+fn whole_motion(in: ScreenOut) -> @location(0) vec4f {
+    let at = vec2i(in.position.xy);
+    let depth = textureLoad(whole_depth, at, 0);
+    let held = textureLoad(whole_held, at, 0).xy;
+    if moved_is_held(held, depth) {
+        return vec4f(held, 0.0, 0.0);
+    }
+    return vec4f(moved_by_camera(whole.last_from_now, whole.jitter, whole.size, at, depth), 0.0, 0.0);
 }
 "#)
     modules.insert("bitey::wire", r#"#import bitey::core

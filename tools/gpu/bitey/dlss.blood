@@ -1,0 +1,317 @@
+namespace bitey_native
+
+const MISSING_NOTHING: u32 = 0
+const MISSING_BACKEND: u32 = 1
+const MISSING_LIBRARY: u32 = 2
+const MISSING_VENDOR: u32 = 3
+const MISSING_NEWER_CARD: u32 = 4
+const MISSING_NEWER_DRIVER: u32 = 5
+const MISSING_PERMISSION: u32 = 6
+
+const MODEL_UPSCALER: u64 = 0
+const MODEL_RAY_UPSCALER: u64 = 1
+const MODEL_GENERATOR: u64 = 2
+const MODEL_FEATURES: [i32; 3] = [1, 13, 11]
+
+priv const NVIDIA: u32 = 0x10DE
+
+priv const OPTION_RAY_HIT_VERTICES: u32 = 1
+priv const OPTION_LOW_MEMORY: u32 = 2
+priv const OPTION_MESH_SHADER: u32 = 3
+priv const OPTION_TRUSTED_SPIRV: u32 = 4
+
+@derive(Copy)
+struct Dlss {
+    ngx: NgxLibrary
+    blocked: u32 = MISSING_BACKEND
+    beside: bool = false
+    started: bool = false
+    device: u64 = 0
+    raw: u64 = 0
+    retired: u64 = 0
+}
+
+fn dlss_of(h: u64) -> Dlss needs { bgpu_native.C, std.Unsafe } {
+    if h == 0 { bgpu_native.stop("a DLSS is NULL that must not be") }
+    bgpu_native.at<Dlss>(h)
+}
+
+fn do_bitey_open_dlss(descriptor: u64) -> u64 needs { bgpu_native.Native, Ngx } {
+    let c = bgpu_native.at<BiteyDlssDescriptor>(descriptor)
+    let ngx = NgxLibrary.open(
+        bgpu_native.text(c.project),
+        bgpu_native.text(c.version),
+        bgpu_native.text(c.folder),
+        bgpu_native.text(c.notes),
+    ) catch {
+        std.NotFound {} => return 0
+    }
+    let h = bgpu_native.C.malloc(std.mem.size_of<Dlss>())
+    bgpu_native.put(h, Dlss { ngx })
+    h
+}
+
+fn do_bitey_dlss_release(h: u64) needs { bgpu_native.Native, Ngx } {
+    do_bitey_dlss_stop(h)
+    dlss_of(h).ngx.close()
+    bgpu_native.C.free(h)
+}
+
+fn do_bitey_dlss_request_device(
+    h: u64,
+    adapter: u64,
+    descriptor: u64,
+    option_count: u64,
+    options: u64,
+    move callback_info: bgpu_native.RequestDeviceCallbackInfo,
+) -> bgpu_native.Future needs { bgpu_native.Native, Ngx } {
+    let d = dlss_of(h)
+    let held = bgpu_native.taken(adapter)
+    let info = held.rest[0].adapter[0].get_info()
+    d.beside = false
+    d.blocked = if !(info.backend is .Vulkan) { MISSING_BACKEND } else if info.vendor != NVIDIA { MISSING_VENDOR } else { MISSING_NOTHING }
+    let asked = device_wish(held.rest[0].adapter[0].limits(), descriptor, [bgpu_native.nth<u32>(options, i) for i in 0..option_count])
+    let rest = bgpu_native.empty()
+    if d.blocked == MISSING_NOTHING {
+        match try d.open_device(held.rest[0].adapter[0], bgpu_native.head(adapter).owner, asked) {
+            .Ok(device) => rest.device.push_linear(move device)
+            .Err(e) => {
+                std.Log.warn("the device refused what DLSS needs: ${e.message}")
+                d.beside = false
+                d.blocked = MISSING_PERMISSION
+            }
+        }
+    }
+    bgpu_native.give_back(adapter, move held)
+    bgpu_native.put(h, d)
+    if rest.device.len_linear() == 0 {
+        bgpu_native.close_rest(move rest)
+        return bgpu_native.do_request_device(adapter, descriptor, option_count, options, move callback_info)
+    }
+    let c = bgpu_native.at<bgpu_native.DeviceDescriptor>(descriptor)
+    rest.uncaptured = c.uncaptured_error_callback_info
+    rest.lost = c.device_lost_callback_info
+    rest.device[0].keep_errors()
+    let device = bgpu_native.boxed(.Device, adapter, move rest)
+    bgpu_native.C.found(
+        callback_info.callback,
+        bgpu_native.REQUEST_DEVICE_STATUS_SUCCESS,
+        device,
+        bgpu_native.NOTHING,
+        callback_info.userdata1,
+        callback_info.userdata2,
+    )
+    bgpu_native.DONE
+}
+
+priv fn device_wish(
+    limits: bgpu_types.Limits,
+    descriptor: u64,
+    options: [u32],
+) -> bgpu_types.DeviceDescriptor needs { bgpu_native.Native } {
+    let c = bgpu_native.at<bgpu_native.DeviceDescriptor>(descriptor)
+    let wish = bgpu_types.DeviceDescriptor {
+        label: bgpu_native.text(c.label)
+        required_limits: bgpu_native.base_limits(limits)
+        experimental_features: .enabled()
+    }
+    for option in options {
+        match option {
+            OPTION_RAY_HIT_VERTICES => wish.required_features.insert(bgpu_types.Features.EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
+            OPTION_LOW_MEMORY => wish.memory_hints = .MemoryUsage
+            OPTION_MESH_SHADER => {
+                wish.required_features.insert(bgpu_types.Features.EXPERIMENTAL_MESH_SHADER)
+                wish.required_limits = bgpu_native.with_mesh_limits(wish.required_limits, limits)
+            }
+            OPTION_TRUSTED_SPIRV => wish.required_features.insert(bgpu_types.Features.PASSTHROUGH_SHADERS)
+            _ => {}
+        }
+    }
+    for i in 0..c.required_feature_count {
+        let wanted = bgpu_native.nth<u32>(c.required_features, i)
+        for (number, feature) in bgpu_native.FEATURES { if number == wanted { wish.required_features.insert(feature) } }
+    }
+    if wish.required_features.contains(bgpu_types.Features.EXPERIMENTAL_RAY_QUERY) {
+        wish.required_limits = wish.required_limits.using_acceleration_structure_values(limits)
+    }
+    if c.required_limits != 0 { wish.required_limits = bgpu_native.limits_of(c.required_limits, wish.required_limits) }
+    wish
+}
+
+priv fn Dlss.open_device(
+    mut d: Dlss,
+    adapter: bgpu.Adapter,
+    instance: u64,
+    desc: bgpu_types.DeviceDescriptor,
+) -> bgpu.Device needs { bgpu_native.Native, Ngx } fails { bgpu.Error } {
+    let .Some(on) = vulkan_of(instance, bgpu_hal.vulkan.raw_physical_device(adapter.as_hal())) else {
+        fail bgpu.Error { kind: .Unavailable, message: "there is no Vulkan" }
+    }
+    let (features, limits) = adapter.as_core().validate_device_descriptor(desc) catch {
+        e => fail bgpu.Error { kind: .Validation, message: e.text() }
+    }
+    let extensions = d.ngx.device_extensions(on.ngx, MODEL_FEATURES)
+    let more = bgpu_hal.vulkan.Additions { extensions: move extensions, queues: if on.queues > 1 { 2 } else { 1 } }
+    let addresses = bgpu_vk.PhysicalDeviceBufferDeviceAddressFeatures { buffer_device_address: 1 }
+    defer bgpu_vk.keep(addresses)
+    if !bgpu_hal.vulkan.required_device_extensions(adapter.as_hal(), features).contains(bgpu_vk.KHR_BUFFER_DEVICE_ADDRESS_NAME) {
+        more.extensions.push(bgpu_vk.KHR_BUFFER_DEVICE_ADDRESS_NAME.clone())
+        more.chain = bgpu_vk.At.physical_device_buffer_device_address_features(mut addresses)
+    }
+    let opened = bgpu_hal.vulkan.open(adapter.as_hal(), features, limits, desc.memory_hints, 0, more) catch {
+        _ => fail bgpu.Error { kind: .Unavailable, message: "it lacks an extension" }
+    }
+    d.beside = more.queues == 2
+    let settled = desc.clone()
+    settled.required_features = features
+    settled.required_limits = move limits
+    adapter.create_device_from_hal(move opened, settled)?
+}
+
+struct OnVulkan { ngx: NgxVulkan, queues: u32 }
+
+fn vulkan_instance(h: u64) -> Option<bgpu_hal.vulkan.RawInstance> needs { bgpu_native.Native } {
+    let o = bgpu_native.taken(h)
+    let found = o.rest[0].instance[0].with_hal(|mut s: bgpu_core.InstanceState| -> Option<bgpu_hal.vulkan.RawInstance> {
+        match s.place_of(.Vulkan) { .Some(k) => bgpu_hal.vulkan.raw_instance(s.backends[k]), .None => .None }
+    })
+    bgpu_native.give_back(h, move o)
+    found
+}
+
+fn vulkan_device(h: u64) -> Option<bgpu_hal.vulkan.RawDevice> needs { bgpu_native.Native } {
+    let d = bgpu_native.device_of(h)
+    let found = d.with_hal(|mut l: bgpu_core.Locked| -> Option<bgpu_hal.vulkan.RawDevice> {
+        bgpu_hal.vulkan.raw_device(l.gear[0].hal)
+    })
+    d.close()
+    found
+}
+
+priv fn vulkan_of(instance: u64, there: Option<bgpu_vk.PhysicalDevice>) -> Option<OnVulkan> needs { bgpu_native.Native } {
+    let .Some(card) = there else { return .None }
+    let .Some(found) = vulkan_instance(instance) else { return .None }
+    let families = found.raw.get_physical_device_queue_family_properties(card)
+    let ngx = NgxVulkan {
+        instance: found.raw.handle.raw
+        card: card.raw
+        instance_proc: found.raw.get_instance_proc_addr
+        device_proc: found.raw.get_device_proc_addr_fp
+    }
+    .Some(OnVulkan { ngx, queues: if families.is_empty() { 0 } else { families[0].queue_count } })
+}
+
+fn do_bitey_dlss_start(h: u64, device: u64, models: u64) needs { bgpu_native.Native, Ngx } {
+    do_bitey_dlss_stop(h)
+    let d = dlss_of(h)
+    bgpu_native.add_ref(device)
+    d.device = device
+    let missing: [u32; 3] = [d.blocked; 3]
+    let out = BiteyModels { missing, codes: [0; 3], most_generated: 0 }
+    let owner = bgpu_native.taken(bgpu_native.head(device).owner)
+    let card = bgpu_hal.vulkan.raw_physical_device(owner.rest[0].adapter[0].as_hal())
+    bgpu_native.give_back(bgpu_native.head(device).owner, move owner)
+    if d.blocked is MISSING_NOTHING | MISSING_PERMISSION && vulkan_of(bgpu_native.instance_handle(device), card) is .Some(on) {
+        let ngx = on.ngx
+        if d.blocked == MISSING_NOTHING {
+            ngx.device = match vulkan_device(device) { .Some(raw) => raw.raw.handle.raw, .None => 0 }
+            d.raw = ngx.device
+            if !d.beside { out.missing[MODEL_GENERATOR] = MISSING_NEWER_CARD }
+            d.start(ngx, mut out)
+        }
+        for k in 0..3 { if out.missing[k] == MISSING_PERMISSION { out.missing[k] = d.ngx.reason(ngx, MODEL_FEATURES[k]) } }
+    }
+    bgpu_native.put(h, d)
+    bgpu_native.put(models, out)
+}
+
+priv fn Dlss.start(mut d: Dlss, on: NgxVulkan, mut out: BiteyModels) needs { bgpu_native.Native, Ngx } {
+    let code = d.ngx.start(on)
+    if ngx_failed(code) {
+        for k in 0..3 { if out.missing[k] == MISSING_NOTHING { out.refuse(k, code) } }
+        return
+    }
+    d.started = true
+    let .Some(set) = d.ngx.set() else { return }
+    out.confirm(set, MODEL_UPSCALER, [c"SuperSampling.Available", c"SuperSampling.FeatureInitResult", c"SuperSampling.NeedsUpdatedDriver"])
+    out.confirm(set, MODEL_RAY_UPSCALER, [
+        c"SuperSamplingDenoising.Available"
+        c"SuperSamplingDenoising.FeatureInitResult"
+        c"SuperSamplingDenoising.NeedsUpdatedDriver"
+    ])
+    out.confirm(set, MODEL_GENERATOR, [
+        c"FrameGeneration.Available"
+        c"FrameGeneration.FeatureInitResult"
+        c"FrameGeneration.NeedsUpdatedDriver"
+    ])
+    if out.missing[MODEL_GENERATOR] == MISSING_NOTHING {
+        out.most_generated = std.num.max(set.read_u32(c"DLSSG.MultiFrameCountMax") ?? 1, 1)
+    }
+    set.drop()
+}
+
+priv fn BiteyModels.refuse(mut m: BiteyModels, k: u64, code: u32) {
+    m.missing[k] = ngx_reason(code)
+    m.codes[k] = code
+}
+
+priv fn BiteyModels.confirm(mut m: BiteyModels, set: NgxSet, k: u64, names: [std.ffi.CStr; 3]) needs { Ngx } {
+    if m.missing[k] != MISSING_NOTHING || (set.read_i32(names[0]) ?? 0) == 1 { return }
+    m.refuse(k, set.read_u32(names[1]) ?? 0)
+    if (set.read_i32(names[2]) ?? 0) == 1 { m.missing[k] = MISSING_NEWER_DRIVER }
+}
+
+fn do_bitey_dlss_stop(h: u64) needs { bgpu_native.Native, Ngx } {
+    let d = dlss_of(h)
+    if d.device == 0 { return }
+    if d.started {
+        let device = bgpu_native.device_of(d.device)
+        let _ = try device.poll()
+        device.close()
+        d.free_retired(.None)
+        d.ngx.stop(d.raw)
+    }
+    let device = d.device
+    bgpu_native.put(h, Dlss { ngx: d.ngx, blocked: d.blocked, beside: d.beside })
+    bgpu_native.release(device)
+}
+
+fn do_bitey_dlss_get_model_size(h: u64, kind: u32, mode: u32, width: u32, height: u32, size: u64) -> u32 needs { bgpu_native.Native, Ngx } {
+    let d = dlss_of(h)
+    if !d.started { return 0 }
+    let .Some(set) = d.ngx.set() else { return 0 }
+    set.put_u32(c"Width", width)
+    set.put_u32(c"Height", height)
+    set.put_i32(c"PerfQualityValue", mode.to_i32())
+    set.put_i32(c"RTXValue", 0)
+    let rays = kind.to_u64() == MODEL_RAY_UPSCALER
+    let fine = set.ask(if rays { c"DLSSDOptimalSettingsCallback" } else { c"DLSSOptimalSettingsCallback" })
+    let best = [set.read_u32(c"OutWidth") ?? 0, set.read_u32(c"OutHeight") ?? 0]
+    let found = BiteyModelSize {
+        best
+        least: [
+            set.read_u32(c"DLSS.Get.Dynamic.Min.Render.Width") ?? best[0]
+            set.read_u32(c"DLSS.Get.Dynamic.Min.Render.Height") ?? best[1]
+        ]
+        most: [
+            set.read_u32(c"DLSS.Get.Dynamic.Max.Render.Width") ?? best[0]
+            set.read_u32(c"DLSS.Get.Dynamic.Max.Render.Height") ?? best[1]
+        ]
+    }
+    set.drop()
+    if !fine || best[0] == 0 || best[1] == 0 { return 0 }
+    bgpu_native.put(size, found)
+    1
+}
+
+fn do_bitey_dlss_get_model_bytes(h: u64) -> u64 needs { bgpu_native.Native, Ngx } {
+    let d = dlss_of(h)
+    if !d.started { return 0 }
+    let all: u64 = 0
+    for name in [c"DLSSGetStatsCallback", c"DLSSDGetStatsCallback"] {
+        let .Some(set) = d.ngx.set() else { continue }
+        if set.ask(name) { all += set.read_u64(c"SizeInBytes") ?? 0 }
+        set.drop()
+    }
+    all
+}

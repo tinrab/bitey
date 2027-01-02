@@ -1,7 +1,11 @@
 namespace bitey.host.webgpu
 
-pub bundle Live = { Api, Extension, Memory, Cells, Rows, Symbols, bitey.host.c.C }
-pub bundle Linked = { Api, Extra, Extension.Stock, Memory, Cells, Rows, Symbols, bitey.host.c.C }
+pub bundle Plain = { Api, Memory, Cells, Symbols, bitey.host.c.C }
+pub bundle Live = { Plain, Extension, Wishes, Rows, bitey.host.Builders }
+pub bundle Linked = { Plain, Extra, Extension.Stock, Wishes.None, Rows, bitey.host.Builders.Threads, std.sys.Threads.Live }
+
+pub shareable service Wishes { fn dlss() -> Option<str> }
+pub layer Wishes.None: Wishes { fn dlss() -> Option<str> { .None } }
 
 @derive(Copy)
 @repr(C)
@@ -59,6 +63,7 @@ pub shareable extern service Symbols {
     ) -> ()>
     @c_symbol("bitey_wgpu_on_map") priv fn map_cb() -> std.ffi.CFn<fn(MapAsyncStatus, move StringView, u64, u64) -> ()>
     @c_symbol("bitey_wgpu_on_error") priv fn error_cb() -> std.ffi.CFn<fn(Option<Device.At>, ErrorType, move StringView, u64, u64) -> ()>
+    @c_symbol("bitey_wgpu_on_scope") priv fn scope_cb() -> std.ffi.CFn<fn(PopErrorScopeStatus, ErrorType, move StringView, u64, u64) -> ()>
     @c_symbol("bitey_wgpu_on_lost") priv fn lost_cb() -> std.ffi.CFn<fn(
         Option<Device.At>,
         DeviceLostReason,
@@ -89,9 +94,11 @@ pub fn request_device(
     instance: Instance,
     adapter: Adapter,
     move desc: DeviceDescriptor,
+    options: [DeviceOption],
+    dlss: Option<BiteyDlss>,
     errors: Errors,
     mut s: bitey.host.c.Scratch,
-) -> Device needs { Api, Cells, Symbols } fails { Error } {
+) -> Device needs { Api, Extension, Cells, Symbols } fails { Error } {
     let slot = reply_slot(mut s)
     desc.uncaptured_error_callback_info = UncapturedErrorCallbackInfo { callback: Symbols.error_cb(), userdata1: errors.raw }
     desc.device_lost_callback_info = DeviceLostCallbackInfo {
@@ -99,11 +106,19 @@ pub fn request_device(
         callback: Symbols.lost_cb()
         userdata1: errors.raw
     }
-    let _ = Api.adapter_request_device(adapter, .Some(desc), move RequestDeviceCallbackInfo {
+    let answer = RequestDeviceCallbackInfo {
         mode: CallbackMode.AllowProcessEvents
         callback: Symbols.device_cb()
         userdata1: slot.raw
-    })
+    }
+    let count = std.ffi.CSize.from_u64(options.len())
+    let _ = if dlss is .Some(own) {
+        Extension.dlss_request_device(own, adapter, desc, count, options, move answer)
+    } else if options.is_empty() {
+        Api.adapter_request_device(adapter, .Some(desc), move answer)
+    } else {
+        Extension.request_device(adapter, desc, count, options, move answer)
+    }
     while slot.read().done == 0 { Api.instance_process_events(instance) }
     let r = slot.read()
     if r.status != RequestDeviceStatus.Success.bits { fail .NoDevice { status: r.status } }

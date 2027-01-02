@@ -11,8 +11,12 @@
 
 const MOTION_TILE: i32 = 32;
 
+fn motion_depth_at(pixel: vec2i) -> f32 {
+    return textureLoad(motion_depth, effect_source(pixel, textureDimensions(motion_depth)), 0);
+}
+
 fn camera_moved(in: ScreenOut) -> vec4f {
-    let depth = textureLoad(motion_depth, vec2i(in.position.xy), 0);
+    let depth = motion_depth_at(vec2i(in.position.xy));
     let point = effect_ndc(in.uv);
     let last = motion.last_from_now * vec4f(point, depth, 1.0);
     return vec4f(motion_pixels(vec3f(point, 1.0), last.xyw, effect.size, motion.shutter, motion.most), 0.0, 0.0);
@@ -25,7 +29,7 @@ fn motion_camera(in: ScreenOut) -> @location(0) vec4f {
 
 @fragment
 fn motion_scene(in: ScreenOut) -> @location(0) vec4f {
-    let held = textureLoad(motion_first, vec2i(in.uv * vec2f(textureDimensions(motion_first))), 0).xy;
+    let held = textureLoad(motion_first, effect_source(vec2i(in.position.xy), textureDimensions(motion_first)), 0).xy;
     if any(abs(held) >= vec2f(4.0)) {
         return camera_moved(in);
     }
@@ -72,7 +76,7 @@ fn motion_wide(in: ScreenOut) -> @location(0) vec4f {
 }
 
 fn motion_away(pixel: vec2i) -> f32 {
-    let depth = textureLoad(motion_depth, pixel, 0);
+    let depth = motion_depth_at(pixel);
     let lens = effect.view_to_clip;
     if (effect.flags & EFFECT_ORTHOGRAPHIC) != 0u {
         return max((lens[3].z - depth) / lens[2].z, 0.0001);

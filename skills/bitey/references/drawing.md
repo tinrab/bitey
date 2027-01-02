@@ -39,6 +39,7 @@ Sprites with a higher `order` are drawn later, and `crisp: true` keeps pixel art
 The ones that are an `Option` are off while they are `.None`.
 `scene.settings` also has the shadows and the smoothing of edges.
 `Camera.look` replaces the look for one camera.
+`Camera.sharpness` picks the anti-aliasing: `.Fxaa`, `.Smaa`, `.Temporal`, `.Upscaled` for a small `Camera.scale`, or `.Dlss`, which [platforms.md](platforms.md) explains.
 Everything that is off costs next to nothing.
 
 For a still picture, `Camera.gather` follows whole paths of light: `camera.gather = .Some(bitey.render.Gather {})`.
@@ -67,7 +68,7 @@ A material kind replaces parts of the shader in WGSL, with a row of data for eac
 const RIPPLE: str = """
 fn displace(in: VertexIn, row: Ripple) -> VertexIn {
     var out = in;
-    out.position += in.normal * sin(view.time * row.speed) * row.height;
+    out.position += in.normal * sin(in.time * row.speed) * row.height;
     return out;
 }
 """
@@ -78,6 +79,7 @@ bitey.render.use_kind(mut water, ripple, Ripple { height: 0.1, speed: 2.0 })
 ```
 
 `surface` changes the surface before it is lit, and `shade` replaces the light.
+In `displace`, use `in.time` instead of `view.time`: the engine also asks where the vertex was a frame ago, and moving edges stay sharp only when that is right.
 In `surface`, start from `standard_surface(in)` or `blank_surface()`; a zeroed `Surface` gets no light.
 `Renderer.add_pass` adds a pass of your own over the picture, and `examples/shaders` has one of each.
 

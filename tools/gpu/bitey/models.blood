@@ -1,0 +1,400 @@
+namespace bitey_native
+
+priv const PART_COLOR: u32 = 1
+priv const PART_DEPTH: u32 = 2
+priv const PART_MOTION: u32 = 3
+priv const PART_OUTPUT: u32 = 4
+priv const PART_EXPOSURE: u32 = 5
+priv const PART_MASK: u32 = 6
+priv const PART_DIFFUSE: u32 = 7
+priv const PART_SPECULAR: u32 = 8
+priv const PART_NORMALS: u32 = 9
+priv const PART_DISTANCE: u32 = 10
+priv const PART_SCENE: u32 = 11
+priv const PARTS: u64 = 12
+
+priv const MATRICES: u64 = 5
+priv const MATRIX_BYTES: u64 = 64
+priv const SAME: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+priv const HDR: i32 = 1
+priv const SMALL_MOTION: i32 = 2
+priv const DEPTH_INVERTED: i32 = 8
+priv const AUTO_EXPOSURE: i32 = 64
+
+@derive(Copy)
+priv struct Model { dlss: u64, kind: u64, raw: u64, set: u64, room: u64, until: u64 = 0, next: u64 = 0 }
+
+priv fn model_of(h: u64) -> Model needs { bgpu_native.C, std.Unsafe } {
+    if h == 0 { bgpu_native.stop("a model is NULL that must not be") }
+    bgpu_native.at<Model>(h)
+}
+
+priv fn Model.free(m: Model, h: u64, ngx: NgxLibrary, alive: bool) needs { bgpu_native.C, Ngx } {
+    if alive {
+        ngx.release(m.raw)
+        ngx.set_at(m.set).drop()
+    }
+    bgpu_native.C.free(m.room)
+    bgpu_native.C.free(h)
+}
+
+fn Dlss.free_retired(mut d: Dlss, done: Option<u64>) needs { bgpu_native.C, Ngx, std.Unsafe } {
+    let kept: u64 = 0
+    while d.retired != 0 {
+        let h = d.retired
+        let m = bgpu_native.at<Model>(h)
+        d.retired = m.next
+        if done is .Some(index) && m.until > index {
+            bgpu_native.put(h, Model { next: kept, ..m })
+            kept = h
+        } else {
+            m.free(h, d.ngx, true)
+        }
+    }
+    d.retired = kept
+}
+
+priv fn clean_models(h: u64) needs { bgpu_native.Native, Ngx } {
+    let d = dlss_of(h)
+    if d.retired == 0 { return }
+    let device = bgpu_native.device_of(d.device)
+    let done = device.with_hal(|mut l: bgpu_core.Locked| -> u64 { l.gear[0].hal.get_fence_value(l.fence()) ?? 0 })
+    device.close()
+    d.free_retired(.Some(done))
+    bgpu_native.put(h, d)
+}
+
+fn do_bitey_model_release(h: u64) needs { bgpu_native.Native, Ngx } {
+    let m = model_of(h)
+    let d = dlss_of(m.dlss)
+    if !d.started {
+        m.free(h, d.ngx, false)
+        return
+    }
+    let device = bgpu_native.device_of(d.device)
+    let until = device.on_submitted_work_done() ?? 0
+    device.close()
+    bgpu_native.put(h, Model { until, next: d.retired, ..m })
+    d.retired = h
+    bgpu_native.put(m.dlss, d)
+    clean_models(m.dlss)
+}
+
+priv fn record(
+    device: bgpu.Device,
+    label: str,
+    work: |bgpu_vk.CommandBuffer| -> u32,
+) -> Result<bgpu.CommandBuffer, u32> needs { bgpu_native.Native } {
+    let e = device.create_command_encoder(label)
+    let place = e.open_hal()
+    let commands = device.with_hal(|mut l: bgpu_core.Locked| -> bgpu_vk.CommandBuffer {
+        match place { .Some(i) => bgpu_hal.vulkan.raw_command_buffer(l.gear[0].encoders[i]), .None => bgpu_vk.CommandBuffer {} }
+    })
+    let code = if commands.is_null() { NGX_NOT_RUNNING } else { work(commands) }
+    if ngx_failed(code) {
+        e.discard()
+        return .Err(code)
+    }
+    .Ok(e.finish(label))
+}
+
+fn do_bitey_dlss_create_model(h: u64, descriptor: u64) -> u64 needs { bgpu_native.Native, Ngx } {
+    clean_models(h)
+    let d = dlss_of(h)
+    if !d.started { return 0 }
+    let c = bgpu_native.at<BiteyModelDescriptor>(descriptor)
+    let kind = c.kind.to_u64()
+    let .Some(set) = d.ngx.set() else {
+        bgpu_native.wrong(d.device, ngx_message(NGX_NOT_RUNNING), "Dlss::create_model")
+        return 0
+    }
+    set.put_u32(c"CreationNodeMask", 1)
+    set.put_u32(c"VisibilityNodeMask", 1)
+    if kind == MODEL_GENERATOR { set.describe_generator(c, raw_format(d.device, c.output_format)) } else { set.describe_upscaler(c) }
+    let device = bgpu_native.device_of(d.device)
+    let raw: u64 = 0
+    let recorded = record(device, "DLSS setup") { commands =>
+        match set.create(d.raw, commands.raw, MODEL_FEATURES[kind]) {
+            .Ok(made) => {
+                raw = made
+                0
+            }
+            .Err(code) => code
+        }
+    }
+    let code: u32 = 0
+    match recorded { .Ok(commands) => { let _ = device.submit([commands]) }, .Err(refused) => code = refused }
+    device.close()
+    bgpu_native.settle(d.device)
+    if ngx_failed(code) {
+        set.drop()
+        bgpu_native.wrong(d.device, ngx_message(code), "Dlss::create_model")
+        return 0
+    }
+    let made = bgpu_native.C.malloc(std.mem.size_of<Model>())
+    let room = bgpu_native.C.malloc(PARTS * std.mem.size_of<NgxPicture>() + MATRICES * MATRIX_BYTES)
+    bgpu_native.put(made, Model { dlss: h, kind, raw, set: set.raw, room })
+    made
+}
+
+priv fn NgxSet.describe_upscaler(set: NgxSet, c: BiteyModelDescriptor) needs { Ngx } {
+    let rays = c.kind.to_u64() == MODEL_RAY_UPSCALER
+    let exposure = if rays || c.own_exposure != 0 { 0 } else { AUTO_EXPOSURE }
+    set.put_u32(c"Width", c.width)
+    set.put_u32(c"Height", c.height)
+    set.put_u32(c"OutWidth", c.output_width)
+    set.put_u32(c"OutHeight", c.output_height)
+    set.put_i32(c"PerfQualityValue", c.mode.to_i32())
+    set.put_i32(c"DLSS.Feature.Create.Flags", HDR | SMALL_MOTION | DEPTH_INVERTED | exposure)
+    set.put_i32(c"DLSS.Enable.Output.Subrects", 0)
+    if rays {
+        set.put_i32(c"DLSS.Denoise.Mode", 1)
+        set.put_u32(c"DLSS.Roughness.Mode", 1)
+        set.put_u32(c"DLSS.Use.HW.Depth", 1)
+    }
+}
+
+priv fn NgxSet.describe_generator(set: NgxSet, c: BiteyModelDescriptor, format: u32) needs { Ngx } {
+    set.put_u32(c"Width", c.output_width)
+    set.put_u32(c"Height", c.output_height)
+    set.put_u32(c"DLSSG.Width", c.output_width)
+    set.put_u32(c"DLSSG.Height", c.output_height)
+    set.put_u32(c"DLSSG.BackbufferFormat", format)
+    set.put_u32(c"DLSSG.InternalWidth", c.width)
+    set.put_u32(c"DLSSG.InternalHeight", c.height)
+    set.put_u32(c"DLSSG.DynamicResolution", 0)
+}
+
+fn raw_format(device: u64, format: u32) -> u32 needs { bgpu_native.Native } {
+    let .Some(known) = bgpu_native.format_of(format) else { return 0 }
+    let adapter = bgpu_native.head(device).owner
+    let o = bgpu_native.taken(adapter)
+    let raw = bgpu_hal.vulkan.texture_format_as_raw(o.rest[0].adapter[0].as_hal(), known)
+    bgpu_native.give_back(adapter, move o)
+    match raw { .Some(found) => found.raw.to_u32(), .None => 0 }
+}
+
+@derive(Copy)
+priv struct Sheet { set: NgxSet, room: u64, there: u32 }
+
+priv fn Sheet.picture(s: Sheet, name: std.ffi.CStr, part: u32) needs { Ngx } {
+    let there = s.there & (1u32 << part) != 0
+    s.set.put_pointer(name, if there { s.room + part.to_u64() * std.mem.size_of<NgxPicture>() } else { 0 })
+}
+
+priv fn Sheet.matrix(s: Sheet, name: std.ffi.CStr, place: u64, value: [f32; 16]) needs { Ngx, std.Unsafe } {
+    let at = s.room + PARTS * std.mem.size_of<NgxPicture>() + place * MATRIX_BYTES
+    bgpu_native.put(at, value)
+    s.set.put_pointer(name, at)
+}
+
+priv fn Sheet.vector(s: Sheet, names: [std.ffi.CStr; 3], value: [f32; 3]) needs { Ngx } {
+    for k in 0..3 { s.set.put_f32(names[k], value[k]) }
+}
+
+priv fn Sheet.area(s: Sheet, names: [std.ffi.CStr; 4], width: u32, height: u32) needs { Ngx } {
+    s.set.put_u32(names[0], 0)
+    s.set.put_u32(names[1], 0)
+    s.set.put_u32(names[2], width)
+    s.set.put_u32(names[3], height)
+}
+
+priv fn run_model(
+    h: u64,
+    before: u64,
+    count: u64,
+    pictures: u64,
+    who: str,
+    fill: |Sheet| -> (),
+) -> u64 needs { bgpu_native.Native, Ngx } {
+    let m = model_of(h)
+    clean_models(m.dlss)
+    let d = dlss_of(m.dlss)
+    if !d.started { return 0 }
+    let .Some(vulkan) = vulkan_device(d.device) else { return 0 }
+    let device = bgpu_native.device_of(d.device)
+    let sheet = Sheet { set: d.ngx.set_at(m.set), room: m.room, there: 0 }
+    let states: Vec<bgpu_types.TextureTransition<bgpu.TextureView>> = []
+    for i in 0..count {
+        let c = bgpu_native.nth<BiteyPicture>(pictures, i)
+        let texture = bgpu_native.texture_of(c.texture)
+        let shown = bgpu_native.view_of_(c.view_)
+        let writes = c.part == PART_OUTPUT
+        let .Some(raw) = device.view_as_hal(shown) else { continue }
+        bgpu_native.put(m.room + c.part.to_u64() * std.mem.size_of<NgxPicture>(), NgxPicture {
+            view_: raw.raw
+            image: raw.texture
+            aspect: if raw.format.has_depth_aspect() { 2 } else { 1 }
+            base_level: raw.base_mip_level
+            format: raw.raw_format
+            width: texture.width()
+            height: texture.height()
+            writes: if writes { 1 } else { 0 }
+        })
+        sheet.there |= 1u32 << c.part
+        if writes { device.mark_externally_initialized(texture) }
+        let state = if writes { bgpu_types.TextureUses.STORAGE_READ_WRITE } else { bgpu_types.TextureUses.RESOURCE }
+        states.push(bgpu_types.TextureTransition { texture: shown, state })
+    }
+    let encoder = bgpu_native.taken(before)
+    lend_views(mut encoder.rest[0].encoder[0], states)
+    bgpu_native.give_back(before, move encoder)
+    fill(sheet)
+    let recorded = record(device, "DLSS") { commands =>
+        wait_for_writes(vulkan.raw, commands)
+        let code = sheet.set.evaluate(commands.raw, m.raw)
+        wait_for_writes(vulkan.raw, commands)
+        code
+    }
+    device.close()
+    bgpu_native.settle(d.device)
+    match recorded {
+        .Ok(commands) => bgpu_native.boxed(.Commands(commands), d.device, bgpu_native.empty())
+        .Err(code) => {
+            bgpu_native.wrong(d.device, ngx_message(code), who)
+            0
+        }
+    }
+}
+
+priv fn lend_views(mut e: bgpu.CommandEncoder, states: [bgpu_types.TextureTransition<bgpu.TextureView>]) needs { bgpu_native.Native } {
+    let pass = e.begin_compute_pass()
+    pass.transition_resources([], states)
+    pass.end(mut e)
+}
+
+priv fn wait_for_writes(vk: bgpu_vk.Device, commands: bgpu_vk.CommandBuffer) needs { bgpu.Gpu } {
+    let all = bgpu_vk.PipelineStageFlags.ALL_COMMANDS
+    let barrier = bgpu_vk.MemoryBarrier {
+        src_access_mask: bgpu_vk.AccessFlags.MEMORY_WRITE
+        dst_access_mask: bgpu_vk.AccessFlags.MEMORY_READ.or(bgpu_vk.AccessFlags.MEMORY_WRITE)
+    }
+    vk.cmd_pipeline_barrier(commands, all, all, bgpu_vk.DependencyFlags {}, [barrier], [], [])
+}
+
+fn do_bitey_model_upscale(h: u64, before: u64, upscale: u64, count: u64, pictures: u64) -> u64 needs { bgpu_native.Native, Ngx } {
+    let how = bgpu_native.at<BiteyUpscale>(upscale)
+    let rays = model_of(h).kind == MODEL_RAY_UPSCALER
+    run_model(h, before, count, pictures, "Model::upscale") { sheet =>
+        let set = sheet.set
+        sheet.picture(c"Color", PART_COLOR)
+        sheet.picture(c"Depth", PART_DEPTH)
+        sheet.picture(c"MotionVectors", PART_MOTION)
+        sheet.picture(c"Output", PART_OUTPUT)
+        sheet.picture(c"ExposureTexture", PART_EXPOSURE)
+        sheet.picture(c"DLSS.Input.Bias.Current.Color.Mask", PART_MASK)
+        set.put_pointer(c"TransparencyMask", 0)
+        if rays {
+            sheet.picture(c"DLSS.Input.DiffuseAlbedo", PART_DIFFUSE)
+            sheet.picture(c"DLSS.Input.SpecularAlbedo", PART_SPECULAR)
+            sheet.picture(c"GBuffer.Normals", PART_NORMALS)
+            sheet.picture(c"DLSSD.SpecularHitDistance", PART_DISTANCE)
+            set.put_pointer(c"GBuffer.Roughness", 0)
+            sheet.matrix(c"WorldToViewMatrix", 0, how.view_)
+            sheet.matrix(c"ViewToClipMatrix", 1, how.projection)
+        }
+        set.put_f32(c"Jitter.Offset.X", how.jitter[0])
+        set.put_f32(c"Jitter.Offset.Y", how.jitter[1])
+        set.put_f32(c"MV.Scale.X", how.motion_scale[0])
+        set.put_f32(c"MV.Scale.Y", how.motion_scale[1])
+        set.put_i32(c"Reset", if how.reset != 0 { 1 } else { 0 })
+        set.put_u32(c"DLSS.Render.Subrect.Dimensions.Width", how.width)
+        set.put_u32(c"DLSS.Render.Subrect.Dimensions.Height", how.height)
+        set.put_f32(c"DLSS.Pre.Exposure", 1.0)
+        set.put_f32(c"DLSS.Exposure.Scale", 1.0)
+        set.put_f32(c"FrameTimeDeltaInMsec", how.milliseconds)
+    }
+}
+
+fn do_bitey_model_generate(h: u64, before: u64, generation: u64, count: u64, pictures: u64) -> u64 needs { bgpu_native.Native, Ngx } {
+    let how = bgpu_native.at<BiteyGeneration>(generation)
+    run_model(h, before, count, pictures, "Model::generate") { sheet =>
+        sheet.describe_pictures(how)
+        sheet.describe_camera(how)
+        sheet.describe_frame(how)
+    }
+}
+
+priv fn Sheet.describe_pictures(s: Sheet, how: BiteyGeneration) needs { Ngx } {
+    s.picture(c"DLSSG.Backbuffer", PART_COLOR)
+    s.picture(c"DLSSG.Depth", PART_DEPTH)
+    s.picture(c"DLSSG.MVecs", PART_MOTION)
+    s.picture(c"DLSSG.HUDLess", PART_SCENE)
+    s.picture(c"DLSSG.OutputInterpolated", PART_OUTPUT)
+    s.set.put_pointer(c"DLSSG.UI", 0)
+    s.set.put_pointer(c"DLSSG.UIAlpha", 0)
+    s.set.put_pointer(c"DLSSG.BidirectionalDistortionField", 0)
+    s.set.put_pointer(c"DLSSG.OutputReal", 0)
+    s.set.put_pointer(c"DLSSG.OutputDisableInterpolation", 0)
+    s.area([
+        c"DLSSG.MVecsSubrectBaseX"
+        c"DLSSG.MVecsSubrectBaseY"
+        c"DLSSG.MVecsSubrectWidth"
+        c"DLSSG.MVecsSubrectHeight"
+    ], how.inner_width, how.inner_height)
+    s.area([
+        c"DLSSG.DepthSubrectBaseX"
+        c"DLSSG.DepthSubrectBaseY"
+        c"DLSSG.DepthSubrectWidth"
+        c"DLSSG.DepthSubrectHeight"
+    ], how.inner_width, how.inner_height)
+    s.area([
+        c"DLSSG.HUDLessSubrectBaseX"
+        c"DLSSG.HUDLessSubrectBaseY"
+        c"DLSSG.HUDLessSubrectWidth"
+        c"DLSSG.HUDLessSubrectHeight"
+    ], how.width, how.height)
+    s.area([
+        c"DLSSG.InputBackbufferSubrectBaseX"
+        c"DLSSG.InputBackbufferSubrectBaseY"
+        c"DLSSG.InputBackbufferSubrectWidth"
+        c"DLSSG.InputBackbufferSubrectHeight"
+    ], how.width, how.height)
+    s.area([
+        c"DLSSG.OutputInterpolatedSubrectBaseX"
+        c"DLSSG.OutputInterpolatedSubrectBaseY"
+        c"DLSSG.OutputInterpolatedSubrectWidth"
+        c"DLSSG.OutputInterpolatedSubrectHeight"
+    ], how.width, how.height)
+}
+
+priv fn Sheet.describe_camera(s: Sheet, how: BiteyGeneration) needs { Ngx, std.Unsafe } {
+    s.matrix(c"DLSSG.CameraViewToClip", 0, how.view_to_clip)
+    s.matrix(c"DLSSG.ClipToCameraView", 1, how.clip_to_view)
+    s.matrix(c"DLSSG.ClipToLensClip", 2, SAME)
+    s.matrix(c"DLSSG.ClipToPrevClip", 3, how.clip_to_last)
+    s.matrix(c"DLSSG.PrevClipToClip", 4, how.last_to_clip)
+    s.vector([c"DLSSG.CameraPosX", c"DLSSG.CameraPosY", c"DLSSG.CameraPosZ"], how.place)
+    s.vector([c"DLSSG.CameraUpX", c"DLSSG.CameraUpY", c"DLSSG.CameraUpZ"], how.up)
+    s.vector([c"DLSSG.CameraRightX", c"DLSSG.CameraRightY", c"DLSSG.CameraRightZ"], how.right)
+    s.vector([c"DLSSG.CameraFwdX", c"DLSSG.CameraFwdY", c"DLSSG.CameraFwdZ"], how.ahead)
+    s.set.put_f32(c"DLSSG.CameraNear", how.near_plane)
+    s.set.put_f32(c"DLSSG.CameraFar", how.far_plane)
+    s.set.put_f32(c"DLSSG.CameraFOV", how.angle)
+    s.set.put_f32(c"DLSSG.CameraAspectRatio", how.aspect)
+    s.set.put_f32(c"DLSSG.CameraPinholeOffsetX", 0.0)
+    s.set.put_f32(c"DLSSG.CameraPinholeOffsetY", 0.0)
+    s.set.put_u32(c"DLSSG.OrthoProjection", if how.orthographic != 0 { 1 } else { 0 })
+}
+
+priv fn Sheet.describe_frame(s: Sheet, how: BiteyGeneration) needs { Ngx } {
+    s.set.put_u32(c"DLSSG.MultiFrameCount", how.count)
+    s.set.put_u32(c"DLSSG.MultiFrameIndex", how.index)
+    s.set.put_u64(c"DLSSG.BackbufferFrameID", how.frame)
+    s.set.put_f32(c"DLSSG.JitterOffsetX", 0.0)
+    s.set.put_f32(c"DLSSG.JitterOffsetY", 0.0)
+    s.set.put_f32(c"DLSSG.MvecScaleX", how.motion_scale[0])
+    s.set.put_f32(c"DLSSG.MvecScaleY", how.motion_scale[1])
+    s.set.put_f32(c"DLSSG.MvecInvalidValue", std.f32.MAX)
+    s.set.put_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", 40.0)
+    s.set.put_u32(c"DLSSG.Reset", if how.reset != 0 { 1 } else { 0 })
+    s.set.put_u32(c"DLSSG.DepthInverted", 1)
+    s.set.put_u32(c"DLSSG.CameraMotionIncluded", 1)
+    s.set.put_u32(c"DLSSG.ColorBuffersHDR", 0)
+    s.set.put_u32(c"DLSSG.AutomodeOverrideReset", 0)
+    s.set.put_u32(c"DLSSG.NotRenderingGameFrames", 0)
+    s.set.put_u32(c"DLSSG.MvecDilated", 0)
+    s.set.put_u32(c"DLSSG.MvecJittered", 0)
+    s.set.put_u32(c"DLSSG.MenuDetectionEnabled", 0)
+}

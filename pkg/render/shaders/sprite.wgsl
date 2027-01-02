@@ -47,6 +47,10 @@ struct SpriteVertex {
     @location(4) @interpolate(flat) region: vec4f,
     @location(5) @interpolate(flat) right: vec3f,
     @location(6) @interpolate(flat) up: vec3f,
+#if MOTION
+    @location(7) now: vec3f,
+    @location(8) last: vec3f,
+#endif
 }
 
 struct SpriteIn {
@@ -84,6 +88,24 @@ fn sprite_safe(v: vec3f, other: vec3f) -> vec3f {
     return select(other, v / size, size > 0.00001);
 }
 
+struct SpriteAxes {
+    right: vec3f,
+    up: vec3f,
+}
+
+fn sprite_faced(axes: SpriteAxes, flags: u32, view_right: vec3f, view_up: vec3f, view_back: vec3f) -> SpriteAxes {
+    var out = axes;
+    if (flags & SPRITE_CAMERA) != 0u {
+        out.right = view_right * length(axes.right);
+        out.up = view_up * length(axes.up);
+    } else if (flags & SPRITE_UPRIGHT) != 0u {
+        let pole = vec3f(0.0, 1.0, 0.0);
+        out.right = sprite_safe(cross(pole, view_back), view_right) * length(axes.right);
+        out.up = pole * length(axes.up);
+    }
+    return out;
+}
+
 fn sprite_texel_size(slot: u32, region: vec4f, more: u32) -> vec2f {
     let size = texture_size(slot);
     let texels = max(abs(region.zw - region.xy) * size, vec2f(0.0001));
@@ -101,10 +123,13 @@ fn sprite_texel_size(slot: u32, region: vec4f, more: u32) -> vec2f {
 
 @vertex
 fn sprite_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> SpriteVertex {
+#if MOTION
+    let pose = sprite_words[instance];
+    let at = sprite_words[pose];
+#else
     let at = sprite_words[instance];
+#endif
     var center = flat_three(at);
-    var right = flat_three(at + 3u);
-    var up = flat_three(at + 6u);
     let anchor = flat_pair(at + 9u);
     var region = flat_four(at + 11u);
     let slot = sprite_words[at + 19u];
@@ -122,15 +147,10 @@ fn sprite_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) in
 #endif
     let view_right = vec3f(view.world_to_view[0].x, view.world_to_view[1].x, view.world_to_view[2].x);
     let view_up = vec3f(view.world_to_view[0].y, view.world_to_view[1].y, view.world_to_view[2].y);
-    if (flags & SPRITE_CAMERA) != 0u {
-        right = view_right * length(right);
-        up = view_up * length(up);
-    } else if (flags & SPRITE_UPRIGHT) != 0u {
-        let pole = vec3f(0.0, 1.0, 0.0);
-        let back = vec3f(view.world_to_view[0].z, view.world_to_view[1].z, view.world_to_view[2].z);
-        right = sprite_safe(cross(pole, back), view_right) * length(right);
-        up = pole * length(up);
-    }
+    let view_back = vec3f(view.world_to_view[0].z, view.world_to_view[1].z, view.world_to_view[2].z);
+    let faced = sprite_faced(SpriteAxes(flat_three(at + 3u), flat_three(at + 6u)), flags, view_right, view_up, view_back);
+    var right = faced.right;
+    var up = faced.up;
     if (flags & SPRITE_PIXELS) != 0u {
         let reach = max((view.world_to_clip * vec4f(center, 1.0)).w, 0.0) * 2.0 / (view.view_to_clip[1].y * view.size.y);
         right *= reach;
@@ -146,7 +166,7 @@ fn sprite_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) in
             right *= grown;
             up *= grown;
         } else {
-            center -= vec3f(view.world_to_view[0].z, view.world_to_view[1].z, view.world_to_view[2].z) * half;
+            center -= view_back * half;
         }
     }
 #endif
@@ -176,6 +196,14 @@ fn sprite_vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) in
     out.region = region;
     out.right = right;
     out.up = up;
+#if MOTION
+    let last_up = view.previous_up.xyz;
+    let last_back = view.previous_back.xyz;
+    let last = sprite_faced(SpriteAxes(flat_three(pose + 4u), flat_three(pose + 7u)), flags, cross(last_up, last_back), last_up, last_back);
+    let there = flat_three(pose + 1u) + last.right * (corner.x - anchor.x) + last.up * (corner.y - anchor.y);
+    out.now = out.position.xyw;
+    out.last = (view.previous_world_to_clip * vec4f(there, 1.0)).xyw;
+#endif
     return out;
 }
 
@@ -369,13 +397,27 @@ fn sprite_cutoff(in: SpriteIn) -> f32 {
 }
 
 #if DEPTH
+fn sprite_leaves_out(v: SpriteVertex) -> bool {
+    let in = sprite_in(v);
+    return sprite_found(in).color.a * sprite_clip(in) < sprite_cutoff(in);
+}
+
+#if MOTION
+@fragment
+fn sprite_fragment(v: SpriteVertex) -> @location(0) vec2f {
+    if sprite_leaves_out(v) {
+        discard;
+    }
+    return motion_between(v.now, v.last);
+}
+#else
 @fragment
 fn sprite_fragment(v: SpriteVertex) {
-    let in = sprite_in(v);
-    if sprite_found(in).color.a * sprite_clip(in) < sprite_cutoff(in) {
+    if sprite_leaves_out(v) {
         discard;
     }
 }
+#endif
 #else
 #if FLAT_LIGHT || LIT
 fn sprite_normal(in: SpriteIn, v: SpriteVertex, missing: vec3f) -> vec3f {

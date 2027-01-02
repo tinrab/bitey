@@ -51,6 +51,11 @@ fn effect_ndc(uv: vec2f) -> vec2f {
     return vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 }
 
+fn effect_source(pixel: vec2i, size: vec2u) -> vec2i {
+    let place = (vec2f(pixel) + 0.5) * effect.texel + effect.jitter * vec2f(0.5, -0.5);
+    return clamp(vec2i(floor(place * vec2f(size))), vec2i(0), vec2i(size) - 1);
+}
+
 fn effect_world(uv: vec2f, depth: f32) -> vec3f {
     let point = effect.clip_to_world * vec4f(effect_ndc(uv), depth, 1.0);
     return point.xyz / point.w;

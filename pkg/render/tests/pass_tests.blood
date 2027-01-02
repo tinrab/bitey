@@ -31,7 +31,7 @@ fn cs() {
 }
 """
 
-@derive(Default) struct Bench { engine: bitey.engine.World, scene: World, assets: bitey.content.World }
+@derive(Default) struct Bench { engine: bitey.engine.World, scene: World, assets: bitey.content.World, eye: u64 }
 
 fn bench(sharpness: Sharpness) -> Bench { bench_with(sharpness, Camera {}) }
 fn bench_with(sharpness: Sharpness, move camera: Camera) -> Bench {
@@ -39,6 +39,7 @@ fn bench_with(sharpness: Sharpness, move camera: Camera) -> Bench {
     let i = b.engine.entities.spawn()
     b.engine.transforms.insert(i, bitey.Transform.new(0.0, 0.0, 5.0))
     b.scene.cameras.insert(i, move camera)
+    b.eye = i
     b.scene.settings.sharpness = sharpness
     b
 }
@@ -64,6 +65,22 @@ fn starts(commands: [bitey.gpu.Command], name: str) -> u64 {
     }
     n
 }
+fn upscales(commands: [bitey.gpu.Command]) -> Vec<bool> {
+    let fresh: Vec<bool> = []
+    for c in commands { if c is .Upscale { work, .. } { fresh.push(work.view().fresh) } }
+    fresh
+}
+fn rebuilds(commands: [bitey.gpu.Command]) -> Vec<bool> {
+    let rays: Vec<bool> = []
+    for c in commands { if c is .Upscale { work, .. } { rays.push(work.view().rays.is_some()) } }
+    rays
+}
+fn generates(commands: [bitey.gpu.Command]) -> Vec<(u64, bool)> {
+    let runs: Vec<(u64, bool)> = []
+    for c in commands { if c is .Generate { work, .. } { runs.push((work.view().outputs.len(), work.view().fresh)) } }
+    runs
+}
+fn denoises(r: Renderer) -> bool { r.ray_light.views.items[0].settings.denoise != .None }
 fn clean(r: Renderer) -> bool needs { bitey.gpu.Gpu } { r.core.problems.is_empty() && bitey.gpu.Gpu.errors().is_empty() }
 
 test "the picture is copied only for passes that read it and draw on it" {
@@ -207,7 +224,7 @@ test "a lost device takes nothing from passes that name what they use" {
 
 test "every way to finish a picture records without errors" {
     provide { bitey.gpu.Gpu.Record } {
-        for sharpness in [Sharpness.None, .Fxaa, .Smaa, .Temporal, .Upscaled] {
+        for sharpness in [Sharpness.None, .Fxaa, .Smaa, .Temporal, .Upscaled, .Dlss { mode: .Quality }] {
             for samples in [SampleCount.One, .Four] {
                 let b = bench_with(
                     sharpness,
@@ -227,8 +244,171 @@ test "every way to finish a picture records without errors" {
                 assert starts(drawn, "finish") == 1
                 let smoothed: u64 = if sharpness is (.Temporal | .Upscaled) { 1 } else { 0 }
                 assert starts(drawn, "temporal") == smoothed
+                assert upscales(drawn).len() == if sharpness is .Dlss { .. } { 1 } else { 0 }
                 assert clean(r)
             }
         }
+    }
+}
+
+service Lacking { fn dlss() -> bitey.gpu.Dlss }
+layer Lacks(reason: bitey.gpu.Missing): Lacking { fn dlss() -> bitey.gpu.Dlss { bitey.gpu.Dlss.missing(reason) } }
+layer Without: bitey.gpu.Gpu needs { bitey.gpu.Gpu, Lacking } {
+    fn limits() -> bitey.gpu.Limits { bitey.gpu.Limits { dlss: Lacking.dlss(), ..bitey.gpu.Gpu.limits() } }
+    ..
+}
+
+layer NoRebuilding: bitey.gpu.Gpu needs { bitey.gpu.Gpu, Lacking } {
+    fn limits() -> bitey.gpu.Limits {
+        let all = bitey.gpu.Gpu.limits()
+        bitey.gpu.Limits { dlss: bitey.gpu.Dlss { rays: Lacking.dlss().rays, ..all.dlss }, ..all }
+    }
+    ..
+}
+
+test "a camera without DLSS smooths edges in the engine's own way at the same size" {
+    let reasons: Vec<bitey.gpu.Missing> = [
+        .Request, .Project, .Extended, .Backend, .Library, .Maker, .Card, .Driver, .Refused { code: 7 },
+    ]
+    for reason in reasons {
+        provide { bitey.gpu.Gpu.Record, Lacks(reason) } {
+            provide { Without } {
+                for (mode, kind, wide) in [(DlssMode.Dlaa, Sharpness.Temporal, 1280u32), (.Performance, .Upscaled, 640)] {
+                    let b = bench(.Dlss { mode })
+                    let r = Renderer.new(.Bgra8Srgb)
+                    let _ = frame(mut r, mut b)
+                    let drawn = frame(mut r, mut b)
+                    assert upscales(drawn).is_empty() && starts(drawn, "temporal") == 1
+                    assert r.core.views[0].sharpness == kind && r.core.views[0].width == wide
+                    assert r.dlss().upscaling == .Missing { reason }
+                    assert clean(r)
+                }
+            }
+        }
+    }
+}
+
+test "DLSS forgets the past only when the camera jumps or its size changes" {
+    provide { bitey.gpu.Gpu.Record } {
+        let b = bench(.Dlss { mode: .Quality })
+        let r = Renderer.new(.Bgra8Srgb)
+        assert upscales(frame(mut r, mut b)) == [true]
+        assert upscales(frame(mut r, mut b)) == [false]
+        let eye = b.eye
+        b.scene.cameras.edit(eye) { mut c => c.cut += 1 }
+        assert upscales(frame(mut r, mut b)) == [true]
+        assert upscales(frame(mut r, mut b)) == [false]
+        b.scene.cameras.edit(eye) { mut c => c.scale = 0.9 }
+        assert upscales(frame(mut r, mut b)) == [true]
+        b.scene.cameras.edit(eye) { mut c => c.scale = 0.8 }
+        assert upscales(frame(mut r, mut b)) == [false]
+        b.scene.cameras.edit(eye) { mut c => c.sharpness = .Smaa }
+        assert upscales(frame(mut r, mut b)).is_empty()
+        assert bitey.gpu.Recorder.recording().upscalers.live.count { on => on } == 0
+        assert clean(r)
+    }
+}
+
+test "each camera has an upscaler of its own" {
+    provide { bitey.gpu.Gpu.Record } {
+        let b = bench(.Dlss { mode: .Balanced })
+        let first = b.eye
+        b.scene.cameras.edit(first) { mut c => c.viewport = .Some(bitey.Rect { max: bitey.Vec2 { x: 0.5, y: 1.0 } }) }
+        let second = b.engine.entities.spawn()
+        b.engine.transforms.insert(second, bitey.Transform.new(0.0, 0.0, 5.0))
+        b.scene.cameras.insert(
+            second,
+            Camera { order: 1, viewport: .Some(bitey.Rect { min: bitey.Vec2 { x: 0.5 }, max: bitey.Vec2 { x: 1.0, y: 1.0 } }) },
+        )
+        let r = Renderer.new(.Bgra8Srgb)
+        assert upscales(frame(mut r, mut b)) == [true, true]
+        assert upscales(frame(mut r, mut b)) == [false, false]
+        assert bitey.gpu.Recorder.recording().upscalers.live.count { on => on } == 2
+        b.scene.cameras.edit(second) { mut c => c.active = false }
+        assert upscales(frame(mut r, mut b)).len() == 1
+        assert clean(r)
+    }
+}
+
+test "DLSS rebuilds traced light only while a camera traces some" {
+    provide { bitey.gpu.Gpu.Record } {
+        for path in [Path3d.Forward, .Deferred] {
+            let b = bench_with(.Dlss { mode: .Performance }, Camera { path, rays: .Some(RayLight {}), scale: 0.5 })
+            let ball = b.assets.meshes.add(bitey.content.Mesh.cube(1.0))
+            let i = b.engine.entities.spawn()
+            b.engine.transforms.insert(i, bitey.Transform {})
+            b.scene.meshes.insert(i, MeshInstance { mesh: ball, material: b.assets.materials.add(bitey.content.Material {}) })
+            let r = Renderer.new(.Bgra8Srgb)
+            let _ = frame(mut r, mut b)
+            let drawn = frame(mut r, mut b)
+            assert rebuilds(drawn) == [true] && starts(drawn, "ray light") == 1 && starts(drawn, "ray guides") == 1
+            assert !denoises(r) && r.core.views[0].width == 640
+            let eye = b.eye
+            b.scene.cameras.edit(eye) { mut c => c.rays = .Some(RayLight { denoise: .Own }) }
+            let own = frame(mut r, mut b)
+            assert rebuilds(own) == [false] && starts(own, "ray guides") == 0 && denoises(r)
+            b.scene.cameras.edit(eye) { mut c =>
+                c.rays = .None
+                c.gather = .Some(Gather {})
+            }
+            let gathered = frame(mut r, mut b)
+            assert rebuilds(gathered) == [true] && starts(gathered, "gather paths") == 1
+            b.scene.cameras.edit(eye) { mut c => c.gather = .None }
+            let plain = frame(mut r, mut b)
+            assert rebuilds(plain) == [false] && upscales(plain) == [true]
+            assert !r.core.targets[0].wants.guides
+            assert clean(r)
+        }
+    }
+}
+
+test "without DLSS for rays the engine cleans traced light itself" {
+    provide { bitey.gpu.Gpu.Record, Lacks(.Card) } {
+        provide { NoRebuilding } {
+            let b = bench_with(.Dlss { mode: .Quality }, Camera { rays: .Some(RayLight {}) })
+            let r = Renderer.new(.Bgra8Srgb)
+            let _ = frame(mut r, mut b)
+            assert rebuilds(frame(mut r, mut b)) == [false] && denoises(r)
+            assert clean(r)
+        }
+    }
+}
+
+test "a camera drawn over another picture keeps the engine's smoothing" {
+    provide { bitey.gpu.Gpu.Record } {
+        let b = bench(.Dlss { mode: .Quality })
+        let over = b.engine.entities.spawn()
+        b.engine.transforms.insert(over, bitey.Transform.new(0.0, 0.0, 5.0))
+        b.scene.cameras.insert(over, Camera { order: 1, clear: .Some(bitey.Color.linear(0.0, 0.0, 0.0).with_alpha(0.0)) })
+        let r = Renderer.new(.Bgra8Srgb)
+        let _ = frame(mut r, mut b)
+        assert upscales(frame(mut r, mut b)) == [false]
+        assert clean(r)
+    }
+}
+
+test "frames are made up only between two pictures of one camera that fills the window" {
+    provide { bitey.gpu.Gpu.Record } {
+        let b = bench(.Upscaled)
+        let r = Renderer.new(.Bgra8Srgb)
+        assert generates(frame(mut r, mut b)).is_empty()
+        let eye = b.eye
+        b.scene.cameras.edit(eye) { mut c => c.generation = .Some(FrameGeneration { frames: .Frames { count: 2 } }) }
+        assert generates(frame(mut r, mut b)) == [(2, true)]
+        let drawn = frame(mut r, mut b)
+        assert generates(drawn) == [(2, false)] && copies(drawn) == 1
+        b.scene.cameras.edit(eye) { mut c =>
+            c.generation = .Some(FrameGeneration { keeps_interface: false })
+            c.cut += 1
+        }
+        let cut = frame(mut r, mut b)
+        assert generates(cut) == [(1, true)] && copies(cut) == 0
+        b.engine.time.paused = true
+        assert generates(frame(mut r, mut b)).is_empty()
+        b.engine.time.paused = false
+        assert generates(frame(mut r, mut b)) == [(1, true)]
+        b.scene.cameras.edit(eye) { mut c => c.viewport = .Some(bitey.Rect { max: bitey.Vec2 { x: 0.5, y: 1.0 } }) }
+        assert generates(frame(mut r, mut b)).is_empty()
+        assert clean(r)
     }
 }

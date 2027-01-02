@@ -274,6 +274,16 @@ fn directional_albedo(brdf: Brdf) -> vec3f {
     return brdf.f0 * brdf.terms.x + brdf.f90 * brdf.terms.y;
 }
 
+struct Albedos {
+    diffuse: vec3f,
+    specular: vec3f,
+}
+
+fn albedos_of(brdf: Brdf) -> Albedos {
+    let single = directional_albedo(brdf);
+    return Albedos(saturate(brdf.diffuse * (vec3f(1.0) - single)), saturate(single * brdf.energy));
+}
+
 fn ambient_light(surface: Surface, brdf: Brdf, irradiance: vec3f, reflected: vec3f) -> vec3f {
     let single = directional_albedo(brdf);
     let specular = reflected * single * brdf.energy * specular_occlusion(brdf.n_dot_v, surface.occlusion, brdf.alpha);

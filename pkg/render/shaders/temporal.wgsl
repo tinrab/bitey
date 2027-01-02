@@ -1,5 +1,6 @@
 #import bitey::screen
 #import bitey::effect
+#import bitey::moved
 
 struct TemporalRow {
     last_from_now: mat4x4f,
@@ -44,13 +45,10 @@ fn temporal_unpack(color: vec3f) -> vec3f {
 
 fn temporal_past(at: vec2i, uv: vec2f, depth: f32) -> vec2f {
     let moved = textureLoad(temporal_motion, at, 0).xy;
-    if depth > 0.0 && all(abs(moved) < vec2f(4.0)) {
+    if moved_is_held(moved, depth) {
         return uv - moved;
     }
-    let last = temporal.last_from_now * vec4f(effect_ndc((vec2f(at) + 0.5) / temporal.source_size), max(depth, 0.0000001), 1.0);
-    let spot = last.xy / max(last.w, 0.000001);
-    let here = (vec2f(at) + 0.5 - temporal.jitter) / temporal.source_size;
-    return uv + vec2f(spot.x * 0.5 + 0.5, 0.5 - spot.y * 0.5) - here;
+    return uv - moved_by_camera(temporal.last_from_now, temporal.jitter, temporal.source_size, at, depth);
 }
 
 fn temporal_recall(uv: vec2f) -> vec3f {

@@ -1,0 +1,357 @@
+namespace bitey_native
+
+priv const RTLD_NOW: i32 = 2
+priv const LOAD_FROM_ITS_FOLDER: u32 = 0x1100
+priv const NGX_VERSION: i32 = 0x15
+priv const NGX_FAILED: u32 = 0xBAD0_0000
+priv const NGX_UNSUPPORTED: u32 = 0xBAD0_0001
+priv const NGX_PLATFORM: u32 = 0xBAD0_0002
+priv const NGX_NOT_FOUND: u32 = 0xBAD0_0004
+const NGX_NOT_RUNNING: u32 = 0xBAD0_0007
+priv const NGX_NOT_LOADED: u32 = 0xBAD0_000B
+priv const NGX_OUT_OF_DATE: u32 = 0xBAD0_000C
+
+pub shareable extern service Ngx {
+    @target(os: "windows") priv fn load_library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    @target(os: "windows") priv fn get_proc_address(library: u64, name: bgpu_vk.CStrPtr) -> u64 = "GetProcAddress"
+    @target(os: "linux", os: "macos") priv fn dlopen(@ptr name: [u8], flags: i32) -> u64 = "dlopen"
+    @target(os: "linux", os: "macos") priv fn dlsym(library: u64, name: bgpu_vk.CStrPtr) -> u64 = "dlsym"
+    @indirect priv fn requirements(fp: u64, instance: u64, card: u64, what: NgxDiscovery, mut out: NgxRequirement) -> u32
+    @indirect priv fn device_extensions(
+        fp: u64,
+        instance: u64,
+        card: u64,
+        what: NgxDiscovery,
+        mut count: u32,
+        mut list: u64,
+    ) -> u32
+    @indirect priv fn init(
+        fp: u64,
+        project: u64,
+        engine: i32,
+        version: u64,
+        data: u64,
+        instance: u64,
+        card: u64,
+        device: u64,
+        instance_proc: u64,
+        device_proc: u64,
+        common: u64,
+        sdk: i32,
+    ) -> u32
+    @indirect priv fn tell(fp: u64, what: u64) -> u32
+    @indirect priv fn capabilities(fp: u64, mut set: u64) -> u32
+    @indirect priv fn create(fp: u64, device: u64, commands: u64, feature: i32, set: u64, mut model: u64) -> u32
+    @indirect priv fn evaluate(fp: u64, commands: u64, model: u64, set: u64, progress: u64) -> u32
+    @indirect priv fn set_u64(fp: u64, set: u64, name: bgpu_vk.CStrPtr, value: u64)
+    @indirect priv fn set_u32(fp: u64, set: u64, name: bgpu_vk.CStrPtr, value: u32)
+    @indirect priv fn set_i32(fp: u64, set: u64, name: bgpu_vk.CStrPtr, value: i32)
+    @indirect priv fn set_f32(fp: u64, set: u64, name: bgpu_vk.CStrPtr, value: f32)
+    @indirect priv fn set_pointer(fp: u64, set: u64, name: bgpu_vk.CStrPtr, value: u64)
+    @indirect priv fn get_u64(fp: u64, set: u64, name: bgpu_vk.CStrPtr, mut value: u64) -> u32
+    @indirect priv fn get_u32(fp: u64, set: u64, name: bgpu_vk.CStrPtr, mut value: u32) -> u32
+    @indirect priv fn get_i32(fp: u64, set: u64, name: bgpu_vk.CStrPtr, mut value: i32) -> u32
+    @indirect priv fn get_pointer(fp: u64, set: u64, name: bgpu_vk.CStrPtr, mut value: u64) -> u32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct NgxDiscovery {
+    version: i32 = NGX_VERSION
+    feature: i32
+    kind: i32 = 1
+    project: u64
+    engine: i32 = 0
+    project_version: u64
+    data: u64
+    common: u64
+}
+
+@repr(C)
+@derive(Copy)
+priv struct NgxRequirement { missing: u32 = 0, architecture: u32 = 0, system: [u32; 64] = [0; 64] }
+
+@repr(C)
+@derive(Copy)
+priv struct NgxCommon {
+    folders: u64
+    folder_count: u32 = 1
+    internal: u64 = 0
+    heard: u64 = 0
+    level: i32 = 0
+    only: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+struct NgxPicture {
+    view_: u64 = 0
+    image: u64 = 0
+    aspect: u32 = 1
+    base_level: u32 = 0
+    levels: u32 = 1
+    base_layer: u32 = 0
+    layers: u32 = 1
+    format: i32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    kind: i32 = 0
+    writes: u32 = 0
+}
+
+@derive(Copy)
+priv struct NgxCalls {
+    requirements: u64
+    device_extensions: u64
+    init: u64
+    shutdown: u64
+    capabilities: u64
+    destroy: u64
+    create: u64
+    release: u64
+    evaluate: u64
+    set_u64: u64
+    set_u32: u64
+    set_i32: u64
+    set_f32: u64
+    set_pointer: u64
+    get_u64: u64
+    get_u32: u64
+    get_i32: u64
+    get_pointer: u64
+}
+
+@derive(Copy)
+struct NgxLibrary { priv calls: NgxCalls, priv project: u64, priv version: u64, priv data: u64, priv folder: u64, priv common: u64 }
+
+@derive(Copy)
+struct NgxVulkan { instance: u64, card: u64, device: u64 = 0, instance_proc: u64 = 0, device_proc: u64 = 0 }
+
+@derive(Copy)
+struct NgxSet { priv calls: NgxCalls, raw: u64 }
+
+fn ngx_failed(code: u32) -> bool { code & 0xFFF0_0000 == NGX_FAILED }
+
+fn ngx_reason(code: u32) -> u32 {
+    match code {
+        NGX_NOT_FOUND | NGX_NOT_LOADED => MISSING_LIBRARY
+        NGX_OUT_OF_DATE | NGX_PLATFORM => MISSING_NEWER_DRIVER
+        NGX_UNSUPPORTED => MISSING_NEWER_CARD
+        _ => MISSING_PERMISSION
+    }
+}
+
+fn ngx_message(code: u32) -> str {
+    let cause = match code & 0xFF {
+        1 => "this system does not support it"
+        2 => "the driver or system reported an error"
+        4 | 11 => "its library was not found"
+        5 | 10 | 16 => "a value is missing or wrong"
+        7 => "it is not running"
+        8 | 14 => "a picture has a format it can't read"
+        9 => "a picture can't be written"
+        12 => "the driver or the library is too old"
+        13 => "the graphics card has no memory left"
+        15 => "its folder can't be written"
+        17 => "NVIDIA doesn't allow it for this project"
+        _ => "it failed"
+    }
+    "DLSS: $cause (error ${code & 0xFFFF})"
+}
+
+priv fn c_bytes(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    out.push(0)
+    out
+}
+
+priv fn open_ngx(folder: str) -> u64 needs { Ngx } {
+    if std.os.target() is .Windows {
+        let name = std.utf16.utf8_to_utf16("$folder/bitey_dlss.dll")
+        name.push(0)
+        Ngx.load_library(name, 0, LOAD_FROM_ITS_FOLDER)
+    } else if std.os.target() is .Linux {
+        Ngx.dlopen(c_bytes("$folder/libbitey_dlss.so"), RTLD_NOW)
+    } else {
+        0
+    }
+}
+
+priv fn find_ngx(library: u64, name: std.ffi.CStr) -> u64 needs { Ngx } fails { std.NotFound } {
+    let found = if std.os.target() is .Windows {
+        Ngx.get_proc_address(library, bgpu_vk.CStrPtr.of(name))
+    } else if std.os.target() is .Linux {
+        Ngx.dlsym(library, bgpu_vk.CStrPtr.of(name))
+    } else {
+        0
+    }
+    if found == 0 { fail std.NotFound {} }
+    found
+}
+
+priv fn text_in_c(s: str) -> u64 needs { bgpu_native.C } { bgpu_native.text_for_c(s).data }
+
+priv fn wide_in_c(s: str) -> u64 needs { bgpu_native.C, std.Unsafe } {
+    let units: Vec<u32> = []
+    if std.os.target() is .Windows {
+        let all = std.utf16.utf8_to_utf16(s)
+        all.push(0)
+        let p = bgpu_native.C.malloc(all.len() * 2)
+        for i in 0..all.len() { bgpu_native.put(p + i * 2, all[i]) }
+        return p
+    }
+    for c: u32 in s.chars() { units.push(c) }
+    units.push(0)
+    let p = bgpu_native.C.malloc(units.len() * 4)
+    for i in 0..units.len() { bgpu_native.put(p + i * 4, units[i]) }
+    p
+}
+
+fn NgxLibrary.open(
+    project: str,
+    version: str,
+    folder: str,
+    notes: str,
+) -> NgxLibrary needs { bgpu_native.Native, Ngx } fails { std.NotFound } {
+    let library = open_ngx(folder)
+    if library == 0 { fail std.NotFound {} }
+    let calls = NgxCalls {
+        requirements: find_ngx(library, c"NVSDK_NGX_VULKAN_GetFeatureRequirements")?
+        device_extensions: find_ngx(library, c"NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements")?
+        init: find_ngx(library, c"NVSDK_NGX_VULKAN_Init_with_ProjectID")?
+        shutdown: find_ngx(library, c"NVSDK_NGX_VULKAN_Shutdown1")?
+        capabilities: find_ngx(library, c"NVSDK_NGX_VULKAN_GetCapabilityParameters")?
+        destroy: find_ngx(library, c"NVSDK_NGX_VULKAN_DestroyParameters")?
+        create: find_ngx(library, c"NVSDK_NGX_VULKAN_CreateFeature1")?
+        release: find_ngx(library, c"NVSDK_NGX_VULKAN_ReleaseFeature")?
+        evaluate: find_ngx(library, c"NVSDK_NGX_VULKAN_EvaluateFeature_C")?
+        set_u64: find_ngx(library, c"NVSDK_NGX_Parameter_SetULL")?
+        set_u32: find_ngx(library, c"NVSDK_NGX_Parameter_SetUI")?
+        set_i32: find_ngx(library, c"NVSDK_NGX_Parameter_SetI")?
+        set_f32: find_ngx(library, c"NVSDK_NGX_Parameter_SetF")?
+        set_pointer: find_ngx(library, c"NVSDK_NGX_Parameter_SetVoidPointer")?
+        get_u64: find_ngx(library, c"NVSDK_NGX_Parameter_GetULL")?
+        get_u32: find_ngx(library, c"NVSDK_NGX_Parameter_GetUI")?
+        get_i32: find_ngx(library, c"NVSDK_NGX_Parameter_GetI")?
+        get_pointer: find_ngx(library, c"NVSDK_NGX_Parameter_GetVoidPointer")?
+    }
+    let list = bgpu_native.C.malloc(8)
+    let models = wide_in_c(folder)
+    bgpu_native.put(list, models)
+    let common = bgpu_native.C.malloc(std.mem.size_of<NgxCommon>())
+    bgpu_native.put(common, NgxCommon { folders: list })
+    NgxLibrary { calls, project: text_in_c(project), version: text_in_c(version), data: wide_in_c(notes), folder: models, common }
+}
+
+fn NgxLibrary.close(l: NgxLibrary) needs { bgpu_native.C, std.Unsafe } {
+    for p in [bgpu_native.at<NgxCommon>(l.common).folders, l.common, l.folder, l.data, l.version, l.project] { bgpu_native.C.free(p) }
+}
+
+priv fn NgxLibrary.discovery(l: NgxLibrary, feature: i32) -> NgxDiscovery {
+    NgxDiscovery { feature, project: l.project, project_version: l.version, data: l.data, common: l.common }
+}
+
+priv fn add_extensions(count: u32, list: u64, mut out: Vec<str>) needs { std.Unsafe } {
+    if list == 0 { return }
+    for i in 0..count.to_u64() {
+        let name = bgpu_vk.text(bgpu_native.nth<bgpu_vk.ExtensionProperties>(list, i).extension_name)
+        if name != bgpu_vk.EXT_BUFFER_DEVICE_ADDRESS_NAME && !out.contains(name) { out.push(name) }
+    }
+}
+
+fn NgxLibrary.device_extensions(l: NgxLibrary, on: NgxVulkan, features: [i32]) -> Vec<str> needs { Ngx, std.Unsafe } {
+    let out: Vec<str> = []
+    for feature in features {
+        let count: u32 = 0
+        let list: u64 = 0
+        let what = l.discovery(feature)
+        if ngx_failed(Ngx.device_extensions(l.calls.device_extensions, on.instance, on.card, what, mut count, mut list)) { continue }
+        add_extensions(count, list, mut out)
+    }
+    out
+}
+
+fn NgxLibrary.reason(l: NgxLibrary, on: NgxVulkan, feature: i32) -> u32 needs { Ngx } {
+    let found = NgxRequirement {}
+    let code = Ngx.requirements(l.calls.requirements, on.instance, on.card, l.discovery(feature), mut found)
+    if ngx_failed(code) { return ngx_reason(code) }
+    if found.missing & 4 != 0 { return MISSING_NEWER_CARD }
+    if found.missing & 2 != 0 { MISSING_NEWER_DRIVER } else { MISSING_PERMISSION }
+}
+
+fn NgxLibrary.start(l: NgxLibrary, on: NgxVulkan) -> u32 needs { Ngx } {
+    Ngx.init(
+        l.calls.init,
+        l.project,
+        0,
+        l.version,
+        l.data,
+        on.instance,
+        on.card,
+        on.device,
+        on.instance_proc,
+        on.device_proc,
+        l.common,
+        NGX_VERSION,
+    )
+}
+
+fn NgxLibrary.stop(l: NgxLibrary, device: u64) needs { Ngx } { let _ = Ngx.tell(l.calls.shutdown, device) }
+
+fn NgxLibrary.release(l: NgxLibrary, model: u64) needs { Ngx } { let _ = Ngx.tell(l.calls.release, model) }
+
+fn NgxLibrary.set(l: NgxLibrary) -> Option<NgxSet> needs { Ngx } {
+    let raw: u64 = 0
+    let code = Ngx.capabilities(l.calls.capabilities, mut raw)
+    if ngx_failed(code) || raw == 0 { .None } else { .Some(NgxSet { calls: l.calls, raw }) }
+}
+
+fn NgxLibrary.set_at(l: NgxLibrary, raw: u64) -> NgxSet { NgxSet { calls: l.calls, raw } }
+
+fn NgxSet.drop(s: NgxSet) needs { Ngx } { let _ = Ngx.tell(s.calls.destroy, s.raw) }
+
+fn NgxSet.put_u64(s: NgxSet, name: std.ffi.CStr, value: u64) needs { Ngx } {
+    Ngx.set_u64(s.calls.set_u64, s.raw, bgpu_vk.CStrPtr.of(name), value)
+}
+fn NgxSet.put_u32(s: NgxSet, name: std.ffi.CStr, value: u32) needs { Ngx } {
+    Ngx.set_u32(s.calls.set_u32, s.raw, bgpu_vk.CStrPtr.of(name), value)
+}
+fn NgxSet.put_i32(s: NgxSet, name: std.ffi.CStr, value: i32) needs { Ngx } {
+    Ngx.set_i32(s.calls.set_i32, s.raw, bgpu_vk.CStrPtr.of(name), value)
+}
+fn NgxSet.put_f32(s: NgxSet, name: std.ffi.CStr, value: f32) needs { Ngx } {
+    Ngx.set_f32(s.calls.set_f32, s.raw, bgpu_vk.CStrPtr.of(name), value)
+}
+fn NgxSet.put_pointer(s: NgxSet, name: std.ffi.CStr, value: u64) needs { Ngx } {
+    Ngx.set_pointer(s.calls.set_pointer, s.raw, bgpu_vk.CStrPtr.of(name), value)
+}
+
+fn NgxSet.read_u64(s: NgxSet, name: std.ffi.CStr) -> Option<u64> needs { Ngx } {
+    let out: u64 = 0
+    if ngx_failed(Ngx.get_u64(s.calls.get_u64, s.raw, bgpu_vk.CStrPtr.of(name), mut out)) { .None } else { .Some(out) }
+}
+fn NgxSet.read_u32(s: NgxSet, name: std.ffi.CStr) -> Option<u32> needs { Ngx } {
+    let out: u32 = 0
+    if ngx_failed(Ngx.get_u32(s.calls.get_u32, s.raw, bgpu_vk.CStrPtr.of(name), mut out)) { .None } else { .Some(out) }
+}
+fn NgxSet.read_i32(s: NgxSet, name: std.ffi.CStr) -> Option<i32> needs { Ngx } {
+    let out: i32 = 0
+    if ngx_failed(Ngx.get_i32(s.calls.get_i32, s.raw, bgpu_vk.CStrPtr.of(name), mut out)) { .None } else { .Some(out) }
+}
+
+fn NgxSet.ask(s: NgxSet, name: std.ffi.CStr) -> bool needs { Ngx } {
+    let call: u64 = 0
+    let _ = Ngx.get_pointer(s.calls.get_pointer, s.raw, bgpu_vk.CStrPtr.of(name), mut call)
+    call != 0 && !ngx_failed(Ngx.tell(call, s.raw))
+}
+
+fn NgxSet.create(s: NgxSet, device: u64, commands: u64, feature: i32) -> Result<u64, u32> needs { Ngx } {
+    let model: u64 = 0
+    let code = Ngx.create(s.calls.create, device, commands, feature, s.raw, mut model)
+    if ngx_failed(code) { return .Err(code) }
+    if model == 0 { .Err(NGX_FAILED) } else { .Ok(model) }
+}
+
+fn NgxSet.evaluate(s: NgxSet, commands: u64, model: u64) -> u32 needs { Ngx } {
+    Ngx.evaluate(s.calls.evaluate, commands, model, s.raw, 0)
+}

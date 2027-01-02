@@ -165,8 +165,19 @@ fn cluster_fragment(in: ClusterCorner) -> GBufferOut {
 #endif
 
 #if !NORMALS && !MOTIONS && !SURFACES
+#if GUIDES
+@fragment
+fn cluster_fragment(in: ClusterCorner) -> GuidedOut {
+    return guided(cluster_color(in));
+}
+#else
 @fragment
 fn cluster_fragment(in: ClusterCorner) -> @location(0) vec4f {
+    return cluster_color(in);
+}
+#endif
+
+fn cluster_color(in: ClusterCorner) -> vec4f {
     let id = textureLoad(cluster_ids, vec2u(in.clip.xy), 0).r;
     if id == 0u {
         discard;

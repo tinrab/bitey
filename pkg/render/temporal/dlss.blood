@@ -1,0 +1,212 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq, std.Json, std.Show) pub enum DlssMode { Auto, Dlaa, Quality, Balanced, Performance, UltraPerformance }
+
+priv const QUALITY_PIXELS: u64 = 3_686_400
+priv const PERFORMANCE_PIXELS: u64 = 8_294_400
+priv const LEAST_UPSCALED: u32 = 32
+priv const KNOWN_SIZES: u64 = 64
+
+pub fn DlssMode.settle(m: DlssMode, output: bitey.UVec2) -> bitey.gpu.UpscaleMode {
+    match m {
+        .Auto => {
+            let pixels = output.x.to_u64() * output.y.to_u64()
+            if pixels <= QUALITY_PIXELS { .Quality } else if pixels <= PERFORMANCE_PIXELS { .Performance } else { .UltraPerformance }
+        }
+        .Dlaa => .Dlaa
+        .Quality => .Quality
+        .Balanced => .Balanced
+        .Performance => .Performance
+        .UltraPerformance => .UltraPerformance
+    }
+}
+
+@derive(Copy, std.Eq) pub struct ViewUpscaler { pub desc: bitey.gpu.UpscalerDesc, pub size: bitey.UVec2 }
+@derive(Copy) pub struct KnownSizes {
+    pub mode: bitey.gpu.UpscaleMode
+    pub rays: bool
+    pub output: bitey.UVec2
+    pub sizes: Option<bitey.gpu.UpscaleSizes>
+}
+@derive(Copy, Default) pub struct UpscalingMade {
+    pub entity: Option<u64> = .None
+    pub id: Option<bitey.gpu.UpscalerId> = .None
+    pub output: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub fresh: bool = true
+    pub runs: bool = false
+}
+pub struct Upscaling {
+    pub views: Vec<ViewKept<bitey.gpu.UpscalerDesc, UpscalingMade>> = []
+    pub known: Vec<KnownSizes> = []
+    pub refused: Vec<bitey.gpu.UpscalerDesc> = []
+    pub seconds: f32 = 0.0
+}
+
+priv fn Upscaling.sizes(
+    mut u: Upscaling,
+    mode: bitey.gpu.UpscaleMode,
+    rays: bool,
+    output: bitey.UVec2,
+) -> Option<bitey.gpu.UpscaleSizes> needs { bitey.gpu.Gpu } {
+    for k in u.known { if k.mode == mode && k.rays == rays && k.output == output { return k.sizes } }
+    if u.known.len() >= KNOWN_SIZES { u.known.clear() }
+    let sizes = bitey.gpu.Gpu.upscale_sizes(mode, rays, output)
+    u.known.push(KnownSizes { mode, rays, output, sizes })
+    sizes
+}
+
+priv fn scaled_size(sizes: bitey.gpu.UpscaleSizes, scale: f32) -> bitey.UVec2 {
+    if scale == 1.0 { return sizes.best }
+    bitey.UVec2 {
+        x: std.num.clamp((sizes.best.x.to_f32() * scale + 0.5).to_u32(), sizes.least.x, sizes.most.x)
+        y: std.num.clamp((sizes.best.y.to_f32() * scale + 0.5).to_u32(), sizes.least.y, sizes.most.y)
+    }
+}
+
+priv fn ground_of(views: [View], v: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    for k in 0..=v { if same_place(views[k], views[v]) && views[k].clear.is_some() { out = .Some(k) } }
+    out
+}
+
+priv fn traces_below(views: [View], first: u64, v: u64) -> bool {
+    for k in first..=v {
+        if !same_place(views[k], views[v]) { continue }
+        if views[k].gather.is_some() { return true }
+        if views[k].rays is .Some(light) { if light.denoise == .Auto { return true } }
+    }
+    false
+}
+
+priv fn Upscaling.plan(
+    mut u: Upscaling,
+    core: Core,
+    view: View,
+    mode: bitey.gpu.UpscaleMode,
+    rays: bool,
+    output: bitey.UVec2,
+) -> Option<ViewUpscaler> needs { bitey.gpu.Gpu } {
+    if core.limits.dlss.upscaler(rays) != .Ready { return .None }
+    if view.blending != .Linear || view.tone_map == .Light { return .None }
+    if output.x < LEAST_UPSCALED || output.y < LEAST_UPSCALED { return .None }
+    let sizes = u.sizes(mode, rays, output)?
+    let scale = if rays { 1.0 } else { view.scale }
+    let desc = bitey.gpu.UpscalerDesc { mode, size: if scale == 1.0 { sizes.best } else { sizes.most }, output, rays }
+    if u.refused.contains(desc) { return .None }
+    .Some(ViewUpscaler { desc, size: scaled_size(sizes, scale) })
+}
+
+fn Upscaling.choose(mut u: Upscaling, core: Core, mut views: Vec<View>) needs { bitey.gpu.Gpu } {
+    for v in 0..views.len() {
+        views[v].upscaler = .None
+        let .Dlss { mode } = views[v].sharpness else { continue }
+        if views[v].draws != .Everything {
+            views[v].sharpness = .None
+            continue
+        }
+        let output = bitey.UVec2 { x: views[v].width, y: views[v].height }
+        let settled = mode.settle(output)
+        if ground_of(views, v) is .Some(first) {
+            let covers = views[first].clear is .Some(back) && back.a >= 1.0
+            if covers && core.traces() && traces_below(views, first, v) {
+                views[v].upscaler = u.plan(core, views[v], settled, true, output)
+            }
+            if covers && views[v].upscaler.is_none() && views[v].gather.is_none() {
+                views[v].upscaler = u.plan(core, views[v], settled, false, output)
+            }
+        }
+        if views[v].upscaler.is_some() { continue }
+        if views[v].gather.is_some() {
+            views[v].sharpness = .None
+            continue
+        }
+        views[v].sharpness = if settled == .Dlaa { .Temporal } else { .Upscaled }
+        if views[v].tone_map != .Light { views[v].scale *= settled.scale() }
+    }
+}
+
+fn Core.leave_clear_views(mut c: Core) {
+    for v in 0..c.cameras {
+        if !c.targets[v].see_through || c.views[v].upscaler.is_none() { continue }
+        c.views[v].upscaler = .None
+        c.views[v].sharpness = if c.views[v].width == c.views[v].shown_width { .Temporal } else { .Upscaled }
+    }
+}
+
+pub fn Renderer.dlss(r: Renderer) -> bitey.gpu.Dlss { r.core.limits.dlss }
+
+fn Core.upscales(c: Core, v: u64) -> bool { c.views[v].upscaler.is_some() && c.targets[v].finishes }
+
+priv fn Upscaling.make(
+    mut u: Upscaling,
+    mut core: Core,
+    v: u64,
+    desc: bitey.gpu.UpscalerDesc,
+) needs { bitey.gpu.Gpu } {
+    let made = UpscalingMade {
+        output: u.views[v].parts.image(
+            bitey.gpu.Gpu.create_texture(
+                bitey.gpu.TextureDesc {
+                    label: "upscaled"
+                    width: desc.output.x
+                    height: desc.output.y
+                    format: HDR
+                    usage: bitey.gpu.TextureUsage { sampled: true, target: true, copied: true, writable: true }
+                },
+            ),
+        )
+    }
+    match bitey.gpu.Gpu.create_upscaler(desc) {
+        .Ok(id) => {
+            u.views[v].parts.upscalers.push(id)
+            made.id = .Some(id)
+        }
+        .Err(e) => {
+            u.refused.push(desc)
+            core.problem("DLSS can't make ${desc.output.x} by ${desc.output.y} pixels: ${e.message()}")
+        }
+    }
+    u.views[v].made = made
+}
+
+fn Upscaling.prepare(mut u: Upscaling, mut core: Core, seconds: f32) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.upscales(v) { any = true } }
+    fit_views(mut u.views, if any { core.cameras } else { 0 })
+    u.seconds = seconds
+    if !any { return }
+    for v in 0..core.cameras {
+        let wanted: Option<ViewUpscaler> = if core.upscales(v) { core.views[v].upscaler } else { .None }
+        let .Some(upscaler) = wanted else {
+            u.views[v].release()
+            continue
+        }
+        if u.views[v].renews(upscaler.desc) { u.make(mut core, v, upscaler.desc) }
+        let made = u.views[v].made
+        u.views[v].made.fresh = !made.runs || made.entity != core.views[v].entity || core.views[v].fresh
+        u.views[v].made.entity = core.views[v].entity
+        u.views[v].made.runs = true
+        core.effects.rows[v].shown.color = made.output
+    }
+}
+
+fn Upscaling.record(u: Upscaling, core: Core, whole: WholeMotion, guides: RayGuides, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= u.views.len() || !u.views[view].on() { return }
+    let made = u.views[view].made
+    let .Some(id) = made.id else { return }
+    let .Some(upscaler) = core.views[view].upscaler else { return }
+    let .Some(motion) = whole.at(view) else { return }
+    let source = core.effects.rows[view].view
+    let work = bitey.gpu.Upscaled {
+        color: source.color
+        depth: source.depth
+        motion
+        output: made.output
+        rays: guides.at(core, view)
+        size: upscaler.size
+        jitter: core.views[view].jitter_pixels()
+        seconds: u.seconds
+        fresh: made.fresh
+    }
+    out.push(.Upscale { id, work: std.Box.new(move work) })
+}

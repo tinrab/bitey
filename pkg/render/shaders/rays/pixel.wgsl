@@ -22,6 +22,7 @@ struct RayParams {
     history: f32,
     backdrop: vec3f,
     beyond: u32,
+    lift: f32,
 }
 
 @group(2) @binding(0) var<uniform> ray: RayParams;
@@ -74,6 +75,7 @@ fn pixel_at(pixel: vec2u) -> Pixel {
     let forward = view_forward();
     out.depth = max(dot(out.position - view.eye, forward), 0.0001);
     out.normal = octahedral(normals.rg);
+    out.position += out.normal * ray.lift * select(out.depth, 1.0, has(RAYS_FLAT));
     out.roughness = clamp(normals.b, 0.0, 1.0);
     out.eye = select(normalize(view.eye - out.position), -forward, has(RAYS_FLAT));
     return out;

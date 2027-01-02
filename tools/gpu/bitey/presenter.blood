@@ -1,0 +1,358 @@
+namespace bitey_native
+
+priv const SHOWN_GOOD: u32 = 0
+priv const SHOWN_TIMEOUT: u32 = 1
+priv const SHOWN_OUTDATED: u32 = 2
+priv const SHOWN_LOST: u32 = 3
+
+priv const TURNS: u64 = 3
+priv const BESIDE: u32 = 1
+
+@derive(Copy)
+priv struct Presenter { device: u64, surface: u64, marks: bgpu_vk.Semaphore, last: u64 = 0, chain: u64 }
+
+@derive(Copy)
+priv struct Turn { commands: bgpu_vk.CommandBuffer, acquired: bgpu_vk.Semaphore, copied: bgpu_vk.Fence, busy: bool = false }
+
+priv struct Chain {
+    vk: bgpu_vk.Device
+    table: bgpu_vk.KhrSwapchainDevice
+    waits: bgpu_vk.KhrTimelineSemaphoreDevice
+    queue: bgpu_vk.Queue
+    raw: bgpu_vk.SwapchainKHR
+    size: bgpu_vk.Extent2D
+    images: Vec<bgpu_vk.Image> = []
+    pool: bgpu_vk.CommandPool = bgpu_vk.CommandPool {}
+    marks: bgpu_vk.Semaphore = bgpu_vk.Semaphore {}
+    ready: Vec<bgpu_vk.Semaphore> = []
+    turns: Vec<Turn> = []
+    next: u64 = 0
+    waiting: Option<u32> = .None
+}
+
+priv fn shown(e: bgpu_vk.Error) -> u32 {
+    if e.result == bgpu_vk.VkResult.ERROR_OUT_OF_DATE_KHR { SHOWN_OUTDATED } else { SHOWN_LOST }
+}
+
+priv fn present_mode_in_vulkan(mode: u32) -> bgpu_vk.PresentModeKHR {
+    match mode {
+        bgpu_native.PRESENT_MODE_FIFO_RELAXED => bgpu_vk.PresentModeKHR.FIFO_RELAXED
+        bgpu_native.PRESENT_MODE_IMMEDIATE => bgpu_vk.PresentModeKHR.IMMEDIATE
+        bgpu_native.PRESENT_MODE_MAILBOX => bgpu_vk.PresentModeKHR.MAILBOX
+        _ => bgpu_vk.PresentModeKHR.FIFO
+    }
+}
+
+fn do_bitey_dlss_create_presenter(h: u64, descriptor: u64) -> u64 needs { bgpu_native.Native } {
+    let d = dlss_of(h)
+    if d.device == 0 || !d.beside { return 0 }
+    let c = bgpu_native.at<BiteyPresenterDescriptor>(descriptor)
+    bgpu_native.do_surface_unconfigure(c.surface)
+    let made = try open_chain(d.device, c)
+    match move made {
+        .Ok(chain) => {
+            bgpu_native.add_ref(d.device)
+            bgpu_native.add_ref(c.surface)
+            let marks = chain.marks
+            let p = bgpu_native.C.malloc(std.mem.size_of<Presenter>())
+            bgpu_native.put(p, Presenter { device: d.device, surface: c.surface, marks, chain: std.hot.box_new_shared(move chain) })
+            p
+        }
+        .Err(e) => {
+            std.Log.warn("the presenter was refused: ${e.result.name()}")
+            0
+        }
+    }
+}
+
+priv fn open_chain(device: u64, c: BiteyPresenterDescriptor) -> Chain needs { bgpu_native.Native } fails { bgpu_vk.Error } {
+    let .Some(vulkan) = vulkan_instance(bgpu_native.instance_handle(device)) else { fail bgpu_vk.Error.missing() }
+    let .Some(on) = vulkan_device(device) else { fail bgpu_vk.Error.missing() }
+    let s = bgpu_native.taken(c.surface)
+    let raw_surface = s.rest[0].surface[0].with_hal(|mut x: bgpu_core.SurfaceState| -> Option<bgpu_vk.SurfaceKHR> {
+        match x.place_of(.Vulkan) { .Some(k) => bgpu_hal.vulkan.raw_surface(x.raws[k]), .None => .None }
+    })
+    bgpu_native.give_back(c.surface, move s)
+    let .Some(surface) = raw_surface else { fail bgpu_vk.Error.missing() }
+    let caps = bgpu_vk.KhrSurfaceInstance.load_partial(vulkan.raw).get_physical_device_surface_capabilities(on.physical_device, surface)?
+    let size = if caps.current_extent.width == std.u32.MAX {
+        bgpu_vk.Extent2D { width: c.width, height: c.height }
+    } else {
+        caps.current_extent
+    }
+    if size.width == 0 || size.height == 0 { fail bgpu_vk.Error { result: bgpu_vk.VkResult.ERROR_OUT_OF_DATE_KHR } }
+    let most = if caps.max_image_count == 0 { std.u32.MAX } else { caps.max_image_count }
+    let opaque = caps.supported_composite_alpha.contains(bgpu_vk.CompositeAlphaFlagsKHR.OPAQUE)
+    let table = bgpu_vk.KhrSwapchainDevice.load_partial(vulkan.raw, on.raw.handle)
+    let raw = table.create_swapchain(bgpu_vk.SwapchainCreateInfoKHR {
+        surface
+        min_image_count: std.num.min(std.num.max(c.images, caps.min_image_count), most)
+        image_format: bgpu_vk.Format { raw: raw_format(device, c.format).to_i32() }
+        image_color_space: bgpu_vk.ColorSpaceKHR.SRGB_NONLINEAR
+        image_extent: size
+        image_array_layers: 1
+        image_usage: bgpu_vk.ImageUsageFlags.TRANSFER_DST
+        image_sharing_mode: bgpu_vk.SharingMode.EXCLUSIVE
+        pre_transform: bgpu_vk.SurfaceTransformFlagsKHR.IDENTITY
+        composite_alpha: if opaque { bgpu_vk.CompositeAlphaFlagsKHR.OPAQUE } else { bgpu_vk.CompositeAlphaFlagsKHR.INHERIT }
+        present_mode: present_mode_in_vulkan(c.present_mode)
+        clipped: 1
+    })?
+    let chain = Chain {
+        table
+        waits: bgpu_vk.KhrTimelineSemaphoreDevice.load_partial(vulkan.raw, on.raw.handle)
+        queue: on.raw.get_device_queue(on.queue_family, BESIDE)
+        raw
+        size
+        vk: on.raw.clone()
+    }
+    match try chain.fill(on.queue_family) {
+        .Ok(_) => chain
+        .Err(e) => {
+            chain.close()
+            fail e
+        }
+    }
+}
+
+priv fn Chain.fill(mut c: Chain, family: u32) needs { bgpu.Gpu } fails { bgpu_vk.Error } {
+    c.images = c.table.get_swapchain_images(c.raw)?
+    let kind = bgpu_vk.SemaphoreTypeCreateInfo { semaphore_type: bgpu_vk.SemaphoreType.TIMELINE }
+    c.marks = c.vk.create_semaphore(bgpu_vk.SemaphoreCreateInfo { p_next: bgpu_vk.At.semaphore_type_create_info(kind) })?
+    c.pool = c.vk.create_command_pool(bgpu_vk.CommandPoolCreateInfo {
+        queue_family_index: family
+        flags: bgpu_vk.CommandPoolCreateFlags.RESET_COMMAND_BUFFER
+    })?
+    for _ in 0..c.images.len() { c.ready.push(c.vk.create_semaphore(bgpu_vk.SemaphoreCreateInfo {})?) }
+    let all: [bgpu_vk.CommandBuffer; 3] = [bgpu_vk.CommandBuffer {}; 3]
+    c.vk.allocate_command_buffers(bgpu_vk.CommandBufferAllocateInfo {
+        command_pool: c.pool
+        command_buffer_count: TURNS.to_u32()
+    }, mut all)?
+    for commands in all {
+        let turn = Turn { commands, acquired: c.vk.create_semaphore(bgpu_vk.SemaphoreCreateInfo {})?, copied: bgpu_vk.Fence {} }
+        c.turns.push(turn)
+        c.turns[c.turns.len() - 1].copied = c.vk.create_fence(bgpu_vk.FenceCreateInfo {})?
+    }
+}
+
+priv fn Chain.close(c: Chain) needs { bgpu.Gpu } {
+    let _ = try c.vk.queue_wait_idle(c.queue)
+    for turn in c.turns {
+        c.vk.destroy_fence(turn.copied)
+        c.vk.destroy_semaphore(turn.acquired)
+    }
+    for ready in c.ready { c.vk.destroy_semaphore(ready) }
+    c.vk.destroy_command_pool(c.pool)
+    c.vk.destroy_semaphore(c.marks)
+    c.table.destroy_swapchain(c.raw)
+}
+
+priv fn presenter_of(h: u64) -> Presenter needs { bgpu_native.C, std.Unsafe } {
+    if h == 0 { bgpu_native.stop("a presenter is NULL that must not be") }
+    bgpu_native.at<Presenter>(h)
+}
+
+fn do_bitey_presenter_release(h: u64) needs { bgpu_native.Native } {
+    let p = presenter_of(h)
+    let d = bgpu_native.device_of(p.device)
+    let _ = try d.poll()
+    d.close()
+    std.hot.box_into_inner<Chain>(p.chain).close()
+    bgpu_native.release(p.surface)
+    bgpu_native.release(p.device)
+    bgpu_native.C.free(h)
+}
+
+fn do_bitey_presenter_mark(h: u64, encoder: u64, count: u64, textures: u64) -> u64 needs { bgpu_native.Native } {
+    let p = presenter_of(h)
+    let states = [
+        bgpu_types.TextureTransition {
+            texture: bgpu_native.texture_of(bgpu_native.nth<u64>(textures, i))
+            state: bgpu_types.TextureUses.COPY_SRC
+        }
+        for i in 0..count
+    ]
+    bgpu_native.encode(encoder, |mut e: bgpu.CommandEncoder| { e.transition_resources([], states) })
+    let mark = p.last + 1
+    bgpu_native.put(h, Presenter { last: mark, ..p })
+    let d = bgpu_native.device_of(p.device)
+    d.with_hal(|mut l: bgpu_core.Locked| { bgpu_hal.vulkan.add_signal_semaphore(l.gear[0].queue, p.marks, .Some(mark)) })
+    d.close()
+    mark
+}
+
+priv fn with_chain(h: u64, act: |mut Chain| -> Result<u32, bgpu_vk.Error>) -> u32 needs { bgpu_native.C, std.Unsafe } {
+    let p = presenter_of(h)
+    let c = std.hot.box_take<Chain>(p.chain)
+    let out = match act(mut c) { .Ok(how) => how, .Err(e) => shown(e) }
+    std.hot.box_put(p.chain, move c)
+    out
+}
+
+fn do_bitey_presenter_wait(h: u64, mark: u64, nanoseconds: u64) -> u32 needs { bgpu_native.Native } {
+    with_chain(h) { c => try c.wait(mark, nanoseconds) }
+}
+
+priv fn Chain.wait(c: Chain, mark: u64, nanoseconds: u64) -> u32 needs { bgpu.Gpu } fails { bgpu_vk.Error } {
+    let marks = [c.marks]
+    let values = [mark]
+    let info = bgpu_vk.SemaphoreWaitInfo {
+        semaphore_count: 1
+        p_semaphores: bgpu_vk.At.semaphore_slice(marks)
+        p_values: bgpu_vk.At.u64_slice(values)
+    }
+    let result = if c.waits.wait_semaphores_fp != 0 {
+        c.waits.wait_semaphores(info, nanoseconds)?
+    } else {
+        c.vk.wait_semaphores(info, nanoseconds)?
+    }
+    if result == bgpu_vk.VkResult.TIMEOUT { SHOWN_TIMEOUT } else { SHOWN_GOOD }
+}
+
+priv fn Chain.finish_turn(mut c: Chain, k: u64, nanoseconds: u64) -> bool needs { bgpu.Gpu } fails { bgpu_vk.Error } {
+    if !c.turns[k].busy { return true }
+    let copied = [c.turns[k].copied]
+    if c.vk.wait_for_fences(copied, 1, nanoseconds)? == bgpu_vk.VkResult.TIMEOUT { return false }
+    c.vk.reset_fences(copied)?
+    c.turns[k].busy = false
+    true
+}
+
+fn do_bitey_presenter_prepare(h: u64, texture: u64, mark: u64, nanoseconds: u64) -> u32 needs { bgpu_native.Native } {
+    let picture = bgpu_native.texture_of(texture)
+    let d = bgpu_native.device_of(presenter_of(h).device)
+    let found = d.texture_as_hal(picture)
+    d.close()
+    let .Some(raw) = found else { return SHOWN_LOST }
+    let size = bgpu_vk.Extent2D { width: picture.width(), height: picture.height() }
+    with_chain(h) { c => try c.prepare(bgpu_vk.Image { raw: raw.raw }, size, mark, nanoseconds) }
+}
+
+priv fn Chain.prepare(
+    mut c: Chain,
+    picture: bgpu_vk.Image,
+    size: bgpu_vk.Extent2D,
+    mark: u64,
+    nanoseconds: u64,
+) -> u32 needs { bgpu.Gpu } fails { bgpu_vk.Error } {
+    if c.waiting.is_some() { return SHOWN_GOOD }
+    let k = c.next
+    if !c.finish_turn(k, nanoseconds)? { return SHOWN_TIMEOUT }
+    let turn = c.turns[k]
+    let (index, result) = c.table.acquire_next_image(c.raw, nanoseconds, turn.acquired, bgpu_vk.Fence {})?
+    if result == bgpu_vk.VkResult.TIMEOUT || result == bgpu_vk.VkResult.NOT_READY { return SHOWN_TIMEOUT }
+    c.record(turn.commands, picture, size, c.images[index.to_u64()])?
+    c.send(turn, mark, c.ready[index.to_u64()])?
+    c.turns[k].busy = true
+    c.next = (k + 1) % TURNS
+    c.waiting = .Some(index)
+    SHOWN_GOOD
+}
+
+priv fn Chain.record(
+    c: Chain,
+    commands: bgpu_vk.CommandBuffer,
+    from_: bgpu_vk.Image,
+    size: bgpu_vk.Extent2D,
+    to: bgpu_vk.Image,
+) needs { bgpu.Gpu } fails { bgpu_vk.Error } {
+    let vk = c.vk
+    let write = bgpu_vk.ImageLayout.TRANSFER_DST_OPTIMAL
+    let layers = bgpu_vk.ImageSubresourceLayers { aspect_mask: bgpu_vk.ImageAspectFlags.COLOR, layer_count: 1 }
+    let (width, height) = (std.num.min(c.size.width, size.width), std.num.min(c.size.height, size.height))
+    let extent = bgpu_vk.Extent3D { width, height, depth: 1 }
+    vk.begin_command_buffer(commands, bgpu_vk.CommandBufferBeginInfo { flags: bgpu_vk.CommandBufferUsageFlags.ONE_TIME_SUBMIT })?
+    c.change_layout(commands, to, bgpu_vk.ImageLayout.UNDEFINED, write)
+    if extent.width < c.size.width || extent.height < c.size.height {
+        vk.cmd_clear_color_image(commands, to, write, bgpu_vk.ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, [whole_picture()])
+        c.change_layout(commands, to, write, write)
+    }
+    let part = bgpu_vk.ImageCopy { src_subresource: layers, dst_subresource: layers, extent }
+    vk.cmd_copy_image(commands, from_, bgpu_vk.ImageLayout.TRANSFER_SRC_OPTIMAL, to, write, [part])
+    c.change_layout(commands, to, write, bgpu_vk.ImageLayout.PRESENT_SRC_KHR)
+    vk.end_command_buffer(commands)?
+}
+
+priv fn whole_picture() -> bgpu_vk.ImageSubresourceRange {
+    bgpu_vk.ImageSubresourceRange { aspect_mask: bgpu_vk.ImageAspectFlags.COLOR, level_count: 1, layer_count: 1 }
+}
+
+priv fn Chain.change_layout(
+    c: Chain,
+    commands: bgpu_vk.CommandBuffer,
+    image: bgpu_vk.Image,
+    from_: bgpu_vk.ImageLayout,
+    to: bgpu_vk.ImageLayout,
+) needs { bgpu.Gpu } {
+    let copy = bgpu_vk.PipelineStageFlags.TRANSFER
+    let shows = to == bgpu_vk.ImageLayout.PRESENT_SRC_KHR
+    let write = bgpu_vk.AccessFlags.TRANSFER_WRITE
+    let barrier = bgpu_vk.ImageMemoryBarrier {
+        src_access_mask: if from_ == bgpu_vk.ImageLayout.UNDEFINED { bgpu_vk.AccessFlags {} } else { write }
+        dst_access_mask: if shows { bgpu_vk.AccessFlags {} } else { write }
+        old_layout: from_
+        new_layout: to
+        src_queue_family_index: bgpu_vk.QUEUE_FAMILY_IGNORED
+        dst_queue_family_index: bgpu_vk.QUEUE_FAMILY_IGNORED
+        image
+        subresource_range: whole_picture()
+    }
+    let after = if shows { bgpu_vk.PipelineStageFlags.BOTTOM_OF_PIPE } else { copy }
+    c.vk.cmd_pipeline_barrier(commands, copy, after, bgpu_vk.DependencyFlags {}, [], [], [barrier])
+}
+
+priv fn Chain.send(c: Chain, turn: Turn, mark: u64, ready: bgpu_vk.Semaphore) needs { bgpu.Gpu } fails { bgpu_vk.Error } {
+    let copy = bgpu_vk.PipelineStageFlags.TRANSFER
+    let commands = [turn.commands]
+    let waits = [turn.acquired, c.marks]
+    let values = [0u64, mark]
+    let stages = [copy, copy]
+    let signals = [ready]
+    let signaled = [0u64]
+    let timeline = bgpu_vk.TimelineSemaphoreSubmitInfo {
+        wait_semaphore_value_count: 2
+        p_wait_semaphore_values: bgpu_vk.At.u64_slice(values)
+        signal_semaphore_value_count: 1
+        p_signal_semaphore_values: bgpu_vk.At.u64_slice(signaled)
+    }
+    let info = bgpu_vk.SubmitInfo {
+        p_next: bgpu_vk.At.timeline_semaphore_submit_info(timeline)
+        wait_semaphore_count: 2
+        p_wait_semaphores: bgpu_vk.At.semaphore_slice(waits)
+        p_wait_dst_stage_mask: bgpu_vk.At.pipeline_stage_flags_slice(stages)
+        command_buffer_count: 1
+        p_command_buffers: bgpu_vk.At.command_buffer_slice(commands)
+        signal_semaphore_count: 1
+        p_signal_semaphores: bgpu_vk.At.semaphore_slice(signals)
+    }
+    c.vk.queue_submit(c.queue, [info], turn.copied)?
+}
+
+fn do_bitey_presenter_present(h: u64) -> u32 needs { bgpu_native.Native } {
+    with_chain(h) { c => try c.present() }
+}
+
+priv fn Chain.present(mut c: Chain) -> u32 needs { bgpu.Gpu } fails { bgpu_vk.Error } {
+    let .Some(index) = std.mem.take(mut c.waiting) else { return SHOWN_GOOD }
+    let waits = [c.ready[index.to_u64()]]
+    let chains = [c.raw]
+    let indices = [index]
+    let _ = c.table.queue_present(c.queue, bgpu_vk.PresentInfoKHR {
+        wait_semaphore_count: 1
+        p_wait_semaphores: bgpu_vk.At.semaphore_slice(waits)
+        swapchain_count: 1
+        p_swapchains: bgpu_vk.At.swapchain_khr_slice(chains)
+        p_image_indices: bgpu_vk.At.u32_slice(indices)
+    })?
+    SHOWN_GOOD
+}
+
+fn do_bitey_presenter_settle(h: u64, nanoseconds: u64) -> u32 needs { bgpu_native.Native } {
+    with_chain(h) { c => try c.settle(nanoseconds) }
+}
+
+priv fn Chain.settle(mut c: Chain, nanoseconds: u64) -> u32 needs { bgpu.Gpu } fails { bgpu_vk.Error } {
+    for k in 0..TURNS { if !c.finish_turn(k, nanoseconds)? { return SHOWN_TIMEOUT } }
+    SHOWN_GOOD
+}

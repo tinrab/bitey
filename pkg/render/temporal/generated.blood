@@ -1,0 +1,186 @@
+namespace bitey.render
+
+priv const FAR_PLANE: f32 = 100000.0
+priv const LONGEST_GAP: f32 = 0.25
+priv const IDLE_FRAMES: u32 = 240
+
+@derive(Copy, bitey.Fields, Default, std.Eq, std.Json, std.Show) pub struct FrameGeneration {
+    pub frames: bitey.gpu.Generated = .Frames { count: 1 }
+    @bitey.Saved(tip: "keeps the UI sharp in generated frames; costs a copy of the picture") pub keeps_interface: bool = true
+}
+
+@derive(Copy, Default) pub struct GeneratingMade {
+    pub id: Option<bitey.gpu.GeneratorId> = .None
+    pub scene: Option<bitey.gpu.TextureId> = .None
+    pub entity: Option<u64> = .None
+    pub frame: Option<u64> = .None
+}
+@derive(Copy) pub struct GeneratedPlan { pub held: u64, pub end: u64, pub fresh: bool, pub keeps_interface: bool }
+pub struct Generating {
+    pub kept: ViewKept<bitey.gpu.GeneratorDesc, GeneratingMade> = nothing_generated()
+    pub surface: bitey.gpu.Surface = bitey.gpu.Surface {}
+    pub plan: Option<GeneratedPlan> = .None
+    pub refused: Vec<bitey.gpu.GeneratorDesc> = []
+    pub runs: u64 = 0
+    pub idle: u32 = 0
+}
+
+priv fn nothing_generated() -> ViewKept<bitey.gpu.GeneratorDesc, GeneratingMade> { ViewKept { made: GeneratingMade {} } }
+
+fn World.wished_frames(scene: World, engine: bitey.engine.World) -> Option<bitey.gpu.Generated> {
+    for i in scene.cameras.rows().without(engine.asleep) {
+        let .Some(camera) = scene.cameras.get(i) else { continue }
+        if !camera.active || !(camera.output is .Window) { continue }
+        if camera.generation is .Some(generation) { return .Some(generation.frames) }
+    }
+    .None
+}
+
+priv fn View.may_generate(v: View, size: bitey.UVec2) -> bool {
+    v.generation.is_some()
+        && v.image.is_none()
+        && v.window.is_main()
+        && !v.is_orthographic()
+        && v.art == 0.0
+        && v.draws == .Everything
+        && v.x == 0
+        && v.y == 0
+        && v.shown_width == size.x
+        && v.shown_height == size.y
+}
+
+priv fn Generating.desc_of(g: Generating, view: View) -> bitey.gpu.GeneratorDesc {
+    let desc = bitey.gpu.GeneratorDesc {
+        size: bitey.UVec2 { x: view.width, y: view.height }
+        output: bitey.UVec2 { x: g.surface.width, y: g.surface.height }
+        format: g.surface.format.plain()
+    }
+    if g.kept.key is .Some(old) {
+        if old.output == desc.output && old.format == desc.format {
+            desc.size = bitey.UVec2 { x: std.num.max(old.size.x, desc.size.x), y: std.num.max(old.size.y, desc.size.y) }
+        }
+    }
+    desc
+}
+
+fn Generating.choose(mut g: Generating, surface: bitey.gpu.Surface, time: bitey.Time, mut views: Vec<View>) {
+    g.surface = surface
+    if surface.generated == 0 || time.paused || time.scale == 0.0 { return }
+    let size = bitey.UVec2 { x: surface.width, y: surface.height }
+    let first: u64 = 0
+    while first < views.len() && !views[first].may_generate(size) { first += 1 }
+    if first == views.len() { return }
+    if g.refused.contains(g.desc_of(views[first])) { return }
+    for v in first..views.len() {
+        if !same_place(views[v], views[first]) { continue }
+        if v > first && views[v].clear.is_some() { break }
+        views[v].generates = true
+        if views[v].motion_blur is .Some(blur) {
+            views[v].motion_blur = .Some(MotionBlur { shutter: blur.shutter / (surface.generated + 1).to_f32(), ..blur })
+        }
+    }
+}
+
+fn Core.generated_scene(c: Core) -> Option<u64> {
+    for v in 0..c.cameras { if c.views[v].generates && !c.views[v].is_orthographic() { return .Some(c.finisher(v)) } }
+    .None
+}
+
+priv fn Generating.make(mut g: Generating, mut core: Core, desc: bitey.gpu.GeneratorDesc) needs { bitey.gpu.Gpu } {
+    match bitey.gpu.Gpu.create_generator(desc) {
+        .Ok(id) => {
+            g.kept.parts.generators.push(id)
+            g.kept.made.id = .Some(id)
+        }
+        .Err(e) => {
+            g.refused.push(desc)
+            core.problem("frames of ${desc.output.x} by ${desc.output.y} pixels can't be generated: ${e.message()}")
+        }
+    }
+}
+
+priv fn Generating.make_scene(mut g: Generating, desc: bitey.gpu.GeneratorDesc) needs { bitey.gpu.Gpu } {
+    g.kept.made.scene = .Some(
+        g.kept.parts.image(
+            bitey.gpu.Gpu.create_texture(
+                bitey.gpu.TextureDesc {
+                    label: "picture without interface"
+                    width: desc.output.x
+                    height: desc.output.y
+                    format: desc.format
+                    usage: bitey.gpu.TextureUsage { sampled: true, copied: true }
+                },
+            ),
+        ),
+    )
+}
+
+fn Generating.prepare(mut g: Generating, mut core: Core, time: bitey.Time) needs { bitey.gpu.Gpu } {
+    g.plan = .None
+    let .Some(held) = core.generated_scene() else {
+        g.idle += 1
+        if g.idle == IDLE_FRAMES { g.kept.release() }
+        return
+    }
+    g.idle = 0
+    let desc = g.desc_of(core.views[held])
+    if g.kept.renews(desc) { g.make(mut core, desc) }
+    if g.kept.made.id.is_none() { return }
+    let end = held
+    for v in held..core.cameras {
+        if core.views[v].generates && core.targets[v].finishes && !core.targets[v].hands_to_next { end = v }
+    }
+    let eye = core.eye_of(held)
+    let follows = g.kept.made.frame is .Some(last) && last + 1 == time.frame
+    let fresh = !follows || g.kept.made.entity != core.views[eye].entity || core.views[eye].fresh || time.real_delta > LONGEST_GAP
+    g.kept.made.entity = core.views[eye].entity
+    g.kept.made.frame = .Some(time.frame)
+    g.runs += 1
+    let keeps = core.views[eye].generation is .Some(generation) && generation.keeps_interface
+    if keeps && g.kept.made.scene.is_none() { g.make_scene(desc) }
+    g.plan = .Some(GeneratedPlan { held, end, fresh, keeps_interface: keeps })
+}
+
+fn Generating.record_scene(g: Generating, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let .Some(plan) = g.plan else { return }
+    if plan.end != view || !plan.keeps_interface { return }
+    let .Some(scene) = g.kept.made.scene else { return }
+    out.push(.CopyTexture { from: g.surface.texture, to: scene, width: g.surface.width, height: g.surface.height })
+}
+
+priv fn View.generation_camera(v: View) -> bitey.gpu.GenerationCamera {
+    let view_to_clip = shifted_clip(v.view_to_clip, v.jitter.scaled(-1.0))
+    let now = shifted_clip(v.world_to_clip, v.jitter.scaled(-1.0))
+    let last = shifted_clip(v.previous_world_to_clip, v.previous_jitter.scaled(-1.0))
+    bitey.gpu.GenerationCamera {
+        view_to_clip
+        clip_to_last: last.mul(now.inverse())
+        at: v.eye
+        up: v.up
+        right: v.up.cross(v.back)
+        ahead: v.back.scaled(-1.0)
+        near: v.near
+        far: FAR_PLANE
+        fov_y: 2.0 * (1.0 / view_to_clip.y.y.abs()).atan()
+        aspect: view_to_clip.y.y.abs() / view_to_clip.x.x.abs()
+    }
+}
+
+fn Generating.record(g: Generating, core: Core, whole: WholeMotion, mut out: Vec<bitey.gpu.Command>) {
+    let .Some(plan) = g.plan else { return }
+    let .Some(id) = g.kept.made.id else { return }
+    let .Some(motion) = whole.at(plan.held) else { return }
+    let view: view View = core.views[core.eye_of(plan.held)]
+    let work = bitey.gpu.Generation {
+        color: g.surface.texture
+        scene: if plan.keeps_interface { g.kept.made.scene } else { .None }
+        depth: core.effects.rows[plan.held].view.depth
+        motion
+        outputs: g.surface.betweens()
+        size: bitey.UVec2 { x: view.width, y: view.height }
+        frame: g.runs
+        camera: view.generation_camera()
+        fresh: plan.fresh
+    }
+    out.push(.Generate { id, work: std.Box.new(move work) })
+}

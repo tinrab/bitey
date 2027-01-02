@@ -1,9 +1,11 @@
 namespace bitey.render
 
-priv const EVERY_PASS: [MaterialPass; 9] = [.Depth, .Normals, .Motion, .NormalsMotion, .Shadow, .Scene, .Overdraw, .Surfaces, .Maps]
+priv const EVERY_PASS: [MaterialPass; 10] = [
+    .Depth, .Normals, .Motion, .NormalsMotion, .Shadow, .Scene, .Overdraw, .Surfaces, .Maps, .Guided,
+]
 
-@derive(Copy) pub struct MaterialPipelines { pub ids: [bitey.gpu.PipelineId; 9] = [bitey.gpu.PipelineId {}; 9], pub made: u32 = 0 }
-@derive(Copy, std.Eq) pub enum MaterialPass { Depth, Normals, Motion, NormalsMotion, Shadow, Scene, Overdraw, Surfaces, Maps }
+@derive(Copy) pub struct MaterialPipelines { pub ids: [bitey.gpu.PipelineId; 10] = [bitey.gpu.PipelineId {}; 10], pub made: u32 = 0 }
+@derive(Copy, std.Eq) pub enum MaterialPass { Depth, Normals, Motion, NormalsMotion, Shadow, Scene, Overdraw, Surfaces, Maps, Guided }
 
 fn MaterialPass.place(p: MaterialPass) -> u32 {
     match p {
@@ -16,8 +18,10 @@ fn MaterialPass.place(p: MaterialPass) -> u32 {
         .Overdraw => 6
         .Surfaces => 7
         .Maps => 8
+        .Guided => 9
     }
 }
+fn Core.lit_pass(c: Core, view: u64) -> MaterialPass { if c.targets[view].wants.guides { .Guided } else { .Scene } }
 fn MaterialPass.bit(p: MaterialPass) -> u32 { 1u32 << p.place() }
 fn MaterialPipelines.of(m: MaterialPipelines, pass: MaterialPass) -> bitey.gpu.PipelineId { m.ids[pass.place()] }
 
@@ -129,7 +133,7 @@ fn MaterialPasses.material_desc(f: MaterialPasses, core: Core, key: BatchKey, pa
     let kind: view MaterialKind = f.kinds[key.kind]
     let cull = key.cull()
     let masked = key.surface is .Mask
-    if pass is (.Scene | .Surfaces | .Maps) {
+    if pass is (.Scene | .Guided | .Surfaces | .Maps) {
         let held = pass is .Surfaces
         let blend: bitey.gpu.Blend = if key.surface is .Multiply {
             .Multiply
@@ -145,7 +149,7 @@ fn MaterialPasses.material_desc(f: MaterialPasses, core: Core, key: BatchKey, pa
             vertex: "material_vertex"
             fragment: .Some("material_fragment")
             groups: [core.slots_in(f.room(key.kind)), light_slots(), Environment.slots(core), f.slots(key.kind)]
-            colors: if held { surface_targets() } else { [bitey.gpu.ColorDesc { format: HDR, blend }] }
+            colors: if held { surface_targets() } else { lit_descs(blend, pass is .Guided) }
             depth: .Some(
                 if key.marks {
                     bitey.gpu.DepthDesc { format: MARKS, write: kind.depth is .Write, compare, stencil: kind.stencil }
@@ -205,7 +209,8 @@ fn MaterialPasses.shader_flags(f: MaterialPasses, key: BatchKey, pass: MaterialP
     if key.fades { flags.push("FADE") }
     if key.uv2 { flags.push("UV2") }
     if key.placed { flags.push("PLACES") }
-    if pass is .Scene {
+    if pass is .Guided { flags.push("GUIDES") }
+    if pass is (.Scene | .Guided) {
         if key.sorted && !key.mixes() && f.kinds[key.kind].blend.is_none() {
             flags.push("SORTED")
         } else if key.is_blended() || (key.marks && (key.mixes() || f.kinds[key.kind].blend.is_some())) {
@@ -224,7 +229,7 @@ fn MaterialPasses.shader_flags(f: MaterialPasses, key: BatchKey, pass: MaterialP
         if pass is (.Motion | .NormalsMotion) { flags.push("MOTION") }
     }
     if key.layered || key.kind != 0 { flags.push("LAYERS") }
-    if pass is .Scene {
+    if pass is (.Scene | .Guided) {
         if key.kind == 0 && !key.transmits { flags.push("NO_GLASS") }
         push_lacking(features, EVERY_FEATURE ^ LIT_PARTICLES, mut flags)
     }
@@ -287,7 +292,7 @@ priv fn passes_in(core: Core, v: u64, key: BatchKey) -> u32 {
         .Depth
     }
     out |= first.bit()
-    if !is_deferred(core.views[v]) || !key.is_held() { return out | MaterialPass.Scene.bit() }
+    if !is_deferred(core.views[v]) || !key.is_held() { return out | core.lit_pass(v).bit() }
     out | MaterialPass.Surfaces.bit() | if key.baked { MaterialPass.Maps.bit() } else { 0 }
 }
 
@@ -545,13 +550,13 @@ fn MaterialPasses.draw_held(f: MaterialPasses, core: Core, view: u64, pass: Mate
 fn MaterialPasses.record_scene(f: MaterialPasses, core: Core, groups: SceneGroups, part: ScenePart, mut out: Vec<bitey.gpu.Command>) {
     let view = groups.view
     if !groups.are_lit() || !f.any(core, view, part) { return }
-    core.begin_scene(view, if part == .Fogless { "without fog" } else { "opaque" }, mut out)
+    core.begin_solid(view, if part == .Fogless { "without fog" } else { "opaque" }, mut out)
     groups.use_solid(core, mut out)
     let deferred = is_deferred(core.views[view])
     let state = DrawState { index: 3, group: f.blank }
     for b in core.batches.all[view] {
         if b.key.part() != part || (deferred && b.key.is_held()) { continue }
-        if !state.take(f, core, view, f.built(b.key.seen(core.views[view]), .Scene), b.key, mut out) { continue }
+        if !state.take(f, core, view, f.built(b.key.seen(core.views[view]), core.lit_pass(view)), b.key, mut out) { continue }
         core.draw_batch(b, mut out)
     }
     out.push(.EndRender)

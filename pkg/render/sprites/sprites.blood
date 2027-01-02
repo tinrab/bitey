@@ -16,6 +16,8 @@ const LOOK_LIGHT: u32 = 1 << 19
 const LOOK_DEPTH: u32 = 1 << 20
 const LOOK_SHADOW: u32 = 1 << 21
 const LOOK_LETTER: u32 = 1 << 22
+const LOOK_MOTION: u32 = 1 << 23
+priv const SPRITE_POSE_WORDS: u64 = 10
 
 pub struct Sprites {
     pub rows: bitey.gpu.Pool = bitey.gpu.Pool.new("sprite rows", bitey.gpu.BufferUsage.STORAGE)
@@ -49,6 +51,8 @@ pub struct Sprites {
     pub pipelines: Map<u32, bitey.gpu.PipelineId> = Map.new()
     pub runs: Vec<FlatRun> = []
     pub solid: Vec<FlatView> = []
+    pub moving: Vec<FlatView> = []
+    pub poses: Vec<u32> = []
     pub shadows: Vec<FlatView> = []
     pub upgraded: bool = false
 }
@@ -166,12 +170,12 @@ priv fn Sprites.list_flat(mut f: Sprites, mut core: Core, frame: Frame, view: Vi
 
 priv fn Sprites.sprite_at(f: Sprites, index: u32) -> u32 { f.sprites_at.to_u32() + index * SPRITE_WORDS.to_u32() }
 
-priv fn Sprites.push_picks(mut f: Sprites, mut core: Core) {
+priv fn Sprites.push_picks(mut f: Sprites, mut core: Core, moving: bool) {
     let near: u32 = 0
     for pick in f.picks {
         let shown = f.images[pick]
         if core.binds_pictures { near = core.picture_set_near(near, [shown[0], shown[1], shown[2]]) }
-        f.words.push(f.sprite_at(pick))
+        f.words.push(if moving { f.poses[pick] } else { f.sprite_at(pick) })
         f.order_looks.push(f.looks[pick])
         f.order_pictures.push(near)
     }
@@ -189,8 +193,32 @@ priv fn Sprites.list_solid(mut f: Sprites, mut core: Core, frame: Frame, view: V
         f.picks.push(k.to_u32())
     }
     flat_sort(mut f.keys, mut f.picks)
-    f.push_picks(mut core)
+    f.push_picks(mut core, false)
     FlatView { first, count: f.words.len() - first }
+}
+
+priv fn Sprites.list_moving(mut f: Sprites, mut core: Core, moves: bool) -> FlatView {
+    let first = f.words.len()
+    if moves { f.push_picks(mut core, true) }
+    FlatView { first, count: f.words.len() - first }
+}
+
+priv fn Core.moves_sprites(c: Core, v: u64) -> bool { c.prepass_of(v).motion && !c.views[v].flat }
+
+priv fn Sprites.write_poses(mut f: Sprites, frame: Frame, before: Before) {
+    f.poses.clear()
+    for k in 0..f.shown {
+        if f.looks[k] & LOOK_MASK == 0 {
+            f.poses.push(0)
+            continue
+        }
+        f.poses.push(f.words.len().to_u32())
+        f.words.push(f.sprite_at(k.to_u32()))
+        let last = before.sprite(frame.sprites[k])
+        bitey.gpu.push_vec3(mut f.words, last.center)
+        bitey.gpu.push_vec3(mut f.words, last.right)
+        bitey.gpu.push_vec3(mut f.words, last.up)
+    }
 }
 
 priv fn flat_blank() -> bitey.gpu.GroupId needs { bitey.gpu.Gpu } {
@@ -263,6 +291,7 @@ priv fn sprite_flags(look: u32, features: u32) -> Vec<str> {
     if look & (LOOK_DEPTH | LOOK_SHADOW) != 0 {
         flags.push("DEPTH")
         if look & LOOK_SHADOW != 0 { flags.push("SHADOW") }
+        if look & LOOK_MOTION != 0 { flags.push("MOTION") }
     } else {
         if look & LOOK_LIT != 0 {
             flags.push("LIT")
@@ -287,6 +316,7 @@ priv fn sprite_desc(core: Core, look: u32) -> bitey.gpu.RenderDesc {
             vertex: "sprite_vertex"
             fragment: .Some("sprite_fragment")
             groups: [core.slots(), [], [], sprite_slots()]
+            colors: if look & LOOK_MOTION != 0 { [bitey.gpu.ColorDesc { format: MOTION }] } else { [] }
             depth: .Some(bitey.gpu.DepthDesc { bias: if shadow { -1 } else { 0 }, slope: if shadow { -1.0 } else { 0.0 } })
             cull: .None
         }
@@ -398,7 +428,7 @@ priv fn Sprites.write_rows(mut f: Sprites, mut core: Core, frame: Frame, assets:
     for row in frame.clips { clip_words(row, clips, mut f.words) }
 }
 
-priv fn Sprites.ready_looks(mut f: Sprites, mut core: Core) needs { bitey.gpu.Gpu } {
+priv fn Sprites.ready_looks(mut f: Sprites, mut core: Core, moves: bool) needs { bitey.gpu.Gpu } {
     let seen: Set<u32> = Set.new()
     for look in f.looks { let _ = seen.insert(look) }
     let wanted = seen.items_view().to_vec()
@@ -409,6 +439,7 @@ priv fn Sprites.ready_looks(mut f: Sprites, mut core: Core) needs { bitey.gpu.Gp
         if look & LOOK_MASK != 0 {
             f.ensure(mut core, solid_look(look, LOOK_DEPTH), before)
             f.ensure(mut core, solid_look(look, LOOK_SHADOW), before)
+            if moves { f.ensure(mut core, solid_look(look, LOOK_DEPTH | LOOK_MOTION), before) }
         }
     }
 }
@@ -424,6 +455,8 @@ priv fn Sprites.list_views(mut f: Sprites, mut core: Core, frame: Frame) {
         if masked {
             let list = f.list_solid(mut core, frame, view, false)
             f.solid.push(list)
+            let moving = f.list_moving(mut core, core.moves_sprites(v))
+            f.moving.push(moving)
         }
     }
     if masked {
@@ -456,8 +489,15 @@ priv fn Sprites.write_tiles(mut f: Sprites, mut core: Core, frame: Frame, assets
     }
 }
 
-fn Sprites.prepare(mut f: Sprites, mut core: Core, frame: Frame, assets: bitey.content.World) needs { bitey.gpu.Gpu } {
+fn Sprites.prepare(
+    mut f: Sprites,
+    mut core: Core,
+    frame: Frame,
+    before: Before,
+    assets: bitey.content.World,
+) needs { bitey.gpu.Gpu } {
     f.solid.clear()
+    f.moving.clear()
     if core.counts_overdraw {
         f.sprite_over = flat_overdraw(mut core, "sprite", ["MORE"])
         f.tile_over = flat_overdraw(mut core, "tile", [])
@@ -477,7 +517,10 @@ fn Sprites.prepare(mut f: Sprites, mut core: Core, frame: Frame, assets: bitey.c
         core.problem("this gpu can draw ${f.tiles_shown} chunks of tiles at once, and the rest is left out")
     }
     f.sprites_at = f.tiles_shown * TILE_ROW_WORDS
-    let views = core.views.len() + core.cameras
+    let moves = false
+    for v in 0..core.cameras { if core.moves_sprites(v) { moves = true } }
+    if moves { moves = frame.sprites.any { row => row.flags & ROW_MASK != 0 } }
+    let views = core.views.len() + core.cameras + if moves { SPRITE_POSE_WORDS + core.cameras } else { 0 }
     let more = frame.sprite_more.len() * SPRITE_MORE_WORDS
     let room = core.limits.buffer / 4
     let taken = std.num.min(
@@ -490,10 +533,11 @@ fn Sprites.prepare(mut f: Sprites, mut core: Core, frame: Frame, assets: bitey.c
     let clips = (f.sprites_at + f.shown * SPRITE_WORDS + more).to_u32()
     f.write_tiles(mut core, frame, assets, clips)
     f.write_rows(mut core, frame, assets)
+    if moves { f.write_poses(frame, before) }
     f.order_at = f.words.len()
     f.ready_tiles(mut core, frame.flat_lights.len() > 0)
     f.list_views(mut core, frame)
-    f.ready_looks(mut core)
+    f.ready_looks(mut core, moves)
     if f.rows.replace(f.words) { stale = true }
     if stale {
         regroup(mut f.group, bitey.gpu.GroupDesc {
@@ -573,10 +617,12 @@ fn Sprites.record_run(f: Sprites, core: Core, lights: Lights, run: Run, view: u6
 
 fn Sprites.record_depth(f: Sprites, core: Core, view: u64, mut out: Vec<bitey.gpu.Command>) {
     if view >= f.solid.len() || f.solid[view].count == 0 { return }
-    core.begin_depth(view, "sprite depth", mut out)
+    let moving = f.moving[view].count > 0
+    let list = if moving { f.moving[view] } else { f.solid[view] }
+    if moving { core.begin_moving(view, "sprite depth", mut out) } else { core.begin_depth(view, "sprite depth", mut out) }
     core.use_view(view, mut out)
     flat_groups(f.blank, f.blank, f.group, mut out)
-    f.draw_looks(core, view, f.solid[view].first, f.solid[view].count, LOOK_DEPTH, mut out)
+    f.draw_looks(core, view, list.first, list.count, LOOK_DEPTH | if moving { LOOK_MOTION } else { 0 }, mut out)
     out.push(.EndRender)
 }
 

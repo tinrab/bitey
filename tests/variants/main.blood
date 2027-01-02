@@ -225,15 +225,16 @@ fn flat_things(mut r: Room, image: bitey.Handle<bitey.content.Image>, flat: bool
     r.overlay.quads.push(bitey.render.Quad { x: 24.0, y: 24.0, width: 160.0, height: 76.0, look: 1 })
 }
 
-const CASES: [str; 35] = [
+const CASES: [str; 40] = [
     "forward", "deferred", "msaa", "independent", "normals", "motion", "both", "reflections", "rays", "gather",
     "effects", "temporal", "upscaled", "fxaa", "smaa", "atmosphere", "volume", "wire", "culled", "few", "bake",
     "clusters", "views", "flat", "ordered", "scaled", "deferred_rays", "fog", "samples", "srgb", "oklab", "mirrored",
-    "switches", "deferred_switches", "cluster_switches",
+    "switches", "deferred_switches", "cluster_switches", "dlss", "dlss_rays", "dlss_deferred", "dlss_clusters", "dlss_gather",
 ]
 
 fn shape(mut r: Room, name: str) {
     r.scene.cameras.edit(r.eye) { mut c =>
+        if name.starts_with("dlss") { c.sharpness = .Dlss { mode: .Quality } }
         match name {
             "deferred" | "bake" | "deferred_switches" => { c.path = .Deferred }
             "msaa" => { c.samples = .Four }
@@ -242,9 +243,9 @@ fn shape(mut r: Room, name: str) {
             "motion" => { c.prepass.motion = true }
             "both" => { c.prepass = bitey.render.Prepass { normals: true, motion: true } }
             "reflections" => { c.reflections = .Some(bitey.render.Reflections {}) }
-            "rays" => { c.rays = .Some(bitey.render.RayLight {}) }
-            "gather" => { c.gather = .Some(bitey.render.Gather {}) }
-            "deferred_rays" => {
+            "rays" | "dlss_rays" | "dlss_clusters" => { c.rays = .Some(bitey.render.RayLight {}) }
+            "gather" | "dlss_gather" => { c.gather = .Some(bitey.render.Gather {}) }
+            "deferred_rays" | "dlss_deferred" => {
                 c.path = .Deferred
                 c.rays = .Some(bitey.render.RayLight {})
                 c.reflections = .Some(bitey.render.Reflections {})
@@ -286,7 +287,7 @@ fn shape(mut r: Room, name: str) {
         }
         "fog" => { r.scene.settings.look.fog.density = 0.05 }
         "wire" => { r.scene.settings.wireframe = bitey.render.Wireframe { width: 2.0 } }
-        "culled" | "clusters" | "views" | "cluster_switches" => { r.scene.settings.gpu_culling = true }
+        "culled" | "clusters" | "views" | "cluster_switches" | "dlss_clusters" => { r.scene.settings.gpu_culling = true }
         "ordered" => { r.scene.settings.wireframe = bitey.render.Wireframe {} }
         _ => {}
     }
@@ -322,7 +323,22 @@ fn draw_switches(mut r: Room, mut draw: bitey.render.Renderer) needs { bitey.gpu
 }
 
 layer Still: bitey.gpu.Gpu needs { bitey.gpu.Gpu } {
-    fn finish(mut commands: Vec<bitey.gpu.Command>, _shows: bool) { bitey.gpu.Gpu.finish(mut commands, false) }
+    fn limits() -> bitey.gpu.Limits {
+        bitey.gpu.Limits { dlss: bitey.gpu.Dlss { upscaling: .Ready, rays: .Ready }, ..bitey.gpu.Gpu.limits() }
+    }
+    fn upscale_sizes(mode: bitey.gpu.UpscaleMode, _rays: bool, output: bitey.UVec2) -> Option<bitey.gpu.UpscaleSizes> {
+        let side = mode.scale()
+        let best = bitey.UVec2 { x: (output.x.to_f32() * side).to_u32(), y: (output.y.to_f32() * side).to_u32() }
+        .Some(bitey.gpu.UpscaleSizes { best, least: best, most: output })
+    }
+    fn create_upscaler(_desc: bitey.gpu.UpscalerDesc) -> Result<bitey.gpu.UpscalerId, bitey.gpu.Error> {
+        .Ok(bitey.gpu.UpscalerId { index: 0, generation: 1 })
+    }
+    fn release_upscaler(_id: bitey.gpu.UpscalerId) {}
+    fn finish(mut commands: Vec<bitey.gpu.Command>, _shows: bool) {
+        commands.retain { c => !(c is .Upscale { .. }) }
+        bitey.gpu.Gpu.finish(mut commands, false)
+    }
     fn read_buffer(id: bitey.gpu.BufferId, offset: u64, size: u64) -> Vec<u8> { [] }
     fn read_texture(id: bitey.gpu.TextureId, mip: u32, layer: u32) -> Vec<u8> { [] }
     fn timestamps() -> Vec<u64> { [] }
@@ -334,9 +350,9 @@ fn look_through(mut r: Room, view: bitey.render.DebugView) {
 }
 
 fn draw_case(name: str, frames: u64, spare: bool) -> bool needs { bitey.gpu.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
-    let r = open(name == "flat" || name == "ordered", !(name == "few" || name == "bake"), name == "clusters" || name == "cluster_switches")
+    let r = open(name == "flat" || name == "ordered", !(name == "few" || name == "bake"), name.contains("cluster"))
     shape(mut r, name)
-    let draw = bitey.render.Renderer.new(bitey.gpu.Gpu.acquire().format)
+    let draw = bitey.render.Renderer.new(bitey.gpu.Gpu.acquire(.None).format)
     if name == "views" {
         for view in [
             bitey.render.DebugView.Normals,
@@ -386,7 +402,7 @@ fn check(frames: u64, spare: bool) -> bool needs { bitey.gpu.Gpu, std.sys.Stdio 
 
 fn run(name: str, frames: u64, path: str) -> bool needs { bitey.gpu.Gpu, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let good = draw_case(name, frames, false)?
-    let surface = bitey.gpu.Gpu.acquire()
+    let surface = bitey.gpu.Gpu.acquire(.None)
     let pixels = bitey.gpu.Gpu.read_texture(surface.texture, 0, 0)
     std.sys.Fs.write(path, bitey.content.encode_png(surface.width, surface.height, pixels))?
     good

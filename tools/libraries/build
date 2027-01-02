@@ -1,49 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ $# -ne 2 ]; then
-	echo "usage: build RUST_TARGET OUT_FOLDER, such as build x86_64-pc-windows-msvc build/libraries/windows-x64" >&2
+if [ $# -ne 1 ]; then
+	echo "usage: build OUT_FOLDER, such as build build/libraries/linux-x64; it builds for the system it runs on" >&2
 	exit 2
 fi
 source "$(dirname "$0")/../shared"
-version=$(cat "$tools/libraries/wgpu.txt")
-major=${version%%.*}
-target=$1
-mkdir -p "$2"
-out=$(cd "$2" && pwd)
-read -ra cargo <<<"${CARGO:-cargo}"
+case $(uname -s) in
+Linux) library=libwgpu_native.so ;;
+Darwin) library=libwgpu_native.dylib ;;
+*) library=wgpu_native.dll ;;
+esac
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
 
-git -c advice.detachedHead=false clone -q --depth 1 --branch "v$version" --recurse-submodules --shallow-submodules https://github.com/gfx-rs/wgpu-native "$work/source"
-cd "$work/source"
-mkdir -p .cargo
-"${cargo[@]}" vendor --locked --versioned-dirs vendor >"$work/vendored.toml"
-cat "$work/vendored.toml" >>.cargo/config.toml
+git -c init.defaultBranch=main init -q "$work/bgpu"
+cd "$work/bgpu"
+git fetch -q --depth 1 https://github.com/Joseluk/bgpu "$(cat "$tools/gpu/bgpu.txt")"
+git -c advice.detachedHead=false checkout -q FETCH_HEAD
+"$tools/gpu/add" .
+toolchain=$(grep -m 1 toolchain: "$tools/../workspace.blood")
+sed "s|^    members:.*|&\n$toolchain|" workspace.blood >"$work/workspace"
+cat "$work/workspace" >workspace.blood
 
-patched=(vendor/wgpu-core-"$major".* vendor/wgpu-hal-"$major".*)
-if [ ${#patched[@]} -ne 2 ] || [ ! -d "${patched[0]}" ] || [ ! -d "${patched[1]}" ]; then
-	echo "expected one wgpu-core $major and one wgpu-hal $major and found ${patched[*]}" >&2
-	exit 1
-fi
-bash "$tools/wgpu/patch" . "${patched[@]}"
-for crate in "${patched[@]}"; do
-	sum=$crate/.cargo-checksum.json
-	sed 's/"files":{[^}]*}/"files":{}/' "$sum" >"$work/sum.json"
-	cat "$work/sum.json" >"$sum"
-done
-
-"${cargo[@]}" build --release --locked --target "$target"
-built=target/$target/release
-found=
-for file in "$built"/libwgpu_native.{so,dylib,a} "$built"/wgpu_native.{dll,dll.lib,lib}; do
-	if [ -e "$file" ]; then
-		cp "$file" "$out/"
-		found=1
-	fi
-done
-if [ -z "$found" ]; then
-	echo "the build left no library in $built" >&2
-	exit 1
-fi
-cp ffi/webgpu-headers/webgpu.h ffi/wgpu.h ffi/wgpu_bitey.h "$out/"
+$blood build bitey_native --emit cdylib --release -o "$work/$library"
+cp "$work/$library" "$out/"
+if [ -e "$work/wgpu_native.lib" ]; then cp "$work/wgpu_native.lib" "$out/wgpu_native.dll.lib"; fi
+cp LICENSE "$out/bgpu-LICENSE.txt"
+cp THIRD-PARTY-NOTICES.md "$out/bgpu-NOTICES.md"

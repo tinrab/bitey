@@ -1,0 +1,87 @@
+namespace variants
+
+const MOTION_SIZE: bitey.UVec2 = bitey.UVec2 { x: 192, y: 108 }
+const TURN: f32 = 0.03
+const STEP: bitey.Vec3 = bitey.Vec3 { x: 0.2, y: 0.1, z: 0.0 }
+
+priv fn place_on_screen(point: bitey.Vec3, eye: bitey.Quat) -> bitey.Vec2 {
+    let p = eye.inverse().rotate(point)
+    let half = std.f32.tan(0.5)
+    let wide = MOTION_SIZE.x.to_f32() / MOTION_SIZE.y.to_f32()
+    bitey.Vec2 { x: 0.5 - p.x / (p.z * half * wide) * 0.5, y: 0.5 + p.y / (p.z * half) * 0.5 }
+}
+
+priv fn motion_at(pixels: [u8], at: bitey.Vec2) -> bitey.Vec2 {
+    let x = (at.x * MOTION_SIZE.x.to_f32()).to_u64()
+    let y = (at.y * MOTION_SIZE.y.to_f32()).to_u64()
+    let k = (y * MOTION_SIZE.x.to_u64() + x) * 4
+    let across = std.f16.from_bits(pixels[k].to_u16() | (pixels[k + 1].to_u16() << 8)).to_f32()
+    let down = std.f16.from_bits(pixels[k + 2].to_u16() | (pixels[k + 3].to_u16() << 8)).to_f32()
+    bitey.Vec2 { x: across, y: down }
+}
+
+priv fn advance(mut engine: bitey.engine.World, eye: u64, moving: u64, count: f32) {
+    engine.transforms.edit(eye) { mut t => t.rotation = bitey.Quat.from_rotation_y(TURN * count) }
+    engine.transforms.edit(moving) { mut t => t.translation = bitey.Vec3 { x: 1.0, y: 0.0, z: -5.5 }.add(STEP.scaled(count)) }
+    bitey.step_frame(mut engine, 0.02, [])
+    while bitey.begin_tick(mut engine) { bitey.transform.Systems.step(mut engine) }
+    engine.time.overstep = 1.0
+}
+
+priv fn draw_motion() -> Vec<u8> needs { bitey.gpu.Gpu } {
+    let engine = bitey.engine.World.default()
+    let scene = bitey.render.World.default()
+    let assets = bitey.content.World.default()
+    engine.window.now.pixels = MOTION_SIZE
+    engine.window.size = MOTION_SIZE
+    let eye = engine.entities.spawn()
+    engine.transforms.insert(eye, bitey.Transform {})
+    scene.cameras.insert(
+        eye,
+        bitey.render.Camera { projection: .Perspective { fov_y: 1.0, near: 0.1 }, generation: .Some(bitey.render.FrameGeneration {}) },
+    )
+    let mesh = assets.meshes.add(bitey.content.Mesh.cuboid(bitey.Vec3 { x: 1.0, y: 1.0, z: 1.0 }))
+    let material = assets.materials.add(bitey.content.Material {})
+    let still = engine.entities.spawn_in(1)
+    let moving = engine.entities.spawn_in(1)
+    engine.transforms.insert(still, bitey.Transform.new(-1.5, 0.0, -5.5))
+    engine.transforms.insert(moving, bitey.Transform.new(1.0, 0.0, -5.5))
+    for i in [still, moving] { scene.meshes.insert(i, bitey.render.MeshInstance { mesh, material }) }
+    let surface = bitey.gpu.Gpu.acquire(.None)
+    surface.generated = 1
+    let draw = bitey.render.Renderer.new(surface.format)
+    draw.core.pipelines.waits = true
+    let overlay = bitey.render.Overlay {}
+    for k in 0..4u64 {
+        advance(mut engine, eye, moving, k.to_f32())
+        draw.generating.refused.clear()
+        draw.draw_to(surface, engine, scene, assets, overlay)
+    }
+    bitey.gpu.Gpu.read_texture(draw.whole.views[0].made, 0, 0)
+}
+
+test "motion covers a moving box, a still one, and the sky while the camera turns" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        bitey.host.GpuNative,
+        bitey.host.Offscreen(bitey.host.GpuOptions { software: true, size: MOTION_SIZE }),
+        bitey.host.Wgpu,
+    } {
+        let pixels = draw_motion()
+        assert bitey.gpu.Gpu.errors().is_empty()
+        let (now, last) = (bitey.Quat.from_rotation_y(TURN * 3.0), bitey.Quat.from_rotation_y(TURN * 2.0))
+        let face = bitey.Vec3 { x: 1.0, y: 0.0, z: -5.0 }
+        let points = [
+            (face.add(STEP.scaled(3.0)), face.add(STEP.scaled(2.0)))
+            (bitey.Vec3 { x: -1.5, y: 0.0, z: -5.0 }, bitey.Vec3 { x: -1.5, y: 0.0, z: -5.0 })
+            (bitey.Vec3 { x: 0.0, y: 400.0, z: -1000.0 }, bitey.Vec3 { x: 0.0, y: 400.0, z: -1000.0 })
+        ]
+        for (here, before) in points {
+            let at = place_on_screen(here, now)
+            let gap = motion_at(pixels, at).sub(at.sub(place_on_screen(before, last)))
+            assert std.f32.abs(gap.x) < 0.001 && std.f32.abs(gap.y) < 0.001
+        }
+    }
+}

@@ -72,15 +72,16 @@ fn shifted_clip(m: bitey.Mat4, by: bitey.Vec2) -> bitey.Mat4 {
 
 const NO_MOTION: f32 = 8.0
 pub fn View.post_size(v: View) -> (u32, u32) {
-    if v.sharpness == .Upscaled { (v.shown_width, v.shown_height) } else { (v.width, v.height) }
+    if v.sharpness.enlarges() { (v.shown_width, v.shown_height) } else { (v.width, v.height) }
 }
 pub fn View.mip_bias(v: View) -> f32 {
-    if v.art > 0.0 || v.width >= v.shown_width { return 0.0 }
-    (v.width.to_f32() / v.shown_width.to_f32()).log2()
+    if v.art > 0.0 { return 0.0 }
+    let part = if v.width >= v.shown_width { 0.0 } else { (v.width.to_f32() / v.shown_width.to_f32()).log2() }
+    if v.upscaler.is_some() { part - 1.0 } else { part }
 }
-pub fn View.smooths_in_time(v: View) -> bool { v.sharpness is (.Temporal | .Upscaled) }
+pub fn View.smooths_in_time(v: View) -> bool { v.sharpness is (.Temporal | .Upscaled | .Dlss { .. }) }
 
-priv fn same_place(a: View, b: View) -> bool {
+fn same_place(a: View, b: View) -> bool {
     a.image == b.image
         && a.window == b.window
         && a.x == b.x
@@ -110,6 +111,7 @@ fn Temporal.place_views(mut t: Temporal, mut views: Vec<View>) {
         if views[v].art > 0.0 {
             views[v].scale = 1.0
             views[v].sharpness = .None
+            views[v].upscaler = .None
             views[v].wobble = 0
             continue
         }
@@ -118,14 +120,22 @@ fn Temporal.place_views(mut t: Temporal, mut views: Vec<View>) {
         views[v].scale = scale
         views[v].sharpness = end.sharpness
         if end.tone_map == .Light && end.sharpness == .Upscaled { views[v].sharpness = .Temporal }
-        views[v].width = std.num.max((views[v].shown_width.to_f32() * scale + 0.5).to_u32(), 1)
-        views[v].height = std.num.max((views[v].shown_height.to_f32() * scale + 0.5).to_u32(), 1)
+        views[v].upscaler = end.upscaler
+        if views[v].rebuilds_rays() { views[v].samples = .One }
+        if end.upscaler is .Some(upscaler) {
+            views[v].width = upscaler.size.x
+            views[v].height = upscaler.size.y
+            views[v].scale = upscaler.size.x.to_f32() / views[v].shown_width.to_f32()
+        } else {
+            views[v].width = std.num.max((views[v].shown_width.to_f32() * scale + 0.5).to_u32(), 1)
+            views[v].height = std.num.max((views[v].shown_height.to_f32() * scale + 0.5).to_u32(), 1)
+        }
         views[v].wobble = 0
         if !end.smooths_in_time() { continue }
         let wide = views[v].width.to_f32()
         let high = views[v].height.to_f32()
         let part = views[v].shown_width.to_f32() * views[v].shown_height.to_f32() / (wide * high)
-        let length: u64 = if end.sharpness == .Upscaled { (std.num.clamp(part, 1.0, 8.0) * 8.0).ceil().to_u64() } else { 8 }
+        let length: u64 = if end.sharpness.enlarges() { (std.num.clamp(part, 1.0, 9.0) * 8.0).ceil().to_u64() } else { 8 }
         let index = t.count % length + 1
         let jitter = bitey.Vec2 { x: (halton(index, 2) - 0.5) * 2.0 / wide, y: (0.5 - halton(index, 3)) * 2.0 / high }
         views[v].jitter = jitter
@@ -165,13 +175,12 @@ priv fn Temporal.bind(mut t: Temporal, core: Core, v: u64, source: TemporalSourc
 }
 
 priv fn temporal_row(view: View, fresh: bool) -> TemporalRow {
-    let last = shifted_clip(view.previous_world_to_clip, view.previous_jitter.scaled(-1.0))
     let (from_wide, from_high) = (view.width.to_f32(), view.height.to_f32())
     let (wide, high) = view.post_size()
     let upscaled = view.sharpness == .Upscaled
     TemporalRow {
-        last_from_now: last.mul(view.clip_to_world)
-        jitter: bitey.Vec2 { x: view.jitter.x * 0.5 * from_wide, y: view.jitter.y * -0.5 * from_high }
+        last_from_now: view.last_from_now()
+        jitter: view.jitter_pixels()
         source_size: bitey.Vec2 { x: from_wide, y: from_high }
         shown_size: bitey.Vec2 { x: wide.to_f32(), y: high.to_f32() }
         fresh: if fresh { 1.0 } else { 0.0 }
@@ -180,7 +189,7 @@ priv fn temporal_row(view: View, fresh: bool) -> TemporalRow {
     }
 }
 
-priv fn Core.smooths_in_time(c: Core, v: u64) -> bool { c.views[v].smooths_in_time() && c.targets[v].finishes }
+priv fn Core.smooths_in_time(c: Core, v: u64) -> bool { c.views[v].sharpness is (.Temporal | .Upscaled) && c.targets[v].finishes }
 
 fn Temporal.prepare(mut t: Temporal, mut core: Core) needs { bitey.gpu.Gpu } {
     let any = false

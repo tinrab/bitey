@@ -20,6 +20,9 @@ namespace bitey.host
     wishes_wide: bool = false
     wish: bitey.ScreenColor = .Auto
     wide: Wide = Wide {}
+    flow: Flow = Flow {}
+    calm: Calm = Calm {}
+    wishes_flow: bool = false
 }
 @derive(Copy) pub struct GpuSide { window: bitey.WindowId, screen: GpuScreen = GpuScreen {}, idle: u32 = 0 }
 priv const SIDE_IDLE: u32 = 8
@@ -35,7 +38,7 @@ fn GpuScreen.close(mut s: GpuScreen) needs { webgpu.Live } {
 fn Rig.open_surface(mut r: Rig, window: sdl.Window) -> webgpu.Surface needs { webgpu.Live, sdl.Api, Metal } fails { webgpu.Error } {
     let s = bitey.host.c.Scratch.new(1024)
     defer bitey.host.c.Scratch.drop(move s)
-    if r.instance.is_null() { r.instance = gpu_instance(mut s)? }
+    r.start_instance(mut s)?
     let display = wayland_display(window)
     let surface = wayland_surface(window)
     let glass = win32_window(window)
@@ -84,19 +87,29 @@ priv fn formats_offered(caps: webgpu.SurfaceCapabilities) -> Vec<webgpu.TextureF
     formats
 }
 
-priv fn Rig.wear_color(r: Rig, color: bitey.ScreenColor) needs { webgpu.Live } {
-    webgpu.Extension.surface_set_color_space(r.screen.raw, match color {
-        .Auto => webgpu.BiteyColorSpace.Auto
-        .Standard => webgpu.BiteyColorSpace.Standard
-        .Linear => webgpu.BiteyColorSpace.ExtendedLinear
-        .Pq => webgpu.BiteyColorSpace.Pq
-        .ExtendedSrgb => webgpu.BiteyColorSpace.ExtendedSrgb
-        .ExtendedP3 => webgpu.BiteyColorSpace.ExtendedDisplayP3
-    })
+priv const SCREEN_COLORS: [bitey.ScreenColor; 5] = [.Standard, .Linear, .Pq, .ExtendedSrgb, .ExtendedP3]
+
+priv fn gpu_color_space(color: bitey.ScreenColor) -> webgpu.ColorSpaceFlags {
+    match color {
+        .Auto => webgpu.ColorSpaceFlags.Auto
+        .Standard => webgpu.ColorSpaceFlags.Srgb
+        .Linear => webgpu.ColorSpaceFlags.ExtendedSrgbLinear
+        .Pq => webgpu.ColorSpaceFlags.Bt2100Pq
+        .ExtendedSrgb => webgpu.ColorSpaceFlags.ExtendedSrgb
+        .ExtendedP3 => webgpu.ColorSpaceFlags.ExtendedDisplayP3
+    }
+}
+
+priv fn Rig.colors_in(r: Rig, format: bitey.gpu.Format) -> u32 needs { webgpu.Live } {
+    let found = webgpu.Extension.surface_color_spaces(r.screen.raw, r.adapter, gpu_format(format))
+    let bits = 0u32
+    for color in SCREEN_COLORS { if found & gpu_color_space(color).bits != 0 { bits |= color.bit() } }
+    bits
 }
 
 priv fn Rig.offered_colors(r: Rig) -> bitey.ScreenColors needs { webgpu.Live } {
-    let bits = webgpu.Extension.surface_get_color_spaces(r.screen.raw, r.adapter) | bitey.ScreenColor.Standard.bit()
+    let ten = r.colors_in(.Rgb10a2Unorm) & bitey.ScreenColor.Pq.bit()
+    let bits = r.colors_in(.Rgba16Float) | ten | bitey.ScreenColor.Standard.bit()
     if webgpu.Extension.found() { return bitey.ScreenColors { bits } }
     let caps = webgpu.SurfaceCapabilities {}
     let _ = webgpu.Api.surface_get_capabilities(r.screen.raw, r.adapter, mut caps)
@@ -106,9 +119,9 @@ priv fn Rig.offered_colors(r: Rig) -> bitey.ScreenColors needs { webgpu.Live } {
 }
 
 fn Rig.study_surface(mut r: Rig) needs { webgpu.Live, sdl.Api } {
+    r.screen.calm.stir()
     let offers = r.offered_colors()
     let color = if r.screen.wishes_wide { bitey.gpu.choose_screen(r.screen.wish, offers) } else { bitey.ScreenColor.Standard }
-    r.wear_color(if color == .Standard && r.screen.wish != .Standard { .Auto } else { color })
     let caps = webgpu.SurfaceCapabilities {}
     let _ = webgpu.Api.surface_get_capabilities(r.screen.raw, r.adapter, mut caps)
     let formats = formats_offered(caps)
@@ -123,7 +136,7 @@ fn Rig.study_surface(mut r: Rig) needs { webgpu.Live, sdl.Api } {
     r.screen.wide.on = color != .Standard
     r.screen.wide.color = color
     if r.screen.wide.on {
-        let ten = color == .Pq && formats.contains(gpu_format(.Rgb10a2Unorm))
+        let ten = color == .Pq && r.colors_in(.Rgb10a2Unorm) & bitey.ScreenColor.Pq.bit() != 0
         r.screen.format = if ten { .Rgb10a2Unorm } else { .Rgba16Float }
     }
     set_window_shown_color(r.screen.window, color, offers)
@@ -146,7 +159,7 @@ fn Rig.study_surface(mut r: Rig) needs { webgpu.Live, sdl.Api } {
     webgpu.Api.surface_capabilities_free_members(move caps)
 }
 
-priv fn present_of(s: GpuScreen) -> webgpu.PresentMode {
+fn present_of(s: GpuScreen) -> webgpu.PresentMode {
     match s.vsync {
         .On => webgpu.PresentMode.Fifo
         .Relaxed => if s.relaxed { webgpu.PresentMode.FifoRelaxed } else { webgpu.PresentMode.Fifo }
@@ -156,17 +169,25 @@ priv fn present_of(s: GpuScreen) -> webgpu.PresentMode {
 }
 
 fn Rig.configure(mut r: Rig, width: u32, height: u32, vsync: bitey.Vsync) needs { webgpu.Live } {
+    r.screen.calm.stir()
     r.screen.width = std.num.min(width, r.side)
     r.screen.height = std.num.min(height, r.side)
     r.screen.vsync = vsync
-    let s = bitey.host.c.Scratch.new(64)
+    let color = if r.screen.wide.on {
+        r.screen.wide.color
+    } else if r.screen.wish == .Standard {
+        bitey.ScreenColor.Standard
+    } else {
+        bitey.ScreenColor.Auto
+    }
+    let s = bitey.host.c.Scratch.new(256)
     defer bitey.host.c.Scratch.drop(move s)
     let extras = webgpu.SurfaceConfigurationExtras {
         chain: webgpu.ChainedStruct { s_type: webgpu.SType.SurfaceConfigurationExtras }
         desired_maximum_frame_latency: std.num.max(r.screen.frames, 1)
     }.put(mut s)
     let copied = if r.screen.copied { webgpu.TextureUsage.CopySrc.bits } else { 0 }
-    webgpu.Api.surface_configure(r.screen.raw, webgpu.SurfaceConfiguration {
+    let whole = webgpu.SurfaceConfiguration {
         next_in_chain: extras.chain()
         device: r.device
         format: gpu_format(r.screen.format)
@@ -175,7 +196,12 @@ fn Rig.configure(mut r: Rig, width: u32, height: u32, vsync: bitey.Vsync) needs 
         height: r.screen.height
         alpha_mode: r.screen.alpha
         present_mode: present_of(r.screen)
-    })
+    }
+    if webgpu.Extension.found() {
+        webgpu.Extension.surface_configure(r.screen.raw, whole, gpu_color_space(color).bits)
+    } else {
+        webgpu.Api.surface_configure(r.screen.raw, whole)
+    }
 }
 
 fn Rig.hold(mut r: Rig, raw: webgpu.Texture) {
@@ -197,6 +223,7 @@ fn Rig.hold(mut r: Rig, raw: webgpu.Texture) {
 }
 
 fn Rig.shown(r: Rig, ready: bool) -> bitey.gpu.Surface {
+    if r.screen.flow.on { return r.screen.flow.surface(r.screen, ready) }
     let id = if r.screen.wide.on && !r.screen.offscreen { r.screen.wide.texture } else { r.screen.id }
     bitey.gpu.Surface {
         texture: if ready { id } else { bitey.gpu.TextureId {} }
@@ -263,10 +290,10 @@ fn Rig.acquire(mut r: Rig, handle: Option<sdl.Window>) -> bitey.gpu.Surface need
     let vsync = window_vsync(window)
     let glow = window_glow(window)
     let wish = window_color(window)
-    let wishes_wide = (glow.hdr || wish != .Auto) && window_wants_hdr(window)
+    let wide = wishes_wide(window)
     let frames = window_frames(window)
-    if wishes_wide != r.screen.wishes_wide || wish != r.screen.wish || frames != r.screen.frames {
-        r.screen.wishes_wide = wishes_wide
+    if wide != r.screen.wishes_wide || wish != r.screen.wish || frames != r.screen.frames {
+        r.screen.wishes_wide = wide
         r.screen.wish = wish
         r.screen.frames = frames
         r.screen.width = 0
@@ -282,6 +309,8 @@ fn Rig.acquire(mut r: Rig, handle: Option<sdl.Window>) -> bitey.gpu.Surface need
         let width = w[0].to_u32()
         let height = h[0].to_u32()
         if std.num.min(width, r.side) != r.screen.width || std.num.min(height, r.side) != r.screen.height || vsync != r.screen.vsync {
+            let _ = webgpu.Api.device_poll(r.device, 0, .None)
+            if r.lost() { return r.shown(false) }
             r.configure(width, height, vsync)
         }
         let t = webgpu.SurfaceTexture {}
@@ -290,6 +319,7 @@ fn Rig.acquire(mut r: Rig, handle: Option<sdl.Window>) -> bitey.gpu.Surface need
         if status == webgpu.SurfaceGetCurrentTextureStatus.SuccessOptimal
             || status == webgpu.SurfaceGetCurrentTextureStatus.SuccessSuboptimal {
             r.hold(t.texture_of())
+            r.screen.calm.frames += 1
             if r.screen.wide.on {
                 r.screen.wide.white = bitey.gpu.screen_white(r.screen.wide.color, white ?? 0.0, glow.white)
                 r.fit_wide()
@@ -314,6 +344,10 @@ fn Rig.drop_surface(mut r: Rig) needs { webgpu.Live } {
 
 fn Rig.let_go(mut r: Rig) needs { webgpu.Live } {
     if !r.screen.held { return }
+    if r.screen.flow.on {
+        r.screen.held = false
+        return
+    }
     let id = r.screen.id
     let index = id.index
     r.drop_views(index)
@@ -323,9 +357,14 @@ fn Rig.let_go(mut r: Rig) needs { webgpu.Live } {
     r.screen.held = false
 }
 
-fn Rig.present(mut r: Rig) needs { webgpu.Live } {
+fn Rig.present(mut r: Rig, shows: std.sync.Channel<ShowJob>) needs { webgpu.Live, sdl.Api } {
     if !r.open { return }
-    r.present_screen()
+    if r.screen.flow.on {
+        if r.screen.held { r.send_flow(shows) }
+    } else if r.screen.held {
+        r.present_screen()
+        r.tell_shown(sdl.Api.get_ticks_ns())
+    }
     let k: u64 = 0
     while k < r.sides.len() {
         let main = r.enter_side(k)
@@ -438,13 +477,38 @@ pub layer OnScreen: Screens needs { Shell } {
     fn free_side(id: bitey.WindowId) { Shell.free_side(id) }
 }
 
-fn Rig.acquire_main(mut r: Rig) -> bitey.gpu.Surface needs { Screens, webgpu.Live, sdl.Api, Metal } {
+priv fn wishes_wide(window: sdl.Window) -> bool needs { sdl.Api } {
+    (window_glow(window).hdr || window_color(window) != .Auto) && window_wants_hdr(window)
+}
+
+fn Rig.acquire_main(
+    mut r: Rig,
+    wish: Option<bitey.gpu.Generated>,
+    shows: std.sync.Channel<ShowJob>,
+    news: std.sync.Channel<ShowNews>,
+    signals: GpuSignals,
+) -> bitey.gpu.Surface needs { Screens, webgpu.Live, sdl.Api, Metal } {
+    if r.open && r.lost() {
+        r.leave_flow(shows, news, signals)
+        return r.shown(false)
+    }
     if Screens.offscreen() { return r.acquire_offscreen(r.options.size) }
     for id in Screens.closing_sides() {
         r.drop_side(id)
         Screens.free_side(id)
     }
-    r.acquire(Screens.window())
+    let window = Screens.window()
+    r.screen.wishes_flow = wish.is_some()
+    if r.screen.held {
+        if r.screen.flow.on || (window is .Some(at) && r.fits(at)) { return r.shown(true) }
+        r.let_go()
+        r.screen.width = 0
+    }
+    if window is .Some(at) && wish is .Some(frames) {
+        if r.acquire_flow(at, frames, news, signals) is .Some(surface) { return surface }
+    }
+    if !r.end_flow(shows, news, signals) { return r.shown(false) }
+    r.acquire(window)
 }
 
 fn Rig.acquire_other(

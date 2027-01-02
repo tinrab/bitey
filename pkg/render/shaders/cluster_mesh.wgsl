@@ -15,7 +15,7 @@ struct ClusterPoint {
 struct ClusterTriangle {
     @builtin(triangle_indices) corners: vec3u,
 #if !DEPTH
-    @per_primitive @location(0) id: u32,
+    @per_primitive @location(0) @interpolate(flat) id: u32,
 #endif
 }
 

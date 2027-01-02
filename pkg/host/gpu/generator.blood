@@ -1,0 +1,93 @@
+namespace bitey.host
+
+@derive(Copy) struct GpuGenerator { raw: webgpu.BiteyModel, desc: bitey.gpu.GeneratorDesc }
+
+fn Rig.create_generator(
+    mut r: Rig,
+    desc: bitey.gpu.GeneratorDesc,
+) -> Result<bitey.gpu.GeneratorId, bitey.gpu.Error> needs { webgpu.Live } {
+    if !r.open || r.lost() { return .Err(.Lost) }
+    let dlss = r.ready_dlss(r.limits.dlss.frames)?
+    let made = webgpu.Extension.dlss_create_model(dlss, webgpu.BiteyModelDescriptor {
+        kind: webgpu.BiteyModelKind.Generator
+        width: desc.size.x
+        height: desc.size.y
+        output_width: desc.output.x
+        output_height: desc.output.y
+        output_format: gpu_format(desc.format)
+    })
+    match made {
+        .Some(raw) => .Ok(r.generators.add(GpuGenerator { raw, desc }))
+        .None => .Err(.Refused { text: "DLSS can't generate pictures of ${desc.output.x} by ${desc.output.y}" })
+    }
+}
+
+fn Rig.release_generator(mut r: Rig, id: bitey.gpu.GeneratorId) needs { webgpu.Live } {
+    if !r.generators.has(id) {
+        r.note("a stale generator was released")
+        return
+    }
+    webgpu.Extension.model_release(r.generators.rows[id.index].raw)
+    r.generators.remove(id)
+}
+
+fn Rig.generate(mut r: Rig, mut p: Replay, id: bitey.gpu.GeneratorId, work: bitey.gpu.Generation) needs { webgpu.Live } {
+    if p.render.is_some() || p.compute.is_some() {
+        r.note("generated pictures inside a pass")
+        return
+    }
+    if !r.generators.has(id) {
+        r.note("a stale generator")
+        return
+    }
+    let model = r.generators.rows[id.index]
+    let camera = work.camera
+    let count = work.outputs.len().to_u32()
+    for k in 0..count {
+        let pictures: Vec<webgpu.BiteyPicture> = []
+        r.model_picture(webgpu.BiteyPart.Color, work.color, mut pictures)
+        r.model_picture(webgpu.BiteyPart.Depth, work.depth, mut pictures)
+        r.model_picture(webgpu.BiteyPart.Motion, work.motion, mut pictures)
+        if work.scene is .Some(scene) { r.model_picture(webgpu.BiteyPart.Scene, scene, mut pictures) }
+        r.model_picture(webgpu.BiteyPart.Output, work.outputs[k], mut pictures)
+        if pictures.len() != work.sources().len() + 1 {
+            r.note("generated pictures use a stale texture")
+            return
+        }
+        let how = webgpu.BiteyGeneration {
+            frame: work.frame
+            count
+            index: k + 1
+            width: model.desc.output.x
+            height: model.desc.output.y
+            inner_width: work.size.x
+            inner_height: work.size.y
+            motion_scale: [-1.0, -1.0]
+            view_to_clip: camera.view_to_clip.words()
+            clip_to_view: camera.view_to_clip.inverse().words()
+            clip_to_last: camera.clip_to_last.words()
+            last_to_clip: camera.clip_to_last.inverse().words()
+            place: camera.at.to_array()
+            up: camera.up.to_array()
+            right: camera.right.to_array()
+            ahead: camera.ahead.to_array()
+            near_plane: camera.near
+            far_plane: camera.far
+            angle: camera.fov_y
+            aspect: camera.aspect
+            reset: if work.fresh { 1 } else { 0 }
+            orthographic: if camera.view_to_clip.is_orthographic() { 1 } else { 0 }
+        }
+        let .Some(next) = webgpu.Api.device_create_command_encoder(r.device, .None) else { return }
+        let made = webgpu.Extension.model_generate(model.raw, p.encoder, how, std.ffi.CSize.from_u64(pictures.len()), pictures)
+        let good = made.is_some()
+        r.split(mut p, next, made)
+        if !good { return }
+        r.screen.flow.count_made(work, k)
+    }
+}
+
+priv fn Flow.count_made(mut f: Flow, work: bitey.gpu.Generation, k: u32) {
+    let set = f.sets[f.at]
+    if f.on && set.picture == work.color && set.made == k && set.between[k] == work.outputs[k] { f.sets[f.at].made = k + 1 }
+}

@@ -1,0 +1,276 @@
+namespace bitey.host
+
+struct MeshPlan { task: Option<str> }
+struct DrawPlan {
+    module: webgpu.ShaderModule
+    entry: str
+    mesh: Option<MeshPlan> = .None
+    fragment_module: webgpu.ShaderModule
+    fragment: Option<str>
+    colors: Vec<bitey.gpu.ColorDesc>
+    depth: Option<bitey.gpu.DepthDesc>
+    cull: bitey.gpu.Cull
+    topology: bitey.gpu.Topology
+    samples: u32
+    coverage: bool
+}
+enum BuildPlan { Draw { plan: DrawPlan }, Compute { module: webgpu.ShaderModule, entry: str } }
+struct BuildJob {
+    id: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    turn: BuildTurn = .Soon
+    device: webgpu.Device
+    layout: webgpu.PipelineLayout
+    label: str
+    groups: u32
+    plan: BuildPlan
+}
+struct Built { id: bitey.gpu.PipelineId, pipeline: GpuPipeline, fault: Option<str> = .None }
+@derive(Copy, std.Eq) enum BuildTurn { Soon, Later }
+
+struct BuildLine {
+    jobs: std.sync.Mutex<BuildJobs>
+    waiting: std.sync.Semaphore
+    built: std.sync.Mutex<Vec<Built>>
+    ready: std.sync.Semaphore
+}
+struct BuildJobs { rows: Vec<BuildJob> = [], closed: bool = false }
+
+priv const MOST_BUILDERS: i32 = 8
+
+pub shareable service Builders {
+    fn begin(move job: BuildJob)
+    fn claim(id: bitey.gpu.PipelineId) -> Option<BuildJob>
+    fn poll() -> Option<Built>
+    fn wait() -> Built
+}
+
+pub layer Builders.Threads: Builders needs { sdl.Api, std.sys.Threads, webgpu.Plain, webgpu.Extension } {
+    let line: std.sync.Shared<BuildLine> = std.sync.Shared.new(BuildLine.new())
+    let hands: std.sync.Mutex<Vec<std.sys.Thread<()>>> = std.sync.Mutex.new(Vec.new_linear())
+    defer builders_shut(move line, move hands)
+    fn begin(move job: BuildJob) {
+        let fresh: Vec<BuildJob> = [move job]
+        line.with { l => l.add(mut fresh) }
+        builders_grow(line, hands)
+    }
+    fn claim(id: bitey.gpu.PipelineId) -> Option<BuildJob> { line.with { l => l.jobs.with { mut jobs => jobs.claim(id) } } }
+    fn poll() -> Option<Built> { line.with { l => if l.ready.try_acquire_one() { l.first() } else { .None } } }
+    fn wait() -> Built {
+        line.with { l =>
+            l.ready.acquire(1)
+            l.first() ?? Built { id: bitey.gpu.PipelineId {}, pipeline: .Refused }
+        }
+    }
+}
+
+priv fn builders_grow(
+    line: std.sync.Shared<BuildLine>,
+    hands: std.sync.Mutex<Vec<std.sys.Thread<()>>>,
+) needs { sdl.Api, std.sys.Threads, webgpu.Plain, webgpu.Extension } {
+    let most = std.num.clamp(sdl.Api.get_num_logical_cpu_cores() - 1, 1, MOST_BUILDERS).to_u64()
+    hands.with { mut all =>
+        if all.len_linear() >= most { return }
+        let options = std.sys.Thread.Options { name: .Some("pipelines") }
+        let made = std.sys.Thread.spawn(line.share(), options) { move mine => build_all(move mine) }
+        match move made {
+            .Ok(hand) => all.push_linear(move hand)
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refused
+                drop_line(move arg)
+            }
+        }
+    }
+}
+
+priv fn builders_shut(move line: std.sync.Shared<BuildLine>, move hands: std.sync.Mutex<Vec<std.sys.Thread<()>>>) {
+    let all = hands.into_inner()
+    line.with { l =>
+        l.jobs.with { mut jobs => jobs.closed = true }
+        l.waiting.release(all.len_linear())
+    }
+    all.drain_with { move hand => hand.join() }
+    drop_line(move line)
+}
+
+priv fn build_all(move line: std.sync.Shared<BuildLine>) needs { webgpu.Plain, webgpu.Extension } {
+    line.with { l => l.work() }
+    drop_line(move line)
+}
+
+priv fn drop_line(move line: std.sync.Shared<BuildLine>) {
+    line.release_with { move l =>
+        let BuildLine { jobs, built, .. } = move l
+        let _ = jobs.into_inner()
+        let _ = built.into_inner()
+    }
+}
+
+priv fn BuildLine.new() -> BuildLine {
+    BuildLine {
+        jobs: std.sync.Mutex.new(BuildJobs {})
+        waiting: std.sync.Semaphore.new(0)
+        built: std.sync.Mutex.new([])
+        ready: std.sync.Semaphore.new(0)
+    }
+}
+
+priv fn BuildLine.add(l: BuildLine, mut fresh: Vec<BuildJob>) {
+    l.jobs.with { mut jobs => jobs.rows.append_move(std.mem.take(mut fresh)) }
+    l.waiting.release(1)
+}
+
+priv fn BuildLine.first(l: BuildLine) -> Option<Built> { l.built.with { mut built => built.try_pop() } }
+
+priv fn BuildLine.work(l: BuildLine) needs { webgpu.Plain, webgpu.Extension } {
+    loop {
+        l.waiting.acquire(1)
+        let closed = l.jobs.with { mut jobs => jobs.closed }
+        if closed { return }
+        let next = l.jobs.with { mut jobs => jobs.take_next() }
+        let .Some(job) = next else { continue }
+        let built: Vec<Built> = [job.run()]
+        l.built.with { mut all => all.append_move(std.mem.take(mut built)) }
+        l.ready.release(1)
+    }
+}
+
+priv fn BuildJobs.claim(mut jobs: BuildJobs, id: bitey.gpu.PipelineId) -> Option<BuildJob> {
+    for k in 0..jobs.rows.len() { if jobs.rows[k].id == id { return jobs.take(k) } }
+    .None
+}
+
+priv fn BuildJobs.take_next(mut jobs: BuildJobs) -> Option<BuildJob> {
+    for k in 0..jobs.rows.len() { if jobs.rows[k].turn == .Soon { return jobs.take(k) } }
+    jobs.take(0)
+}
+
+priv fn BuildJobs.take(mut jobs: BuildJobs, k: u64) -> Option<BuildJob> {
+    match move (try jobs.rows.remove(k)) { .Ok(job) => .Some(job), .Err(_) => .None }
+}
+
+fn BuildJob.release(job: BuildJob) needs { webgpu.Plain } { webgpu.Api.pipeline_layout_release(job.layout) }
+
+fn BuildJob.run(job: BuildJob) -> Built needs { webgpu.Plain, webgpu.Extension } {
+    let (made, caught) = webgpu.caught(job.device) {
+        match job.plan {
+            .Draw { plan } => job.draw(plan)
+            .Compute { module, entry } => job.compute(module, entry)
+        }
+    }
+    job.release()
+    if caught.is_none() && !(made is .Refused) { return Built { id: job.id, pipeline: made } }
+    gpu_release_pipeline(made)
+    let text = caught ?? "the driver gave no reason"
+    Built { id: job.id, pipeline: .Refused, fault: .Some("${job.label}: $text") }
+}
+
+priv fn BuildJob.draw(job: BuildJob, plan: DrawPlan) -> GpuPipeline needs { webgpu.Plain, webgpu.Extension } {
+    let s = bitey.host.c.Scratch.new(4096 + plan.colors.len() * 256)
+    defer bitey.host.c.Scratch.drop(move s)
+    let label = gpu_label(job.label, mut s)
+    let entry_point = gpu_label(plan.entry, mut s)
+    let depth_stencil = gpu_depth(plan.depth, mut s)
+    let fragment = gpu_fragment(plan.fragment_module, plan.fragment, plan.colors, mut s)
+    let whole = webgpu.RenderPipelineDescriptor {
+        label
+        layout: job.layout
+        vertex: webgpu.VertexState { module: plan.module, entry_point }
+        primitive: gpu_primitive(plan.topology, plan.cull)
+        depth_stencil
+        multisample: gpu_multisample(plan.samples, plan.coverage)
+        fragment
+    }
+    let made = if plan.mesh is .Some(mesh) {
+        let task = match mesh.task {
+            .Some(name) => webgpu.ComputeState { module: plan.module, entry_point: gpu_label(name, mut s) }.put(mut s)
+            .None => webgpu.ComputeState.At.null()
+        }
+        let stages = webgpu.MeshStages { mesh: webgpu.ComputeState { module: plan.module, entry_point }, task }
+        webgpu.Extension.mesh_pipeline(job.device, whole, stages)
+    } else {
+        webgpu.Api.device_create_render_pipeline(job.device, whole)
+    }
+    match made { .Some(raw) => .Render { raw, groups: job.groups }, .None => .Refused }
+}
+
+priv fn BuildJob.compute(job: BuildJob, module: webgpu.ShaderModule, entry: str) -> GpuPipeline needs { webgpu.Plain } {
+    let s = bitey.host.c.Scratch.new(1024)
+    defer bitey.host.c.Scratch.drop(move s)
+    let label = gpu_label(job.label, mut s)
+    let entry_point = gpu_label(entry, mut s)
+    let made = webgpu.Api.device_create_compute_pipeline(job.device, webgpu.ComputePipelineDescriptor {
+        label
+        layout: job.layout
+        compute: webgpu.ComputeState { module, entry_point }
+    })
+    match made { .Some(raw) => .Compute { raw, groups: job.groups }, .None => .Refused }
+}
+
+priv fn gpu_fragment(
+    module: webgpu.ShaderModule,
+    entry: Option<str>,
+    colors: Vec<bitey.gpu.ColorDesc>,
+    mut s: bitey.host.c.Scratch,
+) -> webgpu.FragmentState.At needs { webgpu.Plain } {
+    let entry_point = match entry { .Some(name) => gpu_label(name, mut s), .None => return webgpu.FragmentState.At.null() }
+    let targets: Vec<webgpu.ColorTargetState> = Vec.with_capacity(colors.len())
+    for c in colors {
+        let blend = match gpu_blend(c.blend) { .Some(b) => b.put(mut s), .None => webgpu.BlendState.At.null() }
+        targets.push(
+            webgpu.ColorTargetState {
+                format: gpu_format(c.format)
+                blend
+                write_mask: if c.writes { webgpu.ColorWriteMask.All } else { webgpu.ColorWriteMask.None }
+            },
+        )
+    }
+    let at = webgpu.ColorTargetState.put_all(targets, mut s)
+    webgpu.FragmentState { module, entry_point, target_count: targets.len(), targets: at }.put(mut s)
+}
+
+priv fn gpu_depth(depth: Option<bitey.gpu.DepthDesc>, mut s: bitey.host.c.Scratch) -> webgpu.DepthStencilState.At needs { webgpu.Plain } {
+    let .Some(d) = depth else { return webgpu.DepthStencilState.At.null() }
+    let marks = d.stencil ?? bitey.gpu.Stencil {}
+    let face = if d.stencil.is_some() {
+        webgpu.StencilFaceState {
+            compare: gpu_compare(marks.compare)
+            fail_op: gpu_stencil_step(marks.fails)
+            depth_fail_op: gpu_stencil_step(marks.hides)
+            pass_op: gpu_stencil_step(marks.passes)
+        }
+    } else {
+        webgpu.StencilFaceState {}
+    }
+    webgpu.DepthStencilState {
+        format: gpu_format(d.format)
+        stencil_front: face
+        stencil_back: face
+        stencil_read_mask: marks.reads
+        stencil_write_mask: marks.writes
+        depth_write_enabled: if d.write { webgpu.OptionalBool.True } else { webgpu.OptionalBool.False }
+        depth_compare: gpu_compare(d.compare)
+        depth_bias: d.bias
+        depth_bias_slope_scale: d.slope
+    }.put(mut s)
+}
+
+priv fn gpu_multisample(samples: u32, coverage: bool) -> webgpu.MultisampleState {
+    webgpu.MultisampleState { count: std.num.max(samples, 1), alpha_to_coverage_enabled: if coverage && samples > 1 { 1 } else { 0 } }
+}
+
+priv fn gpu_primitive(topology: bitey.gpu.Topology, cull: bitey.gpu.Cull) -> webgpu.PrimitiveState {
+    webgpu.PrimitiveState {
+        topology: match topology {
+            .Triangles => webgpu.PrimitiveTopology.TriangleList
+            .TriangleStrip => webgpu.PrimitiveTopology.TriangleStrip
+            .Lines => webgpu.PrimitiveTopology.LineList
+        }
+        strip_index_format: if topology == .TriangleStrip { webgpu.IndexFormat.Uint32 } else { webgpu.IndexFormat.Undefined }
+        front_face: webgpu.FrontFace.CCW
+        cull_mode: match cull {
+            .None => webgpu.CullMode.None
+            .Front => webgpu.CullMode.Front
+            .Back => webgpu.CullMode.Back
+        }
+    }
+}

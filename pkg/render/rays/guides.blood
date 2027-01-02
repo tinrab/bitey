@@ -1,0 +1,78 @@
+namespace bitey.render
+
+@derive(Copy, std.Eq) pub struct RayGuidesKey { pub normals: bitey.gpu.TextureId, pub shine: bitey.gpu.TextureId }
+@derive(Copy, Default) pub struct RayGuidesMade {
+    pub normals: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    pub distance: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+}
+pub struct RayGuides {
+    pub views: Vec<ViewKept<RayGuidesKey, RayGuidesMade>> = []
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+priv const DISTANCE: bitey.gpu.Format = .R16Float
+
+fn View.rebuilds_rays(v: View) -> bool { v.upscaler is .Some(u) && u.desc.rays }
+
+fn RayGuides.prepare(mut g: RayGuides, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.targets[v].wants.guides { any = true } }
+    fit_views(mut g.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    let slots: Vec<bitey.gpu.Slot> = [bitey.gpu.Slot.FLOAT, bitey.gpu.Slot.FLOAT]
+    g.pipeline = core.pipeline("bitey::ray_guides", [], bitey.gpu.RenderDesc {
+        label: "ray guides"
+        vertex: "screen_vertex"
+        fragment: .Some("ray_guides")
+        groups: [slots.clone()]
+        colors: [bitey.gpu.ColorDesc { format: NORMALS }, bitey.gpu.ColorDesc { format: DISTANCE }]
+        cull: .None
+    })
+    for v in 0..core.cameras {
+        if !core.targets[v].wants.guides {
+            g.views[v].release()
+            continue
+        }
+        let t = core.targets[v]
+        let key = RayGuidesKey { normals: t.normals, shine: core.effects.rows[v].around.ray_shine }
+        if !g.views[v].renews(key) { continue }
+        g.views[v].made = RayGuidesMade {
+            normals: g.views[v].parts.image(lens_image("guide normals", t.width, t.height, NORMALS))
+            distance: g.views[v].parts.image(lens_image("guide distances", t.width, t.height, DISTANCE))
+        }
+        let _ = g.views[v].parts.group(
+            bitey.gpu.GroupDesc {
+                label: "ray guides"
+                slots: slots.clone()
+                bindings: [bitey.gpu.Binding.texture(key.normals), bitey.gpu.Binding.texture(key.shine)]
+            },
+        )
+    }
+}
+
+fn RayGuides.at(g: RayGuides, core: Core, view: u64) -> Option<bitey.gpu.UpscaledRays> {
+    if view >= g.views.len() || !g.views[view].on() { return .None }
+    let made = g.views[view].made
+    let t = core.targets[view]
+    .Some(bitey.gpu.UpscaledRays {
+        diffuse: t.diffuse
+        specular: t.specular
+        normals: made.normals
+        distance: made.distance
+        world_to_view: core.views[view].world_to_view
+        view_to_clip: core.views[view].view_to_clip
+    })
+}
+
+fn RayGuides.record(g: RayGuides, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    if view >= g.views.len() || !g.views[view].on() { return }
+    let made = g.views[view].made
+    out.push(
+        .BeginRender {
+            label: "ray guides"
+            colors: [bitey.gpu.Target { texture: made.normals }, bitey.gpu.Target { texture: made.distance }]
+            depth: .None
+        },
+    )
+    effect_draw(mut out, g.pipeline, g.views[view].parts.groups[0])
+}

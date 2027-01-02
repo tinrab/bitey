@@ -30,6 +30,7 @@ pub struct Renderer {
     pub motion: Streaks = Streaks {}
     pub rays: RayScene = RayScene {}
     pub ray_light: RayLighting = RayLighting {}
+    pub guides: RayGuides = RayGuides {}
     pub gathering: Gathering = Gathering {}
     pub meshlets: MeshletDraws = MeshletDraws {}
     pub commands: Vec<bitey.gpu.Command> = []
@@ -42,10 +43,14 @@ pub struct Renderer {
     pub marking: KindMarks = KindMarks {}
     pub layers: Layers = Layers {}
     pub temporal: Temporal = Temporal {}
+    pub whole: WholeMotion = WholeMotion {}
+    pub upscaling: Upscaling = Upscaling {}
+    pub generating: Generating = Generating {}
     pub exposure: Exposure = Exposure {}
     pub finish: Finish = Finish {}
     pub debug: DebugShow = DebugShow {}
     pub times: PassTimes = PassTimes {}
+    pub shown: Vec<u64> = []
     pub old_passes: Vec<PassMade> = []
     pub changed_shaders: Vec<str> = []
     pub last_pass: u32 = 0
@@ -137,7 +142,8 @@ pub fn Renderer.draw_windows(
     overlay: Overlay,
     side_overlays: [Overlay],
 ) needs { bitey.gpu.Gpu } {
-    let s = bitey.gpu.Gpu.acquire()
+    let s = bitey.gpu.Gpu.acquire(scene.wished_frames(engine))
+    r.shown = bitey.gpu.Gpu.shown_times()
     let sides: Vec<SideSurface> = []
     for w in engine.windows.all {
         if !w.window.open || w.window.now.pixels.x == 0 || w.window.now.pixels.y == 0 { continue }
@@ -206,7 +212,7 @@ priv fn Renderer.finish_frame(
         r.core.problem("more than 31 different sets of layers are looked through at once, and the rest see every layer")
     }
     r.frame.overlay = overlay.without_glyphs()
-    r.prepare(assets, surface.texture, surface.width, surface.height)
+    r.prepare(assets, surface)
     for k in 0..r.side_overlays.len() {
         let shown = false
         for o in side_overlays {
@@ -222,6 +228,7 @@ priv fn Renderer.finish_frame(
     let timed = r.times.on && r.core.limits.timestamps
     if timed {
         r.times.read(bitey.gpu.Gpu.timestamps())
+        r.times.upscaler_bytes = bitey.gpu.Gpu.upscaler_bytes()
         r.times.stamp(mut r.commands)
     }
     bitey.gpu.Gpu.finish(mut r.commands, shows)
@@ -249,15 +256,16 @@ priv fn Renderer.keep_side_glyphs(mut r: Renderer, windows: bitey.Windows, side_
 priv fn Renderer.prepare(
     mut r: Renderer,
     assets: bitey.content.World,
-    texture: bitey.gpu.TextureId,
-    width: u32,
-    height: u32,
+    surface: bitey.gpu.Surface,
 ) needs { bitey.gpu.Gpu } {
     r.pass_wants()
     r.core.fit_views(mut r.frame.views)
     let views = r.frame.views.clone()
+    r.upscaling.choose(r.core, mut views)
     r.temporal.place_views(mut views)
-    r.core.begin(r.frame, views, assets, texture, width, height)
+    r.generating.choose(surface, r.frame.time, mut views)
+    r.core.begin(r.frame, views, assets, surface.texture, surface.width, surface.height)
+    r.core.leave_clear_views()
     r.core.settle(false)
     r.begin_passes()
     r.before.prepare(r.core, r.frame)
@@ -284,13 +292,13 @@ priv fn Renderer.prepare(
     r.materials.build_seen(mut r.core, r.frame)
     r.meshlets.prepare(mut r.core, r.frame, assets, r.materials)
     r.rays.prepare(mut r.core, r.frame, assets)
-    r.ray_light.prepare(mut r.core, r.frame, r.environment, r.rays)
+    r.ray_light.prepare(mut r.core, r.frame, r.environment, r.rays, r.meshlets)
     r.gathering.prepare(mut r.core, r.frame, r.environment, r.rays, r.materials.rows)
     r.culling.prepare(mut r.core, r.frame, assets)
     r.atmosphere.prepare(mut r.core, r.frame, assets)
     r.grids.prepare(mut r.core, r.frame, assets)
     r.lend_glyphs()
-    r.sprites.prepare(mut r.core, r.frame, assets)
+    r.sprites.prepare(mut r.core, r.frame, r.before, assets)
     r.particles.prepare(mut r.core, r.frame, assets)
     r.lines.prepare(mut r.core, r.frame, assets)
     r.prepare_deferred()
@@ -299,7 +307,11 @@ priv fn Renderer.prepare(
     r.volumes.prepare(mut r.core, r.frame)
     r.environment.bind(mut r.core, r.frame)
     r.air_pass.prepare(mut r.core, r.environment)
+    r.whole.prepare(mut r.core)
     r.temporal.prepare(mut r.core)
+    r.generating.prepare(mut r.core, r.frame.time)
+    r.guides.prepare(mut r.core)
+    r.upscaling.prepare(mut r.core, r.frame.time.delta)
     r.focus.prepare(mut r.core)
     r.motion.prepare(mut r.core)
     r.exposure.prepare(mut r.core, r.frame, assets)
@@ -341,6 +353,7 @@ priv fn Renderer.record(mut r: Renderer) {
     r.shadows.record(r.core, r.materials, r.meshlets, r.sprites, mut r.commands)
     r.particles.record(mut r.commands)
     for v in 0..r.core.cameras { r.record_view(v) }
+    r.generating.record(r.core, r.whole, mut r.commands)
     r.meshlets.record_end(r.core, mut r.commands)
 }
 
@@ -435,11 +448,12 @@ priv fn Renderer.record_finish(mut r: Renderer, v: u64, groups: SceneGroups) {
         return
     }
     r.run_stage(.Hdr, v)
-    let upscaled = r.core.views[v].sharpness == .Upscaled
-    if !upscaled { r.temporal.record(v, mut r.commands) }
-    if !r.gathering.on(v) { r.focus.record(r.core, v, mut r.commands) }
+    r.whole.record(v, mut r.commands)
+    r.temporal.record(v, mut r.commands)
+    r.guides.record(v, mut r.commands)
+    r.upscaling.record(r.core, r.whole, r.guides, v, mut r.commands)
+    if !r.gathering.on(v) || r.core.targets[v].wants.guides { r.focus.record(r.core, v, mut r.commands) }
     r.motion.record(r.core, v, mut r.commands)
-    if upscaled { r.temporal.record(v, mut r.commands) }
     r.exposure.record(r.core, v, mut r.commands)
     r.bloom.record(v, mut r.commands)
     r.tonemap.record(r.core, v, mut r.commands)
@@ -512,6 +526,7 @@ priv fn Renderer.record_top(mut r: Renderer, v: u64) {
 }
 
 priv fn Renderer.record_overlays(mut r: Renderer, v: u64) {
+    r.generating.record_scene(v, mut r.commands)
     if r.core.shows_overlay(v) {
         let window = r.core.views[v].window
         if window.is_main() { r.overlay.record(r.core, v, mut r.commands) }

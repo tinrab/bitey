@@ -92,11 +92,57 @@ Try a game with `BITEY_GPU=least` before you promise that it runs in a browser.
 
 ## Ray tracing, mesh shaders, and wide colors
 
-These need a `wgpu-native` with a few files from `tools/wgpu`.
-`tools/libraries/build RUST_TARGET FOLDER` builds it with Rust, Git, and Clang.
+These need a library of our own: [bgpu](https://github.com/Joseluk/bgpu), which is written in Blood, with a package for DLSS from `tools/gpu`.
+`tools/libraries/build FOLDER` builds it with Blood, Git, and Clang, for the system it runs on.
+Give it the folder that `tools/libraries/fetch` made, such as `build/libraries/linux-x64`, and it takes the place of the one there, which is bgpu without our package on x64 Linux and Windows, and the official `wgpu-native` elsewhere.
+It has been tried on Linux only, and phones have no such library.
 Turn it on by putting `provide { bitey.host.Extended }` between the `provide` of `bitey.app.Native` and the one of `bitey.app.Window`; pipelines are then also built on threads.
 
 Without it, a program can stop for a moment when a new kind of light or material is first shown, while its shaders are built.
 `Renderer.expect` names such features ahead of time, behind a loading screen.
 `Limits.rays` and `Limits.mesh_shaders` say whether the GPU and the library have them.
 The color spaces PQ, extended sRGB, and extended Display P3 need the same build; `Window.glow.offers` lists what a window can take.
+
+## DLSS
+
+NVIDIA's DLSS can upscale, clean ray traced light, and generate frames, on RTX cards under Windows and Linux with Vulkan.
+Everywhere else the same settings fall back to the engine's own anti-aliasing and upscaling, so a game needs no second path.
+It has been tried on Linux only.
+
+The SDK is NVIDIA's, under NVIDIA's license, which the maker of a game has to accept; never accept it for them, and never put a file of it in a repository.
+
+1. Get the [SDK](https://github.com/NVIDIA/DLSS) with Git LFS.
+2. `tools/libraries/dlss SDK_FOLDER OUT_FOLDER` makes the library `bitey_dlss` from it and puts NVIDIA's models beside it.
+3. Set `BITEY_DLSS` to that folder while you develop; a shipped game looks beside its own program.
+4. Build the graphics library with `tools/libraries/build`, as for ray tracing; the one that `tools/libraries/fetch` gets has no DLSS.
+5. Add the layer to `Extended`, with a GUID made for this game, such as one from `uuidgen`:
+
+```blood
+provide { bitey.host.Extended, bitey.host.Dlss("01234567-89ab-cdef-0123-456789abcdef") } {
+```
+
+All of it is set on the camera:
+
+```blood
+scene.cameras.edit(eye) { mut c =>
+    c.sharpness = .Dlss { mode: .Quality }
+    c.generation = .Some(bitey.render.FrameGeneration { frames: .Auto })
+}
+```
+
+- `.Dlss` takes `.Auto`, `.Dlaa` at full size, `.Quality`, `.Balanced`, `.Performance`, or `.UltraPerformance`, and `Camera.scale` still changes the size within what DLSS allows.
+- Ray reconstruction runs on its own when such a camera has `Camera.rays` or `Camera.gather`; `RayLight { denoise: .Own }` keeps the engine's denoiser.
+- `FrameGeneration` works with any `sharpness`, for one 3D camera that covers the whole main window, and rests while the game is paused or the window is in the background or shows wide colors.
+  `.Frames { count: 1 }` doubles the frames, and `.Auto` follows the refresh rate of the display.
+- Generated frames make motion smoother, not input faster.
+  Start from 50 to 60 rendered frames in a second, and set `engine.window.frames_ahead = 0`, which reads the input only once the display can take a frame.
+- Raise `Camera.cut` when the camera jumps, or the old picture smears into the new one.
+- A material or a pass of the game that moves pixels has to write their motion, as for `.Temporal`.
+- `Renderer.dlss()` says for each part whether it works and why not; show `reason.message()` in the settings.
+- `Renderer.shown` has the times at which frames reached the display, and `Diagnostics.shown_frames` turns them into a series beside the rendered ones.
+
+To ship it, name the parts the game uses in `dlss.txt` beside `package.blood`, one on a line: `upscaling`, `rays`, `frames`.
+`tools/ship` then copies those files and NVIDIA's license from `BITEY_DLSS`, and prints what the license asks for, such as a credit and a note to NVIDIA before a commercial release.
+`bitey.gpu.DLSS_CREDIT` is a line for the credits.
+
+`examples/solid3d_effects` has `anti_aliasing` and `frame_generation`.

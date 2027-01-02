@@ -117,6 +117,11 @@ def written(folder, manifest, packages, caps):
     return BLOCK.sub(lambda _: f"    deps: [\n{''.join(lines)}    ]\n", manifest, count=1)
 
 
+def source_of(dep):
+    parts = [found[0] for name in ("url", "path") if (found := re.search(rf'\b{name}: "[^"]+"', dep))]
+    return f".Git {{ {', '.join(parts)} }}" if parts else ".Blood"
+
+
 def approvals(manifest, packages):
     listed = deps_in(BLOCK.search(manifest)[0])
     lines = []
@@ -126,7 +131,7 @@ def approvals(manifest, packages):
         for inner, dep in sorted(packages[name][1].items()):
             caps = re.search(r"\bcaps: \[([^\]]+)\]", dep)
             if inner not in packages and caps:
-                lines.append(f'        Grant {{ via: ["{name}", "{inner}"], caps: [{caps[1]}] }}\n')
+                lines.append(f'        Grant {{ source: {source_of(dep)}, via: ["{name}", "{inner}"], caps: [{caps[1]}] }}\n')
     return lines
 
 

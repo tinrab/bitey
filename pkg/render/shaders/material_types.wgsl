@@ -13,6 +13,7 @@ struct VertexIn {
     custom: vec4f,
     uv: vec2f,
     uv2: vec2f,
+    time: f32,
 }
 
 struct SurfaceIn {

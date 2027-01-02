@@ -692,6 +692,7 @@ export class Gpu {
       const target = { format: r.text() };
       const blend = r.text();
       if (blend) target.blend = BLENDS[blend];
+      if (!r.flag()) target.writeMask = 0;
       targets.push(target);
     }
     let depthStencil;

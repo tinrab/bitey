@@ -69,6 +69,7 @@ template-check:
 leaks:
     gitleaks git --staged --redact --no-banner --verbose
     ! git diff --cached -U0 | grep -nE '^\+.*(/[h]ome/|/[U]sers/|/[t]mp/|/[r]un/user/|/[n]ix/store/|[.]ts[.]net|[s]es_[A-Za-z0-9]{20}|[A-Za-z0-9._%+-]+[@](gmail|outlook|proton)[.])'
+    ! git diff --cached --name-only --diff-filter=d | grep -iE 'nvsdk_ngx|nvidia-(ngx|dlss)|nvngx_|bitey_dlss|streamline|sl[.]interposer'
 
 # Show the tools and GPUs this shell sees; the last one is the software driver.
 [group("check")]

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+	echo "usage: dlss SDK_FOLDER OUT_FOLDER [TARGET], such as dlss ../DLSS build/dlss; the targets are linux-x64, linux-arm64, windows-x64, and windows-arm64" >&2
+	exit 2
+fi
+sdk=$1
+target=${3:-}
+if [ -z "$target" ]; then
+	case $(uname -sm) in
+	"Linux x86_64") target=linux-x64 ;;
+	"Linux aarch64") target=linux-arm64 ;;
+	*ARM64*) target=windows-arm64 ;;
+	MINGW* | MSYS* | CYGWIN*) target=windows-x64 ;;
+	*)
+		echo "DLSS exists only for Windows and Linux" >&2
+		exit 2
+		;;
+	esac
+fi
+case $target in
+linux-x64) folder=lib/Linux_x86_64 loader=libnvsdk_ngx.a ;;
+linux-arm64) folder=lib/Linux_aarch64 loader=libnvsdk_ngx.a ;;
+windows-x64) folder=lib/Windows_x86_64 loader=x64/nvsdk_ngx_s.lib ;;
+windows-arm64) folder=lib/Windows_aarch64 loader=nvsdk_ngx_s.lib ;;
+*)
+	echo "\`$target\` has no DLSS" >&2
+	exit 2
+	;;
+esac
+
+need() {
+	if [ ! -s "$sdk/$1" ]; then
+		echo "$sdk/$1 is missing; get NVIDIA's DLSS SDK with Git LFS from https://github.com/NVIDIA/DLSS" >&2
+		exit 1
+	fi
+}
+need include/nvsdk_ngx_defs.h
+need "$folder/$loader"
+need LICENSE.txt
+if ! grep -qE '^#define NVSDK_NGX_VERSION_API_MACRO 0x0*15\b' "$sdk/include/nvsdk_ngx_defs.h"; then
+	echo "$sdk speaks another version of NGX than 0x15, which Bitey is written for; take the SDK 310.9" >&2
+	exit 1
+fi
+models=()
+for model in dlss dlssd dlssg; do
+	found=
+	for file in "$sdk/$folder/rel/libnvidia-ngx-$model.so".* "$sdk/$folder/rel/nvngx_$model.dll"; do
+		if [ -s "$file" ]; then
+			models+=("$file")
+			found=1
+		fi
+	done
+	if [ -z "$found" ]; then
+		echo "$sdk/$folder/rel has no release model for $model" >&2
+		exit 1
+	fi
+done
+
+out=$2
+mkdir -p "$out"
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+case $target in
+linux-*)
+	printf '{\n\tglobal: NVSDK_NGX_*;\n\tlocal: *;\n};\n' >"$work/exports"
+	"${CXX:-clang++}" -shared -fuse-ld=lld -static-libstdc++ -static-libgcc \
+		-Wl,--version-script="$work/exports" -Wl,--whole-archive "$sdk/$folder/$loader" -Wl,--no-whole-archive \
+		-ldl -lpthread -o "$out/libbitey_dlss.so"
+	;;
+windows-*)
+	for tool in llvm-nm lld-link; do
+		if ! command -v "$tool" >/dev/null; then
+			echo "$tool is missing; it comes with LLVM" >&2
+			exit 1
+		fi
+	done
+	{
+		echo EXPORTS
+		llvm-nm --defined-only --extern-only --just-symbol-name "$sdk/$folder/$loader" 2>/dev/null | tr -d '\r' | grep -E '^NVSDK_NGX_(VULKAN|Parameter)_' | sort -u
+	} >"$work/exports.def"
+	MSYS2_ARG_CONV_EXCL='*' lld-link /nologo /dll "/machine:${target#windows-}" "/def:$work/exports.def" "/out:$out/bitey_dlss.dll" \
+		"$sdk/$folder/$loader" kernel32.lib user32.lib advapi32.lib
+	rm -f "$out/bitey_dlss.lib" "$out/bitey_dlss.exp"
+	;;
+esac
+for model in "${models[@]}"; do
+	install -m 755 "$model" "$out/"
+done
+install -m 644 "$sdk/LICENSE.txt" "$out/NVIDIA-DLSS-LICENSE.txt"

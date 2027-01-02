@@ -24,7 +24,8 @@ const FOCUS_MOST_TAPS: f32 = 160.0;
 const FOCUS_SOFT: u32 = 0u;
 const FOCUS_HEXAGON: u32 = 2u;
 
-fn focus_circle(depth: f32) -> f32 {
+fn focus_circle(pixel: vec2i) -> f32 {
+    let depth = textureLoad(focus_depth, effect_source(pixel, textureDimensions(focus_depth)), 0);
     let lens = effect.view_to_clip;
     var circle = focus.scale;
     if (effect.flags & EFFECT_ORTHOGRAPHIC) != 0u {
@@ -46,7 +47,7 @@ fn focus_half(in: ScreenOut) -> @location(0) vec4f {
     for (var i = 0; i < 4; i += 1) {
         let at = min(corner + vec2i(i & 1, i >> 1u), last);
         colors[i] = effect_finite(textureLoad(focus_first, at, 0).rgb);
-        circles[i] = focus_circle(textureLoad(focus_depth, at, 0));
+        circles[i] = focus_circle(at);
         least = min(least, circles[i]);
     }
     var sum = vec3f(0.0);
@@ -223,7 +224,7 @@ fn focus_fill_near(in: ScreenOut) -> @location(0) vec4f {
 
 @fragment
 fn focus_join(in: ScreenOut) -> @location(0) vec4f {
-    let circle = focus_circle(textureLoad(focus_depth, vec2i(in.position.xy), 0));
+    let circle = focus_circle(vec2i(in.position.xy));
     let step = effect.texel;
     var far = vec4f(0.0);
     var near = vec4f(0.0);

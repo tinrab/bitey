@@ -12,6 +12,7 @@ priv const BEFORE_PATIENCE: u64 = 8
     pub frame: u64 = 0
     pub turn: u64 = 0
 }
+@derive(Copy) pub struct SpritePose { pub center: bitey.Vec3, pub right: bitey.Vec3, pub up: bitey.Vec3 }
 @derive(Copy) pub struct BeforeKept { pub first: u32 = 0, pub mode: u32 = 0 }
 
 pub struct Before {
@@ -19,6 +20,7 @@ pub struct Before {
     pub frame: u64 = 0
     pub turn: u64 = 0
     pub same: bool = false
+    pub shift: bitey.Vec3 = bitey.Vec3.ZERO
     pub known: Vec<bool> = []
     pub poses: Vec<bitey.Affine3> = []
     pub moved: Vec<u32> = []
@@ -29,6 +31,8 @@ pub struct Before {
     pub group: bitey.gpu.GroupId = bitey.gpu.GroupId {}
     pub bound: Vec<bitey.gpu.BufferId> = []
     pub sky: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+    pub sprites: Map<u32, SpritePose> = Map.new()
+    pub sprites_last: Map<u32, SpritePose> = Map.new()
 }
 
 fn before_slots() -> Vec<bitey.gpu.Slot> { [bitey.gpu.Slot.Storage { writable: false }, bitey.gpu.Slot.Storage { writable: false }] }
@@ -45,6 +49,26 @@ priv fn Before.keep_row(mut b: Before, i: u32, first: u32, kept: u32) {
     b.rows.set(at, [first, kept, 0, 0])
 }
 
+priv fn Before.follow_sprites(mut b: Before, frame: Frame, fresh: bool) {
+    if fresh { b.sprites.clear() }
+    if fresh || !b.same {
+        let now = std.mem.take(mut b.sprites)
+        let spare = std.mem.replace(mut b.sprites_last, move now)
+        spare.clear()
+        b.sprites = move spare
+    }
+    if !fresh && !b.same { b.shift = frame.shift }
+    for row in frame.sprites {
+        if row.flags & ROW_MASK == 0 || row.words != 0 { continue }
+        b.sprites.insert(row.entity, SpritePose { center: row.center, right: row.right, up: row.up })
+    }
+}
+
+fn Before.sprite(b: Before, row: SpriteRow) -> SpritePose {
+    let .Some(pose) = b.sprites_last.lookup(row.entity) else { return SpritePose { center: row.center, right: row.right, up: row.up } }
+    SpritePose { center: pose.center.add(b.shift), ..pose }
+}
+
 fn Before.prepare(mut b: Before, core: Core, frame: Frame) {
     let wanted = false
     for v in 0..core.cameras { if core.targets[v].wants.motion { wanted = true } }
@@ -58,6 +82,7 @@ fn Before.prepare(mut b: Before, core: Core, frame: Frame) {
     b.tracking = true
     b.frame = now
     if !b.same { b.turn += 1 }
+    b.follow_sprites(frame, fresh)
     if fresh {
         b.known.clear()
         b.poses.clear()

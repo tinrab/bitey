@@ -1,0 +1,85 @@
+namespace bitey.render
+
+@derive(Copy, bitey.gpu.Row) pub struct WholeRow {
+    pub last_from_now: bitey.Mat4
+    pub jitter: bitey.Vec2
+    pub size: bitey.Vec2
+}
+@derive(Copy, std.Eq) pub struct WholeKey {
+    pub target: EffectView
+    pub motion: bitey.gpu.TextureId
+    pub uniforms: bitey.gpu.BufferId
+}
+pub struct WholeMotion {
+    pub rows: bitey.gpu.Arena = bitey.gpu.Arena.new("whole motion", bitey.gpu.BufferUsage.UNIFORM)
+    pub views: Vec<ViewKept<WholeKey, bitey.gpu.TextureId>> = []
+    pub pipeline: bitey.gpu.PipelineId = bitey.gpu.PipelineId {}
+}
+
+priv fn whole_slots() -> Vec<bitey.gpu.Slot> {
+    [bitey.gpu.Slot.Uniform, bitey.gpu.Slot.Uniform, bitey.gpu.Slot.DEPTH, bitey.gpu.Slot.FLOAT]
+}
+
+fn View.last_from_now(v: View) -> bitey.Mat4 {
+    shifted_clip(v.previous_world_to_clip, v.previous_jitter.scaled(-1.0)).mul(v.clip_to_world)
+}
+fn View.jitter_pixels(v: View) -> bitey.Vec2 {
+    bitey.Vec2 { x: v.jitter.x * 0.5 * v.width.to_f32(), y: v.jitter.y * -0.5 * v.height.to_f32() }
+}
+
+priv fn Core.needs_whole_motion(c: Core, v: u64) -> bool { c.upscales(v) || c.generated_scene() == .Some(v) }
+
+fn Core.eye_of(c: Core, v: u64) -> u64 {
+    for back in 0..=v {
+        let k = v - back
+        if c.targets[k].color == c.targets[v].color && !c.views[k].is_orthographic() { return k }
+    }
+    v
+}
+
+fn WholeMotion.prepare(mut w: WholeMotion, mut core: Core) needs { bitey.gpu.Gpu } {
+    let any = false
+    for v in 0..core.cameras { if core.needs_whole_motion(v) { any = true } }
+    fit_views(mut w.views, if any { core.cameras } else { 0 })
+    if !any { return }
+    w.pipeline = core.screen("bitey::whole_motion", "whole_motion", whole_slots(), MOTION, .Opaque)
+    w.rows.clear()
+    for v in 0..core.cameras {
+        let view = core.views[core.eye_of(v)]
+        let _ = w.rows.push_row(WholeRow {
+            last_from_now: view.last_from_now()
+            jitter: view.jitter_pixels()
+            size: bitey.Vec2 { x: view.width.to_f32(), y: view.height.to_f32() }
+        })
+    }
+    let _ = w.rows.upload()
+    for v in 0..core.cameras {
+        if !core.needs_whole_motion(v) {
+            w.views[v].release()
+            continue
+        }
+        let key = WholeKey { target: core.effects.rows[v].view, motion: core.targets[v].motion, uniforms: w.rows.id() }
+        if !w.views[v].renews(key) { continue }
+        w.views[v].made = w.views[v].parts.image(lens_image("whole motion", key.target.width, key.target.height, MOTION))
+        let _ = w.views[v].parts.group(bitey.gpu.GroupDesc {
+            label: "whole motion"
+            slots: whole_slots()
+            bindings: [
+                core.effects.uniform(key.target)
+                w.rows.row<WholeRow>(v)
+                bitey.gpu.Binding.texture(key.target.depth)
+                bitey.gpu.Binding.texture(key.motion)
+            ]
+        })
+    }
+}
+
+fn WholeMotion.at(w: WholeMotion, view: u64) -> Option<bitey.gpu.TextureId> {
+    if view >= w.views.len() || !w.views[view].on() { return .None }
+    .Some(w.views[view].made)
+}
+
+fn WholeMotion.record(w: WholeMotion, view: u64, mut out: Vec<bitey.gpu.Command>) {
+    let .Some(made) = w.at(view) else { return }
+    effect_pass(mut out, "whole motion", bitey.gpu.Target { texture: made }, w.pipeline, w.views[view].parts.groups[0])
+}

@@ -1,0 +1,290 @@
+namespace bitey.host
+
+priv const FLOW_SETS: u64 = 4
+priv const FLOW_IMAGES: u32 = 3
+priv const FLOW_CALM: u32 = 8
+priv const FLOW_PATIENCE: u32 = 1200
+priv const REST_TRIES: u32 = 20
+priv const SHOWN_TIMES: u64 = 512
+
+@derive(Copy, std.Eq) priv enum FlowPicture { Rendered, Generated }
+@derive(Copy) struct FlowSet {
+    picture: bitey.gpu.TextureId = bitey.gpu.TextureId {}
+    between: [bitey.gpu.TextureId; 5] = [bitey.gpu.TextureId {}; 5]
+    made: u32 = 0
+    busy: bool = false
+}
+@derive(Copy) struct Flow {
+    on: bool = false
+    resting: bool = false
+    broken: bool = false
+    outdated: bool = false
+    presenter: webgpu.BiteyPresenter = webgpu.BiteyPresenter.null()
+    sets: [FlowSet; 4] = [FlowSet {}; 4]
+    count: u64 = 0
+    at: u64 = 0
+    generated: u32 = 0
+    began: u64 = 0
+    left: u64 = 0
+    work: u64 = 0
+    chooser: Chooser = Chooser {}
+}
+@derive(Copy) struct Calm { frames: u32 = 0, wanted: u32 = FLOW_CALM }
+
+fn Calm.stir(mut c: Calm) { c.frames = 0 }
+fn Calm.doubt(mut c: Calm) { c = Calm { wanted: std.num.min(c.wanted * 4, FLOW_PATIENCE) } }
+
+fn Flow.surface(f: Flow, s: GpuScreen, ready: bool) -> bitey.gpu.Surface {
+    let set = f.sets[f.at]
+    bitey.gpu.Surface {
+        texture: if ready { set.picture } else { bitey.gpu.TextureId {} }
+        format: s.format
+        width: s.width
+        height: s.height
+        ready
+        generated: if ready { f.generated } else { 0 }
+        between: set.between
+    }
+}
+
+fn Rig.fits(r: Rig, window: sdl.Window) -> bool needs { sdl.Api } {
+    if r.screen.raw.is_null() || r.screen.offscreen || window != r.screen.window { return false }
+    if native_window(window) != r.screen.native || window_is_asleep(window) { return false }
+    let w = [0i32]
+    let h = [0i32]
+    let _ = sdl.Api.get_window_size_in_pixels(window, mut w, mut h)
+    if w[0] <= 0 || h[0] <= 0 { return false }
+    r.screen.width == std.num.min(w[0].to_u32(), r.side)
+        && r.screen.height == std.num.min(h[0].to_u32(), r.side)
+        && r.screen.vsync == window_vsync(window)
+        && r.screen.frames == window_frames(window)
+        && r.screen.wish == window_color(window)
+        && r.screen.wishes_wide == wishes_wide(window)
+}
+
+priv fn Rig.may_flow(r: Rig, window: sdl.Window, signals: GpuSignals) -> bool needs { webgpu.Live, sdl.Api } {
+    if r.limits.dlss.frames != .Ready { return false }
+    if !r.open || r.lost() || r.screen.flow.broken || r.screen.flow.resting || !signals.away.load(.Acquire) { return false }
+    if r.screen.wide.on || window_is_transparent(window) || window_is_covered(window) || !r.fits(window) { return false }
+    r.screen.flow.on || r.screen.calm.frames >= r.screen.calm.wanted
+}
+
+priv fn Rig.make_flow_picture(mut r: Rig, kind: FlowPicture) -> bitey.gpu.TextureId needs { webgpu.Live } {
+    let generated = kind == .Generated
+    let plain = r.screen.format.plain()
+    r.make_texture(
+        bitey.gpu.TextureDesc {
+            label: if generated { "generated picture" } else { "rendered picture" }
+            width: r.screen.width
+            height: r.screen.height
+            format: if generated { plain } else { r.screen.format }
+            usage: bitey.gpu.TextureUsage { sampled: true, target: !generated, writable: generated, copied: true }
+        },
+        if generated { .None } else { .Some(plain) },
+    )
+}
+
+priv fn Rig.start_flow(mut r: Rig) -> bool needs { webgpu.Live } {
+    let .Ok(dlss) = r.dlss else { return false }
+    let made = webgpu.Extension.dlss_create_presenter(dlss, webgpu.BiteyPresenterDescriptor {
+        surface: r.screen.raw
+        format: gpu_format(r.screen.format)
+        present_mode: present_of(r.screen)
+        alpha_mode: r.screen.alpha
+        width: r.screen.width
+        height: r.screen.height
+        images: FLOW_IMAGES
+    })
+    let .Some(presenter) = made else {
+        r.screen.width = 0
+        r.screen.calm.doubt()
+        return false
+    }
+    let count = std.num.clamp(r.screen.frames.to_u64() + 1, 2, FLOW_SETS)
+    r.screen.flow = Flow { on: true, presenter, count }
+    let whole = true
+    for k in 0..count {
+        let picture = r.make_flow_picture(.Rendered)
+        r.screen.flow.sets[k].picture = picture
+        if picture.is_none() { whole = false }
+    }
+    if !whole {
+        r.drop_flow()
+        r.screen.calm.doubt()
+    }
+    whole
+}
+
+fn Rig.drop_flow(mut r: Rig) needs { webgpu.Live } {
+    if !r.screen.flow.on { return }
+    let f = r.screen.flow
+    r.screen.flow = Flow {}
+    r.screen.held = false
+    r.screen.width = 0
+    r.screen.calm.stir()
+    if f.broken && !f.outdated { r.screen.calm.doubt() }
+    webgpu.Extension.presenter_release(f.presenter)
+    for set in f.sets {
+        if set.picture.is_some() { r.release_texture(set.picture) }
+        for id in set.between { if id.is_some() { r.release_texture(id) } }
+    }
+}
+
+fn Rig.end_flow(
+    mut r: Rig,
+    shows: std.sync.Channel<ShowJob>,
+    news: std.sync.Channel<ShowNews>,
+    signals: GpuSignals,
+) -> bool needs { webgpu.Live } {
+    if !r.screen.flow.on { return true }
+    if signals.away.load(.Acquire) {
+        if !r.screen.flow.resting {
+            r.screen.flow.resting = true
+            signals.hurry.store(true, .Release)
+            let _ = shows.send(.Rest)
+        }
+        while true {
+            match news.recv_timeout(SHOW_SLICE) {
+                .Ok(word) => if word is .Rested { break } else { r.hear(word) }
+                .Err(_) => { return false }
+            }
+        }
+        signals.hurry.store(false, .Release)
+    } else {
+        r.hear_all(news)
+    }
+    r.drop_flow()
+    true
+}
+
+fn Rig.leave_flow(
+    mut r: Rig,
+    shows: std.sync.Channel<ShowJob>,
+    news: std.sync.Channel<ShowNews>,
+    signals: GpuSignals,
+) needs { webgpu.Live } {
+    for _ in 0..REST_TRIES { if r.end_flow(shows, news, signals) { return } }
+    r.note("the thread that shows pictures doesn't answer")
+    r.screen.flow = Flow {}
+}
+
+priv fn Rig.hear(mut r: Rig, news: ShowNews) {
+    match news {
+        .Done { result } => {
+            r.screen.flow.sets[result.set].busy = false
+            if result.work > 0 { r.screen.flow.work = result.work }
+            for k in 0..result.count { r.tell_shown(result.times[k]) }
+        }
+        .Outdated => {
+            r.screen.flow.broken = true
+            r.screen.flow.outdated = true
+        }
+        .Broken => { r.screen.flow.broken = true }
+        .Rested => {}
+    }
+}
+
+priv fn Rig.hear_all(mut r: Rig, news: std.sync.Channel<ShowNews>) { while news.try_recv() is .Ok(word) { r.hear(word) } }
+
+fn Rig.tell_shown(mut r: Rig, at: u64) { if r.shown_times.len() < SHOWN_TIMES { r.shown_times.push(at) } }
+
+priv fn Rig.free_set(mut r: Rig, news: std.sync.Channel<ShowNews>) -> Option<u64> {
+    while true {
+        r.hear_all(news)
+        if r.screen.flow.broken { return .None }
+        for k in 0..r.screen.flow.count { if !r.screen.flow.sets[k].busy { return .Some(k) } }
+        match news.recv_timeout(SHOW_SLICE) {
+            .Ok(word) => r.hear(word)
+            .Err(_) => { return .None }
+        }
+    }
+    .None
+}
+
+priv fn Rig.choose_generated(mut r: Rig, window: sdl.Window, wish: bitey.gpu.Generated, busy: u64) -> u32 needs { sdl.Api } {
+    if !window_is_focused(window) { return 0 }
+    let most = std.num.min(r.limits.dlss.most_frames, bitey.gpu.MOST_GENERATED.to_u32())
+    match wish {
+        .Frames { count } => std.num.min(count, most)
+        .Auto => {
+            let work = std.num.max(r.screen.flow.work, busy)
+            r.screen.flow.chooser.choose(work, window_period(window), most + 1) - 1
+        }
+    }
+}
+
+fn Rig.wait_turn(
+    mut r: Rig,
+    window: sdl.Window,
+    news: std.sync.Channel<ShowNews>,
+    signals: GpuSignals,
+) needs { webgpu.Live, sdl.Api, Metal } {
+    if !r.open || r.lost() || r.screen.held || !r.fits(window) { return }
+    if r.screen.wishes_flow && r.may_flow(window, signals) {
+        if r.screen.flow.on { let _ = r.free_set(news) }
+        return
+    }
+    if !r.screen.flow.on { let _ = r.acquire(.Some(window)) }
+}
+
+fn Rig.acquire_flow(
+    mut r: Rig,
+    window: sdl.Window,
+    wish: bitey.gpu.Generated,
+    news: std.sync.Channel<ShowNews>,
+    signals: GpuSignals,
+) -> Option<bitey.gpu.Surface> needs { webgpu.Live, sdl.Api } {
+    if !r.may_flow(window, signals) { return .None }
+    if !r.screen.flow.on && !r.start_flow() { return .None }
+    let left = r.screen.flow.left
+    let busy = if left > 0 { sdl.Api.get_ticks_ns() - left } else { 0 }
+    let .Some(at) = r.free_set(news) else {
+        if r.screen.flow.broken { return .None }
+        r.screen.flow.left = 0
+        return .Some(r.screen.flow.surface(r.screen, false))
+    }
+    let generated = r.choose_generated(window, wish, busy)
+    r.screen.flow.at = at
+    r.screen.flow.generated = 0
+    r.screen.flow.sets[at].made = 0
+    for k in 0..generated.to_u64() {
+        if r.screen.flow.sets[at].between[k].is_none() {
+            let made = r.make_flow_picture(.Generated)
+            if made.is_none() { break }
+            r.screen.flow.sets[at].between[k] = made
+        }
+        r.screen.flow.generated = (k + 1).to_u32()
+    }
+    r.screen.held = true
+    r.screen.flow.left = sdl.Api.get_ticks_ns()
+    .Some(r.screen.flow.surface(r.screen, true))
+}
+
+fn Rig.send_flow(mut r: Rig, shows: std.sync.Channel<ShowJob>) needs { webgpu.Live, sdl.Api } {
+    r.screen.held = false
+    let at = r.screen.flow.at
+    let set = r.screen.flow.sets[at]
+    let pictures: [webgpu.Texture; 6] = [webgpu.Texture.null(); 6]
+    for k in 0..set.made.to_u64() { pictures[k] = r.textures.rows[set.between[k].index].raw }
+    pictures[set.made] = r.textures.rows[set.picture.index].raw
+    let count = set.made + 1
+    let .Some(encoder) = webgpu.Api.device_create_command_encoder(r.device, .None) else { return }
+    let shown = pictures.to_vec().slice(0, count.to_u64())
+    let mark = webgpu.Extension.presenter_mark(r.screen.flow.presenter, encoder, std.ffi.CSize.from_u64(count.to_u64()), shown)
+    let before = r.errors.head().count
+    r.finish(encoder, before)
+    if r.errors.head().count != before { return }
+    r.screen.flow.sets[at].busy = true
+    let mode = present_of(r.screen)
+    let waits = mode == webgpu.PresentMode.Fifo || mode == webgpu.PresentMode.FifoRelaxed
+    let batch = ShowBatch {
+        presenter: r.screen.flow.presenter
+        set: at
+        pictures
+        count
+        mark
+        began: r.screen.flow.began
+        screen: if waits { window_period(r.screen.window) } else { 0 }
+    }
+    let _ = shows.send(.Show { batch })
+}

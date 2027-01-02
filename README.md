@@ -1,10 +1,18 @@
 <p align="center">
-    <img src="assets/logo.png" alt="Bitey" height="30%">
+    <img src="assets/logo.svg" alt="Bitey" width="480">
 </p>
 
 <h2 align="center">
     Data-driven game engine written in Blood, made for you and AI.
 </h2>
+
+<p align="center">
+    <a href="https://github.com/tinrab/bitey/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/tinrab/bitey/ci.yml?branch=main&style=flat-square&label=ci"></a>
+    <a href="https://github.com/tinrab/bitey/tags"><img alt="Latest release" src="https://img.shields.io/github/v/tag/tinrab/bitey?sort=semver&style=flat-square&label=release&color=e61928"></a>
+    <a href="https://github.com/anomalyco/blood"><img alt="Blood version" src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Ftinrab%2Fbitey%2Fmain%2Fworkspace.blood&search=toolchain%3A%20%22%28%5B0-9.%5D%2B%29%22&replace=%241&style=flat-square&label=blood&color=e61928"></a>
+    <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-e61928?style=flat-square"></a>
+    <br>
+</p>
 
 <p align="center">
     <a href="#use-it-with-an-ai-agent">AI agents</a> / <a href="#getting-started">Getting started</a> / <a href="examples/README.md">Examples</a> / <a href="skills/bitey/SKILL.md">Skill</a>
@@ -23,6 +31,7 @@ Features:
 - **3D:** physically based materials, many lights, soft shadows, fog, reflections, ray tracing, and a path tracer for still pictures.
 - **2D:** sprites, tile maps, shapes, particles, and lights with shadows.
 - **Physics:** bodies, joints, characters, cars, and ragdolls in 3D and 2D, over [bbox3d](https://github.com/Joseluk/bbox3d).
+- **DLSS:** upscaling, ray reconstruction, and frame generation on RTX cards, with NVIDIA's SDK, which you get from NVIDIA.
 - **Animation:** blending, masks, graphs, root motion, and clips that fit other bodies.
 - **UI:** widgets, themes, docking, and text in many scripts, from Arabic to Thai.
 - **Content:** glTF models, images, sounds, scenes, and saves.
@@ -102,7 +111,7 @@ blood pkg lock
 blood run mygame.main
 ```
 
-Such a game also needs these libraries: [SDL3](https://github.com/libsdl-org/SDL) 3.4 or newer, [`wgpu-native`](https://github.com/gfx-rs/wgpu-native), and on Linux the Vulkan loader with a driver for your GPU.
+Such a game also needs these libraries: [SDL3](https://github.com/libsdl-org/SDL) 3.4 or newer, [bgpu](https://github.com/Joseluk/bgpu) or [`wgpu-native`](https://github.com/gfx-rs/wgpu-native), and on Linux the Vulkan loader with a driver for your GPU.
 
 ### Run the examples
 

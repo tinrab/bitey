@@ -159,7 +159,7 @@ priv fn replay_command(mut r: Recording, mut replay: Replay, command: Command) {
                 if width > desc.width || height > desc.height { replay.problems.push("a copy outside texture ${desc.label}") }
                 if !desc.usage.copied { replay.problems.push("texture ${desc.label} was not made for copies") }
             }
-            if r.textures.rows[from.index].desc.format != r.textures.rows[to.index].desc.format {
+            if r.textures.rows[from.index].desc.format.plain() != r.textures.rows[to.index].desc.format.plain() {
                 replay.problems.push("a copy between formats")
             }
         }
@@ -227,6 +227,8 @@ priv fn replay_command(mut r: Recording, mut replay: Replay, command: Command) {
             r.scenes.rows[id.index].instances = instances.clone()
             r.scenes.rows[id.index].builds += 1
         }
+        .Upscale { id, work } => replay_upscale(mut r, mut replay, id, work.view())
+        .Generate { id, work } => replay_generate(mut r, mut replay, id, work.view())
         .Timestamp { index } => {
             if index >= TIMESTAMPS {
                 replay.problems.push("timestamp $index is above ${TIMESTAMPS - 1}")
@@ -242,6 +244,66 @@ priv fn replay_command(mut r: Recording, mut replay: Replay, command: Command) {
             }
         }
     }
+}
+
+priv fn check_sources(r: Recording, mut replay: Replay, reader: str, sources: Vec<TextureId>) {
+    for source in sources {
+        if !r.textures.has(source) {
+            replay.problems.push("$reader reads stale texture ${source.index}")
+        } else if !r.textures.rows[source.index].desc.usage.sampled {
+            replay.problems.push("$reader reads ${r.textures.rows[source.index].desc.label}, which was made for another use")
+        }
+    }
+}
+
+priv fn replay_upscale(mut r: Recording, mut replay: Replay, id: UpscalerId, work: Upscaled) {
+    if replay.pass != .None { replay.problems.push("an upscale inside a pass") }
+    if !r.upscalers.has(id) {
+        replay.problems.push("stale upscaler ${id.index}")
+        return
+    }
+    let desc = r.upscalers.rows[id.index].desc
+    if work.size.x > desc.size.x || work.size.y > desc.size.y { replay.problems.push("an upscale of more than upscaler ${id.index} takes") }
+    if work.rays.is_some() != desc.rays { replay.problems.push("upscaler ${id.index} was made for another kind of picture") }
+    if work.exposure.is_some() != desc.exposure { replay.problems.push("upscaler ${id.index} was made for another kind of exposure") }
+    if !work.fresh && r.upscalers.rows[id.index].runs == 0 { replay.problems.push("the first upscale of ${id.index} must be fresh") }
+    check_sources(r, mut replay, "an upscale", work.sources())
+    if !r.textures.has(work.output) {
+        replay.problems.push("an upscale into stale texture ${work.output.index}")
+        return
+    }
+    let output: view TextureDesc = r.textures.rows[work.output.index].desc
+    if !(output.usage.writable && output.usage.copied) {
+        replay.problems.push("an upscale into ${output.label}, which was made for another use")
+    }
+    if output.width != desc.output.x || output.height != desc.output.y {
+        replay.problems.push("an upscale into ${output.label}, which has another size")
+    }
+    r.upscalers.rows[id.index].runs += 1
+}
+
+priv fn replay_generate(mut r: Recording, mut replay: Replay, id: GeneratorId, work: Generation) {
+    if replay.pass != .None { replay.problems.push("generated pictures inside a pass") }
+    if !r.generators.has(id) {
+        replay.problems.push("stale generator ${id.index}")
+        return
+    }
+    let desc = r.generators.rows[id.index].desc
+    if work.outputs.is_empty() { replay.problems.push("a generator that makes nothing") }
+    if !work.fresh && r.generators.rows[id.index].runs == 0 { replay.problems.push("the first run of generator ${id.index} must be fresh") }
+    if work.size.x > desc.size.x || work.size.y > desc.size.y { replay.problems.push("depth of more than generator ${id.index} takes") }
+    check_sources(r, mut replay, "a generator", work.sources())
+    for output in work.outputs {
+        if !r.textures.has(output) {
+            replay.problems.push("a picture generated into stale texture ${output.index}")
+            continue
+        }
+        let made: view TextureDesc = r.textures.rows[output.index].desc
+        if !(made.usage.writable && made.usage.copied) || made.width != desc.output.x || made.height != desc.output.y {
+            replay.problems.push("a picture generated into ${made.label}, which was made for another use")
+        }
+    }
+    r.generators.rows[id.index].runs += 1
 }
 
 priv fn replay_begin(mut replay: Replay, pass: Pass) {
